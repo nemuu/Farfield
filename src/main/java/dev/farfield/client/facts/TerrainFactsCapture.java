@@ -1,0 +1,212 @@
+package dev.farfield.client.facts;
+
+import dev.farfield.lod.facts.WorldSectionFacts;
+import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.mixin.BiomeManagerAccessor;
+import dev.farfield.mixin.LayerLightSectionStorageAccessor;
+import dev.farfield.mixin.LightEngineAccessor;
+import dev.farfield.mixin.SkyDataLayerStorageMapAccessor;
+import io.netty.buffer.Unpooled;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.TreeSet;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.commands.arguments.blocks.BlockStateParser;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.SectionPos;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
+
+/** Client-thread bulk copies. Published snapshots contain only owned primitive and string data. */
+public final class TerrainFactsCapture {
+    private TerrainFactsCapture() {}
+    /** Retained for import sources and the source-format equivalence fixtures. */
+    public interface Source extends FactsAssembler.Source {}
+
+    public static boolean isLightingReady(ClientLevel level, int chunkX, int chunkZ) {
+        return level.getChunkSource().getLightEngine().lightOnInColumn(SectionPos.getZeroNode(chunkX, chunkZ));
+    }
+    public static Batch newBatch(ClientLevel level) { return new Batch(level); }
+
+    /** Synchronous compatibility entry point; production may assemble the returned snapshot on a worker. */
+    public static WorldSectionFacts capture(LevelChunk center, int sectionY) {
+        if (!(center.getLevel() instanceof ClientLevel level)) throw new IllegalArgumentException("Expected a client chunk");
+        try (var batch = newBatch(level)) { return batch.capture(center, sectionY).assemble(); }
+    }
+    public static WorldSectionFacts capture(LodNodeKey key, int minY, int height, boolean hasSky, Source source) {
+        return FactsAssembler.assemble(key, minY, height, hasSky, source);
+    }
+
+    /** Scope to one uninterrupted synchronous call, never a tick-spanning cache. */
+    public static final class Batch implements AutoCloseable {
+        private ClientLevel level;
+        private final int minY, height;
+        private final boolean hasSky;
+        private final long biomeSeed;
+        private final Map<Long, LevelChunk> chunks = new HashMap<>();
+        private final Map<SectionKey, FrozenSection> sections = new HashMap<>();
+        private final Map<QuartKey, String> quartBiomes = new HashMap<>();
+        private final IdentityHashMap<BlockState, String> stateNames = new IdentityHashMap<>();
+        private final IdentityHashMap<Holder<Biome>, String> biomeNames = new IdentityHashMap<>();
+
+        private Batch(ClientLevel level) {
+            requireClientThread(); this.level = java.util.Objects.requireNonNull(level);
+            minY = level.getMinY(); height = level.getHeight(); hasSky = level.dimensionType().hasSkyLight();
+            biomeSeed = ((BiomeManagerAccessor) level.getBiomeManager()).farfield$biomeZoomSeed();
+        }
+        public CapturedNeighborhood capture(LevelChunk center, int sectionY) {
+            requireClientThread();
+            if (level == null) throw new IllegalStateException("Capture batch is closed");
+            if (center.getLevel() != level || chunk(center.getPos().x(), center.getPos().z()) != center)
+                throw new IllegalStateException("Capture requires a currently loaded, initially lit center chunk");
+            int originY = Math.multiplyExact(sectionY, 16);
+            if (originY < minY || (long) originY + 16 > (long) minY + height) throw new IllegalArgumentException("Section outside dimension");
+            int cx = center.getPos().x(), cz = center.getPos().z();
+            var blocks = new CapturedNeighborhood.BlockSection[27];
+            var blockLight = new CapturedNeighborhood.LightSection[27];
+            var skyLight = new CapturedNeighborhood.LightSection[27];
+            for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) for (int x = -1; x <= 1; x++) {
+                int sy = sectionY + y;
+                if ((long) sy * 16 < minY || (long) sy * 16 >= (long) minY + height) continue;
+                var source = chunk(cx + x, cz + z);
+                if (source == null) continue;
+                var sectionKey = new SectionKey(cx + x, sy, cz + z);
+                var frozen = sections.computeIfAbsent(sectionKey, ignored -> freeze(source, sectionKey));
+                int index = x + 1 + (z + 1) * 3 + (y + 1) * 9;
+                blocks[index] = frozen.blocks(); blockLight[index] = frozen.blockLight(); skyLight[index] = frozen.skyLight();
+            }
+            int qx = (cx * 16 - WorldSectionFacts.HALO - 2) >> 2;
+            int qy = (originY - WorldSectionFacts.HALO - 2) >> 2;
+            int qz = (cz * 16 - WorldSectionFacts.HALO - 2) >> 2;
+            int extent = CapturedNeighborhood.NOISE_EXTENT;
+            var biomes = new String[extent * extent * extent];
+            for (int y = 0; y < extent; y++) for (int z = 0; z < extent; z++) for (int x = 0; x < extent; x++)
+                biomes[x + z * extent + y * extent * extent] = biome(qx + x, qy + y, qz + z);
+            return new CapturedNeighborhood(new LodNodeKey(0, cx, sectionY, cz), minY, height, hasSky, biomeSeed,
+                    blocks, blockLight, skyLight, biomes);
+        }
+        private LevelChunk chunk(int x, int z) {
+            long key = (long) x << 32 | z & 0xffffffffL;
+            if (!chunks.containsKey(key)) {
+                var source = level.getChunkSource().getChunk(x, z, false);
+                chunks.put(key, source != null && isLightingReady(level, x, z) ? source : null);
+            }
+            return chunks.get(key);
+        }
+        private FrozenSection freeze(LevelChunk chunk, SectionKey key) {
+            int sectionIndex = Math.floorDiv(key.y() * 16 - minY, 16);
+            var blocks = freezeBlocks(chunk.getSections()[sectionIndex].getStates());
+            var position = SectionPos.of(key.x(), key.y(), key.z());
+            return new FrozenSection(blocks, freezeLight(level, LightLayer.BLOCK, position), freezeLight(level, LightLayer.SKY, position));
+        }
+        private CapturedNeighborhood.BlockSection freezeBlocks(PalettedContainer<BlockState> source) {
+            var buffer = new FriendlyByteBuf(Unpooled.buffer(source.getSerializedSize()));
+            try {
+                // Native write copies packed longs without unpacking/re-encoding 4096 block values.
+                source.write(buffer);
+                int bits = buffer.readUnsignedByte();
+                if (bits > 31) throw new IllegalArgumentException("Unsupported block palette width");
+                int[] paletteIds = null;
+                if (bits == 0) paletteIds = new int[]{buffer.readVarInt()};
+                else if (bits <= 8) {
+                    int size = buffer.readVarInt();
+                    if (size < 1 || size > 4096) throw new IllegalArgumentException("Invalid native block palette size");
+                    paletteIds = new int[size];
+                    for (int i = 0; i < size; i++) paletteIds[i] = buffer.readVarInt();
+                }
+                int words = bits == 0 ? 0 : (4096 + 64 / bits - 1) / (64 / bits);
+                if (buffer.readableBytes() != words * Long.BYTES) throw new IllegalArgumentException("Invalid native block storage length");
+                var storage = new long[words];
+                for (int i = 0; i < words; i++) storage[i] = buffer.readLong();
+                boolean global = paletteIds == null;
+                if (global) {
+                    // Resolve only used IDs on the owning thread; a worker never sees GlobalPalette's registry.
+                    var used = new TreeSet<Integer>();
+                    for (int i = 0; i < 4096; i++) used.add(CapturedNeighborhood.BlockSection.packedId(bits, storage, i));
+                    paletteIds = used.stream().mapToInt(Integer::intValue).toArray();
+                }
+                var names = new String[paletteIds.length];
+                for (int i = 0; i < paletteIds.length; i++) {
+                    var state = Block.BLOCK_STATE_REGISTRY.byId(paletteIds[i]);
+                    if (state == null) throw new IllegalArgumentException("Unknown native block state ID " + paletteIds[i]);
+                    names[i] = stateNames.computeIfAbsent(state, BlockStateParser::serialize);
+                }
+                return new CapturedNeighborhood.BlockSection(bits, names, storage, global ? paletteIds : null);
+            } finally { buffer.release(); }
+        }
+        private String biome(int x, int y, int z) {
+            // ChunkAccess clamps noise-biome Y even for a final block sample outside the dimension.
+            y = Math.clamp(y, minY >> 2, (int) (((long) minY + height - 1) >> 2));
+            var key = new QuartKey(x, y, z);
+            if (quartBiomes.containsKey(key)) return quartBiomes.get(key);
+            var chunk = chunk(x >> 2, z >> 2);
+            String name = null;
+            if (chunk != null) {
+                var holder = chunk.getNoiseBiome(x, y, z);
+                if (!biomeNames.containsKey(holder)) biomeNames.put(holder, holder.unwrapKey().map(value -> value.identifier().toString()).orElse(null));
+                name = biomeNames.get(holder);
+            }
+            quartBiomes.put(key, name);
+            return name;
+        }
+        @Override public void close() {
+            requireClientThread(); level = null;
+            chunks.clear(); sections.clear(); quartBiomes.clear(); stateNames.clear(); biomeNames.clear();
+        }
+    }
+
+    private record SectionKey(int x, int y, int z) {}
+    private record QuartKey(int x, int y, int z) {}
+    private record FrozenSection(CapturedNeighborhood.BlockSection blocks, CapturedNeighborhood.LightSection blockLight,
+                                 CapturedNeighborhood.LightSection skyLight) {}
+
+    private static CapturedNeighborhood.LightSection freezeLight(ClientLevel level, LightLayer kind, SectionPos section) {
+        var listener = level.getChunkSource().getLightEngine().getLayerListener(kind);
+        if (listener == LayerLightEventListener.DummyLightLayerEventListener.INSTANCE) return CapturedNeighborhood.LightSection.constant(0);
+        if (!(listener instanceof LightEngineAccessor engine)) return sampleDenseLight(listener, section);
+        var view = ((LayerLightSectionStorageAccessor) engine.farfield$storage()).farfield$visibleSectionData();
+        return freezeVisibleLight(listener, view, kind, section);
+    }
+    static CapturedNeighborhood.LightSection freezeVisibleLight(LayerLightEventListener listener,
+            net.minecraft.world.level.lighting.DataLayerStorageMap<?> view, LightLayer kind, SectionPos section) {
+        if (kind == LightLayer.SKY) {
+            if (!(view instanceof SkyDataLayerStorageMapAccessor sky)) return sampleDenseLight(listener, section);
+            int top = sky.farfield$topSections().get(SectionPos.getZeroNode(section.asLong()));
+            if (top == sky.farfield$currentLowestY() || section.y() >= top) return CapturedNeighborhood.LightSection.constant(15);
+        }
+        var layer = view.getLayer(section.asLong());
+        if (layer != null) return layer.isDefinitelyHomogenous() ? CapturedNeighborhood.LightSection.constant(layer.get(0, 0, 0))
+                : CapturedNeighborhood.LightSection.layer(layer.getData());
+        if (kind == LightLayer.BLOCK) return CapturedNeighborhood.LightSection.constant(0);
+        // A missing sky layer takes the next layer's y=0, or full sky, for every local Y.
+        var plane = new byte[128]; var pos = new BlockPos.MutableBlockPos();
+        for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+            int index = x + z * 16;
+            int value = listener.getLightValue(pos.set(section.x() * 16 + x, section.y() * 16, section.z() * 16 + z));
+            plane[index >> 1] |= (byte) (value << ((index & 1) * 4));
+        }
+        return CapturedNeighborhood.LightSection.column(plane);
+    }
+    /** Conservative compatibility path for a non-vanilla light listener. */
+    private static CapturedNeighborhood.LightSection sampleDenseLight(LayerLightEventListener listener, SectionPos section) {
+        var packed = new byte[2048]; var pos = new BlockPos.MutableBlockPos();
+        for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+            int index = x + z * 16 + y * 256;
+            int value = listener.getLightValue(pos.set(section.x() * 16 + x, section.y() * 16 + y, section.z() * 16 + z));
+            packed[index >> 1] |= (byte) (value << ((index & 1) * 4));
+        }
+        return CapturedNeighborhood.LightSection.layer(packed);
+    }
+    private static void requireClientThread() {
+        if (!Minecraft.getInstance().isSameThread()) throw new IllegalStateException("Source snapshot capture requires the client thread");
+    }
+}

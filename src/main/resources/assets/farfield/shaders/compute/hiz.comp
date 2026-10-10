@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D NativeDepth;
+layout(std430,set=0,binding=1) buffer Pyramid { float depths[]; };
+layout(push_constant) uniform Params {
+    uint sourceOffset, destinationOffset, sourceWidth, sourceHeight;
+    uint width, height, firstLevel, unused;
+} p;
+void main() {
+    uvec2 xy=gl_GlobalInvocationID.xy;
+    if (xy.x>=p.width || xy.y>=p.height) return;
+    float depth;
+    if (p.firstLevel!=0u) depth=texelFetch(NativeDepth,ivec2(xy),0).r;
+    else {
+        // Reversed Z: the minimum is the farthest occluder. Any clear pixel (0)
+        // prevents rejection of the whole covered rectangle.
+        depth=1.0;
+        for(uint y=0u;y<2u;y++) for(uint x=0u;x<2u;x++) {
+            uvec2 source=min(xy*2u+uvec2(x,y),uvec2(p.sourceWidth-1u,p.sourceHeight-1u));
+            depth=min(depth,depths[p.sourceOffset+source.y*p.sourceWidth+source.x]);
+        }
+    }
+    depths[p.destinationOffset+xy.y*p.width+xy.x]=depth;
+}

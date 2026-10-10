@@ -1,0 +1,120 @@
+package dev.farfield.lod;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+
+/** Version 8 payload; DETAIL corner attributes are independent of material identity. */
+final class TilePayloadCodec {
+    private TilePayloadCodec() {}
+
+    static void write(DataOutputStream out, VoxelTile tile) throws IOException {
+        out.writeInt(TileStorage.MAGIC); out.writeInt(TileStorage.VERSION);
+        out.writeInt(tile.chunkX()); out.writeInt(tile.chunkZ()); out.writeInt(tile.minY());
+        out.writeInt(tile.width()); out.writeInt(tile.height()); out.writeInt(tile.depth()); out.writeInt(tile.cellSize());
+        int count = tile.width() * tile.height() * tile.depth();
+        out.writeInt(count);
+        var palette = new MaterialPaletteCodec.Writer();
+        palette.addPalette(tile.materialKeyCount(), tile::materialKeyAt);
+        var detail = tile.detailMesh();
+        palette.addPalette(detail.materialKeyCount(), detail::materialKeyAt);
+        if (tile.hasFluid()) palette.addPalette(tile.fluid().materialKeyCount(), tile.fluid()::materialKeyAt);
+        palette.writeDictionary(out);
+        writeChannel(out, palette, tile, count);
+        out.writeInt(tile.detailCellCount());
+        int previous = -1;
+        for (int index = 0; index < tile.detailCellCount(); index++) {
+            int cell = tile.detailCellAt(index);
+            IntVectorCodec.writeVarInt(out, cell - previous - 1); previous = cell;
+        }
+        out.writeInt(detail.quadCount());
+        palette.writePalette(out, detail.materialKeyCount(), detail::materialKeyAt);
+        for (int word = 0; word < detail.quadCount() * QuadMesh.WORDS_PER_QUAD; word++) out.writeInt(detail.wordAt(word));
+        for (int quad = 0; quad < detail.quadCount(); quad++) {
+            for (int corner = 0; corner < 4; corner++) out.writeInt(detail.cornerColor(quad, corner));
+            for (int corner = 0; corner < 4; corner++) out.writeByte(detail.cornerLight(quad, corner));
+        }
+        out.writeByte(tile.hasFluid() ? 1 : 0);
+        if (tile.hasFluid()) writeChannel(out, palette, tile.fluid(), count);
+    }
+
+    static void writeChannel(DataOutputStream out, MaterialPaletteCodec.Writer palette, VoxelTile tile, int count) throws IOException {
+        palette.writePalette(out, tile.materialKeyCount(), tile::materialKeyAt);
+        IntVectorCodec.write(out, count, 32, tile::colorAt);
+        IntVectorCodec.write(out, count, IntVectorCodec.bits(tile.materialKeyCount() - 1), tile::materialIdAt);
+        IntVectorCodec.write(out, count, 32, tile::tintAt);
+        IntVectorCodec.write(out, count, 16, index -> tile.lightAt(index) | tile.layerAt(index) << 8 | tile.occlusionAt(index) << 10);
+    }
+
+    static VoxelTile read(DataInputStream in, int chunkX, int chunkZ, String source) throws IOException {
+        if (in.readInt() != TileStorage.MAGIC) throw new IOException("Unrecognized tile format: " + source);
+        int version = in.readInt();
+        if (version != TileStorage.VERSION) throw new IOException("Unsupported tile version: " + version + "; expected "
+                + TileStorage.VERSION + ". Recapture or reimport this cache.");
+        int storedX = in.readInt(), storedZ = in.readInt();
+        if (storedX != chunkX || storedZ != chunkZ) throw new IOException("Tile coordinates do not match filename: " + source);
+        int minY = in.readInt(), width = in.readInt(), height = in.readInt(), depth = in.readInt(), cellSize = in.readInt();
+        int count;
+        try { count = VoxelTile.checkedCellCount(width, height, depth, cellSize); }
+        catch (IllegalArgumentException error) { throw new IOException("Invalid tile dimensions: " + source, error); }
+        if (in.readInt() != count) throw new IOException("Invalid tile cell count: " + source);
+        var palette = new MaterialPaletteCodec.Reader(in);
+        var solid = readChannel(in, palette, count);
+        int detailCount = in.readInt();
+        if (detailCount < 0 || detailCount > count || (detailCount > 0 && cellSize != 1))
+            throw new IOException("Invalid detail replacement cell count");
+        int[] detailCells = new int[detailCount];
+        int previous = -1;
+        for (int index = 0; index < detailCount; index++) {
+            long cell = (long) previous + 1 + IntVectorCodec.readVarInt(in);
+            if (cell >= count) throw new IOException("Detail replacement cell outside grid");
+            detailCells[index] = (int) cell; previous = (int) cell;
+        }
+        int quadCount = in.readInt();
+        if (quadCount < 0 || quadCount > VoxelTile.MAX_DETAIL_QUADS || (detailCount == 0 && quadCount != 0))
+            throw new IOException("Invalid detail quad count");
+        String[] detailKeys = palette.readPalette(in);
+        int[] words = new int[quadCount * QuadMesh.WORDS_PER_QUAD];
+        for (int word = 0; word < words.length; word++) words[word] = in.readInt();
+        int[] attributes = new int[quadCount * QuadMesh.CORNER_WORDS];
+        for (int quad = 0; quad < quadCount; quad++) {
+            for (int corner = 0; corner < 4; corner++) attributes[quad * QuadMesh.CORNER_WORDS + corner] = in.readInt();
+            int lights = 0;
+            for (int corner = 0; corner < 4; corner++) lights |= in.readUnsignedByte() << (corner * 8);
+            attributes[quad * QuadMesh.CORNER_WORDS + 4] = lights;
+        }
+        try {
+            var details = new QuadMesh(words, quadCount, detailKeys, attributes);
+            var tile = solid.tile(storedX, storedZ, minY, width, height, depth, cellSize, detailCells, details);
+            int fluidPresent = in.readUnsignedByte();
+            if (fluidPresent > 1) throw new IOException("Invalid fluid channel flag");
+            if (fluidPresent == 1) tile = tile.withFluid(readChannel(in, palette, count)
+                    .tile(storedX, storedZ, minY, width, height, depth, cellSize, new int[0], QuadMesh.empty()));
+            // Reaching EOF also validates GZIP checksum/trailer. Extra members with
+            // nonempty decompressed payload are rejected like any other trailing bytes.
+            if (in.read() != -1) throw new IOException("Unexpected trailing tile data: " + source);
+            return tile;
+        } catch (IllegalArgumentException error) { throw new IOException("Invalid material or detail voxel data: " + source, error); }
+    }
+
+    private static Channel readChannel(DataInputStream in, MaterialPaletteCodec.Reader palette, int count) throws IOException {
+        String[] keys = palette.readPalette(in);
+        int[] colors = IntVectorCodec.read(in, count, 32);
+        int[] ids = IntVectorCodec.read(in, count, IntVectorCodec.bits(keys.length - 1));
+        for (int id : ids) if (id >= keys.length) throw new IOException("Material index outside palette");
+        int[] tints = IntVectorCodec.read(in, count, 32);
+        int[] properties = IntVectorCodec.read(in, count, 16);
+        byte[] lights = new byte[count], layers = new byte[count], occlusion = new byte[count];
+        for (int index = 0; index < count; index++) {
+            lights[index] = (byte) properties[index]; layers[index] = (byte) ((properties[index] >>> 8) & 3);
+            occlusion[index] = (byte) (properties[index] >>> 10);
+            if (layers[index] == 3) throw new IOException("Invalid voxel render layer");
+        }
+        return new Channel(keys, colors, ids, tints, lights, layers, occlusion);
+    }
+    private record Channel(String[] keys, int[] colors, int[] ids, int[] tints, byte[] lights, byte[] layers, byte[] occlusion) {
+        VoxelTile tile(int x, int z, int minY, int width, int height, int depth, int cellSize, int[] cells, QuadMesh mesh) {
+            return new VoxelTile(x, z, minY, width, height, depth, cellSize, colors, keys, ids, tints, lights, layers, cells, mesh, occlusion);
+        }
+    }
+}

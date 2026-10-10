@@ -1,0 +1,77 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D SceneDepth;
+layout(std430,set=0,binding=1) buffer RawAo { uvec4 rawAo[]; };
+layout(std140,set=0,binding=3) uniform Projection { mat4 projection; };
+layout(push_constant) uniform Params {
+    ivec4 size; // AO width/height, depth width/height
+    vec4 radius; // minimum, maximum, distance multiplier, bias fraction
+    vec4 options; // strength, integer downsample factor, reserved
+    ivec4 unused;
+} p;
+
+vec3 position(ivec2 pixel,float depth,mat4 inverseProjection) {
+    vec2 uv=(vec2(pixel)+.5)/vec2(p.size.zw);
+    vec4 view=inverseProjection*vec4(uv*2.0-1.0,depth,1.0);
+    return view.xyz/view.w;
+}
+float depthAt(ivec2 pixel) { return texelFetch(SceneDepth,clamp(pixel,ivec2(0),p.size.zw-1),0).r; }
+vec3 neighbour(ivec2 pixel,vec3 center,mat4 inv) {
+    pixel=clamp(pixel,ivec2(0),p.size.zw-1);
+    float depth=depthAt(pixel);
+    return depth<=0.0?center:position(pixel,depth,inv);
+}
+vec2 octEncode(vec3 n) {
+    n/=abs(n.x)+abs(n.y)+abs(n.z);
+    if(n.z<0.0)n.xy=(1.0-abs(n.yx))*mix(vec2(-1),vec2(1),greaterThanEqual(n.xy,vec2(0)));
+    return n.xy;
+}
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(xy,p.size.xy))) return;
+    uint index=1u+uint(xy.y*p.size.x+xy.x);
+    int scale=int(p.options.y);
+    if(index==1u)rawAo[0]=uvec4(p.size.xy,1,scale);
+    ivec2 centerPixel=min(xy*scale+scale/2,p.size.zw-1);
+    float centerDepth=depthAt(centerPixel);
+    if(centerDepth<=0.0) { rawAo[index]=uvec4(floatBitsToUint(0.0),0,0,0); return; }
+    mat4 inv=inverse(projection);
+    vec3 center=position(centerPixel,centerDepth,inv);
+    float distanceToEye=-center.z;
+    if(distanceToEye<=0.0 || any(isnan(center)) || any(isinf(center))) {
+        rawAo[index]=uvec4(floatBitsToUint(0.0),0,0,0); return;
+    }
+    // Choose the least discontinuous derivative on each axis. A foreground
+    // silhouette must not create a fictitious sloping normal into the sky.
+    vec3 left=neighbour(centerPixel+ivec2(-1,0),center,inv),right=neighbour(centerPixel+ivec2(1,0),center,inv);
+    vec3 up=neighbour(centerPixel+ivec2(0,-1),center,inv),down=neighbour(centerPixel+ivec2(0,1),center,inv);
+    vec3 dx=abs(left.z-center.z)<abs(right.z-center.z)?center-left:right-center;
+    vec3 dy=abs(up.z-center.z)<abs(down.z-center.z)?center-up:down-center;
+    vec3 normal=cross(dx,dy);
+    normal=dot(normal,normal)>1e-14?normalize(normal):vec3(0,0,1);
+    if(dot(normal,center)>0.0) normal=-normal;
+    float worldRadius=clamp(distanceToEye*p.radius.z,p.radius.x,p.radius.y);
+    float bias=worldRadius*p.radius.w;
+    float pixelRadius=clamp(worldRadius*abs(projection[1][1])*float(p.size.w)*.5/distanceToEye,2.0,48.0);
+    // A fixed spatial rotation avoids a temporal history and its disocclusion
+    // artifacts. The bilateral pass removes most of the 8-tap spatial noise.
+    float rotation=fract(sin(dot(vec2(xy),vec2(12.9898,78.233)))*43758.5453)*6.2831853;
+    float occlusion=0.0,weightSum=0.0;
+    for(int i=0;i<8;i++) {
+        float angle=rotation+float(i)*2.39996323;
+        float ring=sqrt((float(i)+.5)/8.0);
+        ivec2 samplePixel=centerPixel+ivec2(round(vec2(cos(angle),sin(angle))*pixelRadius*ring));
+        if(any(lessThan(samplePixel,ivec2(0))) || any(greaterThanEqual(samplePixel,p.size.zw))) continue;
+        weightSum+=1.0;
+        float sampleDepth=depthAt(samplePixel);
+        if(sampleDepth<=0.0) continue;
+        vec3 difference=position(samplePixel,sampleDepth,inv)-center;
+        float separation=length(difference);
+        if(separation<=1e-5 || separation>=worldRadius) continue;
+        float hemisphere=max(0.0,(dot(normal,difference)-bias)/separation);
+        float falloff=1.0-separation/worldRadius;
+        occlusion+=hemisphere*falloff*falloff;
+    }
+    float value=clamp(occlusion/max(weightSum,1.0)*3.0,0.0,.85);
+    rawAo[index]=uvec4(floatBitsToUint(value),floatBitsToUint(centerDepth),floatBitsToUint(distanceToEye),packSnorm2x16(octEncode(normal)));
+}

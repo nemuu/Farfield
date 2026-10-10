@@ -1,0 +1,30 @@
+package dev.farfield.client.render;
+
+/** Bounded SSAO sizing and world-space sampling parameters, independent of a GPU. */
+final class SsaoRules {
+    static final int MAX_PIXELS = 2_097_152;
+    static final float MIN_RADIUS = 1.5f, MAX_RADIUS = 64.0f, DISTANCE_SCALE = .02f, BIAS_SCALE = .025f;
+    record Plan(int width, int height, int downsample) {
+        long bytesPerBuffer() { return ((long) width * height + 1) * 16; }
+    }
+    private SsaoRules() {}
+
+    static Plan plan(int width, int height, long maxRecords) {
+        if (width < 1 || height < 1 || width > 32768 || height > 32768 || maxRecords < 2)
+            throw new IllegalArgumentException("Unsupported SSAO surface or texel-buffer limit");
+        long pixels = Math.min(MAX_PIXELS, maxRecords - 1);
+        int scale = 2;
+        while ((long) ceilDiv(width, scale) * ceilDiv(height, scale) > pixels) scale *= 2;
+        return new Plan(ceilDiv(width, scale), ceilDiv(height, scale), scale);
+    }
+    private static int ceilDiv(int value, int divisor) { return (value + divisor - 1) / divisor; }
+    static float radius(float viewDepth) { return Math.clamp(viewDepth * DISTANCE_SCALE, MIN_RADIUS, MAX_RADIUS); }
+    static float bias(float viewDepth) { return radius(viewDepth) * BIAS_SCALE; }
+    static float strength(float strength) { return Float.isFinite(strength) ? Math.clamp(strength, 0, 1) : 0; }
+
+    /** The fragment must match the depth represented by its coarse AO sample. */
+    static boolean sameSurface(float fragmentDepth, float sampledDepth) {
+        return fragmentDepth > 0 && sampledDepth > 0
+                && Math.abs(fragmentDepth - sampledDepth) <= Math.max(1e-8f, Math.abs(fragmentDepth) * .02f);
+    }
+}

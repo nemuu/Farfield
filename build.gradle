@@ -1,0 +1,432 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.148'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+// An opt-in development mod drives a disposable Vulkan test world. It is never packaged.
+sourceSets {
+    smoke {
+        compileClasspath += sourceSets.main.output + configurations.compileClasspath
+        runtimeClasspath += sourceSets.main.output + configurations.runtimeClasspath
+    }
+    cacheIdentity {
+        compileClasspath += sourceSets.main.output + configurations.compileClasspath
+        runtimeClasspath += sourceSets.main.output + configurations.runtimeClasspath
+    }
+    priorityOne {
+        compileClasspath += sourceSets.main.output + configurations.compileClasspath
+        runtimeClasspath += sourceSets.main.output + configurations.runtimeClasspath
+    }
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = 'CaffeineMC'
+        url = 'https://maven.caffeinemc.net/releases'
+        content {
+            includeGroup 'net.caffeinemc'
+        }
+    }
+}
+
+dependencies {
+    // Include the complete JNI distributions in the release, not only development runs.
+    // Exact versions keep Java bindings and bundled native libraries together.
+    jarJar(implementation('org.rocksdb:rocksdbjni')) {
+        version {
+            strictly '[10.2.1]'
+            prefer '10.2.1'
+        }
+    }
+    jarJar(implementation('com.github.luben:zstd-jni')) {
+        version {
+            strictly '[1.5.7-3]'
+            prefer '1.5.7-3'
+        }
+    }
+    // The public distribution wraps the mod in a nested jar for early GPU setup.
+    compileOnly "net.caffeinemc:sodium-neoforge-mod:${sodium_version}"
+    runtimeOnly "net.caffeinemc:sodium-neoforge:${sodium_version}"
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+neoForge {
+    version = project.neo_version
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+        farfield_smoke {
+            sourceSet(sourceSets.smoke)
+        }
+        farfield_cache_identity {
+            sourceSet(sourceSets.cacheIdentity)
+        }
+        farfield_priority_one {
+            sourceSet(sourceSets.priorityOne)
+        }
+    }
+
+    runs {
+        client {
+            client()
+            loadedMods = [mods.farfield]
+        }
+        smokeClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-smoke')
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-smoke').absolutePath
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        benchmarkClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-benchmark')
+            def scenario = providers.gradleProperty('farfieldBenchmarkScenario').getOrElse('replay')
+            systemProperty 'farfield.test.scenario', scenario
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-benchmark').absolutePath
+            systemProperty 'farfield.cacheReplay', (scenario != 'fixture').toString()
+            systemProperty 'farfield.metrics', 'true'
+            systemProperty 'farfield.geometry', providers.gradleProperty('farfieldGeometry').getOrElse('compact')
+            systemProperty 'farfield.gpuBudgetMiB', providers.gradleProperty('farfieldGpuBudgetMiB').getOrElse('128')
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        featureClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-features')
+            systemProperty 'farfield.test.scenario', 'features'
+            systemProperty 'farfield.geometry', providers.gradleProperty('farfieldGeometry').getOrElse('compact')
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-features').absolutePath
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        architectureClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-architecture')
+            systemProperty 'farfield.test.scenario', 'architecture'
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-architecture').absolutePath
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        evolutionClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-evolution')
+            systemProperty 'farfield.test.scenario', 'evolution'
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-evolution').absolutePath
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        visualQualityClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-visual-quality')
+            systemProperty 'farfield.test.scenario', 'visual-quality'
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-visual-quality').absolutePath
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        resourceReplayClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-resource-replay')
+            systemProperty 'farfield.test.scenario', 'resource_replay'
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-resource-replay').absolutePath
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        stutterClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', providers.gradleProperty('farfieldStutterGpuDiagnostics').getOrElse(
+                    providers.gradleProperty('farfieldStutterProductionTiming').getOrElse('false') == 'true' ? 'false' : 'true')
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('run-stutter')
+            systemProperty 'farfield.test.scenario', 'stutter'
+            systemProperty 'farfield.metrics', providers.gradleProperty('farfieldStutterProductionTiming').getOrElse('false') == 'true' ? 'false' : 'true'
+            systemProperty 'farfield.cacheReplay', providers.gradleProperty('farfieldStutterReplay').getOrElse('false')
+            systemProperty 'farfield.smoke.productionTiming', providers.gradleProperty('farfieldStutterProductionTiming').getOrElse('false')
+            systemProperty 'farfield.smoke.expectedRunDir', project.file('run-stutter').absolutePath
+            systemProperty 'farfield.gpuTimestamps', providers.gradleProperty('farfieldGpuTimestamps').getOrElse('false')
+            systemProperty 'farfield.disableSecondPassOcclusion', providers.gradleProperty('farfieldDisableSecondPassOcclusion').getOrElse('false')
+            systemProperty 'farfield.smoke.profileRenderVariants', providers.gradleProperty('farfieldProfileRenderVariants').getOrElse('false')
+            systemProperty 'farfield.smoke.profileTransparency', providers.gradleProperty('farfieldProfileTransparency').getOrElse('false')
+            systemProperty 'farfield.smoke.profileSecondPass', providers.gradleProperty('farfieldProfileSecondPass').getOrElse('false')
+            systemProperty 'farfield.smoke.profileFramePayload', providers.gradleProperty('farfieldProfileFramePayload').getOrElse('false')
+            systemProperty 'farfield.smoke.profileLoad', providers.gradleProperty('farfieldProfileLoad').getOrElse('false')
+            systemProperty 'farfield.smoke.profileFastPaths', providers.gradleProperty('farfieldProfileFastPaths').getOrElse('false')
+            systemProperty 'farfield.smoke.profileStaticReuse', providers.gradleProperty('farfieldProfileStaticReuse').getOrElse('false')
+            systemProperty 'farfield.smoke.captureStaticImages', providers.gradleProperty('farfieldCaptureStaticImages').getOrElse('false')
+            systemProperty 'farfield.smoke.compareOff', providers.gradleProperty('farfieldCompareOff').getOrElse('false')
+            systemProperty 'farfield.smoke.loadJfr', providers.gradleProperty('farfieldLoadJfr').getOrElse('false')
+            systemProperty 'farfield.profileHotLoad', providers.gradleProperty('farfieldProfileHotLoad').getOrElse('false')
+            systemProperty 'farfield.smoke.loadQuads', providers.gradleProperty('farfieldLoadQuads').getOrElse('0')
+            systemProperty 'farfield.smoke.forceX', providers.gradleProperty('farfieldForceX').getOrElse('NaN')
+            systemProperty 'farfield.smoke.forceY', providers.gradleProperty('farfieldForceY').getOrElse('NaN')
+            systemProperty 'farfield.smoke.forceZ', providers.gradleProperty('farfieldForceZ').getOrElse('NaN')
+            systemProperty 'farfield.smoke.existingWorld', providers.gradleProperty('farfieldStutterWorld').getOrElse('')
+            systemProperty 'farfield.smoke.lodPixels', providers.gradleProperty('farfieldStutterLodPixels').getOrElse('64')
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', providers.gradleProperty('farfieldStutterWidth').getOrElse('1280'),
+                    '--height', providers.gradleProperty('farfieldStutterHeight').getOrElse('720')
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        cacheIdentityClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.cacheIdentity
+            gameDirectory = project.file('run-cache-identity')
+            systemProperty 'farfield.cacheIdentity.expectedRunDir', project.file('run-cache-identity').absolutePath
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_cache_identity]
+        }
+        priorityOneClient {
+            client()
+            systemProperty 'farfield.gpuDiagnostics', 'true'
+            sourceSet = sourceSets.priorityOne
+            gameDirectory = project.file('run-priority-one')
+            systemProperty 'farfield.priorityOne.expectedRunDir', project.file('run-priority-one').absolutePath
+            systemProperty 'farfield.gpuBudgetMiB', '8'
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
+            loadedMods = [mods.farfield, mods.farfield_priority_one]
+        }
+        configureEach {
+            logLevel = org.slf4j.event.Level.INFO
+        }
+    }
+
+}
+
+def benchmarkReport = layout.projectDirectory.file('run-benchmark/benchmark-result.json').asFile
+tasks.named('runBenchmarkClient') {
+    doFirst {
+        if (benchmarkReport.exists() && !benchmarkReport.delete()) {
+            throw new GradleException('Could not replace the previous benchmark report')
+        }
+    }
+    doLast {
+        def report = benchmarkReport.exists() ? new groovy.json.JsonSlurper().parse(benchmarkReport) : [:]
+        if (report.result != 'PASS' || report.backend != 'Vulkan') {
+            throw new GradleException('FarField benchmark/stress failed; inspect run-benchmark/benchmark-result.json')
+        }
+    }
+}
+
+neoForge.addModdingDependenciesTo sourceSets.smoke
+neoForge.addModdingDependenciesTo sourceSets.cacheIdentity
+neoForge.addModdingDependenciesTo sourceSets.priorityOne
+neoForge.addModdingDependenciesTo sourceSets.test
+
+def priorityOneReport = layout.projectDirectory.file('run-priority-one/priority-one-result.json').asFile
+tasks.named('runPriorityOneClient') {
+    doFirst {
+        if (priorityOneReport.exists() && !priorityOneReport.delete()) throw new GradleException('Could not replace priority one report')
+    }
+    doLast {
+        def report = priorityOneReport.exists() ? new groovy.json.JsonSlurper().parse(priorityOneReport) : [:]
+        def required = ['startup', 'distance256', 'sodiumSettings', 'distance512', 'rangePixels', 'incrementalGpu', 'boundedMovement', 'importProgress', 'importCancelled', 'worldZip']
+        if (report.result != 'PASS' || report.backend != 'Vulkan' || report.scenario != 'priority-one'
+                || !required.every { report.checks?.get(it)?.result == 'PASS' }) {
+            throw new GradleException('Priority one check failed; inspect run-priority-one/priority-one-result.json')
+        }
+    }
+}
+
+def cacheIdentityReport = layout.projectDirectory.file('run-cache-identity/cache-identity-result.json').asFile
+tasks.named('runCacheIdentityClient') {
+    doFirst {
+        if (cacheIdentityReport.exists() && !cacheIdentityReport.delete()) {
+            throw new GradleException('Could not replace cache identity report')
+        }
+    }
+    doLast {
+        def report = cacheIdentityReport.exists() ? new groovy.json.JsonSlurper().parse(cacheIdentityReport) : [:]
+        def required = ['startup', 'biomeSeed', 'initialCache', 'resetCleared', 'oldWorkIsolation', 'recaptured', 'disconnected', 'rejoinPersistence']
+        if (report.result != 'PASS' || report.backend != 'Vulkan' || report.scenario != 'cache-identity-reset'
+                || !required.every { report.checks?.get(it)?.result == 'PASS' }) {
+            throw new GradleException('Cache identity probe failed; inspect run-cache-identity/cache-identity-result.json')
+        }
+    }
+}
+
+def architectureReport = layout.projectDirectory.file('run-architecture/architecture-result.json').asFile
+tasks.named('runArchitectureClient') {
+    doFirst {
+        if (architectureReport.exists() && !architectureReport.delete()) throw new GradleException('Could not replace architecture report')
+    }
+    doLast {
+        def report = architectureReport.exists() ? new groovy.json.JsonSlurper().parse(architectureReport) : [:]
+        if (report.result != 'PASS' || report.backend != 'Vulkan') {
+            throw new GradleException('Architecture check failed; inspect run-architecture/architecture-result.json')
+        }
+    }
+}
+
+def evolutionReport = layout.projectDirectory.file('run-evolution/evolution-result.json').asFile
+def resourceReplayReport = layout.projectDirectory.file('run-resource-replay/resource-replay-result.json').asFile
+tasks.named('runResourceReplayClient') {
+    doFirst {
+        if (resourceReplayReport.exists() && !resourceReplayReport.delete()) throw new GradleException('Could not replace resource replay report')
+    }
+    doLast {
+        def report = resourceReplayReport.exists() ? new groovy.json.JsonSlurper().parse(resourceReplayReport) : [:]
+        def required = ['startup', 'capturedFacts', 'unloadedSource', 'baselinePixels', 'offlineRebake',
+                        'discardedDerivedOnly', 'rejoinPersistence', 'sourceEdit', 'switchBackFreshRevision', 'resetIsolation']
+        if (report.result != 'PASS' || report.backend != 'Vulkan' || report.scenario != 'resource_replay'
+                || !required.every { report.checks?.containsKey(it) }) {
+            throw new GradleException('Resource replay failed; inspect run-resource-replay/resource-replay-result.json')
+        }
+    }
+}
+def visualQualityReport = layout.projectDirectory.file('run-visual-quality/visual-quality-result.json').asFile
+def stutterReport = layout.projectDirectory.file('run-stutter/stutter-result.json').asFile
+def stutterTransparencyProfile = providers.gradleProperty('farfieldProfileTransparency').getOrElse('false') == 'true'
+def stutterSecondPassProfile = providers.gradleProperty('farfieldProfileSecondPass').getOrElse('false') == 'true'
+def stutterFramePayloadProfile = providers.gradleProperty('farfieldProfileFramePayload').getOrElse('false') == 'true'
+def stutterLoadProfile = providers.gradleProperty('farfieldProfileLoad').getOrElse('false') == 'true'
+def stutterStaticReuseProfile = providers.gradleProperty('farfieldProfileStaticReuse').getOrElse('false') == 'true'
+tasks.named('runStutterClient') {
+    doFirst {
+        if (stutterReport.exists() && !stutterReport.delete()) throw new GradleException('Could not replace stutter report')
+    }
+    doLast {
+        def report = stutterReport.exists() ? new groovy.json.JsonSlurper().parse(stutterReport) : [:]
+        def required = stutterLoadProfile ? (stutterStaticReuseProfile ? ['uncached', 'cached', 'lodOff'] : ['load']) : stutterFramePayloadProfile
+                ? ['captureOn', 'payloadOn', 'payloadOff', 'payloadOnRepeat', 'lodOff']
+                : stutterSecondPassProfile
+                ? ['captureOn', 'twoStageOn', 'twoStageOff', 'twoStageOnRepeat', 'lodOff']
+                : stutterTransparencyProfile
+                ? ['captureOn', 'oitOn', 'oitOff', 'gpuOff', 'oitOnRepeat', 'lodOff']
+                : ['captureOn', 'capturePaused', 'lodOff']
+        if (report.result != 'PASS' || report.backend != 'Vulkan' || report.scenario != 'stutter'
+                || !required.every { report.phases?.get(it)?.samples > 0 }
+                || (stutterTransparencyProfile && !['oitOn', 'oitOff', 'oitOnRepeat'].every {
+                    report.phases?.get(it)?.stableScene == true
+                }) || (stutterSecondPassProfile && !['twoStageOn', 'twoStageOff', 'twoStageOnRepeat'].every {
+                    report.phases?.get(it)?.stableScene == true
+                }) || (stutterFramePayloadProfile && !['payloadOn', 'payloadOff', 'payloadOnRepeat'].every {
+                    report.phases?.get(it)?.stableScene == true
+                }) || (stutterTransparencyProfile &&
+                    (report.phases?.gpuOff?.gpuCulling?.active != false || report.phases?.gpuOff?.drawCalls <= 0))) {
+            throw new GradleException('Stutter diagnostic did not finish; inspect run-stutter/stutter-result.json')
+        }
+    }
+}
+tasks.named('runVisualQualityClient') {
+    doFirst {
+        if (visualQualityReport.exists() && !visualQualityReport.delete()) throw new GradleException('Could not replace visual quality report')
+    }
+    doLast {
+        def report = visualQualityReport.exists() ? new groovy.json.JsonSlurper().parse(visualQualityReport) : [:]
+        def required = ['startup', 'fixture', 'nativeCornerLighting', 'ssaoOff', 'materialAbi', 'animatedMaterial',
+                        'ssaoPixels', 'ssaoOn', 'incompleteCoverage', 'parentChildTransition', 'settled', 'automaticOit']
+        if (report.result != 'PASS' || report.backend != 'Vulkan' || report.scenario != 'visual-quality'
+                || !required.every { report.checks?.get(it)?.result == 'PASS' }) {
+            throw new GradleException('Visual quality probe failed; inspect run-visual-quality/visual-quality-result.json')
+        }
+    }
+}
+tasks.named('runEvolutionClient') {
+    doFirst {
+        if (evolutionReport.exists() && !evolutionReport.delete()) throw new GradleException('Could not replace evolution report')
+    }
+    doLast {
+        def report = evolutionReport.exists() ? new groovy.json.JsonSlurper().parse(evolutionReport) : [:]
+        if (report.result != 'PASS' || report.backend != 'Vulkan') {
+            throw new GradleException('Evolution check failed; inspect run-evolution/evolution-result.json')
+        }
+    }
+}
+
+def featureReport = layout.projectDirectory.file('run-features/feature-result.json').asFile
+tasks.named('runFeatureClient') {
+    doFirst {
+        if (featureReport.exists() && !featureReport.delete()) throw new GradleException('Could not replace the previous feature report')
+    }
+    doLast {
+        def report = featureReport.exists() ? new groovy.json.JsonSlurper().parse(featureReport) : [:]
+        def checks = ['startup', 'fixture', 'nativeReference', 'materials', 'classicTransparency', 'liveUpdate',
+                      'englishSettings', 'renderOffCaptureOn', 'chineseSettings', 'captureOff', 'captureResume',
+                      'resourceReload', 'dayNight', 'import', 'fluidDetails', 'detailViews']
+        if (report.result != 'PASS' || report.backend != 'Vulkan' || report.scenario != 'features'
+                || !checks.every { report.checks?.get(it)?.result == 'PASS' }) {
+            throw new GradleException('FarField feature checks failed; inspect run-features/feature-result.json')
+        }
+    }
+}
+
+var generateModMetadata = tasks.register('generateModMetadata', ProcessResources) {
+    var properties = [
+        minecraft_version_range: minecraft_version_range,
+        neo_version_range: neo_version_range,
+        sodium_version_range: sodium_version_range,
+        mod_id: mod_id,
+        mod_name: mod_name,
+        mod_license: mod_license,
+        mod_version: mod_version
+    ]
+    inputs.properties properties
+    expand properties
+    from 'src/main/templates'
+    into 'build/generated/sources/modMetadata'
+}
+
+sourceSets.main.resources.srcDir generateModMetadata
+neoForge.ideSyncTask generateModMetadata
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+}
+
+def smokeReport = layout.projectDirectory.file('run-smoke/smoke-result.json').asFile
+tasks.named('runSmokeClient') {
+    doFirst {
+        // Prevent an interrupted run from reusing a previous successful report.
+        if (smokeReport.exists() && !smokeReport.delete()) {
+            throw new GradleException('Could not replace the previous smoke report')
+        }
+    }
+    doLast {
+        def report = smokeReport.exists() ? new groovy.json.JsonSlurper().parse(smokeReport) : [:]
+        if (report.result != 'PASS' || report.backend != 'Vulkan' || report.finalIndirect != true
+                || !(report.finalRenderedTiles > 0) || !(report.finalDrawCalls > 0)
+                || !(report.finalGpuBytes > 0) || !(report.maxReadySectionsInCameraChunk > 0)
+                || report.scenario != 'hierarchy-a-b-a-v2' || !(report.maxRenderedCoarseTiles > 0)
+                || !(report.phases?.distant?.renderedCoarseTiles > 0)
+                || !(report.phases?.distant?.renderedCoveredChunks > report.phases?.distant?.renderedTiles)
+                || report.phases?.distant?.missingDisk?.isEmpty() != true
+                || report.phases?.distant?.missingCpu?.isEmpty() != true
+                || report.phases?.distant?.missingGpu?.isEmpty() != true
+                || !(report.phases?.returned?.renderedFineTiles > 0)
+                || !(report.phases?.returned?.readySections > 0)) {
+            throw new GradleException('FarField smoke failed; inspect run-smoke/logs/latest.log and smoke-result.json')
+        }
+    }
+}

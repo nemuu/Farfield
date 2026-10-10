@@ -1,0 +1,231 @@
+#version 450
+layout(local_size_x=64) in;
+struct Node { ivec4 origin; uvec4 child0; uvec4 child1; uvec4 data; };
+struct Candidate { uvec4 draw; uvec4 batch; };
+layout(std430,set=0,binding=0) readonly buffer Nodes { Node nodes[]; };
+layout(std430,set=0,binding=1) readonly buffer Candidates { Candidate candidates[]; };
+layout(std430,set=0,binding=2) readonly buffer Parts { uint parts[]; };
+layout(std430,set=0,binding=3) buffer Queues { uint queue[]; };
+// Seven dispatch headers (xyz,count), then one visible draw counter per geometry batch.
+layout(std430,set=0,binding=4) buffer Control { uint control[]; };
+layout(std430,set=0,binding=5) writeonly buffer Commands { uvec4 commands[]; };
+layout(std430,set=0,binding=6) writeonly buffer OrderedCommands { uvec4 ordered[]; };
+layout(std430,set=0,binding=7) buffer Stats { uint stats[]; };
+layout(std430,set=0,binding=8) writeonly buffer Requests { uint requests[]; };
+layout(std430,set=0,binding=9) readonly buffer Pyramid { float depths[]; };
+layout(std140,set=0,binding=10) uniform Projection { mat4 projection; };
+layout(std140,set=0,binding=11) uniform Transform { mat4 modelView; };
+struct History { ivec4 identity; uvec4 state; uvec4 tracking; };
+// Identity prevents a reused persistent node slot from inheriting another brick's decision.
+// state: float progress bits, requested split, previous milliseconds, last request milliseconds.
+// tracking: previous visited frame, active subtree, reserved, initialized.
+layout(std430,set=0,binding=12) buffer Histories { History histories[]; };
+layout(std430,set=0,binding=13) writeonly buffer Transitions { uint transitions[]; };
+layout(push_constant) uniform Params {
+    uvec4 dimensions; // node capacity, width, height, mip count
+    ivec4 camera;     // floor(camera xyz), input queue level
+    vec4 fractional;  // camera fraction xyz, normalized projected area threshold
+    uvec4 options;    // bit 0 diagnostic counters, bit 1 classic draw order; second-stage flag, milliseconds, serial
+    vec4 handoff;     // split/merge area factors, fade milliseconds, request interval
+} p;
+
+const uint NODE_MASK=262143u,ACTIVE=256u,FINE=512u,FREEZE=1u<<28u;
+void diagnostic(uint index) { if((p.options.x&1u)!=0u) atomicAdd(stats[index],1u); }
+uint queued(uint id,uint blend) { return id|(blend<<18u); }
+History history(uint id) {
+    History h=histories[id];
+    if(h.tracking.w==0u || any(notEqual(h.identity,nodes[id].origin))) {
+        h.identity=nodes[id].origin;
+        h.state=uvec4(floatBitsToUint(0.0),0u,p.options.z,p.options.z-uint(p.handoff.w));
+        h.tracking=uvec4(0u,0u,0u,1u);
+    }
+    return h;
+}
+bool recent(History h) { return h.tracking.w!=0u && p.options.w-h.tracking.x<=1u; }
+
+uint child(Node n,uint i) { return i<4u?n.child0[i]:n.child1[i-4u]; }
+void appendQueue(uint level,uint id) {
+    uint slot=atomicAdd(control[level*4u+3u],1u);
+    if(slot<p.dimensions.x) {
+        queue[level*p.dimensions.x+slot]=id;
+        atomicMax(control[level*4u],slot/64u+1u);
+    }
+}
+void request(uint id) {
+    if(id==0xffffffffu || (nodes[id].data.z&3u)!=2u) return;
+    History h=history(id);
+    if(p.options.z-h.state.w<uint(p.handoff.w)) { diagnostic(15u); return; }
+    h.state.w=p.options.z;histories[id]=h;
+    uint index=atomicAdd(stats[9],1u);
+    if(index<1024u) requests[index]=id;
+}
+float triangleArea(vec2 a,vec2 b,vec2 c) {
+    vec2 x=b-a,y=c-a; return abs(x.x*y.y-x.y*y.x)*.5;
+}
+float faceArea(vec2 a,vec2 b,vec2 c,vec2 d) { return triangleArea(a,b,c)+triangleArea(a,c,d); }
+// Conservative current-frame test, shared by root traversal and final selected-cut pass.
+bool visible(Node n,out float screenArea) {
+    vec3 minimum=vec3(n.origin.xyz-p.camera.xyz)-p.fractional.xyz-vec3(1);
+    vec3 maximum=minimum+vec3(float(16<<n.origin.w)+2.0);
+    mat4 viewProjection=projection*modelView;
+    // Reject whole bricks with a conservative clip-space AABB before projecting
+    // eight corners. The exact corner/Hi-Z test below still decides survivors.
+    vec3 center=(minimum+maximum)*.5, radius=(maximum-minimum)*.5;
+    vec4 clipCenter=viewProjection*vec4(center,1.0);
+    mat4 rows=transpose(viewProjection);
+    vec4 left=rows[3]+rows[0], right=rows[3]-rows[0];
+    vec4 bottom=rows[3]+rows[1], top=rows[3]-rows[1];
+    vec4 nearPlane=rows[2], farPlane=rows[3]-rows[2];
+    if(clipCenter.w+clipCenter.x+dot(abs(left.xyz),radius)<0.0
+        || clipCenter.w-clipCenter.x+dot(abs(right.xyz),radius)<0.0
+        || clipCenter.w+clipCenter.y+dot(abs(bottom.xyz),radius)<0.0
+        || clipCenter.w-clipCenter.y+dot(abs(top.xyz),radius)<0.0
+        || clipCenter.z+dot(abs(nearPlane.xyz),radius)<0.0
+        || clipCenter.w-clipCenter.z+dot(abs(farPlane.xyz),radius)<0.0) {
+        diagnostic(1u); return false;
+    }
+    uint outside[6]=uint[6](0u,0u,0u,0u,0u,0u);
+    vec2 low=vec2(1e30),high=vec2(-1e30),corners[8];
+    float nearest=0.0;
+    bool crossesEye=false;
+    for(uint i=0u;i<8u;i++) {
+        vec3 v=mix(minimum,maximum,vec3(i&1u,(i>>1u)&1u,(i>>2u)&1u));
+        vec4 clip=viewProjection*vec4(v,1);
+        outside[0]+=uint(clip.x < -clip.w); outside[1]+=uint(clip.x > clip.w);
+        outside[2]+=uint(clip.y < -clip.w); outside[3]+=uint(clip.y > clip.w);
+        outside[4]+=uint(clip.z < 0); outside[5]+=uint(clip.z > clip.w);
+        if(clip.w<=.0001 || clip.z>clip.w) crossesEye=true;
+        vec3 ndc=clip.xyz/max(clip.w,.0001);
+        corners[i]=ndc.xy*.5+.5;
+        low=min(low,corners[i]); high=max(high,corners[i]); nearest=max(nearest,ndc.z);
+    }
+    screenArea=1e20;
+    for(int plane=0;plane<6;plane++) if(outside[plane]==8u) {
+        diagnostic(1u); return false;
+    }
+    if(crossesEye) return true;
+    vec2 extent=vec2(p.dimensions.yz);
+    low=clamp(low-2.0/extent,vec2(0),vec2(1));
+    high=clamp(high+2.0/extent,vec2(0),vec2(1));
+    float span=max((high.x-low.x)*extent.x,(high.y-low.y)*extent.y);
+    uint level=min(uint(ceil(log2(max(span,1.0)))),p.dimensions.w-1u);
+    uint offset=0u,w=p.dimensions.y,h=p.dimensions.z;
+    for(uint l=0u;l<level;l++) { offset+=w*h; w=(w+1u)/2u; h=(h+1u)/2u; }
+    float blockSize=exp2(float(level));
+    uvec2 a=min(uvec2(floor(low*extent/blockSize)),uvec2(w-1u,h-1u));
+    uvec2 b=min(uvec2(floor(high*extent/blockSize)),uvec2(w-1u,h-1u));
+    float farthest=1;
+    for(uint y=a.y;y<=b.y;y++) for(uint x=a.x;x<=b.x;x++) farthest=min(farthest,depths[offset+y*w+x]);
+    if(nearest+.00001<farthest) {
+        diagnostic(2u);
+        if(p.options.y!=0u) diagnostic(11u);
+        return false;
+    }
+    // LOD area is irrelevant for leaves and for the final pass, which only
+    // culls the exact cut already selected by the initial traversal.
+    if(n.origin.w>0 && p.options.y==0u)
+        screenArea=(faceArea(corners[0],corners[1],corners[3],corners[2])
+                   +faceArea(corners[4],corners[5],corners[7],corners[6])
+                   +faceArea(corners[0],corners[1],corners[5],corners[4])
+                   +faceArea(corners[2],corners[3],corners[7],corners[6])
+                   +faceArea(corners[0],corners[2],corners[6],corners[4])
+                   +faceArea(corners[1],corners[3],corners[7],corners[5]))*.5;
+    return true;
+}
+void emit(Node node,uint blend) {
+    if(node.data.y>0u) diagnostic(3u);
+    for(uint j=0u;j<node.data.y;j++) {
+        uint index=parts[node.data.x+j];
+        Candidate c=candidates[index];
+        uint local=atomicAdd(control[28u+c.batch.x],1u);
+        // Each part is emitted at most once per stage; batch capacity is exact.
+        if(local<c.batch.z) commands[c.batch.y+local]=c.draw;
+        if((p.options.x&2u)!=0u) ordered[index]=c.draw;
+        transitions[c.draw.w]=blend;
+        diagnostic(10u);
+    }
+}
+void selectNode(uint id,Node node,uint blend) {
+    appendQueue(6u,queued(id,blend));
+    diagnostic(4u);
+    if(node.origin.w>0) diagnostic(5u);
+    emit(node,blend);
+}
+bool childrenBusy(Node node) {
+    if(node.origin.w==0) return false;
+    for(uint i=0u;i<8u;i++) {
+        uint next=child(node,i);if(next==0xffffffffu)continue;
+        History h=history(next);
+        if(recent(h) && h.tracking.y!=0u) return true;
+    }
+    return false;
+}
+void visitChildren(Node node,uint level,uint blend,bool freeze) {
+    for(uint i=0u;i<8u;i++) {
+        uint next=child(node,i);
+        if(next!=0xffffffffu) appendQueue(level+1u,queued(next,blend)|(freeze?FREEZE:0u));
+    }
+}
+void main() {
+    uint lane=gl_GlobalInvocationID.x, level=uint(p.camera.w);
+    if(lane>=control[level*4u+3u]) return;
+    uint entry=queue[level*p.dimensions.x+lane],id=entry&NODE_MASK,blend=(entry>>18u)&1023u;
+    Node node=nodes[id];
+    diagnostic(0u);
+    if(p.options.y==0u) diagnostic(8u);
+    float area;
+    if(!visible(node,area)) return;
+    // The second stage only culls the exact selected node/weight pairs. It never
+    // advances histories or chooses a different representation after pre-depth.
+    if(p.options.y!=0u) { emit(node,blend); return; }
+    bool ready=(node.data.z&1u)!=0u;
+    bool complete=node.data.w==255u;
+    History h=history(id);
+    float progress=uintBitsToFloat(h.state.x);
+    if((blend&ACTIVE)!=0u) {
+        // One transition owns a whole path. Its previously stable child cut is
+        // frozen, so nested fades cannot multiply coverage or translucent alpha.
+        bool fine=ready && complete && recent(h) && progress>=1.0;
+        h.state.x=floatBitsToUint(fine?1.0:0.0);h.state.y=fine?1u:0u;h.state.z=p.options.z;
+        h.tracking.x=p.options.w;h.tracking.y=0u;histories[id]=h;
+        if(ready && !fine)selectNode(id,node,blend);
+        else visitChildren(node,level,blend,true);
+        return;
+    }
+    bool freeze=(entry&FREEZE)!=0u;
+    bool split=node.origin.w>0 && area>p.fractional.w*(h.state.y!=0u?p.handoff.y:p.handoff.x);
+    if(freeze)split=h.state.y!=0u;
+    else if(node.origin.w>0 && (area>p.fractional.w)!=split)diagnostic(14u);
+    if(node.data.w==255u) diagnostic(7u);
+    if(!ready) {
+        // A missing ancestor never implies empty coverage. Existing descendants
+        // continue normally while the exact missing on-disk node is requested.
+        h.state.x=floatBitsToUint(1.0);h.state.y=1u;h.state.z=p.options.z;
+        h.tracking.x=p.options.w;h.tracking.y=childrenBusy(node)?1u:0u;histories[id]=h;
+        request(id);visitChildren(node,level,0u,freeze);
+        return;
+    }
+    if(split && !complete)for(uint i=0u;i<8u;i++)request(child(node,i));
+    bool busy=childrenBusy(node),settling=!split && progress>=1.0 && busy;
+    float before=progress;
+    if(!complete)progress=0.0; // Incomplete/evicted children require immediate complete parent coverage.
+    else if(!settling) {
+        float target=split?1.0:0.0;
+        float step=p.handoff.z<=0.0?1.0:float(min(p.options.z-h.state.z,50u))/p.handoff.z;
+        progress=target>progress?min(target,progress+step):max(target,progress-step);
+    }
+    h.state.x=floatBitsToUint(progress);h.state.y=split?1u:0u;h.state.z=p.options.z;
+    bool fading=progress>0.0 && progress<1.0;
+    h.tracking.x=p.options.w;h.tracking.y=(fading || (progress>0.0 && busy))?1u:0u;histories[id]=h;
+    if(fading) {
+        // This counter is needed even when verbose diagnostics are disabled:
+        // stationary command reuse must wait until LOD handoffs have settled.
+        atomicAdd(stats[12],1u);
+        if(before==0.0 || before==1.0) diagnostic(13u);
+        uint alpha=uint(clamp(round(progress*255.0),1.0,254.0));
+        selectNode(id,node,ACTIVE|alpha);
+        visitChildren(node,level,ACTIVE|FINE|alpha,true);
+    } else if(progress>=1.0 && complete) {
+        diagnostic(6u);visitChildren(node,level,0u,freeze||settling);
+    } else selectNode(id,node,0u);
+}

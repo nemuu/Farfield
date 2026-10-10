@@ -1,0 +1,19 @@
+package dev.farfield.lod;
+
+/** Conservative logical ownership estimate; shared strings are deliberately charged to every owner. */
+public final class VoxelMemory {
+    private VoxelMemory() {}
+    public static long estimatedBytes(VoxelTile tile) {
+        long cells=(long)tile.width()*tile.height()*tile.depth();
+        // Three int arrays, three byte arrays, detail indexes, and a full-sized BitSet backing array.
+        long bytes=512+cells*15+tile.detailCells().length*4L+((cells+63)/64)*8;
+        bytes+=paletteBytes(tile.materialKeys())+estimatedBytes(tile.detailMesh());
+        return bytes+(tile.hasFluid()?estimatedBytes(tile.fluid()):0);
+    }
+    public static long estimatedBytes(QuadMesh mesh){return 256L+mesh.byteSize()+paletteBytes(mesh.materialKeys());}
+    private static long paletteBytes(String[] palette){
+        long bytes=24L+palette.length*8L;
+        for(String key:palette)bytes+=64L+((key.length()*2L+7)&~7L);
+        return bytes;
+    }
+}

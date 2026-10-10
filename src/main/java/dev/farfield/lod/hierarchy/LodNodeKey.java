@@ -1,0 +1,72 @@
+package dev.farfield.lod.hierarchy;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/** XYZ octree coordinates. Every node contains a 16-cubed voxel brick at its own resolution. */
+public record LodNodeKey(int level, int x, int y, int z) {
+    public static final int MAX_LEVEL = 20;
+    public LodNodeKey {
+        if (level < 0 || level > MAX_LEVEL) throw new IllegalArgumentException("Invalid LOD level: " + level);
+        long span = 1L << level;
+        for (int coordinate : new int[]{x, y, z}) {
+            long origin = coordinate * span * 16;
+            if (origin < Integer.MIN_VALUE || origin + span * 16 > (long) Integer.MAX_VALUE + 1)
+                throw new IllegalArgumentException("Brick bounds exceed block coordinates");
+        }
+    }
+    public static LodNodeKey fromSection(int level, int sectionX, int sectionY, int sectionZ) {
+        if (level < 0 || level > MAX_LEVEL) throw new IllegalArgumentException("Invalid LOD level");
+        int span = 1 << level;
+        return new LodNodeKey(level, Math.floorDiv(sectionX, span), Math.floorDiv(sectionY, span), Math.floorDiv(sectionZ, span));
+    }
+    public LodNodeKey parent() {
+        if (level == MAX_LEVEL) throw new IllegalStateException("Maximum level has no parent");
+        return new LodNodeKey(level + 1, Math.floorDiv(x, 2), Math.floorDiv(y, 2), Math.floorDiv(z, 2));
+    }
+    /** x is bit zero, z bit one, y bit two. Empty children still occupy their octant. */
+    public List<LodNodeKey> children() {
+        if (level == 0) throw new IllegalStateException("Leaf has no children");
+        var result = new ArrayList<LodNodeKey>(8);
+        for (int i = 0; i < 8; i++) result.add(new LodNodeKey(level - 1,
+                x * 2 + (i & 1), y * 2 + (i >>> 2), z * 2 + ((i >>> 1) & 1)));
+        return List.copyOf(result);
+    }
+    public int spanChunks() { return 1 << level; }
+    public int spanSections() { return 1 << level; }
+    public int spanBlocks() { return 16 << level; }
+    public long volumeSections() { return (long) spanSections() * spanSections() * spanSections(); }
+    public int originChunkX() { return x * spanSections(); }
+    public int originSectionY() { return y * spanSections(); }
+    public int originChunkZ() { return z * spanSections(); }
+    public int originBlockY() { return originSectionY() * 16; }
+    public boolean contains(int sectionX, int sectionY, int sectionZ) {
+        return Math.floorDiv(sectionX, spanSections()) == x && Math.floorDiv(sectionY, spanSections()) == y
+                && Math.floorDiv(sectionZ, spanSections()) == z;
+    }
+    /** Horizontal footprint only, for column diagnostics. */
+    public boolean contains(int chunkX, int chunkZ) {
+        return Math.floorDiv(chunkX, spanSections()) == x && Math.floorDiv(chunkZ, spanSections()) == z;
+    }
+    public boolean contains(LodNodeKey other) {
+        Objects.requireNonNull(other);
+        return level >= other.level && contains(other.originChunkX(), other.originSectionY(), other.originChunkZ());
+    }
+    public boolean intersects(LodNodeKey other) { return contains(other) || other.contains(this); }
+    public boolean intersects(int minX, int minZ, int maxX, int maxZ) {
+        return minX < maxX && minZ < maxZ && originChunkX() < maxX && (long) originChunkX() + spanSections() > minX
+                && originChunkZ() < maxZ && (long) originChunkZ() + spanSections() > minZ;
+    }
+    public double distanceSquaredTo(double bx, double bz) {
+        return axisDistance(bx, originChunkX() * 16.0, spanBlocks()) + axisDistance(bz, originChunkZ() * 16.0, spanBlocks());
+    }
+    public double distanceSquaredTo(double bx, double by, double bz) {
+        return distanceSquaredTo(bx, bz) + axisDistance(by, originBlockY(), spanBlocks());
+    }
+    private static double axisDistance(double p, double min, double span) {
+        if (!Double.isFinite(p)) throw new IllegalArgumentException("Position must be finite");
+        double distance = Math.max(Math.max(min - p, 0), p - min - span);
+        return distance * distance;
+    }
+}

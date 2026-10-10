@@ -1,0 +1,170 @@
+package dev.farfield.client;
+
+import dev.farfield.FarField;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Function;
+import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
+import net.caffeinemc.mods.sodium.api.config.ConfigEntryPointForge;
+import net.caffeinemc.mods.sodium.api.config.ConfigState;
+import net.caffeinemc.mods.sodium.api.config.StorageEventHandler;
+import net.caffeinemc.mods.sodium.api.config.structure.ConfigBuilder;
+import net.caffeinemc.mods.sodium.api.config.structure.BooleanOptionBuilder;
+import net.caffeinemc.mods.sodium.api.config.structure.IntegerOptionBuilder;
+import net.caffeinemc.mods.sodium.client.config.ConfigManager;
+import net.caffeinemc.mods.sodium.client.config.structure.OptionPage;
+import net.caffeinemc.mods.sodium.client.config.structure.StatefulOption;
+import net.caffeinemc.mods.sodium.client.gui.VideoSettingsScreen;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.AlertScreen;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+
+/** Native Sodium 0.9.2 options. The Forge annotation is discovered by Sodium's config loader. */
+@ConfigEntryPointForge(FarField.MOD_ID)
+public final class SodiumSettingsIntegration implements ConfigEntryPoint {
+    private static FailedSave pendingFailure;
+    private record FailedSave(Screen parent, FarFieldConfig draft) {}
+
+    public static Identifier optionId(String name) { return Identifier.fromNamespaceAndPath(FarField.MOD_ID, name); }
+
+    @Override public void registerConfigLate(ConfigBuilder builder) {
+        var storage = new SettingsStorage();
+        var defaults = FarFieldConfig.defaults();
+        var page = builder.createOptionPage().setName(Component.translatable("farfield.settings.title"));
+        var display = builder.createOptionGroup().setName(text("display_group"));
+        display.addOption(bool(builder, storage, "render", FarFieldConfig::enabled, defaults.enabled()));
+        display.addOption(bool(builder, storage, "capture", FarFieldConfig::captureEnabled, defaults.captureEnabled()));
+        display.addOption(integer(builder, storage, "distance", FarFieldConfig::distanceChunks, defaults.distanceChunks(),
+                FarFieldConfig.MIN_DISTANCE_CHUNKS, FarFieldConfig.MAX_DISTANCE_CHUNKS));
+        display.addOption(integer(builder, storage, "nodes", FarFieldConfig::maxResidentTiles, defaults.maxResidentTiles(), 64, 4096));
+        display.addOption(integer(builder, storage, "memory", FarFieldConfig::maxCpuMemoryMiB, defaults.maxCpuMemoryMiB(), 32, 1024));
+        page.addOptionGroup(display);
+        var capture = builder.createOptionGroup().setName(text("capture_group"));
+        capture.addOption(integer(builder, storage, "sections", FarFieldConfig::sectionsPerTick, defaults.sectionsPerTick(), 4, 16)
+                .setEnabledProvider(state -> state.readBooleanOption(optionId("capture")), optionId("capture"))
+                .setControlHiddenWhenDisabled(false));
+        capture.addOption(integer(builder, storage, "refresh", FarFieldConfig::refreshSeconds, defaults.refreshSeconds(), 5, 600)
+                .setEnabledProvider(state -> state.readBooleanOption(optionId("capture")), optionId("capture"))
+                .setControlHiddenWhenDisabled(false));
+        page.addOptionGroup(capture);
+        var appearance = builder.createOptionGroup().setName(text("appearance_group"));
+        appearance.addOption(bool(builder, storage, "ssao", FarFieldConfig::ssaoEnabled, defaults.ssaoEnabled()));
+        appearance.addOption(bool(builder, storage, "prefer_oit", FarFieldConfig::preferOit, defaults.preferOit()));
+        appearance.addOption(integer(builder, storage, "ssao_strength", FarFieldConfig::ssaoStrength, defaults.ssaoStrength(), 0, 100)
+                .setEnabledProvider(state -> state.readBooleanOption(optionId("ssao")), optionId("ssao"))
+                .setControlHiddenWhenDisabled(false));
+        appearance.addOption(integer(builder, storage, "gpu_budget", FarFieldConfig::gpuBudgetMiB,
+                defaults.gpuBudgetMiB(), 8, 128));
+        appearance.addOption(integer(builder, storage, "lod_pixels", FarFieldConfig::lodPixels,
+                defaults.lodPixels(), 8, 512));
+        page.addOptionGroup(appearance);
+        var actions = builder.createOptionGroup().setName(text("actions_group"));
+        actions.addOption(builder.createExternalButtonOption(optionId("reset_cache"))
+                .setName(Component.translatable("farfield.settings.reset_cache"))
+                .setTooltip(Component.translatable("farfield.settings.reset_cache_hint"))
+                .setEnabledProvider(state -> FarFieldClient.canResetCache(), ConfigState.UPDATE_ON_REBUILD, ConfigState.UPDATE_ON_APPLY)
+                .setScreenConsumer(parent -> CacheResetUi.confirm(parent,
+                        (message, failed) -> notice(parent, Component.translatable("farfield.settings.reset_cache_title"), message))));
+        actions.addOption(builder.createExternalButtonOption(optionId("import_progress"))
+                .setName(Component.translatable("farfield.import.title"))
+                .setTooltip(Component.translatable("farfield.import.open_hint"))
+                .setEnabledProvider(state -> Minecraft.getInstance().level != null, ConfigState.UPDATE_ON_REBUILD)
+                .setScreenConsumer(parent -> Minecraft.getInstance().gui.setScreen(new ImportProgressScreen(parent))));
+        actions.addOption(builder.createExternalButtonOption(optionId("cache_browser"))
+                .setName(Component.translatable("farfield.cache.browser.title"))
+                .setTooltip(Component.translatable("farfield.cache.browser.hint"))
+                .setScreenConsumer(parent -> Minecraft.getInstance().gui.setScreen(new CacheBrowserScreen(parent))));
+        page.addOptionGroup(actions);
+        builder.registerOwnModOptions().addPage(page);
+    }
+
+    private static Component text(String name) { return Component.translatable("farfield.sodium." + name); }
+
+    private static BooleanOptionBuilder bool(ConfigBuilder builder, SettingsStorage storage, String name,
+                                              Function<FarFieldConfig, Boolean> read, boolean defaultValue) {
+        return builder.createBooleanOption(optionId(name)).setName(text(name)).setTooltip(text(name + ".tooltip"))
+                .setDefaultValue(defaultValue).setStorageHandler(storage)
+                .setBinding(value -> storage.staged.put(name, value), () -> read.apply(FarFieldClient.currentConfig()));
+    }
+
+    private static IntegerOptionBuilder integer(ConfigBuilder builder, SettingsStorage storage, String name,
+                                                Function<FarFieldConfig, Integer> read, int defaultValue, int min, int max) {
+        return builder.createIntegerOption(optionId(name)).setName(text(name)).setTooltip(text(name + ".tooltip"))
+                .setRange(min, max, 1).setDefaultValue(defaultValue).setStorageHandler(storage)
+                .setValueFormatter(value -> Component.translatable("farfield.sodium." + name + ".value", value))
+                .setBinding(value -> storage.staged.put(name, value), () -> read.apply(FarFieldClient.currentConfig()));
+    }
+
+    /** All changed bindings stage values; Sodium calls this shared storage once after the Apply batch. */
+    private static final class SettingsStorage implements StorageEventHandler {
+        private final Map<String, Object> staged = new HashMap<>();
+        @Override public void afterSave() {
+            if (staged.isEmpty()) return;
+            var current = FarFieldClient.currentConfig();
+            var next = new FarFieldConfig(number("distance", current.distanceChunks()), number("nodes", current.maxResidentTiles()),
+                    number("memory", current.maxCpuMemoryMiB()), number("sections", current.sectionsPerTick()),
+                    number("refresh", current.refreshSeconds()), bool("render", current.enabled()), bool("capture", current.captureEnabled()),
+                    bool("ssao", current.ssaoEnabled()), number("ssao_strength", current.ssaoStrength()),
+                    number("gpu_budget",current.gpuBudgetMiB()),number("lod_pixels",current.lodPixels()),
+                    bool("prefer_oit",current.preferOit()));
+            staged.clear();
+            try {
+                FarFieldClient.applyConfig(next);
+            } catch (IOException error) {
+                FarField.LOGGER.warn("Cannot save FarField settings from Sodium; keeping the unapplied draft", error);
+                pendingFailure = new FailedSave(Minecraft.getInstance().gui.screen(), next);
+            }
+        }
+        private int number(String key, int fallback) { return (Integer) staged.getOrDefault(key, fallback); }
+        private boolean bool(String key, boolean fallback) { return (Boolean) staged.getOrDefault(key, fallback); }
+    }
+
+    static void registerFeedback(IEventBus bus) { bus.addListener(SodiumSettingsIntegration::tick); }
+
+    private static void tick(ClientTickEvent.Post event) {
+        var failure = pendingFailure;
+        if (failure == null) return;
+        pendingFailure = null;
+        Screen returnScreen = failure.parent() instanceof VideoSettingsScreen ? failure.parent() : createScreen(failure.parent());
+        // afterSave has no failure result in Sodium's API. Restore its applied baseline only after
+        // the complete Apply batch, then put the failed FarField edits back into the visible draft.
+        // These public implementation methods are checked against the required Sodium 0.9.2 version.
+        ConfigManager.CONFIG.resetAllOptionsFromBindings();
+        var draft = failure.draft();
+        restore("render", draft.enabled()); restore("capture", draft.captureEnabled());
+        restore("distance", draft.distanceChunks()); restore("nodes", draft.maxResidentTiles());
+        restore("memory", draft.maxCpuMemoryMiB()); restore("sections", draft.sectionsPerTick());
+        restore("refresh", draft.refreshSeconds());
+        restore("ssao", draft.ssaoEnabled()); restore("ssao_strength", draft.ssaoStrength());
+        restore("prefer_oit",draft.preferOit());
+        restore("gpu_budget",draft.gpuBudgetMiB()); restore("lod_pixels",draft.lodPixels());
+        notice(returnScreen, Component.translatable("farfield.settings.title"), text("save_failed"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <V> void restore(String name, V value) {
+        ((StatefulOption<V>) ConfigManager.CONFIG.getOption(optionId(name))).modifyValue(value);
+    }
+
+    private static void notice(Screen parent, Component title, Component message) {
+        var mc = Minecraft.getInstance();
+        mc.gui.setScreen(new AlertScreen(() -> mc.gui.setScreen(parent), title, message) {
+            @Override public void onClose() { mc.gui.setScreen(parent); }
+        });
+    }
+
+    /** Opens the real registered page; also used by the isolated integration probe. */
+    public static Screen createScreen(Screen parent) {
+        if (ConfigManager.CONFIG == null) throw new IllegalStateException("Sodium configuration is not initialized");
+        for (var mod : ConfigManager.CONFIG.getModOptions()) {
+            if (!FarField.MOD_ID.equals(mod.configId())) continue;
+            for (var page : mod.pages()) if (page instanceof OptionPage options) return VideoSettingsScreen.createScreen(parent, options);
+        }
+        throw new IllegalStateException("FarField Sodium settings page was not registered");
+    }
+}

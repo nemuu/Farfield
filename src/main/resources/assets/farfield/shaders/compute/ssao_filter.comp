@@ -1,0 +1,41 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,set=0,binding=1) readonly buffer RawAo { uvec4 rawAo[]; };
+layout(std430,set=0,binding=2) writeonly buffer FilteredAo { uvec4 filteredAo[]; };
+layout(push_constant) uniform Params {
+    ivec4 size;
+    vec4 radius;
+    vec4 options;
+    ivec4 unused;
+} p;
+vec3 octDecode(uint packed) {
+    vec2 xy=unpackSnorm2x16(packed);
+    vec3 n=vec3(xy,1.0-abs(xy.x)-abs(xy.y));
+    if(n.z<0.0)n.xy=(1.0-abs(n.yx))*mix(vec2(-1),vec2(1),greaterThanEqual(n.xy,vec2(0)));
+    return normalize(n);
+}
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(xy,p.size.xy))) return;
+    uint index=1u+uint(xy.y*p.size.x+xy.x);
+    if(index==1u)filteredAo[0]=uvec4(p.size.xy,1,int(p.options.y));
+    uvec4 center=rawAo[index];
+    if(center.y==0u) { filteredAo[index]=uvec4(floatBitsToUint(1.0),0,0,0); return; }
+    float viewDepth=uintBitsToFloat(center.z);
+    float worldRadius=clamp(viewDepth*p.radius.z,p.radius.x,p.radius.y);
+    vec3 normal=octDecode(center.w);
+    float sum=0.0,weights=0.0;
+    for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) {
+        ivec2 q=xy+ivec2(x,y);
+        if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,p.size.xy)))continue;
+        uvec4 neighbour=rawAo[1+q.y*p.size.x+q.x];
+        if(neighbour.y==0u)continue;
+        float depthWeight=exp(-abs(uintBitsToFloat(neighbour.z)-viewDepth)/max(worldRadius*.2,.05));
+        float normalWeight=pow(max(0.0,dot(normal,octDecode(neighbour.w))),8.0);
+        float spatialWeight=float((x==0?2:1)*(y==0?2:1));
+        float weight=depthWeight*normalWeight*spatialWeight;
+        sum+=uintBitsToFloat(neighbour.x)*weight;weights+=weight;
+    }
+    float ao=clamp(1.0-p.options.x*sum/max(weights,.00001),.15,1.0);
+    filteredAo[index]=uvec4(floatBitsToUint(ao),center.yzw);
+}

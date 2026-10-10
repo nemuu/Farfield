@@ -1,0 +1,709 @@
+package dev.farfield.client.render;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.commands.GpuFence;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.*;
+import dev.farfield.FarField;
+import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.mixin.FrontendDeviceAccessor;
+import dev.farfield.mixin.VulkanDeviceAccessor;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.util.shaderc.Shaderc;
+import org.lwjgl.util.vma.Vma;
+import org.lwjgl.util.vma.VmaAllocationCreateInfo;
+import org.lwjgl.vulkan.*;
+import static org.lwjgl.vulkan.VK12.*;
+
+/** Pinned adapter using the game's device, graphics queue, submission ordering and fences. */
+final class VulkanVisibility implements AutoCloseable {
+    record Candidate(LodNodeKey key, int vertexCount, int firstVertex, int instance,
+                     int batch, int batchFirst, int batchCapacity) {}
+    record Counts(long tested, long frustumRejected, long occlusionRejected, long visible,
+                  long selectedNodes, long selectedCoarse, long hierarchyRejected, long completeParents) {}
+    static final class Frame {
+        final Slot slot;
+        final int count, nodeCount, batches;
+        final double cameraX, cameraY, cameraZ;
+        final boolean transitionsEnabled, orderedCommandsRequired;
+        final int serial,timeMillis;
+        final long sceneEpoch;
+        final VulkanGpuTimings.Ticket timing;
+        boolean dispatched, finalStage, cached;
+        Frame(Slot slot, int count, int nodeCount, int batches, double x, double y, double z,
+              boolean transitionsEnabled,boolean orderedCommandsRequired,int serial,int timeMillis,
+              long sceneEpoch,boolean cached) {
+            this.slot=slot; this.count=count; this.nodeCount=nodeCount; this.batches=batches;
+            cameraX=x; cameraY=y; cameraZ=z;
+            this.transitionsEnabled=transitionsEnabled;this.orderedCommandsRequired=orderedCommandsRequired;
+            this.serial=serial;this.timeMillis=timeMillis;
+            this.sceneEpoch=sceneEpoch;this.cached=cached;
+            timing=slot.timing;
+        }
+        GpuBuffer commands() { return slot.commands; }
+        GpuBuffer orderedCommands() { return slot.ordered; }
+        GpuBuffer transitions(){return slot.transitions;}
+        VulkanGpuTimings.Ticket timing(){return timing;}
+    }
+    private static final int REQUEST_CAPACITY=1024, STAT_BYTES=64, QUEUE_LEVELS=GpuHierarchy.ROOT_LEVEL+2;
+    private final VulkanDevice device;
+    private final VulkanCommandEncoder encoder;
+    private final ComputePipeline hizPipeline, traversalPipeline;
+    private final VulkanGpuTimings timings;
+    private final long sampler;
+    private final boolean indirectCount;
+    private final int maxDrawsPerBatch;
+    // Keep enough independent tables for a deep graphics queue without falling
+    // back to thousands of CPU submissions while earlier frames are in flight.
+    private final Slot[] slots=new Slot[6];
+    private final ConcurrentLinkedQueue<LodNodeKey> feedback=new ConcurrentLinkedQueue<>();
+    private NativeBuffer pyramid;
+    private NativeBuffer history;
+    private int historyCapacity,frameSerial;
+    private final long clockOrigin=System.nanoTime();
+    private boolean transitionsEnabled=true;
+    private final boolean diagnosticsEnabled=Boolean.getBoolean("farfield.gpuDiagnostics");
+    private int width,height,levels;
+    private Frame currentFrame;
+    private List<Candidate> cachedCandidates=List.of();
+    private Set<LodNodeKey> cachedKnown=Set.of();
+    private long cachedInputRevision=-1,cachedResidentRevision=-1;
+    private GpuHierarchy.Persistent topology;
+    private long tableVersion,topologyUploads,tableRebuilds,dispatches,frames,twoStageFrames,indirectCountDraws;
+    private long fullTableUploads,partialTableUploads,tableUploadBytes,dirtyNodeRecords,dirtyCandidateRecords,dirtyPartRecords;
+    private long visitedNodes,requestedNodes,readbackRequests,compactedCommands,lodHizRejected;
+    private long activeHandoffs,handoffsStarted,hysteresisHolds,throttledRequests;
+    private long slotStarvations,reentrantFallbacks;
+    private long lastFullDispatchNanos,cachedFrames;
+    private long reuseMissSlot,reuseMissHandoff,reuseMissRefresh,reuseMissViewport;
+    private Counts counts=new Counts(0,0,0,0,0,0,0,0);
+    private String preparationFailure="";
+    private boolean failedNodeStructure;
+    private List<Candidate> failedCandidates=List.of();
+    private Set<LodNodeKey> failedReady=Set.of(),failedKnown=Set.of();
+    private boolean closed;
+    private float screenPixels=Math.max(8,Math.min(512,Float.parseFloat(System.getProperty("farfield.lodPixels","64"))));
+    void setScreenPixels(int pixels) {
+        float next=Math.clamp(pixels,8,512);
+        if(screenPixels!=next){screenPixels=next;invalidateCachedFrames();}
+    }
+    private void invalidateCachedFrames(){for(Slot slot:slots)if(slot!=null)slot.cachedSceneEpoch=-1;}
+
+    static VulkanVisibility create() {
+        if (!(RenderSystem.getDevice() instanceof FrontendDeviceAccessor access)
+                || !(access.farfield$backend() instanceof VulkanDevice device)) return null;
+        var features=device.getDeviceInfo().features();
+        if (!features.drawIndirect() || !features.nonZeroFirstInstance()) return null;
+        try(MemoryStack stack=MemoryStack.stackPush()) {
+            var count=stack.ints(0);
+            vkGetPhysicalDeviceQueueFamilyProperties(device.vkDevice().getPhysicalDevice(),count,null);
+            var properties=VkQueueFamilyProperties.calloc(count.get(0),stack);
+            vkGetPhysicalDeviceQueueFamilyProperties(device.vkDevice().getPhysicalDevice(),count,properties);
+            if((properties.get(device.graphicsQueue().queueFamilyIndex()).queueFlags()&VK_QUEUE_COMPUTE_BIT)==0) return null;
+        }
+        return new VulkanVisibility(device);
+    }
+    private VulkanVisibility(VulkanDevice device) {
+        this.device=device;
+        encoder=device.createCommandEncoder();
+        int drawLimit=device.getDeviceInfo().limits().maxDrawIndirectDrawCount();
+        maxDrawsPerBatch=maxDrawsPerBatch(drawLimit);
+        indirectCount=drawLimit!=0 && ((VulkanDeviceAccessor)device).farfield$enabledFeatures().contains(VulkanIndirectCount.FEATURE);
+        ComputePipeline hi=null,traverse=null;
+        long createdSampler=0;
+        try {
+            hi=new ComputePipeline(device,"hiz.comp",new int[]{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},32);
+            int[] types=new int[14]; Arrays.fill(types,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            types[10]=types[11]=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            traverse=new ComputePipeline(device,"traverse.comp",types,80);
+            try(MemoryStack stack=MemoryStack.stackPush()) {
+                var info=VkSamplerCreateInfo.calloc(stack).sType$Default().magFilter(VK_FILTER_NEAREST).minFilter(VK_FILTER_NEAREST)
+                        .mipmapMode(VK_SAMPLER_MIPMAP_MODE_NEAREST).addressModeU(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                        .addressModeV(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE).addressModeW(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE).maxLod(0);
+                var output=stack.mallocLong(1);
+                check(vkCreateSampler(device.vkDevice(),info,null,output),"create depth sampler"); createdSampler=output.get(0);
+            }
+        } catch(RuntimeException|Error failure) {
+            if(hi!=null) hi.destroy(); if(traverse!=null) traverse.destroy();
+            if(createdSampler!=0) vkDestroySampler(device.vkDevice(),createdSampler,null);
+            throw failure;
+        }
+        hizPipeline=hi; traversalPipeline=traverse; sampler=createdSampler;
+        timings=VulkanGpuTimings.create(device,slots.length);
+        FarField.LOGGER.info("FarField persistent GPU tree attached to native queue {}: indirectCount={}, screenPixels={}",
+                device.graphicsQueue().queueFamilyIndex(),indirectCount,screenPixels);
+    }
+    Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,int batches,
+                   long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
+                   boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
+                   boolean allowReuse) {
+        if(!preparationFailure.isEmpty() && failedReady.equals(ready) && failedKnown.equals(known)
+                && (failedNodeStructure || failedCandidates.equals(candidates))) return null;
+        try {
+            Frame frame=prepareInternal(candidates,ready,known,batches,inputRevision,residentRevision,
+                    cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse);
+            if(frame!=null) preparationFailure="";
+            return frame;
+        } catch(RuntimeException failure) {
+            // An unsupported table size/allocation must not crash terrain rendering or
+            // rebuild/log the same rejected scene each frame. Retry only a new structure.
+            preparationFailure=failure.toString(); failedReady=Set.copyOf(ready); failedKnown=Set.copyOf(known);
+            failedNodeStructure=failure instanceof IllegalArgumentException && failure.getMessage()!=null
+                    && failure.getMessage().startsWith("GPU node table exceeds");
+            failedCandidates=List.copyOf(candidates); topology=null; currentFrame=null;
+            for(Slot slot:slots) if(slot!=null) slot.fullUpload=true;
+            for(int i=0;i<slots.length;i++) if(slots[i]!=null && slots[i].fence==null) {
+                slots[i].close(); slots[i]=null;
+            }
+            FarField.LOGGER.warn("FarField GPU table unavailable for this scene; retaining CPU coverage: {}",preparationFailure);
+            return null;
+        }
+    }
+
+    void primeTopology(HotGpuTopology prepared,Set<LodNodeKey> ready,Set<LodNodeKey> known,
+                       long residentRevision) {
+        if(topology!=null||prepared==null||!prepared.matches(ready,known))return;
+        topology=prepared.topology();
+        cachedKnown=known;
+        cachedResidentRevision=residentRevision;
+        tableRebuilds++;
+        tableVersion++;
+    }
+    private Frame prepareInternal(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,int batches,
+                   long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
+                   boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
+                   boolean allowReuse) {
+        if(closed || candidates.isEmpty()) return null;
+        if(currentFrame!=null) { reentrantFallbacks++; return null; }
+        long now=System.nanoTime();
+        poll();
+        // Camera movement changes push constants, never persistent node/candidate tables.
+        // The renderer revisions cover immutable input, resident membership and geometry.
+        // Camera-only frames update push constants without scanning every node and part.
+        boolean firstTopology=topology==null;
+        boolean readyChanged=firstTopology || cachedResidentRevision!=residentRevision;
+        // The published disk set and candidate list are immutable. Their identity
+        // survives unrelated cut revisions, so those large tables need no scan.
+        boolean knownChanged=firstTopology || cachedKnown!=known;
+        boolean partsChanged=firstTopology || cachedCandidates!=candidates;
+        if(readyChanged || knownChanged || partsChanged) {
+            if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; }
+            var changes=topology.update(ready,known,
+                    partsChanged?candidates.stream().map(Candidate::key).toList():List.of(),
+                    readyChanged,knownChanged,partsChanged);
+            BitSet changedCandidates=new BitSet();
+            if(partsChanged) for(int i=0;i<candidates.size();i++)
+                if(i>=cachedCandidates.size() || !candidates.get(i).equals(cachedCandidates.get(i))) changedCandidates.set(i);
+            if(!changes.empty() || !changedCandidates.isEmpty()) {
+                for(Slot pending:slots) if(pending!=null) pending.mark(changes,changedCandidates);
+                tableVersion++;
+            }
+            if(partsChanged)cachedCandidates=candidates;
+            if(knownChanged)cachedKnown=known;
+        }
+        cachedInputRevision=inputRevision; cachedResidentRevision=residentRevision;
+        Slot slot=null;
+        int slotIndex=-1;
+        for(int i=0;i<slots.length;i++) {
+            if(slots[i]==null) slots[i]=new Slot();
+            if(slots[i].fence==null) { slot=slots[i]; slotIndex=i; break; }
+        }
+        if(slot==null) { slotStarvations++; return null; } // no host wait: complete CPU fallback
+        slot.ensure(candidates.size(),topology.nodeSpan(),topology.partSpan(),batches);
+        if(slot.version!=tableVersion) {
+            slot.upload(topology,cachedCandidates);
+            slot.version=tableVersion;slot.cachedSceneEpoch=-1;topologyUploads++;
+        }
+        ensureHistory(topology.nodeSpan());
+        slot.timing=timings==null?null:timings.beginFrame(slotIndex);
+        boolean cached=false;
+        if(allowReuse) {
+            // A completed command set is reusable as soon as its exact scene
+            // epoch matches and no LOD handoff is active. A fixed warmup delay
+            // only repeated full depth/traversal work during chunk startup.
+            if(slot.cachedSceneEpoch!=sceneEpoch || slot.cachedOrdered!=orderedCommandsRequired)reuseMissSlot++;
+            else if(activeHandoffs!=0)reuseMissHandoff++;
+            else if(now-lastFullDispatchNanos>=500_000_000L)reuseMissRefresh++;
+            else if(width!=targetWidth || height!=targetHeight)reuseMissViewport++;
+            else cached=true;
+        }
+        currentFrame=new Frame(slot,candidates.size(),topology.nodeSpan(),batches,cameraX,cameraY,cameraZ,
+                transitionsEnabled,orderedCommandsRequired,++frameSerial,(int)((now-clockOrigin)/1_000_000L),
+                sceneEpoch,cached);
+        return currentFrame;
+    }
+    boolean canReuse(Frame frame,GpuTextureView depth) {
+        if(frame==null||frame!=currentFrame||!frame.cached||!(depth instanceof VulkanGpuTextureView view)
+                ||view.getWidth(0)!=width||view.getHeight(0)!=height) {
+            if(frame!=null)frame.cached=false;
+            return false;
+        }
+        frame.dispatched=true;frame.finalStage=true;cachedFrames++;
+        return true;
+    }
+    boolean dispatch(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform) {
+        if(frame!=null)frame.cached=false;
+        if(frame!=null&&frame.slot.fence!=null)return false;
+        return execute(frame,depth,projection,transform,false);
+    }
+    boolean dispatchFinal(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform) {
+        return frame.dispatched && execute(frame,depth,projection,transform,true);
+    }
+    void setTransitionsEnabled(boolean enabled){
+        if(transitionsEnabled!=enabled){transitionsEnabled=enabled;invalidateCachedFrames();}
+    }
+    private boolean execute(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform,boolean second) {
+        if(closed || frame==null || !(depth instanceof VulkanGpuTextureView view)
+                || !(projection.buffer() instanceof VulkanGpuBuffer) || !(transform.buffer() instanceof VulkanGpuBuffer)) return false;
+        int w=view.getWidth(0),h=view.getHeight(0); if(w<=0 || h<=0) return false;
+        ensurePyramid(w,h);
+        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        try(MemoryStack stack=MemoryStack.stackPush()) {
+            // Per-slot fences already retire the preceding frame. Synchronize
+            // only resources used by this dispatch instead of draining the
+            // entire graphics queue before every Hi-Z build.
+            if(second) barrier(command,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                            |VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
+                            |VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT
+                            |VK_ACCESS_INDIRECT_COMMAND_READ_BIT|VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT
+                            |VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+            else barrier(command,
+                    VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                            |VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+            if(!second) {
+                vkCmdFillBuffer(command,frame.slot.stats.vkBuffer(),0,STAT_BYTES,0);
+                vkCmdFillBuffer(command,frame.slot.transitions.vkBuffer(),0,(long)frame.count*4,0);
+                ByteBuffer headers=stack.calloc(QUEUE_LEVELS*16).order(ByteOrder.nativeOrder());
+                for(int i=0;i<QUEUE_LEVELS;i++) { headers.putInt(i*16+4,1); headers.putInt(i*16+8,1); }
+                int roots=frame.slot.rootCount;
+                headers.putInt(0,(roots+63)/64); headers.putInt(12,roots);
+                vkCmdUpdateBuffer(command,frame.slot.control.vkBuffer(),0,headers);
+            } else {
+                // Preserve native-depth pruning counters and the exact selected queue.
+                // Only final visible/compacted totals replace their pre-depth values.
+                vkCmdFillBuffer(command,frame.slot.stats.vkBuffer(),12,4,0);
+                vkCmdFillBuffer(command,frame.slot.stats.vkBuffer(),40,4,0);
+            }
+            vkCmdFillBuffer(command,frame.slot.control.vkBuffer(),QUEUE_LEVELS*16L,(long)frame.batches*4,0);
+            // Indirect-count draws consume only the compact prefix written by
+            // traversal. The zero-command fallback still needs a full clear.
+            if(!indirectCount) vkCmdFillBuffer(command,frame.slot.commands.vkBuffer(),0,(long)frame.count*16,0);
+            if(frame.orderedCommandsRequired)
+                vkCmdFillBuffer(command,frame.slot.ordered.vkBuffer(),0,(long)frame.count*16,0);
+            barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                    VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
+            VulkanGpuTimings.Ticket timing=frame.timing();
+            VulkanGpuTimings.Stage hiStage=second?VulkanGpuTimings.Stage.FINAL_HIZ:VulkanGpuTimings.Stage.INITIAL_HIZ;
+            VulkanGpuTimings.Stage treeStage=second?VulkanGpuTimings.Stage.FINAL_TRAVERSAL:VulkanGpuTimings.Stage.INITIAL_TRAVERSAL;
+            if(timing!=null) timing.beginCompute(command,hiStage);
+            buildHiZ(command,view,stack);
+            if(timing!=null) {
+                timing.endCompute(command,hiStage);
+                timing.beginCompute(command,treeStage);
+            }
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,traversalPipeline.pipeline);
+            var writes=VkWriteDescriptorSet.calloc(14,stack);
+            NativeBuffer[] buffers={frame.slot.nodes,frame.slot.candidates,frame.slot.parts,frame.slot.queue,
+                    frame.slot.control,frame.slot.commands,frame.slot.ordered,frame.slot.stats,frame.slot.requests,pyramid};
+            for(int i=0;i<10;i++) bufferDescriptor(writes.get(i),i,buffers[i],0,buffers[i].size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            bufferDescriptor(writes.get(10),10,(VulkanGpuBuffer)projection.buffer(),projection.offset(),64,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,stack);
+            bufferDescriptor(writes.get(11),11,(VulkanGpuBuffer)transform.buffer(),transform.offset(),64,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,stack);
+            bufferDescriptor(writes.get(12),12,history,0,history.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            bufferDescriptor(writes.get(13),13,frame.slot.transitions,0,frame.slot.transitions.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,traversalPipeline.layout,0,writes);
+            int first=second?GpuHierarchy.ROOT_LEVEL+1:0,last=second?first:GpuHierarchy.ROOT_LEVEL;
+            for(int level=first;level<=last;level++) {
+                int cx=(int)Math.floor(frame.cameraX),cy=(int)Math.floor(frame.cameraY),cz=(int)Math.floor(frame.cameraZ);
+                ByteBuffer push=stack.malloc(80).order(ByteOrder.nativeOrder());
+                push.putInt(frame.nodeCount).putInt(w).putInt(h).putInt(levels)
+                        .putInt(cx).putInt(cy).putInt(cz).putInt(level)
+                        .putFloat((float)(frame.cameraX-cx)).putFloat((float)(frame.cameraY-cy)).putFloat((float)(frame.cameraZ-cz))
+                        .putFloat(screenPixels*screenPixels/((float)w*h))
+                        .putInt((diagnosticsEnabled?1:0)|(frame.orderedCommandsRequired?2:0))
+                        .putInt(second?1:0).putInt(frame.timeMillis).putInt(frame.serial)
+                        .putFloat(frame.transitionsEnabled?LodHandoff.SPLIT_AREA_FACTOR:1)
+                        .putFloat(frame.transitionsEnabled?LodHandoff.MERGE_AREA_FACTOR:1)
+                        .putFloat(frame.transitionsEnabled?LodHandoff.DURATION_MILLIS:0)
+                        .putFloat(LodHandoff.REQUEST_INTERVAL_MILLIS).flip();
+                vkCmdPushConstants(command,traversalPipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,push);
+                vkCmdDispatchIndirect(command,frame.slot.control.vkBuffer(),level*16L);
+                barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                        VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
+            }
+            barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|VK_PIPELINE_STAGE_HOST_BIT
+                            |VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
+                            |VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_INDIRECT_COMMAND_READ_BIT|VK_ACCESS_HOST_READ_BIT
+                            |VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT
+                            |VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,stack);
+            if(timing!=null) timing.endCompute(command,treeStage);
+            check(vkEndCommandBuffer(command),"finish tree command buffer");
+        }
+        encoder.execute(command);
+        frame.dispatched=true; frame.finalStage=second; dispatches+=levels+(second?1:GpuHierarchy.ROOT_LEVEL+1);
+        if(second) {
+            twoStageFrames++;frame.slot.cachedSceneEpoch=frame.sceneEpoch;
+            frame.slot.cachedOrdered=frame.orderedCommandsRequired;
+            lastFullDispatchNanos=System.nanoTime();
+        } else frames++;
+        return true;
+    }
+    private void buildHiZ(VkCommandBuffer command,VulkanGpuTextureView view,MemoryStack stack) {
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,hizPipeline.pipeline);
+        var image=VkDescriptorImageInfo.calloc(1,stack).sampler(sampler).imageView(view.vkImageView()).imageLayout(VK_IMAGE_LAYOUT_GENERAL);
+        var writes=VkWriteDescriptorSet.calloc(2,stack);
+        writes.get(0).sType$Default().dstBinding(0).descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(1).pImageInfo(image);
+        bufferDescriptor(writes.get(1),1,pyramid,0,pyramid.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+        KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,hizPipeline.layout,0,writes);
+        int src=0,dst=0,sw=width,sh=height,w=width,h=height;
+        for(int level=0;level<levels;level++) {
+            ByteBuffer push=stack.malloc(32).order(ByteOrder.nativeOrder());
+            push.putInt(src).putInt(dst).putInt(sw).putInt(sh).putInt(w).putInt(h).putInt(level==0?1:0).putInt(0).flip();
+            vkCmdPushConstants(command,hizPipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,push);
+            vkCmdDispatch(command,(w+7)/8,(h+7)/8,1);
+            barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
+            src=dst; dst+=w*h; sw=w; sh=h; w=(w+1)/2; h=(h+1)/2;
+        }
+    }
+    boolean drawCount(Frame frame,RenderPass pass,int batch,int first,int maximum) {
+        if(!indirectCount || maximum>maxDrawsPerBatch) return false;
+        VulkanIndirectCount.draw(pass,frame.slot.commands.slice(first*16L,maximum*16L),maximum,
+                frame.slot.control,drawCountOffset(batch));
+        indirectCountDraws++; return true;
+    }
+    /** The visible counters follow every traversal/selected-cut dispatch header. */
+    static long drawCountOffset(int batch) {
+        if(batch<0)throw new IllegalArgumentException("Negative draw batch");
+        return QUEUE_LEVELS*16L+batch*4L;
+    }
+    /** Vulkan reports a uint32 limit; a negative Java int means at least 2^31 draws. */
+    static int maxDrawsPerBatch(int rawLimit) {
+        return rawLimit<0?Integer.MAX_VALUE:Math.max(1,rawLimit);
+    }
+    void endFrame() {
+        if(currentFrame!=null && (currentFrame.dispatched
+                || currentFrame.timing()!=null && currentFrame.timing().hasQueries())) {
+            currentFrame.slot.statsReady=currentFrame.dispatched&&!currentFrame.cached;
+            currentFrame.slot.fence=RenderSystem.getDevice().createCommandEncoder().createFence();
+        }
+        currentFrame=null; poll();
+    }
+    List<LodNodeKey> drainStreamingRequests() {
+        LinkedHashSet<LodNodeKey> result=new LinkedHashSet<>();
+        LodNodeKey key; while((key=feedback.poll())!=null) result.add(key);
+        return List.copyOf(result);
+    }
+    private void poll() {
+        for(Slot slot:slots) if(slot!=null && slot.fence!=null && slot.fence.awaitCompletion(0)) {
+            if(slot.statsReady) readFeedback(slot);
+            if(timings!=null) timings.complete(slot.timing);
+            slot.timing=null;
+            slot.statsReady=false;
+            slot.fence.close(); slot.fence=null;
+        }
+    }
+    private void readFeedback(Slot slot) {
+        int requested;
+        try(var mapped=slot.stats.map(0,STAT_BYTES,true,false)) {
+            ByteBuffer b=mapped.data().order(ByteOrder.nativeOrder());
+            counts=new Counts(Integer.toUnsignedLong(b.getInt(0)),Integer.toUnsignedLong(b.getInt(4)),
+                    Integer.toUnsignedLong(b.getInt(8)),Integer.toUnsignedLong(b.getInt(12)),Integer.toUnsignedLong(b.getInt(16)),
+                    Integer.toUnsignedLong(b.getInt(20)),Integer.toUnsignedLong(b.getInt(24)),Integer.toUnsignedLong(b.getInt(28)));
+            visitedNodes=Integer.toUnsignedLong(b.getInt(32)); requested=Integer.min(REQUEST_CAPACITY,b.getInt(36));
+            requestedNodes+=Integer.toUnsignedLong(b.getInt(36)); compactedCommands=Integer.toUnsignedLong(b.getInt(40));
+            lodHizRejected=Integer.toUnsignedLong(b.getInt(44));
+            activeHandoffs=Integer.toUnsignedLong(b.getInt(48));handoffsStarted+=Integer.toUnsignedLong(b.getInt(52));
+            hysteresisHolds=Integer.toUnsignedLong(b.getInt(56));throttledRequests+=Integer.toUnsignedLong(b.getInt(60));
+        }
+        if(requested>0) try(var mapped=slot.requests.map(0,requested*4L,true,false)) {
+            ByteBuffer b=mapped.data().order(ByteOrder.nativeOrder());
+            for(int i=0;i<requested;i++) {
+                int id=b.getInt();
+                // The ID belongs to the submitted frame's snapshot, which is
+                // never mutated until this completed fence has been consumed.
+                if(id>=0 && id<slot.submittedKeys.length && slot.submittedKeys[id]!=null && feedback.size()<REQUEST_CAPACITY) {
+                    feedback.add(slot.submittedKeys[id]); readbackRequests++;
+                }
+            }
+        }
+    }
+    long dispatches(){return dispatches;} long frames(){return frames;} Counts counts(){return counts;}
+    void resetTimings(){if(timings!=null)timings.reset();}
+    String preparationFailure(){return preparationFailure;}
+    long pyramidBytes(){return pyramid==null?0:pyramid.size();}
+    Map<String,Object> diagnostics() {
+        return Map.ofEntries(Map.entry("topologyUploads",topologyUploads),Map.entry("tableRebuilds",tableRebuilds),
+                Map.entry("frames",frames),Map.entry("visitedNodes",visitedNodes),Map.entry("streamingRequests",requestedNodes),
+                Map.entry("readbackRequests",readbackRequests),Map.entry("compactedCommands",compactedCommands),
+                Map.entry("indirectCountSupported",indirectCount),Map.entry("indirectCountDraws",indirectCountDraws),
+                Map.entry("diagnosticsEnabled",diagnosticsEnabled),
+                Map.entry("lodHizRejected",lodHizRejected),
+                Map.entry("twoStageDepthFrames",twoStageFrames),Map.entry("nodeTableSize",topology==null?0:topology.nodeCount()),
+                Map.entry("cachedFrames",cachedFrames),
+                Map.entry("reuseMissSlot",reuseMissSlot),Map.entry("reuseMissHandoff",reuseMissHandoff),
+                Map.entry("reuseMissRefresh",reuseMissRefresh),
+                Map.entry("reuseMissViewport",reuseMissViewport),
+                Map.entry("nodeTableSlots",topology==null?0:topology.nodeSpan()),Map.entry("tableVersions",tableVersion),
+                Map.entry("fullTableUploads",fullTableUploads),Map.entry("partialTableUploads",partialTableUploads),
+                Map.entry("tableUploadBytes",tableUploadBytes),Map.entry("dirtyNodeRecords",dirtyNodeRecords),
+                Map.entry("dirtyCandidateRecords",dirtyCandidateRecords),Map.entry("dirtyPartRecords",dirtyPartRecords),
+                Map.entry("lodScreenPixels",screenPixels),Map.entry("preparationFailure",preparationFailure),
+                Map.entry("transitionsEnabled",transitionsEnabled),Map.entry("activeHandoffs",activeHandoffs),
+                 Map.entry("handoffsStarted",handoffsStarted),Map.entry("hysteresisHolds",hysteresisHolds),
+                 Map.entry("throttledRequests",throttledRequests),Map.entry("handoffMillis",LodHandoff.DURATION_MILLIS),
+                 Map.entry("slotStarvations",slotStarvations),Map.entry("reentrantFallbacks",reentrantFallbacks),
+                 Map.entry("gpuTimings",timings==null?Map.of("enabled",false):timings.snapshot()));
+    }
+    private void ensureHistory(int nodes){
+        if(history!=null&&historyCapacity>=nodes)return;
+        int capacity=Math.max(64,Integer.highestOneBit(Math.max(1,nodes-1))<<1);
+        NativeBuffer next=NativeBuffer.create(device,capacity*48L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);
+        NativeBuffer previous=history;
+        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        try(MemoryStack stack=MemoryStack.stackPush()){
+            barrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+            long preserved=previous==null?0:previous.size();
+            vkCmdFillBuffer(command,next.vkBuffer(),preserved,next.size()-preserved,0);
+            if(previous!=null){
+                var copy=VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(previous.size());
+                vkCmdCopyBuffer(command,previous.vkBuffer(),next.vkBuffer(),copy);
+            }
+            barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
+            check(vkEndCommandBuffer(command),"initialize handoff history");
+        }catch(RuntimeException|Error failure){next.close();throw failure;}
+        encoder.execute(command);history=next;historyCapacity=capacity;
+        if(previous!=null)previous.close();
+    }
+    private void ensurePyramid(int w,int h) {
+        if(pyramid!=null && width==w && height==h) return;
+        long pixels=0; int mw=w,mh=h; levels=0;
+        do { pixels=Math.addExact(pixels,(long)mw*mh); levels++; if(mw==1 && mh==1) break; mw=(mw+1)/2;mh=(mh+1)/2; } while(true);
+        if(pixels*4>128L*1024*1024) throw new IllegalArgumentException("HiZ exceeds 128 MiB safety limit");
+        if(pyramid!=null) pyramid.close();
+        pyramid=NativeBuffer.create(device,pixels*4,GpuBuffer.USAGE_COPY_DST,false); width=w;height=h;
+    }
+    private static void bufferDescriptor(VkWriteDescriptorSet write,int binding,VulkanGpuBuffer buffer,long offset,long size,int type,MemoryStack stack) {
+        var info=VkDescriptorBufferInfo.calloc(1,stack).buffer(buffer.vkBuffer()).offset(offset).range(size);
+        write.sType$Default().dstBinding(binding).descriptorType(type).descriptorCount(1).pBufferInfo(info);
+    }
+    private static void barrier(VkCommandBuffer command,int sourceStage,int sourceAccess,int targetStage,int targetAccess,MemoryStack stack) {
+        var memory=VkMemoryBarrier.calloc(1,stack).sType$Default().srcAccessMask(sourceAccess).dstAccessMask(targetAccess);
+        vkCmdPipelineBarrier(command,sourceStage,targetStage,0,memory,null,null);
+    }
+    private static void check(int result,String operation) {
+        if(result!=VK_SUCCESS) throw new IllegalStateException("FarField Vulkan failed to "+operation+": "+result);
+    }
+    @Override public void close() {
+        if(closed) return; closed=true; feedback.clear();
+        for(Slot slot:slots) if(slot!=null) slot.close();
+        if(timings!=null)timings.close();
+        if(pyramid!=null) pyramid.close();
+        if(history!=null)history.close();
+        encoder.queueForDestroy(()->{hizPipeline.destroy();traversalPipeline.destroy();vkDestroySampler(device.vkDevice(),sampler,null);});
+    }
+    private final class Slot implements AutoCloseable {
+        NativeBuffer nodes,candidates,parts,queue,control,commands,ordered,stats,requests,transitions;
+        GpuFence fence;
+        boolean statsReady;
+        VulkanGpuTimings.Ticket timing;
+        LodNodeKey[] submittedKeys=new LodNodeKey[0];
+        final BitSet dirtyNodes=new BitSet(),dirtyCandidates=new BitSet(),dirtyParts=new BitSet(),dirtyRoots=new BitSet();
+        boolean fullUpload=true;
+        long version=-1,cachedSceneEpoch=-1;
+        boolean cachedOrdered;
+        int nodeCapacity,partCapacity,partIndexCapacity,batchCapacity,rootCount;
+        void mark(GpuHierarchy.Changes changes,BitSet changedCandidates) {
+            dirtyNodes.or(changes.nodes()); dirtyParts.or(changes.parts()); dirtyRoots.or(changes.roots());
+            dirtyCandidates.or(changedCandidates);
+        }
+        void ensure(int count,int nodeCount,int partCount,int batches) {
+            if(fence!=null) throw new IllegalStateException("Cannot update an in-flight GPU table slot");
+            if(nodes!=null && nodeCapacity>=nodeCount && partCapacity>=count && partIndexCapacity>=partCount && batchCapacity>=batches) return;
+            closeBuffers(); version=-1; fullUpload=true;
+            nodeCapacity=Math.max(64,Integer.highestOneBit(Math.max(1,nodeCount-1))<<1);
+            partCapacity=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1);
+            partIndexCapacity=Math.max(64,Integer.highestOneBit(Math.max(1,partCount-1))<<1);
+            batchCapacity=Math.max(16,batches);
+            // Vulkan guarantees >=128 MiB storage-buffer range. Keep descriptors
+            // within that portable bound even on devices permitting larger buffers.
+            if(partCapacity*32L>128L*1024*1024 || nodeCapacity*64L>128L*1024*1024 || partIndexCapacity*4L>128L*1024*1024)
+                throw new IllegalArgumentException("GPU table exceeds portable storage-buffer range");
+            nodes=NativeBuffer.create(device,nodeCapacity*64L,GpuBuffer.USAGE_MAP_WRITE,true);
+            candidates=NativeBuffer.create(device,partCapacity*32L,GpuBuffer.USAGE_MAP_WRITE,true);
+            parts=NativeBuffer.create(device,partIndexCapacity*4L,GpuBuffer.USAGE_MAP_WRITE,true);
+            queue=NativeBuffer.create(device,nodeCapacity*QUEUE_LEVELS*4L,GpuBuffer.USAGE_MAP_WRITE,true);
+            control=NativeBuffer.create(device,QUEUE_LEVELS*16L+batchCapacity*4L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            commands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            ordered=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            stats=NativeBuffer.create(device,STAT_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_MAP_READ,true);
+            requests=NativeBuffer.create(device,REQUEST_CAPACITY*4L,GpuBuffer.USAGE_MAP_READ,true);
+            transitions=NativeBuffer.create(device,partCapacity*4L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_VERTEX,false);
+        }
+        void upload(GpuHierarchy.Persistent data,List<Candidate> draws) {
+            if(fence!=null) throw new IllegalStateException("Cannot upload an in-flight GPU table slot");
+            if(fullUpload) {
+                dirtyNodes.set(0,data.nodeSpan()); dirtyCandidates.set(0,draws.size());
+                dirtyParts.set(0,data.partSpan()); dirtyRoots.set(0,data.rootCount());
+                fullTableUploads++;
+            } else partialTableUploads++;
+            // Keep holes and removals in the per-slot submitted identity map as
+            // well as in GPU records; a later reuse must not inherit an old key.
+            if(submittedKeys.length!=data.nodeSpan()) submittedKeys=Arrays.copyOf(submittedKeys,data.nodeSpan());
+            dirtyNodeRecords+=uploadRanges(nodes,dirtyNodes,data.nodeSpan(),64,(b,index)->{
+                var n=data.node(index); submittedKeys[index]=n==null?null:n.key();
+                if(n==null) { for(int word=0;word<16;word++) b.putInt(0); return; }
+                var k=n.key(); b.putInt(k.originChunkX()*16).putInt(k.originBlockY()).putInt(k.originChunkZ()*16).putInt(k.level());
+                for(int child:n.children()) b.putInt(child);
+                b.putInt(n.firstPart()).putInt(n.partCount()).putInt(n.flags()).putInt(n.childrenReady());
+            });
+            dirtyCandidateRecords+=uploadRanges(candidates,dirtyCandidates,draws.size(),32,(b,index)->{
+                Candidate c=draws.get(index); b.putInt(c.vertexCount).putInt(1).putInt(c.firstVertex).putInt(c.instance)
+                        .putInt(c.batch).putInt(c.batchFirst).putInt(c.batchCapacity).putInt(0);
+            });
+            dirtyPartRecords+=uploadRanges(parts,dirtyParts,data.partSpan(),4,(b,index)->b.putInt(data.part(index)));
+            uploadRanges(queue,dirtyRoots,data.rootCount(),4,(b,index)->b.putInt(data.root(index)));
+            rootCount=data.rootCount(); fullUpload=false;
+        }
+        private int uploadRanges(NativeBuffer buffer,BitSet dirty,int size,int stride,RecordWriter writer) {
+            int count=0;
+            for(int start=dirty.nextSetBit(0);start>=0 && start<size;) {
+                int end=Math.min(size,dirty.nextClearBit(start));
+                try(var map=buffer.map((long)start*stride,(long)(end-start)*stride,false,true)) {
+                    ByteBuffer b=map.data().order(ByteOrder.nativeOrder());
+                    for(int i=start;i<end;i++) writer.write(b,i);
+                }
+                count+=end-start; tableUploadBytes+=(long)(end-start)*stride;
+                start=dirty.nextSetBit(end);
+            }
+            dirty.clear(); return count;
+        }
+        void closeBuffers() {
+            for(NativeBuffer b:new NativeBuffer[]{nodes,candidates,parts,queue,control,commands,ordered,stats,requests,transitions}) if(b!=null)b.close();
+        }
+        @Override public void close(){if(fence!=null){fence.close();fence=null;}closeBuffers();}
+    }
+    @FunctionalInterface private interface RecordWriter { void write(ByteBuffer buffer,int index); }
+
+    /** Storage usage is missing in the public API; this native buffer adds only that usage bit. */
+    private static final class NativeBuffer extends VulkanGpuBuffer {
+        private final VulkanDevice device;
+        private final long allocation;
+        private boolean closed;
+        private NativeBuffer(VulkanDevice device, long handle, long allocation, long size, int usage) {
+            super(handle, usage, size); this.device = device; this.allocation = allocation;
+        }
+        static NativeBuffer create(VulkanDevice device, long size, int usage, boolean host) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                int nativeUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                if ((usage & GpuBuffer.USAGE_INDIRECT_PARAMETERS) != 0) nativeUsage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+                if ((usage & GpuBuffer.USAGE_COPY_DST) != 0) nativeUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                if ((usage & GpuBuffer.USAGE_COPY_SRC) != 0) nativeUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                if ((usage & GpuBuffer.USAGE_VERTEX) != 0) nativeUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+                var info = VkBufferCreateInfo.calloc(stack).sType$Default().size(size).usage(nativeUsage).sharingMode(VK_SHARING_MODE_EXCLUSIVE);
+                var alloc = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO);
+                if (host) alloc.requiredFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                        .flags((usage & GpuBuffer.USAGE_MAP_READ) != 0 ? Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
+                var handle = stack.mallocLong(1); var allocation = stack.mallocPointer(1);
+                check(Vma.vmaCreateBuffer(device.vma(), info, alloc, handle, allocation, null), "allocate compute storage buffer");
+                return new NativeBuffer(device, handle.get(0), allocation.get(0), size, usage);
+            }
+        }
+        @Override public GpuBufferSlice.MappedView map(long offset, long length, boolean read, boolean write) {
+            if (closed || offset < 0 || length < 0 || offset + length > size() || length > Integer.MAX_VALUE
+                    || (!read && !write) || (read && (usage() & USAGE_MAP_READ) == 0) || (write && (usage() & USAGE_MAP_WRITE) == 0))
+                throw new IllegalArgumentException("Invalid native storage-buffer mapping");
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                var pointer = stack.mallocPointer(1);
+                check(Vma.vmaMapMemory(device.vma(), allocation, pointer), "map compute storage buffer");
+                var data = MemoryUtil.memByteBuffer(pointer.get(0) + offset, (int) length);
+                return new GpuBufferSlice.MappedView(slice(offset, length), data, () -> Vma.vmaUnmapMemory(device.vma(), allocation));
+            }
+        }
+        @Override public boolean isClosed() { return closed; }
+        @Override public void close() { if (!closed) { closed = true; device.createCommandEncoder().queueForDestroy(this); } }
+        @Override public void destroy() { Vma.vmaDestroyBuffer(device.vma(), vkBuffer(), allocation); }
+    }
+
+    private static final class ComputePipeline {
+        private final VulkanDevice device;
+        private long descriptors, layout, pipeline;
+        ComputePipeline(VulkanDevice device, String resource, int[] types, int pushBytes) {
+            this.device = device;
+            long module = 0;
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                var bindings = VkDescriptorSetLayoutBinding.calloc(types.length, stack);
+                for (int i = 0; i < types.length; i++) bindings.get(i).binding(i).descriptorType(types[i]).descriptorCount(1).stageFlags(VK_SHADER_STAGE_COMPUTE_BIT);
+                var descriptorInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default()
+                        .flags(KHRPushDescriptor.VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR).pBindings(bindings);
+                var handle = stack.mallocLong(1);
+                check(vkCreateDescriptorSetLayout(device.vkDevice(), descriptorInfo, null, handle), "create compute descriptor layout");
+                descriptors = handle.get(0);
+                var push = VkPushConstantRange.calloc(1, stack).stageFlags(VK_SHADER_STAGE_COMPUTE_BIT).offset(0).size(pushBytes);
+                var layoutInfo = VkPipelineLayoutCreateInfo.calloc(stack).sType$Default().pSetLayouts(stack.longs(descriptors)).pPushConstantRanges(push);
+                check(vkCreatePipelineLayout(device.vkDevice(), layoutInfo, null, handle), "create compute pipeline layout");
+                layout = handle.get(0);
+                module = shader(device, resource);
+                var pipelineInfo = VkComputePipelineCreateInfo.calloc(1, stack).sType$Default().layout(layout);
+                pipelineInfo.stage().sType$Default().stage(VK_SHADER_STAGE_COMPUTE_BIT).module(module).pName(stack.UTF8("main"));
+                check(vkCreateComputePipelines(device.vkDevice(), VK_NULL_HANDLE, pipelineInfo, null, handle), "create " + resource + " pipeline");
+                pipeline = handle.get(0);
+            } catch (RuntimeException | Error failure) {
+                destroy(); throw failure;
+            } finally { if (module != 0) vkDestroyShaderModule(device.vkDevice(), module, null); }
+        }
+        void destroy() {
+            if (pipeline != 0) vkDestroyPipeline(device.vkDevice(), pipeline, null);
+            if (layout != 0) vkDestroyPipelineLayout(device.vkDevice(), layout, null);
+            if (descriptors != 0) vkDestroyDescriptorSetLayout(device.vkDevice(), descriptors, null);
+            pipeline = layout = descriptors = 0;
+        }
+        private static long shader(VulkanDevice device, String name) {
+            String source;
+            try (var input = VulkanVisibility.class.getResourceAsStream("/assets/farfield/shaders/compute/" + name)) {
+                if (input == null) throw new IOException("Missing compute shader " + name);
+                source = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            } catch (IOException failure) { throw new IllegalStateException(failure); }
+            long compiler = Shaderc.shaderc_compiler_initialize(), options = Shaderc.shaderc_compile_options_initialize();
+            long result = 0;
+            try {
+                Shaderc.shaderc_compile_options_set_target_env(options, Shaderc.shaderc_target_env_vulkan, Shaderc.shaderc_env_version_vulkan_1_2);
+                Shaderc.shaderc_compile_options_set_optimization_level(options, Shaderc.shaderc_optimization_level_performance);
+                result = Shaderc.shaderc_compile_into_spv(compiler, source, Shaderc.shaderc_compute_shader, name, "main", options);
+                if (Shaderc.shaderc_result_get_compilation_status(result) != Shaderc.shaderc_compilation_status_success)
+                    throw new IllegalStateException("FarField " + name + ": " + Shaderc.shaderc_result_get_error_message(result));
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    var info = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(Shaderc.shaderc_result_get_bytes(result));
+                    var output = stack.mallocLong(1);
+                    check(vkCreateShaderModule(device.vkDevice(), info, null, output), "create compute shader module");
+                    return output.get(0);
+                }
+            } finally {
+                if (result != 0) Shaderc.shaderc_result_release(result);
+                Shaderc.shaderc_compile_options_release(options); Shaderc.shaderc_compiler_release(compiler);
+            }
+        }
+    }
+}

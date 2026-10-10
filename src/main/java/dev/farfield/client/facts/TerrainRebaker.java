@@ -1,0 +1,382 @@
+package dev.farfield.client.facts;
+
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import dev.farfield.client.ChunkCapture;
+import dev.farfield.client.material.FrozenNativeModels;
+import dev.farfield.client.material.MaterialResolver;
+import dev.farfield.client.material.NativeDetailCapture;
+import dev.farfield.lod.VoxelTile;
+import dev.farfield.lod.facts.WorldSectionFacts;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.function.Function;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.color.block.BlockColors;
+import net.minecraft.client.color.block.BlockTintSource;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.client.renderer.block.FluidModel;
+import net.minecraft.client.renderer.block.FluidRenderer;
+import net.minecraft.client.renderer.block.FluidStateModelSet;
+import net.minecraft.client.renderer.block.ModelBlockRenderer;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+import net.minecraft.commands.arguments.blocks.BlockStateParser;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.CardinalLighting;
+import net.minecraft.world.level.ColorResolver;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.MapColor;
+import net.neoforged.neoforge.client.fluid.FluidTintSources;
+
+/** Resource-owner preparation followed by bounded, independent snapshot tessellation. */
+public final class TerrainRebaker {
+    private final Map<String,BlockState> states=new HashMap<>();
+    private final Map<String,Biome> biomes=new HashMap<>();
+    private final CardinalLighting cardinal;
+    private final int blend;
+    private final Biome fallback;
+    private final Function<String,Biome> biomeLookup;
+    private Preparation preparing;
+    private static final Class<?> WATER_TINT=FluidTintSources.water().getClass();
+    private static final Class<?> CONSTANT_FLUID_TINT=FluidTintSources.constant(0).getClass();
+
+    public TerrainRebaker(ClientLevel environment) {
+        requireClientThread(); cardinal=environment.cardinalLighting();
+        blend=Math.clamp(Minecraft.getInstance().options.biomeBlendRadius().get(),0,7);
+        var registry=environment.registryAccess().lookupOrThrow(Registries.BIOME);
+        fallback=registry.get(Identifier.withDefaultNamespace("plains")).orElseThrow().value();
+        biomeLookup=key->{var id=Identifier.tryParse(key);return id==null?fallback:registry.get(id).map(holder->holder.value()).orElse(fallback);};
+    }
+    public int biomeBlendRadius() { return blend; }
+    public PreparedBake prepare(WorldSectionFacts facts) { return prepareColumn(List.of(facts)); }
+
+    /** Returns null while inputs/models are pending. Call again with the same facts under a client budget. */
+    public PreparedBake prepareColumn(List<WorldSectionFacts> input) {
+        requireClientThread(); MaterialResolver.pump();
+        if(preparing==null || !preparing.input.equals(input) || preparing.generation!=MaterialResolver.generation())
+            preparing=new Preparation(input);
+        if(!preparing.advance())return null;
+        var result=preparing.finish();preparing=null;return result;
+    }
+    public boolean preparationWaitingForModels() { return preparing!=null && preparing.modelsPending; }
+    public void cancelPreparation() { requireClientThread(); preparing=null; }
+
+    /** Compatibility/diagnostic entry: projection may still be pending; callers retry, never join workers. */
+    public VoxelTile bake(WorldSectionFacts facts) { return bakeColumn(List.of(facts)); }
+    public VoxelTile bakeColumn(List<WorldSectionFacts> input) {
+        var prepared=prepareColumn(input);
+        if(prepared==null)throw new MaterialResolver.PendingModelException();
+        return prepared.bake();
+    }
+    private BlockState state(String key) {
+        if(states.containsKey(key))return states.get(key);
+        BlockState state;
+        try {state=BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK,key,false).blockState();}
+        catch(CommandSyntaxException missing){state=null;}
+        if(states.size()>=8192)states.clear();states.put(key,state);return state;
+    }
+    private Biome biome(String key) {
+        if(biomes.size()>=1024 && !biomes.containsKey(key))biomes.clear();
+        return biomes.computeIfAbsent(key,biomeLookup);
+    }
+    private static boolean standardTint(BlockTintSource source) {
+        if(source==null)return true;
+        String name=source.getClass().getName();
+        return name.startsWith("net.minecraft.client.color.block.BlockTintSources$")
+                || source.getClass()==WATER_TINT
+                || source.getClass()==CONSTANT_FLUID_TINT;
+    }
+
+    private final class Preparation {
+        final List<WorldSectionFacts> input,sections;
+        final long generation=MaterialResolver.generation();
+        final Map<String,BlockState> resolvedStates=new HashMap<>();
+        final Map<String,Biome> resolvedBiomes=new HashMap<>();
+        final Map<BlockState,String> keys=new IdentityHashMap<>();
+        final Map<BlockState,MaterialResolver.CaptureTemplate> templates=new IdentityHashMap<>();
+        final Map<Fluid,FluidModel> fluidModels=new IdentityHashMap<>();
+        final Map<BlockState,List<BlockTintSource>> tintSources=new IdentityHashMap<>();
+        final FrozenNativeModels snapshots=new FrozenNativeModels();
+        final BlockStateModel[] nativeModels;
+        final List<BlockState> needed=new ArrayList<>();
+        final List<String> stateKeys=new ArrayList<>(),biomeKeys=new ArrayList<>();
+        final FactsWorld world;
+        final int originX,originZ,minY,count;
+        int stateCursor,biomeCursor,modelCursor,cellCursor; long potentialQuads;
+        boolean backgroundSafe=true,modelsPending;
+        Preparation(List<WorldSectionFacts> input) {
+            if(input.isEmpty())throw new IllegalArgumentException("Cannot rebake an empty source column");
+            this.input=List.copyOf(input);
+            sections=input.stream().sorted(java.util.Comparator.comparingInt(f->f.key().y())).toList();
+            var first=sections.getFirst();
+            for(int i=0;i<sections.size();i++) {
+                var fact=sections.get(i);
+                if(fact.key().level()!=0 || fact.key().x()!=first.key().x() || fact.key().z()!=first.key().z()
+                        || fact.key().y()!=first.key().y()+i || fact.dimensionMinY()!=first.dimensionMinY()
+                        || fact.dimensionHeight()!=first.dimensionHeight() || fact.hasSky()!=first.hasSky())
+                    throw new IllegalArgumentException("Inconsistent source column");
+                java.util.Collections.addAll(stateKeys,fact.blockStates());
+                java.util.Collections.addAll(biomeKeys,fact.biomes());
+            }
+            resolvedStates.putIfAbsent("minecraft:air",Blocks.AIR.defaultBlockState());
+            world=new FactsWorld(sections,resolvedStates,resolvedBiomes,cardinal,blend,fallback);
+            originX=first.key().x()*16;originZ=first.key().z()*16;minY=first.key().originBlockY();
+            count=Math.multiplyExact(sections.size(),4096);nativeModels=new BlockStateModel[count];
+        }
+        void add(BlockState state,String key) {
+            if(keys.putIfAbsent(state,key)==null)needed.add(state);
+            if(!state.getBlock().getClass().getName().startsWith("net.minecraft.world.level.block."))backgroundSafe=false;
+            if(!state.getFluidState().isEmpty() && !state.getFluidState().getType().getClass().getName().startsWith("net.minecraft.world.level.material."))backgroundSafe=false;
+        }
+        boolean advance() {
+            modelsPending=false;long deadline=System.nanoTime()+2_000_000;int operations=0;
+            while(stateCursor<stateKeys.size() && operations++<64 && System.nanoTime()<deadline) {
+                String key=stateKeys.get(stateCursor++);
+                if(resolvedStates.containsKey(key))continue;
+                var state=state(key);resolvedStates.put(key,state);
+                if(state!=null) {add(state,key);if(!state.getFluidState().isEmpty()) {
+                    var legacy=state.getFluidState().createLegacyBlock();add(legacy,MaterialResolver.key(legacy));
+                }}
+            }
+            if(stateCursor<stateKeys.size())return false;
+            while(biomeCursor<biomeKeys.size() && operations++<96 && System.nanoTime()<deadline) {
+                String key=biomeKeys.get(biomeCursor++);resolvedBiomes.computeIfAbsent(key,TerrainRebaker.this::biome);
+            }
+            if(biomeCursor<biomeKeys.size())return false;
+            operations=0;
+            while(modelCursor<needed.size() && operations++<32 && System.nanoTime()<deadline) {
+                var state=needed.get(modelCursor);String key=keys.get(state);
+                if(templates.containsKey(state)) {modelCursor++;continue;}
+                if(!MaterialResolver.prepare(key)) {modelsPending=true;modelCursor++;continue;}
+                var template=MaterialResolver.snapshot(state); templates.put(state,template);
+                tintSources.put(state,template.sources());
+                for(var source:template.sources())if(!standardTint(source))backgroundSafe=false;
+                if(template.fluid()!=null && !standardTint(template.fluid().fluidTintSource()))backgroundSafe=false;
+                if(!state.getFluidState().isEmpty()) {
+                    var fluid=Minecraft.getInstance().getModelManager().getFluidStateModelSet().get(state.getFluidState());
+                    fluidModels.put(state.getFluidState().getType(),fluid);
+                    if(fluid.customRenderer()!=null || !standardTint(fluid.fluidTintSource()))backgroundSafe=false;
+                }
+                modelCursor++;
+            }
+            if(modelCursor<needed.size()) {modelsPending=false;return false;}
+            if(templates.size()<needed.size()) {modelCursor=0;modelsPending=true;return false;}
+            modelsPending=false;
+            if(!backgroundSafe)return true;
+            var pos=new BlockPos.MutableBlockPos();int advanced=0;
+            while(cellCursor<count && advanced++<256 && System.nanoTime()<deadline) {
+                int index=cellCursor++,x=index&15,z=(index>>>4)&15,y=index>>>8;
+                pos.set(originX+x,minY+y,originZ+z);var state=world.getBlockState(pos);
+                if(state.isAir())continue;
+                boolean fluid=!state.getFluidState().isEmpty();
+                if(!fluid && (state.getRenderShape()!=RenderShape.MODEL || state.isCollisionShapeFullBlock(world,pos)))continue;
+                if(fluid)potentialQuads+=16;
+                if(state.getRenderShape()==RenderShape.MODEL) {
+                    try {
+                        var source=Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(state);
+                        // Persist only resource-defined static block-state geometry for
+                        // block entities. A custom model may inspect unsaved entity data.
+                        if(state.hasBlockEntity() && !source.getClass().getName().startsWith("net.minecraft.client.resources.model.")
+                                && !source.getClass().getName().startsWith("net.minecraft.client.renderer.block.dispatch."))
+                            continue;
+                        var frozen=snapshots.capture(source,world,pos,state);nativeModels[index]=frozen;
+                        potentialQuads+=FrozenNativeModels.quadCount(frozen);
+                    } catch(FrozenNativeModels.CapacityException limit) {backgroundSafe=false;return true;}
+                    catch(RuntimeException unsupported) {nativeModels[index]=null;}
+                }
+            }
+            return cellCursor==count;
+        }
+        PreparedBake finish() {
+            return new PreparedBake(sections,generation,java.util.Collections.unmodifiableMap(new HashMap<>(resolvedStates)),
+                    Map.copyOf(resolvedBiomes),Map.copyOf(keys),Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tintSources),
+                    nativeModels,backgroundSafe,cardinal,blend,fallback,snapshots.estimatedBytes(),potentialQuads);
+        }
+    }
+
+    /** Never calls BlockColors.register: Sodium hooks that method as a global registration event. */
+    private static final class FrozenBlockColors extends BlockColors {
+        private final Map<BlockState,List<BlockTintSource>> sources;
+        FrozenBlockColors(Map<BlockState,List<BlockTintSource>> sources) { this.sources=Map.copyOf(sources); }
+        @Override public List<BlockTintSource> getTintSources(BlockState state) { return sources.getOrDefault(state,List.of()); }
+        @Override public BlockTintSource getTintSource(BlockState state,int layer) {
+            var values=getTintSources(state);return layer<0 || layer>=values.size()?null:values.get(layer);
+        }
+    }
+
+    public static final class PreparedBake {
+        private final List<WorldSectionFacts> sections;
+        private final long generation;
+        private final Map<String,BlockState> states;
+        private final Map<String,Biome> biomes;
+        private final Map<BlockState,String> keys;
+        private final Map<BlockState,MaterialResolver.CaptureTemplate> templates;
+        private final Map<Fluid,FluidModel> fluidModels;
+        private final BlockColors colors;
+        private final BlockStateModel[] nativeModels;
+        private final boolean backgroundSafe;
+        private final CardinalLighting cardinal;
+        private final int blend;
+        private final Biome fallback;
+        private final long modelBytes,potentialQuads;
+        private PreparedBake(List<WorldSectionFacts> sections,long generation,Map<String,BlockState> states,Map<String,Biome> biomes,
+                             Map<BlockState,String> keys,Map<BlockState,MaterialResolver.CaptureTemplate> templates,Map<Fluid,FluidModel> fluidModels,
+                             BlockColors colors,BlockStateModel[] nativeModels,boolean backgroundSafe,CardinalLighting cardinal,int blend,Biome fallback,
+                             long modelBytes,long potentialQuads) {
+            this.sections=sections;this.generation=generation;this.states=states;this.biomes=biomes;this.keys=keys;this.templates=templates;
+            this.fluidModels=fluidModels;this.colors=colors;this.nativeModels=nativeModels;this.backgroundSafe=backgroundSafe;
+            this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;this.modelBytes=modelBytes;this.potentialQuads=potentialQuads;
+        }
+        public boolean backgroundSafe() {return backgroundSafe;}
+        public long generation() {return generation;}
+        public long estimatedBytes() {return sections.stream().mapToLong(WorldSectionFacts::estimatedBytes).sum()+modelBytes+nativeModels.length*8L+templates.size()*256L;}
+        /** Scheduling charge, not a JVM/native allocator hard limit. */
+        public long estimatedWorkBytes() {if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+Math.min(65536,potentialQuads)*768L+nativeModels.length*64L);}
+        public VoxelTile bake() {
+            if(!backgroundSafe)requireClientThread();
+            if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
+            var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback);
+            var first=sections.getFirst();int minY=first.key().originBlockY(),height=sections.size()*16;
+            int originX=first.key().x()*16,originZ=first.key().z()*16;
+            var solid=new ChunkCapture.Channel(height*256);var fluid=new ChunkCapture.Channel(height*256);
+            NativeDetailCapture details;
+            if(backgroundSafe) {
+                var access=new NativeDetailCapture.ModelAccess() {
+                    @Override public String key(BlockState state) {return keys.get(state);}
+                    @Override public BlockStateModel blockModel(BlockState state,BlockPos pos) {
+                        int x=pos.getX()-originX,z=pos.getZ()-originZ,y=pos.getY()-minY;
+                        var model=nativeModels[x+z*16+y*256];
+                        if(model==null && !state.hasBlockEntity())throw new UnsupportedOperationException("Native model could not be frozen");return model;
+                    }
+                    @Override public FluidModel fluidModel(FluidState state) {return fluidModels.get(state.getType());}
+                };
+                var fallbackFluid=fluidModels.values().stream().findFirst().orElse(null);
+                details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1,
+                        new ModelBlockRenderer(true,false,colors),new FluidRenderer(new FluidStateModelSet(fluidModels,fallbackFluid)),access);
+            } else details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1);
+            var pos=new BlockPos.MutableBlockPos();
+            for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
+                pos.set(originX+x,minY+y,originZ+z);String key=world.sourceState(pos);
+                if(key==null)throw new IllegalArgumentException("Unknown source inside section core at "+pos);
+                var state=states.get(key);if(state!=null && state.isAir())continue;
+                boolean entityProxy=state!=null && state.hasBlockEntity() && state.getRenderShape()==RenderShape.INVISIBLE;
+                boolean visible=state==null || entityProxy || state.getRenderShape()!=RenderShape.INVISIBLE;
+                boolean hasFluid=state!=null && !state.getFluidState().isEmpty();
+                if(!visible && !hasFluid)continue;
+                int index=x+z*16+y*256,light=ChunkCapture.captureLight(world,pos);
+                if(state==null)solid.setMissing(index,key,light);
+                else {
+                    if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
+                    else if(visible)set(solid,index,state,world,pos,light);
+                    if(hasFluid)set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light);
+                    details.captureCell(x,y,z,index);
+                }
+            }
+            var tile=solid.tile(first.key().x(),first.key().z(),minY,height,details);
+            if(fluid.any())tile=tile.withFluid(fluid.tile(first.key().x(),first.key().z(),minY,height,null));
+            if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during bake");
+            return tile;
+        }
+        private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light) {
+            if(!backgroundSafe) {channel.set(index,state,world,pos,light);return;}
+            var map=state.getMapColor(world,pos);var template=templates.get(state);
+            channel.setPrepared(index,map==MapColor.NONE?0x858585:map.col,template.capture(state,world,pos),light);
+        }
+    }
+    private static final class FactsWorld implements BlockAndTintGetter {
+        private final List<WorldSectionFacts> sections;
+        private final WorldSectionFacts first;
+        private final Map<ColorResolver, Map<Long, Integer>> tints = new IdentityHashMap<>();
+        private final int blend;
+        private final CardinalLighting cardinal;
+        private final Map<String,BlockState> states;
+        private final Map<String,Biome> biomes;
+        private final Biome fallback;
+        private FactsWorld(List<WorldSectionFacts> sections,Map<String,BlockState> states,Map<String,Biome> biomes,
+                           CardinalLighting cardinal,int blend,Biome fallback) {
+            this.sections=sections;first=sections.getFirst();this.states=states;this.biomes=biomes;
+            this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;
+        }
+        private BlockState state(String key) { return states.get(key); }
+        private Biome biome(String key) { return key==null?fallback:biomes.getOrDefault(key,fallback); }
+        private WorldSectionFacts section(BlockPos pos) {
+            return sections.get(Math.clamp((pos.getY() >> 4) - first.key().y(), 0, sections.size() - 1));
+        }
+        private boolean contains(WorldSectionFacts facts, BlockPos pos) {
+            int x = pos.getX() - facts.key().x() * 16, y = pos.getY() - facts.key().originBlockY(), z = pos.getZ() - facts.key().z() * 16;
+            return x >= -8 && x < 24 && y >= -8 && y < 24 && z >= -8 && z < 24;
+        }
+        private String sourceState(BlockPos pos) {
+            if (outsideHeight(pos)) return "minecraft:air";
+            var facts = section(pos);
+            return contains(facts, pos) ? facts.blockStateAt(pos.getX() - facts.key().x() * 16,
+                    pos.getY() - facts.key().originBlockY(), pos.getZ() - facts.key().z() * 16) : null;
+        }
+        private boolean known(BlockPos pos) { String key = sourceState(pos); return key != null && state(key) != null; }
+        private boolean outsideHeight(BlockPos pos) {
+            return pos.getY() < first.dimensionMinY() || (long) pos.getY() >= (long) first.dimensionMinY() + first.dimensionHeight();
+        }
+        @Override public CardinalLighting cardinalLighting() { return cardinal; }
+        @Override public LevelLightEngine getLightEngine() { return LevelLightEngine.EMPTY; }
+        @Override public int getBrightness(LightLayer layer, BlockPos pos) {
+            if (outsideHeight(pos)) return layer == LightLayer.SKY && first.hasSky() && pos.getY() >= first.dimensionMinY() ? 15 : 0;
+            var facts = section(pos);
+            if (!contains(facts, pos)) return 0;
+            int x = pos.getX() - facts.key().x() * 16, y = pos.getY() - facts.key().originBlockY(), z = pos.getZ() - facts.key().z() * 16;
+            return Math.max(0, layer == LightLayer.SKY ? facts.skyLightAt(x, y, z) : facts.blockLightAt(x, y, z));
+        }
+        @Override public int getRawBrightness(BlockPos pos, int darkening) {
+            return Math.max(getBrightness(LightLayer.BLOCK, pos), getBrightness(LightLayer.SKY, pos) - darkening);
+        }
+        private String sourceBiome(BlockPos pos) {
+            var facts = section(pos);
+            return contains(facts, pos) ? facts.biomeAt(pos.getX() - facts.key().x() * 16,
+                    pos.getY() - facts.key().originBlockY(), pos.getZ() - facts.key().z() * 16) : null;
+        }
+        @Override public int getBlockTint(BlockPos pos, ColorResolver resolver) {
+            var cache = tints.computeIfAbsent(resolver, ignored -> new HashMap<>());
+            if (cache.size() >= 65536) cache.clear();
+            return cache.computeIfAbsent(pos.asLong(), ignored -> {
+                int red = 0, green = 0, blue = 0, count = (blend * 2 + 1) * (blend * 2 + 1);
+                String fallback = sourceBiome(pos);
+                var sample = new BlockPos.MutableBlockPos();
+                for (int z = pos.getZ() - blend; z <= pos.getZ() + blend; z++)
+                    for (int x = pos.getX() - blend; x <= pos.getX() + blend; x++) {
+                        String key = sourceBiome(sample.set(x, pos.getY(), z));
+                        int color = resolver.getColor(biome(key == null ? fallback : key), x, z);
+                        red += color >> 16 & 255; green += color >> 8 & 255; blue += color & 255;
+                    }
+                return 0xff000000 | red / count << 16 | green / count << 8 | blue / count;
+            });
+        }
+        @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
+        @Override public BlockState getBlockState(BlockPos pos) {
+            String key = sourceState(pos);
+            if (key == null) return Blocks.AIR.defaultBlockState();
+            var state = state(key);
+            return state == null ? Blocks.STONE.defaultBlockState() : state;
+        }
+        @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
+        @Override public int getHeight() { return first.dimensionHeight(); }
+        @Override public int getMinY() { return first.dimensionMinY(); }
+    }
+
+    private static void requireClientThread() {
+        if(!Minecraft.getInstance().isSameThread())throw new IllegalStateException("Terrain preparation requires client thread");
+    }
+}
