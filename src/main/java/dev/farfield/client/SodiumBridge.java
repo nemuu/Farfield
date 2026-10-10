@@ -9,17 +9,45 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.HashSet;
+import java.util.Set;
 
 /** Integration with the pinned Sodium 0.9.2 renderer, independent of its GPU backend. */
 public final class SodiumBridge {
     private static boolean versionLogged;
     private static boolean unavailableLogged;
     private static final AtomicLong READINESS_REVISION = new AtomicLong();
+    private static final ConcurrentLinkedQueue<Long> CHANGED_COLUMNS=new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger CHANGED_COUNT=new AtomicInteger();
+    private static final AtomicBoolean CHANGED_OVERFLOW=new AtomicBoolean();
+    private static final int MAX_CHANGED_COLUMNS=8192;
 
     private SodiumBridge() {}
 
     /** Called when Sodium installs or removes a built section. */
-    public static void sectionReadinessChanged() { READINESS_REVISION.incrementAndGet(); }
+    public static void sectionReadinessChanged(int chunkX,int chunkZ) {
+        READINESS_REVISION.incrementAndGet();
+        if(CHANGED_COUNT.incrementAndGet()>MAX_CHANGED_COLUMNS) {
+            CHANGED_COUNT.decrementAndGet();CHANGED_OVERFLOW.set(true);return;
+        }
+        CHANGED_COLUMNS.add(((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ));
+    }
+
+    public record ReadinessChanges(boolean all,Set<Long> columns) {}
+
+    /** One render owner consumes changed columns; a missed/overflowed event requests a full refresh. */
+    public static ReadinessChanges drainReadinessChanges() {
+        boolean all=CHANGED_OVERFLOW.getAndSet(false);
+        var columns=new HashSet<Long>();
+        Long key;
+        while((key=CHANGED_COLUMNS.poll())!=null) {
+            CHANGED_COUNT.decrementAndGet();columns.add(key);
+        }
+        return new ReadinessChanges(all,Set.copyOf(columns));
+    }
 
     public static void logVersion() {
         if (!versionLogged) {
@@ -89,8 +117,7 @@ public final class SodiumBridge {
         }
 
         public boolean sameReadinessAs(ReadinessSnapshot other) {
-            if (other == null || level != other.level || renderer != other.renderer || revision != other.revision
-                    || worldMinY != other.worldMinY || worldMaxY != other.worldMaxY
+            if (!sameSourceAs(other) || revision!=other.revision
                     || Float.floatToRawIntBits(radius) != Float.floatToRawIntBits(other.radius)) return false;
             if (transform == null || other.transform == null) return transform == other.transform;
             return transform.intX == other.transform.intX && transform.intY == other.transform.intY
@@ -100,18 +127,29 @@ public final class SodiumBridge {
                     && Float.floatToRawIntBits(transform.fracZ) == Float.floatToRawIntBits(other.transform.fracZ);
         }
 
+        /** Mesh readiness only changes when Sodium installs/removes a section, not when the camera moves. */
+        public boolean sameSourceAs(ReadinessSnapshot other) {
+            return other != null && level == other.level && renderer == other.renderer
+                    && worldMinY == other.worldMinY && worldMaxY == other.worldMaxY;
+        }
+
+        public long revision() {return revision;}
+
         public int[] readySectionMasks(int chunkX, int chunkZ, int minSectionY) {
+            int[] masks=rawSectionMasks(chunkX,chunkZ,minSectionY);
+            clipToCamera(chunkX,chunkZ,minSectionY,masks,0);
+            return masks;
+        }
+
+        /** Unclipped section bits are shared across camera frames until the readiness revision changes. */
+        public int[] rawSectionMasks(int chunkX, int chunkZ, int minSectionY) {
             int[] masks = new int[4];
             if (renderer == null) return masks;
-            float dx = sectionDistance(chunkX, transform.intX, transform.fracX);
-            float dz = sectionDistance(chunkZ, transform.intZ, transform.fracZ);
-            if (dx * dx + dz * dz >= radius * radius) return masks;
             try {
                 int first = Math.max(minSectionY, worldMinY);
                 int last = Math.min(minSectionY + 127, worldMaxY);
                 for (int sectionY = first; sectionY <= last; sectionY++) {
-                    float dy = sectionDistance(sectionY, transform.intY, transform.fracY);
-                    if (Math.abs(dy) < radius && renderer.isSectionReady(chunkX, sectionY, chunkZ)) {
+                    if (renderer.isSectionReady(chunkX, sectionY, chunkZ)) {
                         int bit = sectionY - minSectionY;
                         masks[bit >>> 5] |= 1 << (bit & 31);
                     }
@@ -125,6 +163,30 @@ public final class SodiumBridge {
                     FarField.LOGGER.debug("Sodium readiness temporarily unavailable; retaining distant terrain", exception);
                 }
                 return new int[4];
+            }
+        }
+
+        /** Camera bounds are applied to cached raw bits so a distant Sodium mesh never erases LOD. */
+        public void clipToCamera(int chunkX,int chunkZ,int minSectionY,int[] masks,int offset) {
+            if(transform==null) {
+                for(int word=0;word<4;word++)masks[offset+word]=0;
+                return;
+            }
+            float dx=sectionDistance(chunkX,transform.intX,transform.fracX);
+            float dz=sectionDistance(chunkZ,transform.intZ,transform.fracZ);
+            if(dx*dx+dz*dz>=radius*radius) {
+                for(int word=0;word<4;word++)masks[offset+word]=0;
+                return;
+            }
+            for(int word=0;word<4;word++) {
+                int bits=masks[offset+word];
+                while(bits!=0) {
+                    int bit=Integer.numberOfTrailingZeros(bits);
+                    int sectionY=minSectionY+word*32+bit;
+                    if(Math.abs(sectionDistance(sectionY,transform.intY,transform.fracY))>=radius)
+                        masks[offset+word]&=~(1<<bit);
+                    bits&=bits-1;
+                }
             }
         }
     }

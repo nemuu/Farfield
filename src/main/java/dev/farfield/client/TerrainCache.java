@@ -4,6 +4,7 @@ import dev.farfield.FarField;
 import dev.farfield.diagnostics.PerformanceMetrics;
 import dev.farfield.client.render.LodRenderer;
 import dev.farfield.client.render.RenderTile;
+import dev.farfield.client.render.PackedGeometry;
 import dev.farfield.client.render.HotGpuTopology;
 import dev.farfield.lod.selection.SectionCaptureQueue;
 import dev.farfield.lod.selection.StreamingWindow;
@@ -67,6 +68,9 @@ final class TerrainCache {
     // A 64-chunk view can contain more than 8192 air bricks; evicting them as
     // captures arrive repeatedly rebuilds the cut and defeats the cache.
     private static final int MAX_EMPTY_RESIDENT_TILES = 32768;
+    private static final int MAX_TRANSITION_MISSING_TILES = 2048;
+    private static final int MAX_TRANSITION_CUT_TILES = 12000;
+    private static final long MAX_TRANSITION_PREPARE_NANOS = 8_000_000_000L;
     private static final boolean CACHE_REPLAY = Boolean.getBoolean("farfield.cacheReplay");
     private FarFieldConfig config;
     private final LodRenderer renderer;
@@ -131,6 +135,8 @@ final class TerrainCache {
     private record PreloadedHot(HotTerrainSnapshot.Recent recent,HotTerrainSnapshot.Data data,
                                 HotGpuTopology topology,long readNanos,long topologyNanos) {}
     private PreloadedHot preloadedHot;
+    private String hotSnapshotRoute = "pending";
+    private int hotSnapshotMissing;
     private boolean enabled;
     private int submittedNodes;
     private int submittedChunks;
@@ -304,9 +310,10 @@ final class TerrainCache {
                 if (gpuRequests.size() < 1024 && gpuRequests.add(key)) gpuRequestsReceived++;
             }
         }
+        boolean needsRequiredCut=indexReady&&!desiredKeys.isEmpty()&&!allDesiredResident();
         boolean replayNeedsFastLoad=!hotLoading&&CACHE_REPLAY
-                &&(!indexReady||desiredKeys.isEmpty()||!allDesiredResident());
-        if (!hotLoading&&(replayNeedsFastLoad || ticks % 10 == 0 || !gpuRequests.isEmpty())) preload(mc);
+                &&(!indexReady||desiredKeys.isEmpty()||needsRequiredCut);
+        if (needsRequiredCut || !hotLoading&&(replayNeedsFastLoad || ticks % 10 == 0 || !gpuRequests.isEmpty())) preload(mc);
         if (ticks % 10 == 0 || cameraSectionChanged) { evict(mc); select(mc); }
     }
 
@@ -395,19 +402,31 @@ final class TerrainCache {
         if(mc.player!=null)refreshWindow(mc);
         PreloadedHot preloaded=preloadedHot;
         preloadedHot=null;
+        Set<String> transitionMaterials=Set.of();
         if(preloaded!=null && window!=null && session.directory.toAbsolutePath().normalize()
                 .equals(preloaded.recent().bakedDirectory())
                 && window.equals(preloaded.data().window())
                 && Long.parseLong(session.facts.revision())==preloaded.recent().sourceRevision()
                 && session.storage.revision()==preloaded.recent().derivedRevision()) {
-            applyHotSnapshot(session,windowEpoch,preloaded.data(),preloaded.topology(),
+            var completed=completeMenuHotCut(mc,preloaded.data(),preloaded.topology());
+            transitionMaterials=materialKeys(completed.data());
+            prewarmMaterials(transitionMaterials,"transition",System.nanoTime());
+            applyHotSnapshot(session,windowEpoch,completed.data(),completed.topology(),
                     preloaded.readNanos(),preloaded.topologyNanos(),"menu memory");
         } else {
-            // Start disk I/O before model prewarm. The two independent workloads
-            // can then finish during the same world-entry interval.
-            queueHotSnapshot();
+            var prepared=prepareWorldTransition(mc);
+            if(prepared!=null) {
+                var completed=completeMenuHotCut(mc,prepared.data(),prepared.topology());
+                transitionMaterials=materialKeys(completed.data());
+                prewarmMaterials(transitionMaterials,"transition",System.nanoTime());
+                applyHotSnapshot(session,windowEpoch,completed.data(),completed.topology(),
+                        prepared.readNanos(),prepared.topologyNanos(),prepared.source());
+            } else {
+                // Larger views continue streaming without holding the world transition.
+                queueHotSnapshot();
+            }
         }
-        if(window!=null) {
+        if(window!=null&&transitionMaterials.isEmpty()) {
             try {
                 var keys=HotTerrainSnapshot.readMaterials(session.directory,Long.parseLong(session.facts.revision()),
                         session.storage.revision(),window);
@@ -417,6 +436,134 @@ final class TerrainCache {
                 FarField.LOGGER.warn("Ignoring invalid FarField hot material manifest",error);
             }
         }
+    }
+
+    private record CompletedHot(HotTerrainSnapshot.Data data,HotGpuTopology topology) {}
+    private record PreparedWorldCut(HotTerrainSnapshot.Data data,HotGpuTopology topology,
+                                    String source,long readNanos,long topologyNanos) {}
+
+    private static Set<String> materialKeys(HotTerrainSnapshot.Data data) {
+        var keys=new HashSet<String>();
+        for(var tile:data.tiles().values())for(String key:tile.mesh().materialKeys())if(!key.isEmpty())keys.add(key);
+        return keys;
+    }
+
+    /** Saved derived nodes are read and meshed while entering a bounded, already explored view. */
+    private PreparedWorldCut prepareWorldTransition(Minecraft mc) {
+        if(!enabled||config.distanceChunks()>64||window==null)return null;
+        var current=session;
+        var requested=window;
+        var targetView=view(mc);
+        try {
+            long sourceRevision=Long.parseLong(current.facts.revision());
+            long derivedRevision=current.storage.revision();
+            return worker.submit(()->{
+                long started=System.nanoTime();
+                try {
+                    HotTerrainSnapshot.Data cached=null;
+                    try {cached=HotTerrainSnapshot.read(current.directory,sourceRevision,derivedRevision,requested);}
+                    catch(IOException|RuntimeException damaged) {
+                        FarField.LOGGER.warn("Ignoring invalid FarField hot snapshot during transition",damaged);
+                    }
+                    if(cached!=null) {
+                        long read=System.nanoTime()-started;
+                        var topology=HotGpuTopology.build(cached.tiles().keySet(),cached.known());
+                        return new PreparedWorldCut(cached,topology,"matched world transition",read,
+                                System.nanoTime()-started-read);
+                    }
+                    var known=new HashSet<LodNodeKey>();
+                    try(var scan=current.storage.scanWindow(requested)) {
+                        boolean done;
+                        do {
+                            done=scan.advance(4096);known.addAll(scan.batchKeys());
+                            if(System.nanoTime()-started>MAX_TRANSITION_PREPARE_NANOS)return null;
+                        } while(!done);
+                    }
+                    if(known.isEmpty())return null;
+                    var needed=HierarchySelector.selectSet(new HierarchySelector.Index(known,MAX_LEVEL),targetView);
+                    if(needed.size()>MAX_TRANSITION_CUT_TILES)return null;
+                    var tiles=new HashMap<LodNodeKey,RenderTile>();
+                    var packed=new HashMap<LodNodeKey,PackedGeometry>();
+                    long bytes=0;int nonEmpty=0;
+                    for(var key:needed) {
+                        if(System.nanoTime()-started>MAX_TRANSITION_PREPARE_NANOS)return null;
+                        var voxel=current.storage.load(key);
+                        if(voxel.isEmpty())return null;
+                        var tile=build(key,voxel.get());
+                        tiles.put(key,tile);packed.put(key,PackedGeometry.pack(tile.mesh()));
+                        bytes+=meshBytes(tile);
+                        if(tile.mesh().quadCount()>0)nonEmpty++;
+                        if(bytes>cpuBudget()||nonEmpty>config.maxResidentTiles())return null;
+                    }
+                    long read=System.nanoTime()-started;
+                    var topology=HotGpuTopology.build(tiles.keySet(),known);
+                    long topologyNanos=System.nanoTime()-started-read;
+                    var snapshot=new HotTerrainSnapshot.Data(requested,known,tiles,packed);
+                    try {
+                        if(Long.parseLong(current.facts.revision())==sourceRevision
+                                &&current.storage.revision()==derivedRevision)
+                            HotTerrainSnapshot.write(current.directory,sourceRevision,derivedRevision,snapshot);
+                    } catch(IOException|RuntimeException error) {
+                        FarField.LOGGER.warn("Cannot persist prepared FarField transition",error);
+                    }
+                    FarField.LOGGER.info("FarField derived transition prepared: {} known nodes, {} meshes in {} ms",
+                            known.size(),tiles.size(),read/1e6);
+                    return new PreparedWorldCut(snapshot,
+                            topology,"derived transition",read,topologyNanos);
+                } finally {recordStorageStats(current);publishStorageChanges(current);}
+            }).get();
+        } catch(IOException|InterruptedException|ExecutionException|RejectedExecutionException error) {
+            if(error instanceof InterruptedException)Thread.currentThread().interrupt();
+            FarField.LOGGER.warn("Cannot prepare FarField derived cut during world transition",error);
+            return null;
+        }
+    }
+
+    /** Finish a small camera-cut delta before the first playable frame. Disk work stays on its serial owner. */
+    private CompletedHot completeMenuHotCut(Minecraft mc,HotTerrainSnapshot.Data data,HotGpuTopology topology) {
+        var needed=HierarchySelector.selectSet(new HierarchySelector.Index(data.known(),MAX_LEVEL),view(mc));
+        var missing=new ArrayList<LodNodeKey>();
+        for(var key:needed)if(!data.tiles().containsKey(key))missing.add(key);
+        hotSnapshotMissing=missing.size();
+        hotSnapshotRoute=missing.isEmpty()?"hot-full":"hot-partial";
+        if(missing.isEmpty()||missing.size()>MAX_TRANSITION_MISSING_TILES)return new CompletedHot(data,topology);
+        var current=session;
+        long started=System.nanoTime();
+        try {
+            var future=worker.submit(()->{
+                var tiles=new HashMap<>(data.tiles());
+                var packed=new HashMap<>(data.packed());
+                int filled=0;
+                for(var key:missing) {
+                    if(current.cancelled)break;
+                    try {
+                        var voxel=current.storage.load(key);
+                        if(voxel.isEmpty())continue;
+                        var built=build(key,voxel.get());
+                        tiles.put(key,built);
+                        packed.put(key,PackedGeometry.pack(built.mesh()));
+                        filled++;
+                    } catch(IOException|RuntimeException error) {
+                        FarField.LOGGER.warn("Cannot prepare FarField transition tile {}",key,error);
+                    }
+                }
+                recordStorageStats(current);
+                publishStorageChanges(current);
+                var ready=new HotTerrainSnapshot.Data(data.window(),data.known(),tiles,packed);
+                return new CompletedHot(ready,filled==0?topology:HotGpuTopology.build(tiles.keySet(),data.known()));
+            });
+            var ready=future.get();
+            hotSnapshotMissing=(int)needed.stream().filter(key->!ready.data().tiles().containsKey(key)).count();
+            hotSnapshotRoute=hotSnapshotMissing==0?"hot-filled":"hot-partial";
+            FarField.LOGGER.info("FarField transition cut filled: {} / {} missing tiles in {} ms",
+                    missing.size()-hotSnapshotMissing,missing.size(),(System.nanoTime()-started)/1e6);
+            return ready;
+        } catch(InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch(ExecutionException|RejectedExecutionException failure) {
+            FarField.LOGGER.warn("Cannot finish FarField hot cut during world transition",failure);
+        }
+        return new CompletedHot(data,topology);
     }
 
     private void maybeMenuPrewarm(Minecraft mc) {
@@ -629,8 +776,11 @@ final class TerrainCache {
         if(session!=current)return;
         indexQueued=false;
         if(windowEpoch!=epoch){queueIndex();return;}
-        if(restored==null){FarField.LOGGER.info("FarField hot terrain miss: {}",
-                HotTerrainSnapshot.path(current.directory));queueIndex();return;}
+        if(restored==null){
+            hotSnapshotRoute="miss";
+            FarField.LOGGER.info("FarField hot terrain miss: {}",HotTerrainSnapshot.path(current.directory));
+            queueIndex();return;
+        }
         addDiskKeys(restored.known());
         resident.putAll(restored.tiles());residentIndex=null;
         residentBytes=0;residentNonEmpty=0;
@@ -643,13 +793,20 @@ final class TerrainCache {
         // Publish it now so startup readiness and feedback do not wait for the
         // first periodic preload after the initial GPU upload.
         desiredKeys=HierarchySelector.selectSet(diskIndex(),view(Minecraft.getInstance()));
+        if(source.equals("derived transition")) {
+            hotSnapshotMissing=(int)desiredKeys.stream().filter(key->!resident.containsKey(key)).count();
+            hotSnapshotRoute="derived-prepared";
+        } else if(!source.equals("menu memory")) {
+            hotSnapshotMissing=(int)desiredKeys.stream().filter(key->!resident.containsKey(key)).count();
+            hotSnapshotRoute=hotSnapshotMissing==0?"hot-full":"hot-partial";
+        }
         nextFactsIndexTick=ticks+20;
         renderer.prioritizeInitialUpload(restored.tiles(),restored.packed(),preparedTopology);
         hotLoading=true;hotBackgroundResumeTick=ticks+20;hotLoadingUntilTick=ticks+100;
         FarField.LOGGER.info("FarField hot terrain restored from {}: {} known nodes, {} meshes, {} ms read, {} ms GPU topology",
                 source,restored.known().size(),restored.tiles().size(),readNanos/1e6,topologyNanos/1e6);
         select(Minecraft.getInstance());
-        if(source.equals("menu memory"))renderer.preloadHotGeometry();
+        if(source.equals("menu memory")||source.endsWith("transition"))renderer.preloadHotGeometry();
     }
     private static Set<LodNodeKey> recoveryKeys(Session current)throws IOException {
         if(current.window==null)return Set.of();
@@ -674,6 +831,7 @@ final class TerrainCache {
         }
         session = next;
         window=null;diskPriority=null;windowEpoch++;metadataOmitted=indexRegions=indexTotalRegions=0;
+        hotSnapshotRoute="pending";hotSnapshotMissing=0;
         hotLoading=false;hotLoadingUntilTick=hotBackgroundResumeTick=0;
         pendingHotMaterials.clear();
         importColumnKnown.clear();pendingColumnChecks.clear();budgetDeferred.clear();admissionCamera=null;budgetDeferrals=0;
@@ -1151,7 +1309,7 @@ final class TerrainCache {
             lastPreloadIndex = index;
             lastPreloadView = view;
         }
-        int limit = Math.min(CACHE_REPLAY ? 8 : 4, worker.getQueue().remainingCapacity());
+        int limit = worker.getQueue().remainingCapacity()==0?0:Math.min(128,512-pendingJobs.size());
         if (limit == 0) return;
         // The last published cut is at most half a second old while stationary.
         // Recomputing the full octree for every GPU feedback request can consume
@@ -1211,37 +1369,46 @@ final class TerrainCache {
         candidates.sort(Comparator.comparingInt((LodNodeKey key) -> bootstrap.contains(key) ? 0 : gpuRequests.contains(key) ? 1 : 2)
                 .thenComparingDouble(key -> key.distanceSquaredTo(view.x(), view.y(), view.z()))
                 .thenComparing(Comparator.comparingInt(LodNodeKey::level).reversed()));
-        for (int i = 0; i < Math.min(limit, candidates.size()); i++) {
-            var key = candidates.get(i);
-            var current = session;
-            pendingJobs.add(key);
-            if (!submit(() -> loadJob(current, key))) pendingJobs.remove(key);
-            else gpuRequests.remove(key);
-        }
+        var requested=List.copyOf(candidates.subList(0,Math.min(limit,candidates.size())));
+        if(requested.isEmpty())return;
+        var current=session;
+        pendingJobs.addAll(requested);
+        if(!submit(()->loadBatchJob(current,requested)))pendingJobs.removeAll(requested);
+        else gpuRequests.removeAll(requested);
     }
 
-    private void loadJob(Session current, LodNodeKey key) {
-        if(!wanted(current,key)){current.staleJobs.incrementAndGet();completions.add(()->{if(session==current)pendingJobs.remove(key);});return;}
-        try {
-            var tile = current.storage.load(key); recordStorageStats(current);
-            if(!wanted(current,key)){current.staleJobs.incrementAndGet();completions.add(()->{if(session==current)pendingJobs.remove(key);});return;}
-            if (tile.isPresent()) validateBrickDimension(key,current);
-            mesh(current,tile.map(v -> Map.of(key,v)).orElseGet(Map::of),(built,error) -> {
-                if (session != current) return;
-                pendingJobs.remove(key);
-                if (error != null) { failedLoads.add(key); FarField.LOGGER.warn("FarField mesh failed for {}",key,error); return; }
-                built.forEach(this::putResident);
-                if (tile.isEmpty()) { if (diskKeys.remove(key)) {diskPriority.remove(key);diskChanged();} }
-            });
-        } catch (Exception ex) {
-            FarField.LOGGER.warn("FarField terrain job failed for {}",key,ex);
-            var invalidated=new HashSet<>(current.storage.drainInvalidatedKeys());invalidated.add(key);
-            invalidateVersions(current,invalidated);
-            completions.add(() -> {
-                if (session != current) return;
-                pendingJobs.remove(key); invalidateNodes(invalidated); failedLoads.add(key);
-            });
+    private void loadBatchJob(Session current,List<LodNodeKey> requested) {
+        var loaded=new LinkedHashMap<LodNodeKey,VoxelTile>();
+        var missing=new HashSet<LodNodeKey>();
+        var failed=new HashSet<LodNodeKey>();
+        for(var key:requested) {
+            if(!wanted(current,key)){current.staleJobs.incrementAndGet();continue;}
+            try {
+                var tile=current.storage.load(key);
+                if(!wanted(current,key)){current.staleJobs.incrementAndGet();continue;}
+                if(tile.isEmpty())missing.add(key);
+                else {validateBrickDimension(key,current);loaded.put(key,tile.get());}
+            } catch(IOException|RuntimeException error) {
+                failed.add(key);FarField.LOGGER.warn("FarField terrain load failed for {}",key,error);
+            }
         }
+        recordStorageStats(current);
+        var invalidated=new HashSet<>(current.storage.drainInvalidatedKeys());
+        invalidated.addAll(failed);invalidateVersions(current,invalidated);
+        mesh(current,loaded,(built,error)->{
+            if(session!=current)return;
+            pendingJobs.removeAll(requested);
+            built.forEach(this::putResident);
+            if(error!=null){
+                FarField.LOGGER.warn("FarField terrain mesh batch failed",error);
+                for(var key:loaded.keySet())if(!built.containsKey(key))failed.add(key);
+            }
+            if(!invalidated.isEmpty())invalidateNodes(invalidated);
+            failedLoads.addAll(failed);
+            boolean removed=false;
+            for(var key:missing)if(diskKeys.remove(key)){diskPriority.remove(key);removed=true;}
+            if(removed)diskChanged();
+        });
     }
     /** Called only by the serial I/O owner; immutable snapshots never access Minecraft here. */
     private static boolean wanted(Session current,LodNodeKey key){return !current.cancelled&&!current.diagnosticPaused&&current.window!=null&&current.window.includes(key);}
@@ -1495,7 +1662,25 @@ final class TerrainCache {
         result.put("sourceSections",knownFactKeys.size());result.put("sourceWrites",session==null?0:session.sourceWrites);
         result.put("rebakedSections",rebakedSections);result.put("rebakePending",rebakeKeys.size()+pendingRebakes.size());
         result.put("factsIndexPending",!factsIndexReady||factsIndexQueued);
+        result.put("cacheTier",cacheTier());result.put("hotSnapshotRoute",hotSnapshotRoute);
+        result.put("hotSnapshotMissingAtRestore",hotSnapshotMissing);
+        result.put("requiredNodesMissing",requiredNodesMissing());
         return Map.copyOf(result);
+    }
+    private int requiredNodesMissing() {
+        if(!indexReady)return -1;
+        int missing=0;
+        for(var key:desiredKeys)if(!resident.containsKey(key))missing++;
+        return missing;
+    }
+    private String cacheTier() {
+        if(session==null)return "closed";
+        if(!indexReady)return "indexing";
+        if(!diskKeys.isEmpty())return requiredNodesMissing()==0
+                ? hotSnapshotRoute.startsWith("hot-")?"hot-ready":"derived-ready"
+                : "derived-streaming";
+        if(!factsIndexReady)return "checking-facts";
+        return knownFactKeys.isEmpty()?"uncaptured":"facts-only";
     }
     long debugNodeRevision(LodNodeKey key) { var tile=resident.get(key); return tile==null ? 0 : tile.mesh().contentHash(); }
     boolean debugEvictCpuNode(LodNodeKey key) {
@@ -1801,6 +1986,11 @@ final class TerrainCache {
                             + " rendered=" + renderer.renderedTileCount() + " coarse=" + renderer.renderedCoarseTileCount()
                             + " draws=" + renderer.drawCalls() + " indirect=" + renderer.indirectActive()
                             + " | distance=" + config.distanceChunks() + " chunks"), false);
+                    context.getSource().sendSuccess(() -> Component.literal("FarField cache=" + cacheTier()
+                            + " hot=" + hotSnapshotRoute + " hotMissing=" + hotSnapshotMissing
+                            + " requiredMissing=" + requiredNodesMissing()
+                            + " savedDerived=" + diskKeys.size() + " savedFacts=" + knownFactKeys.size()
+                            + " factsIndexed=" + factsIndexReady), false);
                     return 1;
                 }))
                 .then(Commands.literal("diagnostics").executes(context -> {

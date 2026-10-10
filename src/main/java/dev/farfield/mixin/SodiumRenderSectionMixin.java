@@ -13,11 +13,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class SodiumRenderSectionMixin {
     @Inject(method = "setRenderState", at = @At("RETURN"))
     private void farfield$built(BuiltSectionInfo info, CallbackInfoReturnable<Integer> cir) {
-        SodiumBridge.sectionReadinessChanged();
+        var section=(RenderSection)(Object)this;
+        SodiumBridge.sectionReadinessChanged(section.getChunkX(),section.getChunkZ());
     }
 
     @Inject(method = "clearRenderState", at = @At("RETURN"))
     private void farfield$cleared(CallbackInfoReturnable<Integer> cir) {
-        SodiumBridge.sectionReadinessChanged();
+        var section=(RenderSection)(Object)this;
+        SodiumBridge.sectionReadinessChanged(section.getChunkX(),section.getChunkZ());
     }
 }

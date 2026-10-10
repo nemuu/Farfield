@@ -215,6 +215,7 @@ public final class LodRenderer implements AutoCloseable {
     private long framePayloadCacheHits, framePayloadWrites;
     private SodiumBridge.ReadinessSnapshot cachedSodiumReadiness;
     private FrameReadinessCache cachedReadinessPages;
+    private FrameReadinessCache clippedReadinessPages;
     private final IdentityHashMap<RenderTile, int[]> tileReadinessMasks = new IdentityHashMap<>();
     private long tileReadinessHits, tileReadinessMisses;
     private CachedFramePreparation cachedGpuFramePreparation;
@@ -917,13 +918,31 @@ public final class LodRenderer implements AutoCloseable {
         long texturedQuads = 0, detailQuads = 0, cutoutQuads = 0, translucentQuads = 0;
         double readinessRadius = (event.getOptionsRenderState().renderDistance + 2) * 16.0;
         var sodiumReadiness = SodiumBridge.readinessSnapshot(snapshot.level());
-        if (!sodiumReadiness.sameReadinessAs(cachedSodiumReadiness)) {
-            cachedSodiumReadiness = sodiumReadiness;
+        boolean readinessSourceChanged=!sodiumReadiness.sameSourceAs(cachedSodiumReadiness);
+        boolean readinessChanged=!sodiumReadiness.sameReadinessAs(cachedSodiumReadiness);
+        if(readinessSourceChanged) {
+            SodiumBridge.drainReadinessChanges();
+            var rawSource=sodiumReadiness;
             cachedReadinessPages = new FrameReadinessCache(snapshot.level().getMinSectionY(),
-                    snapshot.level().getMaxSectionY(), sodiumReadiness::readySectionMasks);
-            tileReadinessMasks.clear();
+                    snapshot.level().getMaxSectionY(), rawSource::rawSectionMasks);
+        } else if(cachedSodiumReadiness.revision()!=sodiumReadiness.revision()) {
+            var changes=SodiumBridge.drainReadinessChanges();
+            if(changes.all()||changes.columns().isEmpty())cachedReadinessPages.clear();
+            else cachedReadinessPages.invalidateColumns(changes.columns());
         }
-        var readinessCache = cachedReadinessPages;
+        if (readinessChanged) {
+            tileReadinessMasks.clear();
+            cachedSodiumReadiness = sodiumReadiness;
+            var rawPages=cachedReadinessPages;
+            var viewSnapshot=sodiumReadiness;
+            clippedReadinessPages=new FrameReadinessCache(snapshot.level().getMinSectionY(),
+                    snapshot.level().getMaxSectionY(),(chunkX,chunkZ,start)->{
+                        int[] masks=rawPages.masks(chunkX,chunkZ,start);
+                        viewSnapshot.clipToCamera(chunkX,chunkZ,start,masks,0);
+                        return masks;
+                    });
+        } else sodiumReadiness=cachedSodiumReadiness;
+        var readinessCache = clippedReadinessPages;
         if (useGpuCulling && gpuOrderRevision != geometryRevision) {
             gpuOrder = residents.entrySet().stream().filter(entry -> entry.getValue().bytes() != 0)
                     .map(Map.Entry::getKey).sorted(Comparator.comparingInt(LodNodeKey::level)
@@ -1001,7 +1020,7 @@ public final class LodRenderer implements AutoCloseable {
                         && maskTexels + area <= MAX_MASK_TEXELS) {
                     sectionMasks = tileReadinessMasks.get(tile);
                     if (sectionMasks == null) {
-                        sectionMasks = readinessForTile(readinessCache, tile);
+                        sectionMasks = readinessForTile(readinessCache,tile);
                         tileReadinessMasks.put(tile, sectionMasks);
                         tileReadinessMisses++;
                     } else tileReadinessHits++;
@@ -1708,7 +1727,7 @@ public final class LodRenderer implements AutoCloseable {
         return true;
     }
 
-    private static int[] readinessForTile(FrameReadinessCache readiness, RenderTile tile) {
+    private static int[] readinessForTile(FrameReadinessCache readiness,RenderTile tile) {
         int span = tile.key().spanChunks();
         int[] masks = new int[span * span * 4];
         boolean anyReady = false;
@@ -1838,6 +1857,7 @@ public final class LodRenderer implements AutoCloseable {
         gpuFramePayloads.clear();
         cachedSodiumReadiness = null;
         cachedReadinessPages = null;
+        clippedReadinessPages = null;
         tileReadinessMasks.clear();
         cachedGpuFramePreparation = null;
         frameStreamUsed = false;

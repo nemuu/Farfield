@@ -6,6 +6,7 @@ import dev.farfield.lod.QuadMesh;
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import dev.farfield.lod.selection.StreamingWindow;
 import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -264,6 +265,15 @@ public final class HotTerrainSnapshot {
         if (!Files.isRegularFile(source)) return null;
         long size = Files.size(source);
         if (size < 64 || size > MAX_FILE_BYTES) throw new IOException("Invalid hot terrain file size");
+        // A stale global revision or a different window is common after captures
+        // and travel. Reject it before reading and hashing a 100+ MiB payload.
+        try (var header = new DataInputStream(Files.newInputStream(source))) {
+            if (header.readInt() != MAGIC || header.readInt() != VERSION
+                    || header.readLong() != sourceRevision || header.readLong() != derivedRevision)
+                return null;
+            byte[] encodedWindow = header.readNBytes(32);
+            if (encodedWindow.length != 32 || !readWindow(ByteBuffer.wrap(encodedWindow)).equals(expected)) return null;
+        }
         byte[] bytes = Files.readAllBytes(source);
         var crc = new CRC32C(); crc.update(bytes, 0, bytes.length - 4);
         var buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);

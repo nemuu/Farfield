@@ -1,22 +1,35 @@
 package dev.farfield.client.render;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
-/** One render-preparation snapshot of Sodium readiness, shared by every vertical/LOD node. */
+/** Revision-scoped raw Sodium readiness pages, shared by vertical nodes and camera frames. */
 final class FrameReadinessCache {
+    private static final int MAX_PAGES=4096;
     @FunctionalInterface
     interface Source { int[] read(int chunkX, int chunkZ, int minSectionY); }
 
     private record Page(int chunkX, int chunkZ, int firstSectionY) {}
     private final int worldMinSectionY, worldMaxSectionY;
     private final Source source;
-    private final Map<Page, int[]> pages = new HashMap<>();
+    private final Map<Page, int[]> pages = new LinkedHashMap<>(512,0.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<Page,int[]> eldest) {
+            return size()>MAX_PAGES;
+        }
+    };
 
     FrameReadinessCache(int worldMinSectionY, int worldMaxSectionY, Source source) {
         this.worldMinSectionY = worldMinSectionY;
         this.worldMaxSectionY = worldMaxSectionY;
         this.source = source;
+    }
+
+    void clear() {pages.clear();}
+
+    void invalidateColumns(Set<Long> columns) {
+        pages.keySet().removeIf(page->columns.contains(((long)page.chunkX()<<32)
+                |Integer.toUnsignedLong(page.chunkZ())));
     }
 
     /** Matches the original four-word window, including a halo below a tile and tall dimensions. */

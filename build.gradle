@@ -178,6 +178,8 @@ neoForge {
             systemProperty 'farfield.smoke.profileSecondPass', providers.gradleProperty('farfieldProfileSecondPass').getOrElse('false')
             systemProperty 'farfield.smoke.profileFramePayload', providers.gradleProperty('farfieldProfileFramePayload').getOrElse('false')
             systemProperty 'farfield.smoke.profileLoad', providers.gradleProperty('farfieldProfileLoad').getOrElse('false')
+            systemProperty 'farfield.smoke.profileMovement', providers.gradleProperty('farfieldProfileMovement').getOrElse('false')
+            systemProperty 'farfield.smoke.profileMovementShort', providers.gradleProperty('farfieldProfileMovementShort').getOrElse('false')
             systemProperty 'farfield.smoke.profileFastPaths', providers.gradleProperty('farfieldProfileFastPaths').getOrElse('false')
             systemProperty 'farfield.smoke.profileStaticReuse', providers.gradleProperty('farfieldProfileStaticReuse').getOrElse('false')
             systemProperty 'farfield.smoke.captureStaticImages', providers.gradleProperty('farfieldCaptureStaticImages').getOrElse('false')
@@ -307,6 +309,8 @@ def stutterTransparencyProfile = providers.gradleProperty('farfieldProfileTransp
 def stutterSecondPassProfile = providers.gradleProperty('farfieldProfileSecondPass').getOrElse('false') == 'true'
 def stutterFramePayloadProfile = providers.gradleProperty('farfieldProfileFramePayload').getOrElse('false') == 'true'
 def stutterLoadProfile = providers.gradleProperty('farfieldProfileLoad').getOrElse('false') == 'true'
+def stutterMovementProfile = providers.gradleProperty('farfieldProfileMovement').getOrElse('false') == 'true'
+def stutterMovementShort = providers.gradleProperty('farfieldProfileMovementShort').getOrElse('false') == 'true'
 def stutterStaticReuseProfile = providers.gradleProperty('farfieldProfileStaticReuse').getOrElse('false') == 'true'
 tasks.named('runStutterClient') {
     doFirst {
@@ -314,7 +318,8 @@ tasks.named('runStutterClient') {
     }
     doLast {
         def report = stutterReport.exists() ? new groovy.json.JsonSlurper().parse(stutterReport) : [:]
-        def required = stutterLoadProfile ? (stutterStaticReuseProfile ? ['uncached', 'cached', 'lodOff'] : ['load']) : stutterFramePayloadProfile
+        def required = stutterLoadProfile ? (stutterStaticReuseProfile ? ['uncached', 'cached', 'lodOff'] : ['load']) : stutterMovementProfile
+                ? (stutterMovementShort ? ['travel', 'vanillaTravel'] : ['stationary', 'turning', 'travel', 'travelCapture', 'vanillaTravel']) : stutterFramePayloadProfile
                 ? ['captureOn', 'payloadOn', 'payloadOff', 'payloadOnRepeat', 'lodOff']
                 : stutterSecondPassProfile
                 ? ['captureOn', 'twoStageOn', 'twoStageOff', 'twoStageOnRepeat', 'lodOff']
