@@ -212,6 +212,7 @@ final class TerrainCache {
         if(dormant())return;
         var mc=Minecraft.getInstance();
         if(mc.level==null||mc.player==null)return;
+        renderer.setRenderDistanceBlocks(config.effectiveDistanceChunks(mc.options.getEffectiveRenderDistance())*16);
         if((session==null||session.level!=mc.level)&&!ensureSession(mc))return;
         if(session==null||completions.isEmpty()||!currentSession(mc))return;
         drainCompletions();
@@ -450,10 +451,11 @@ final class TerrainCache {
 
     /** Saved derived nodes are read and meshed while entering a bounded, already explored view. */
     private PreparedWorldCut prepareWorldTransition(Minecraft mc) {
-        if(!enabled||config.distanceChunks()>64||window==null)return null;
+        if(!enabled||window==null)return null;
         var current=session;
         var requested=window;
         var targetView=view(mc);
+        if(targetView.distanceChunks()>64)return null;
         try {
             long sourceRevision=Long.parseLong(current.facts.revision());
             long derivedRevision=current.storage.revision();
@@ -1497,7 +1499,7 @@ final class TerrainCache {
 
     private double retentionPriority(LodNodeKey key, Set<LodNodeKey> visible, HierarchySelector.View view) {
         double distance = key.distanceSquaredTo(view.x(), view.y(), view.z());
-        double paddedRadius = (config.distanceChunks() + (1 << MAX_LEVEL)) * 16.0;
+        double paddedRadius = (view.distanceChunks() + (1 << MAX_LEVEL)) * 16.0;
         int rank;
         if (distance > paddedRadius * paddedRadius) rank = 4;
         // Current coverage and desired siblings compete by distance. Neither
@@ -1587,8 +1589,9 @@ final class TerrainCache {
             throw new IOException("Imported column is incompatible with this dimension");
     }
     private HierarchySelector.View view(Minecraft mc) {
+        int nativeDistance=mc.options.getEffectiveRenderDistance();
         return new HierarchySelector.View(mc.player.getX(), mc.player.getY(), mc.player.getZ(),
-                mc.options.getEffectiveRenderDistance(), config.distanceChunks(), MAX_LEVEL);
+                nativeDistance, config.effectiveDistanceChunks(nativeDistance), MAX_LEVEL);
     }
     private void select(Minecraft mc) {
         long start = PerformanceMetrics.start();
@@ -1822,14 +1825,14 @@ final class TerrainCache {
         lastSelectedView = null;
         config = next;budgetDeferred.clear();
         enabled = next.enabled();
-        renderer.setRenderDistanceBlocks(next.distanceChunks() * 16);
+        var mc = Minecraft.getInstance();
+        renderer.setRenderDistanceBlocks(next.effectiveDistanceChunks(mc.options.getEffectiveRenderDistance()) * 16);
         renderer.setSsao(next.ssaoEnabled(), next.ssaoStrength());
         renderer.setGpuBudgetMiB(next.gpuBudgetMiB());
         renderer.setLodPixels(next.lodPixels());
         if (!enabled) { renderer.clear(); selectedKeys = Set.of(); submittedNodes = submittedChunks = 0; }
         if (!next.captureEnabled()) captures.clearPending();
         else if (!wasCapturing && !CACHE_REPLAY) for (long key : loaded) enqueueColumn(key,false);
-        var mc = Minecraft.getInstance();
         if (session != null && !session.diagnosticPaused && mc.level == session.level && mc.player != null) {
             refreshWindow(mc); evict(mc);
             if (enabled) { preload(mc); select(mc); }
@@ -1976,6 +1979,7 @@ final class TerrainCache {
                             return 1;
                         })))
                 .then(Commands.literal("status").executes(context -> {
+                    int nativeDistance=Minecraft.getInstance().options.getEffectiveRenderDistance();
                     context.getSource().sendSuccess(() -> Component.literal("FarField " + (enabled ? "on" : "off")
                             + " capture=" + config.captureEnabled()
                             + " | loaded=" + loaded.size() + " cachedNodes=" + resident.size() + " diskNodes=" + diskKeys.size()
@@ -1985,7 +1989,8 @@ final class TerrainCache {
                             + " CPU=" + (residentBytes / 1048576) + "MiB GPU=" + (renderer.residentBytes() / 1048576) + "MiB"
                             + " rendered=" + renderer.renderedTileCount() + " coarse=" + renderer.renderedCoarseTileCount()
                             + " draws=" + renderer.drawCalls() + " indirect=" + renderer.indirectActive()
-                            + " | distance=" + config.distanceChunks() + " chunks"), false);
+                            + " | native=" + nativeDistance + " configuredFar=" + config.distanceChunks()
+                            + " effectiveFar=" + config.effectiveDistanceChunks(nativeDistance) + " chunks"), false);
                     context.getSource().sendSuccess(() -> Component.literal("FarField cache=" + cacheTier()
                             + " hot=" + hotSnapshotRoute + " hotMissing=" + hotSnapshotMissing
                             + " requiredMissing=" + requiredNodesMissing()

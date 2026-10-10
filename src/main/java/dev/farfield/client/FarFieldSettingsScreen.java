@@ -46,8 +46,10 @@ public final class FarFieldSettingsScreen extends Screen {
         addRenderableWidget(Button.builder(toggle("capture", capture), button -> {
             capture = !capture; button.setMessage(toggle("capture", capture));
         }).bounds(x + halfWidth + gap, y, panelWidth - halfWidth - gap, 20).build());
-        addRenderableWidget(new IntSlider(x, y + 22, panelWidth, "distance", FarFieldConfig.MIN_DISTANCE_CHUNKS,
-                FarFieldConfig.MAX_DISTANCE_CHUNKS, distance, value -> distance = value));
+        var distanceSlider=new IntSlider(x, y + 22, panelWidth, "distance", FarFieldConfig.MIN_DISTANCE_CHUNKS,
+                FarFieldConfig.MAX_DISTANCE_CHUNKS, distance, value -> distance = value);
+        distanceSlider.setTooltip(Tooltip.create(Component.translatable("farfield.sodium.distance.tooltip")));
+        addRenderableWidget(distanceSlider);
         addRenderableWidget(new IntSlider(x, y + 44, panelWidth, "nodes", 64, 4096, nodes, value -> nodes = value));
         addRenderableWidget(new IntSlider(x, y + 66, panelWidth, "memory", 32, 1024, memory, value -> memory = value));
         addRenderableWidget(new IntSlider(x, y + 88, halfWidth, "sections", 4, 16, sections, value -> sections = value));

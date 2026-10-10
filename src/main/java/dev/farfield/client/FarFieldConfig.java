@@ -51,6 +51,12 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
     }
 
     public static FarFieldConfig defaults() { return new FarFieldConfig(64, 4096, 128, 4, 30, true, true); }
+
+    /** The far limit is an outer bound; always leave at least one LOD chunk beyond native view distance. */
+    public int effectiveDistanceChunks(int nativeRenderDistance) {
+        return Math.max(distanceChunks, Math.min(MAX_DISTANCE_CHUNKS - 1, Math.max(0, nativeRenderDistance)) + 1);
+    }
+
     public static Path path() { return FMLPaths.CONFIGDIR.get().resolve("farfield.properties"); }
 
     public static FarFieldConfig load() {
