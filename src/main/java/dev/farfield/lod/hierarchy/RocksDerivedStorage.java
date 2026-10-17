@@ -11,10 +11,11 @@ import java.util.*;
 
 /** Resource-specific derived records in the world's shared database. All calls have one I/O owner. */
 public final class RocksDerivedStorage implements AutoCloseable {
-    public static final int BAKER_SCHEMA = 2;
+    public static final int BAKER_SCHEMA = 7;
     private static final int MAGIC = 0x46464442, HEADER = 16, MAX_PAYLOAD = 32 * 1024 * 1024;
     private final Path ownedRoot;
     private final byte[] prefix;
+    private final String resource;
     private WorldDatabase database;
     private boolean closed;
     private long loads, commits, reads, writes, staleRecords;
@@ -26,9 +27,45 @@ public final class RocksDerivedStorage implements AutoCloseable {
     }
 
     public RocksDerivedStorage(WorldDatabase database, String resource) {
-        this.database = Objects.requireNonNull(database); ownedRoot = null; prefix = prefix(resource);
+        this.database = Objects.requireNonNull(database); ownedRoot = null;this.resource=resource; prefix = prefix(resource);
     }
-    RocksDerivedStorage(Path root) { ownedRoot = root.toAbsolutePath().normalize(); prefix = prefix("fixture"); }
+    RocksDerivedStorage(Path root) { ownedRoot = root.toAbsolutePath().normalize();resource="fixture"; prefix = prefix(resource); }
+    RocksDerivedStorage previewStore()throws IOException{return new RocksDerivedStorage(db(),resource+"/seed-preview-v1");}
+    private static byte[] claimKey(LodNodeKey key,boolean subtree){return ByteBuffer.allocate(18).putInt(0x50525641).put((byte)(subtree?1:0)).put(WorldDatabase.nodeKey(key)).array();}
+    void claimReal(Collection<LodNodeKey> keys)throws IOException{
+        var parents=new HashSet<LodNodeKey>();try(var batch=db().newBatch()){
+            for(var key:keys){batch.put(WorldDatabase.Family.META,claimKey(key,false),new byte[]{1});
+                for(var parent=key;;parent=parent.parent()){parents.add(parent);if(parent.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;}}
+            for(var parent:parents)batch.put(WorldDatabase.Family.META,claimKey(parent,true),new byte[]{1});
+            if(!keys.isEmpty())batch.commit(false);
+        }
+    }
+    /** Facts stamps persist after eviction. Coarse claims additionally protect their descendants. */
+    boolean realClaimed(LodNodeKey key)throws IOException{
+        if(nodeStamp(key)>0||db().get(WorldDatabase.Family.META,claimKey(key,true))!=null)return true;
+        for(var node=key;;node=node.parent()){
+            if(db().get(WorldDatabase.Family.META,claimKey(node,false))!=null||contains(node))return true;
+            if(node.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;
+        }
+        // Migration: old coarse records predate claims. Seek within the subtree, never scan all terrain.
+        for(int level=key.level()-1;level>=0;level--){
+            int shift=key.level()-level,minX=key.x()<<shift,maxX=((key.x()+1)<<shift)-1;
+            int minY=key.y()<<shift,maxY=((key.y()+1)<<shift)-1,minZ=key.z()<<shift,maxZ=((key.z()+1)<<shift)-1;
+            byte[] p=levelPrefix(level),after=before(p,minX,minY,minZ);
+            for(int attempts=0;attempts<128;attempts++){
+                var page=scanKeys(p,after,1);if(page.keys().isEmpty())break;
+                var encoded=page.keys().getFirst();var node=node(encoded);if(node.x()>maxX)break;
+                if(attempts==127)return true; // Bounded migration must fail closed, including coordinate jumps.
+                if(node.y()<minY){after=before(p,node.x(),minY,minZ);continue;}
+                if(node.y()>maxY){after=before(p,node.x()+1,minY,minZ);continue;}
+                if(node.z()<minZ){after=before(p,node.x(),node.y(),minZ);continue;}
+                if(node.z()>maxZ){after=before(p,node.x(),node.y()+1,minZ);continue;}
+                if(contains(node))return true;after=encoded;
+            }
+        }
+        return false;
+    }
+    private static byte[] before(byte[] p,int x,int y,int z){return ByteBuffer.allocate(p.length+12).put(p).putInt(x^Integer.MIN_VALUE).putInt(y^Integer.MIN_VALUE).putInt((z-1)^Integer.MIN_VALUE).array();}
     private static byte[] prefix(String resource) {
         byte[] name = Objects.requireNonNull(resource).getBytes(StandardCharsets.UTF_8);
         if (name.length == 0 || name.length > 4096) throw new IllegalArgumentException("Invalid resource identity");
@@ -39,7 +76,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
         if (database == null) database = new WorldDatabase(ownedRoot);
         return database;
     }
-    public Path directory() { return database == null ? ownedRoot.resolve("world-db-v1") : database.directory(); }
+    public Path directory() { return database == null ? ownedRoot.resolve(WorldDatabase.NAMESPACE) : database.directory(); }
     public long nodeStamp(LodNodeKey key) throws IOException { return db().nodeStamp(key); }
     byte[] key(LodNodeKey key) {
         byte[] node = WorldDatabase.nodeKey(key);
@@ -47,7 +84,24 @@ public final class RocksDerivedStorage implements AutoCloseable {
     }
     byte[] levelPrefix(int level) { return ByteBuffer.allocate(prefix.length + 1).put(prefix).put((byte) level).array(); }
     private byte[] stampKey(LodNodeKey key) { byte[] recordKey=key(key); return ByteBuffer.allocate(recordKey.length+1).put((byte)'d').put(recordKey).array(); }
+    private byte[] contentKey(LodNodeKey key){return ByteBuffer.allocate(prefix.length+14).put((byte)'v').put(key(key)).array();}
+    public long contentVersion(LodNodeKey key)throws IOException{
+        byte[] value=db().get(WorldDatabase.Family.META,contentKey(key));
+        if(value!=null)return WorldDatabase.decodeCounter(value,"derived node version");
+        // Lazily pin old-format nodes once; unrelated future commits must not invalidate their geometry.
+        long version=revision();try(var batch=db().newBatch()){batch.put(WorldDatabase.Family.META,contentKey(key),ByteBuffer.allocate(8).putLong(version).array());batch.commit(false);}return version;
+    }
     private byte[] revisionKey() { return ByteBuffer.allocate(prefix.length+1).put((byte)'r').put(prefix).array(); }
+    private byte[] remoteKey(LodNodeKey key){return ByteBuffer.allocate(prefix.length+14).put((byte)'h').put(key(key)).array();}
+    public record RemoteReceipt(String source,long revision,String hash){}
+    RemoteReceipt remoteReceipt(LodNodeKey key)throws IOException{
+        byte[] value=db().get(WorldDatabase.Family.META,remoteKey(key));if(value==null)return null;
+        try(var in=new java.io.DataInputStream(new java.io.ByteArrayInputStream(value))){
+            String source=in.readUTF();long revision=in.readLong();String hash=in.readUTF();
+            if(revision<1||!hash.matches("[0-9a-f]{64}")||in.read()!=-1)throw new IOException("Invalid remote coarse receipt");
+            return new RemoteReceipt(source,revision,hash);
+        }
+    }
     public long revision() throws IOException {
         if(revision<0)revision=WorldDatabase.decodeCounter(db().get(WorldDatabase.Family.META,revisionKey()),"derived resource revision");
         return revision;
@@ -59,7 +113,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
     WorldDatabase.KeyPage scanKeys(byte[] scanPrefix, byte[] after, int budget) throws IOException {
         return db().scanKeys(WorldDatabase.Family.DERIVED, scanPrefix, after, budget);
     }
-    private byte[] currentRecord(LodNodeKey key) throws IOException {
+    private byte[] currentRecord(LodNodeKey key,boolean retainedCoverage) throws IOException {
         byte[] record = db().get(WorldDatabase.Family.DERIVED, key(key)); reads++;
         if (record == null) return null;
         if (record.length < HEADER || record.length > HEADER + MAX_PAYLOAD) throw new CorruptRecordException("Invalid derived record size");
@@ -67,7 +121,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
         if (header.getInt() != MAGIC) throw new CorruptRecordException("Invalid derived record header");
         long stamp = header.getLong(); int length = header.getInt();
         if (stamp < 0 || length != record.length - HEADER) throw new CorruptRecordException("Invalid derived record bounds");
-        if (stamp != nodeStamp(key)) { staleRecords++; return null; }
+        if (stamp != nodeStamp(key)&&!retainedCoverage) { staleRecords++; return null; }
         return record;
     }
     public boolean contains(LodNodeKey key) throws IOException {
@@ -80,7 +134,14 @@ public final class RocksDerivedStorage implements AutoCloseable {
         return true;
     }
     public Optional<VoxelTile> load(LodNodeKey key) throws IOException {
-        byte[] record = currentRecord(key); if (record == null) return Optional.empty();
+        return load(key,false);
+    }
+    /** Only a previously validated, same-session remote fallback may outlive local fact stamps. */
+    Optional<VoxelTile> loadRetainedCoverage(LodNodeKey key)throws IOException{
+        return key.level()>0&&remoteReceipt(key)!=null?load(key,true):Optional.empty();
+    }
+    private Optional<VoxelTile> load(LodNodeKey key,boolean retainedCoverage)throws IOException{
+        byte[] record = currentRecord(key,retainedCoverage); if (record == null) return Optional.empty();
         loads++;
         try {
             VoxelTile tile = TileStorage.decodeZstd(Arrays.copyOfRange(record, HEADER, record.length), key.originChunkX(), key.originChunkZ());
@@ -89,21 +150,33 @@ public final class RocksDerivedStorage implements AutoCloseable {
     }
     /** Encode the whole transaction before committing. No leaf/ancestor subset becomes visible. */
     public void commit(Map<LodNodeKey,VoxelTile> updates, Set<LodNodeKey> deletions) throws IOException {
+        commit(updates,deletions,null);
+    }
+    void commit(Map<LodNodeKey,VoxelTile> updates,Set<LodNodeKey> deletions,RemoteReceipt remote)throws IOException{
         if (updates.isEmpty() && deletions.isEmpty()) return;
         long nextRevision=Math.addExact(revision(),1);
         try (var batch = db().newBatch()) {
             for (var entry : updates.entrySet()) {
                 RegionPyramid.validate(entry.getKey(), entry.getValue());
-                byte[] payload = TileStorage.encodeZstd(entry.getValue());
+                long started=dev.farfield.diagnostics.PerformanceMetrics.start();byte[] payload;
+                try{payload=TileStorage.encodeZstd(entry.getValue());}
+                finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.DERIVED_ENCODE,started);}
                 if (payload.length > MAX_PAYLOAD) throw new IOException("Derived payload exceeds its byte limit");
                 long stamp=nodeStamp(entry.getKey());
                 byte[] record = ByteBuffer.allocate(HEADER + payload.length).putInt(MAGIC)
                         .putLong(stamp).putInt(payload.length).put(payload).array();
                 batch.put(WorldDatabase.Family.DERIVED, key(entry.getKey()), record);
+                batch.put(WorldDatabase.Family.META,contentKey(entry.getKey()),ByteBuffer.allocate(8).putLong(nextRevision).array());
                 batch.put(WorldDatabase.Family.META,stampKey(entry.getKey()),ByteBuffer.allocate(8).putLong(stamp).array());
+                if(remote==null)batch.delete(WorldDatabase.Family.META,remoteKey(entry.getKey()));
+                else{
+                    var bytes=new java.io.ByteArrayOutputStream();try(var out=new java.io.DataOutputStream(bytes)){out.writeUTF(remote.source);out.writeLong(remote.revision);out.writeUTF(remote.hash);}
+                    batch.put(WorldDatabase.Family.META,remoteKey(entry.getKey()),bytes.toByteArray());
+                }
             }
             for (var key : deletions) if (!updates.containsKey(key)) {
-                batch.delete(WorldDatabase.Family.DERIVED, key(key));batch.delete(WorldDatabase.Family.META,stampKey(key));
+                batch.delete(WorldDatabase.Family.DERIVED, key(key));batch.delete(WorldDatabase.Family.META,stampKey(key));batch.delete(WorldDatabase.Family.META,contentKey(key));
+                batch.delete(WorldDatabase.Family.META,remoteKey(key));
             }
             batch.put(WorldDatabase.Family.META,revisionKey(),ByteBuffer.allocate(8).putLong(nextRevision).array());
             // WAL is enabled; the owner's periodic/retirement flush supplies the durability boundary.
@@ -127,7 +200,8 @@ public final class RocksDerivedStorage implements AutoCloseable {
             try(var batch=db().newBatch()){
                 for(byte[] encoded:page.keys()){
                     batch.delete(WorldDatabase.Family.DERIVED,encoded);
-                    batch.delete(WorldDatabase.Family.META,stampKey(node(encoded)));
+                    batch.delete(WorldDatabase.Family.META,stampKey(node(encoded)));batch.delete(WorldDatabase.Family.META,contentKey(node(encoded)));
+                    batch.delete(WorldDatabase.Family.META,remoteKey(node(encoded)));
                 }
                 if(!page.keys().isEmpty()){
                     long nextRevision=Math.addExact(revision(),1);

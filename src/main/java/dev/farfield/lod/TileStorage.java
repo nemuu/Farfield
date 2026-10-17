@@ -26,7 +26,7 @@ import java.util.zip.GZIPOutputStream;
 /** Versioned, bounded gzip storage. Call disk operations on a worker thread. */
 public final class TileStorage {
     static final int MAGIC = 0x46464c44; // FFLD
-    static final int VERSION = 8;
+    static final int VERSION = 11;
     private static final int BUFFER_BYTES = 32 * 1024;
     private static final Pattern TILE_NAME = Pattern.compile("(-?[0-9]+)_(-?[0-9]+)\\.fflod\\.gz");
     private final Path root;

@@ -1,6 +1,7 @@
 package dev.farfield.lod.storage;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.diagnostics.PerformanceMetrics;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -11,7 +12,7 @@ import org.rocksdb.*;
 
 /** One generation, one native database. The caller serializes writes and owns its lifetime. */
 public final class WorldDatabase implements AutoCloseable {
-    public static final String NAMESPACE="world-db-v1";
+    public static final String NAMESPACE="world-db-v2";
     public enum Family { META, MAPPINGS, FACTS, DERIVED }
     public record KeyPage(List<byte[]> keys,byte[] nextAfter,boolean complete) {}
     private static final byte[] SCHEMA="schema".getBytes(StandardCharsets.US_ASCII);
@@ -26,21 +27,36 @@ public final class WorldDatabase implements AutoCloseable {
     private final Set<Batch> batches=Collections.newSetFromMap(new IdentityHashMap<>());
     private boolean closed;
     private IOException writeFailure;
-    private long commits,syncCommits,readCount;
+    private long commits,syncCommits,readCount,mappingVersion;
+    private int schemaVersion;
+    private final boolean memoryDiagnostics=Boolean.getBoolean("farfield.memoryDiagnostics");
+    private long memorySampleNanos=Long.MIN_VALUE;
+    private Map<String,Long> nativeMemory=Map.of();
+    private final MetadataReadCache metadataReads=new MetadataReadCache(4L*1024*1024);
+    public long mappingVersion(){return mappingVersion;}
 
-    public WorldDatabase(Path generationRoot)throws IOException {
-        directory=generationRoot.toAbsolutePath().normalize().resolve(NAMESPACE);
+    public WorldDatabase(Path generationRoot)throws IOException {this(generationRoot,NAMESPACE,true);}
+    /** Only for explicit exports into an empty destination; never opens the active v2 database. */
+    public static WorldDatabase legacyExport(Path generationRoot)throws IOException{return new WorldDatabase(generationRoot,"world-db-v1",false);}
+    private WorldDatabase(Path generationRoot,String namespace,boolean upgrade)throws IOException {
+        directory=prepare(generationRoot,namespace,upgrade);
         safeDirectories(directory);
         try(var entries=Files.newDirectoryStream(directory)){
             for(Path entry:entries){var attrs=Files.readAttributes(entry,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
                 if(!attrs.isRegularFile())throw new IOException("Unexpected linked/non-file database entry: "+entry);}
         }
         try{RocksDB.loadLibrary();}catch(LinkageError|RuntimeException failure){throw new IOException("Cannot load RocksDB native library",failure);}
-        cache=new LRUCache(32L*1024*1024);
+        // This database has one serial owner. Default sharding divides this small cache
+        // into isolated budgets that repeatedly evict large SST index/filter blocks.
+        // Share the full 32 MiB without changing record validation or cache capacity.
+        cache=new LRUCache(32L*1024*1024,0);
         filter=new BloomFilter(10);
         options=new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
                 .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.TolerateCorruptedTailRecords)
-                .setMaxBackgroundJobs(2).setMaxOpenFiles(64).setMaxTotalWalSize(64L*1024*1024);
+                // With only 64 file handles, the default 64 table-cache shards can
+                // evict colliding hot SST readers on every metadata lookup. This
+                // database has one I/O owner; share the same bounded table capacity.
+                .setMaxBackgroundJobs(2).setMaxOpenFiles(64).setTableCacheNumshardbits(0).setMaxTotalWalSize(64L*1024*1024);
         reads=new ReadOptions().setVerifyChecksums(true);
         RocksDB opened=null;
         try{
@@ -55,8 +71,10 @@ public final class WorldDatabase implements AutoCloseable {
             }
             opened=RocksDB.open(options,directory.toString(),descriptors,handles);
             byte[] schema=opened.get(handles.get(0),reads,SCHEMA);
-            if(schema==null){try(var write=new WriteOptions().setSync(true)){opened.put(handles.get(0),write,SCHEMA,ByteBuffer.allocate(4).putInt(1).array());}}
-            else if(schema.length!=4||ByteBuffer.wrap(schema).getInt()!=1)throw new IOException("Unsupported world database schema");
+            int expected=upgrade?3:1;
+            if(schema!=null&&(schema.length!=4||ByteBuffer.wrap(schema).getInt()<1||ByteBuffer.wrap(schema).getInt()>expected))throw new IOException("Unsupported world database schema");
+            schemaVersion=schema==null?(upgrade?2:1):Math.max(ByteBuffer.wrap(schema).getInt(),upgrade?2:1);
+            if(schema==null||ByteBuffer.wrap(schema).getInt()!=schemaVersion){try(var write=new WriteOptions().setSync(true)){opened.put(handles.get(0),write,SCHEMA,ByteBuffer.allocate(4).putInt(schemaVersion).array());}}
             db=opened;
         }catch(RocksDBException|IOException|RuntimeException failure){
             handles.forEach(ColumnFamilyHandle::close);if(opened!=null)opened.close();
@@ -64,34 +82,103 @@ public final class WorldDatabase implements AutoCloseable {
             throw failure instanceof IOException io?io:new IOException("Cannot open world database",failure);
         }
     }
+
+    private static Path prepare(Path generationRoot,String namespace,boolean upgrade)throws IOException{
+        Path root=generationRoot.toAbsolutePath().normalize();safeDirectories(root);Path target=root.resolve(namespace);
+        if(upgrade&&!Files.exists(target,LinkOption.NOFOLLOW_LINKS)&&Files.exists(root.resolve("world-db-v1"),LinkOption.NOFOLLOW_LINKS)){
+            Path staged=root.resolve("w2t-"+UUID.randomUUID().toString().substring(0,8));
+            // A RocksDB checkpoint preserves the old database and atomically captures all column families.
+            try(var legacy=new WorldDatabase(root,"world-db-v1",false);var checkpoint=Checkpoint.create(legacy.db)){
+                checkpoint.createCheckpoint(staged.toString());
+                Files.writeString(root.resolve("facts-v2-migration.protected"),"Legacy checkpoint retained. Export/verify v2 before rollback or cleanup.\n",StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
+                Files.move(staged,target,StandardCopyOption.ATOMIC_MOVE);
+            }catch(RocksDBException error){throw new IOException("Cannot checkpoint legacy facts; original database preserved",error);}
+        }
+        return target;
+    }
+
+
     public Path directory(){return directory;}
+    public boolean coreRecordsEnabled(){return schemaVersion>=3;}
+    /** One recoverable checkpoint before introducing records that older clients cannot decode. */
+    public void enableCoreRecords()throws IOException{
+        ensureOpen();if(coreRecordsEnabled())return;
+        if(schemaVersion!=2)throw new IOException("Core sources require the current database namespace");
+        if(scanKeys(Family.FACTS,new byte[0],null,1).keys().isEmpty()){
+            try(var batch=newBatch()){batch.put(Family.META,SCHEMA,ByteBuffer.allocate(4).putInt(3).array()).commit(true);}
+            schemaVersion=3;return; // A new database has no previous source contents to preserve.
+        }
+        Path backup=directory.resolveSibling("world-db-v2-before-core");
+        Path marker=directory.getParent().resolve("facts-core-migration.protected");
+        if(Files.exists(backup,LinkOption.NOFOLLOW_LINKS)){
+            if(!Files.isDirectory(backup,LinkOption.NOFOLLOW_LINKS)||Files.isSymbolicLink(backup)
+                    ||!Files.isRegularFile(backup.resolve("CURRENT"),LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Invalid pre-core checkpoint; original preserved");
+        }else{
+            Path staged=directory.resolveSibling("core-checkpoint-"+UUID.randomUUID());
+            try(var checkpoint=Checkpoint.create(db)){
+                checkpoint.createCheckpoint(staged.toString());Files.move(staged,backup,StandardCopyOption.ATOMIC_MOVE);
+            }catch(RocksDBException error){throw new IOException("Cannot preserve pre-core checkpoint",error);}
+        }
+        Files.writeString(marker,"Pre-core source checkpoint retained at world-db-v2-before-core. Older clients cannot read schema 3.\n",
+                StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
+        try(var batch=newBatch()){batch.put(Family.META,SCHEMA,ByteBuffer.allocate(4).putInt(3).array()).commit(true);}
+        schemaVersion=3;
+    }
     public byte[] get(Family family,byte[] key)throws IOException{
-        ensureOpen();Objects.requireNonNull(key);try{readCount++;return db.get(handle(family),reads,key);}
+        ensureOpen();Objects.requireNonNull(key);
+        boolean cache=family==Family.META&&key.length<=256&&!Boolean.getBoolean("farfield.disableMetadataCache");
+        if(cache){var value=metadataReads.get(key);if(value!=null)return value.data();}
+        try{readCount++;var value=db.get(handle(family),reads,key);if(cache)metadataReads.put(key,value);return value;}
         catch(RocksDBException failure){throw new IOException("Cannot read "+family,failure);}
     }
     public Batch newBatch(){ensureOpen();var batch=new Batch();batches.add(batch);return batch;}
     public final class Batch implements AutoCloseable {
-        private final WriteBatch nativeBatch=new WriteBatch();private boolean done;
+        private final WriteBatch nativeBatch=new WriteBatch();private boolean done,mappingsChanged,clearMetadata;
+        private final List<byte[]> changedMetadata=new ArrayList<>();
+        private void metadataChange(Family family,byte[] key){
+            if(family!=Family.META||clearMetadata)return;
+            if(changedMetadata.size()>=4096){changedMetadata.clear();clearMetadata=true;}
+            else if(key.length<=256)changedMetadata.add(key.clone());
+        }
         private Batch(){}
         public Batch put(Family family,byte[] key,byte[] value)throws IOException{
-            check();try{nativeBatch.put(handle(family),Objects.requireNonNull(key),Objects.requireNonNull(value));return this;}
+            check();if(family==Family.MAPPINGS)mappingsChanged=true;try{nativeBatch.put(handle(family),Objects.requireNonNull(key),Objects.requireNonNull(value));metadataChange(family,key);return this;}
             catch(RocksDBException failure){throw new IOException("Cannot stage "+family,failure);}
         }
         public Batch delete(Family family,byte[] key)throws IOException{
-            check();try{nativeBatch.delete(handle(family),Objects.requireNonNull(key));return this;}
+            check();if(family==Family.MAPPINGS)mappingsChanged=true;try{nativeBatch.delete(handle(family),Objects.requireNonNull(key));metadataChange(family,key);return this;}
             catch(RocksDBException failure){throw new IOException("Cannot stage deletion",failure);}
         }
         /** sync covers the shared WAL, including earlier asynchronous derived writes. */
         public void commit(boolean sync)throws IOException{
-            check();try(var writes=new WriteOptions().setDisableWAL(false).setSync(sync)){
-                db.write(writes,nativeBatch);commits++;if(sync)syncCommits++;
+            check();
+            long started=PerformanceMetrics.start();
+            boolean profile=PerformanceMetrics.enabled()&&(commits&15)==0;
+            PerfContext perf=null;PerfLevel previous=null;
+            if(profile){previous=db.getPerfLevel();db.setPerfLevel(PerfLevel.ENABLE_TIME_EXCEPT_FOR_MUTEX);perf=db.getPerfContext();perf.reset();}
+            try(var writes=new WriteOptions().setDisableWAL(false).setSync(sync)){
+                db.write(writes,nativeBatch);
+                if(clearMetadata)metadataReads.clear();else changedMetadata.forEach(metadataReads::invalidate);
+                if(mappingsChanged)mappingVersion++;commits++;if(sync)syncCommits++;
             }catch(RocksDBException failure){
                 // An I/O error does not prove the WAL write never happened. Never reuse cached
                 // source epochs or mapping IDs after an ambiguous native commit outcome.
                 writeFailure=new IOException("Cannot commit world database batch; reopen required before further writes",failure);
+                metadataReads.clear();
                 throw writeFailure;
             }
-            finally{close();}
+            finally{
+                PerformanceMetrics.end(PerformanceMetrics.Stage.DATABASE_WRITE,started);
+                if(perf!=null){
+                    PerformanceMetrics.elapsed(PerformanceMetrics.Stage.DATABASE_WAL_SAMPLE,perf.getWriteWalTime());
+                    PerformanceMetrics.elapsed(PerformanceMetrics.Stage.DATABASE_MEMTABLE_SAMPLE,perf.getWriteMemtableTime());
+                    PerformanceMetrics.elapsed(PerformanceMetrics.Stage.DATABASE_STALL_SAMPLE,perf.getWriteDelayTime());
+                    PerformanceMetrics.elapsed(PerformanceMetrics.Stage.DATABASE_WRITER_WAIT_SAMPLE,perf.getWriteThreadWaitNanos());
+                    db.setPerfLevel(previous);
+                }
+                close();
+            }
         }
         private void check()throws IOException{
             ensureOpen();if(done)throw new IllegalStateException("Database batch is closed");
@@ -127,7 +214,30 @@ public final class WorldDatabase implements AutoCloseable {
         if(data==null)return 0;if(data.length!=8)throw new IOException("Invalid "+label);long value=ByteBuffer.wrap(data).getLong();
         if(value<0)throw new IOException("Negative "+label);return value;
     }
-    public Map<String,Long> storageStats(){return Map.of("databaseCommits",commits,"databaseSyncCommits",syncCommits,"databaseReads",readCount);}
+    /** Called on the I/O owner. Native queries are opt-in and never run on the UI/render thread. */
+    public Map<String,Long> storageStats(){
+        var result=new LinkedHashMap<String,Long>();
+        result.put("databaseCommits",commits);result.put("databaseSyncCommits",syncCommits);result.put("databaseReads",readCount);
+        result.put("metadataCacheHits",metadataReads.hits());result.put("metadataCacheBytes",metadataReads.bytes());
+        if(memoryDiagnostics&&!closed){
+            long now=System.nanoTime();
+            if(memorySampleNanos==Long.MIN_VALUE||now-memorySampleNanos>=1_000_000_000L){
+                var sample=new LinkedHashMap<String,Long>();
+                // All families share one cache. Pinned bytes are a subset, not an extra allocation.
+                sample.put("databaseBlockCacheBytes",nativeProperty("rocksdb.block-cache-usage",false));
+                sample.put("databasePinnedCacheBytes",nativeProperty("rocksdb.block-cache-pinned-usage",false));
+                sample.put("databaseMemtableBytes",nativeProperty("rocksdb.cur-size-all-mem-tables",true));
+                sample.put("databaseTableReaderBytes",nativeProperty("rocksdb.estimate-table-readers-mem",true));
+                sample.put("databaseMemorySampleNanos",now);nativeMemory=Map.copyOf(sample);memorySampleNanos=now;
+            }
+            result.putAll(nativeMemory);
+        }
+        return result;
+    }
+    private long nativeProperty(String name,boolean sumFamilies){
+        try{long value=0;for(var handle:handles){value+=db.getLongProperty(handle,name);if(!sumFamilies)break;}return value;}
+        catch(RocksDBException|RuntimeException unavailable){return -1;}
+    }
     public void flush()throws IOException{
         ensureOpen();try{db.flushWal(true);}catch(RocksDBException failure){
             writeFailure=new IOException("Cannot sync world database WAL; reopen required before further writes",failure);throw writeFailure;
@@ -136,7 +246,7 @@ public final class WorldDatabase implements AutoCloseable {
     @Override public void close()throws IOException{
         if(closed)return;IOException failure=null;
         try{flush();}catch(IOException error){failure=error;}
-        for(var batch:List.copyOf(batches))batch.close();closed=true;
+        for(var batch:List.copyOf(batches))batch.close();closed=true;metadataReads.clear();
         handles.forEach(ColumnFamilyHandle::close);
         try{db.closeE();}catch(RocksDBException error){if(failure==null)failure=new IOException("Cannot close world database",error);else failure.addSuppressed(error);}
         finally{reads.close();familyOptions.forEach(ColumnFamilyOptions::close);options.close();filter.close();cache.close();}

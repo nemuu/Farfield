@@ -32,7 +32,9 @@ public final class SectionCaptureQueue {
             var farthest=nearest.last();if(priority().compare(key,farthest)>=0){omitted++;return;}
             nearest.remove(farthest);pending.remove(farthest);omitted++;
         }
-        pending.put(key, new Pending(++nextRevision, old == null ? tick : old.first, tick, dirty || old != null && old.dirty));nearest.add(key);
+        pending.put(key, new Pending(++nextRevision, old == null ? tick : old.first, tick, dirty || old != null && old.dirty));
+        // A new revision changes freshness, not the key's distance or membership.
+        if(old==null)nearest.add(key);
     }
     public long revision(LodNodeKey key) { Pending p = pending.get(key); return p == null ? 0 : p.revision; }
     public long capturedAt(LodNodeKey key) { return captured.getOrDefault(key, Long.MIN_VALUE / 2); }

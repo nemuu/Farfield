@@ -17,6 +17,11 @@ public final class SnapshotLease implements AutoCloseable {
         bytes=next;return true;
     }
     public synchronized long bytes() { return bytes; }
+    /** Atomically transfers payload ownership to a shared-page owner under the same aggregate cap. */
+    public synchronized boolean transferTo(SnapshotBudget target,long acquired,long retained){
+        if(closed||retained<0||retained>bytes)return false;
+        if(!budget.transferTo(target,bytes-retained,acquired))return false;bytes=retained;return true;
+    }
     @Override public synchronized void close() {
         if(closed)return;closed=true;budget.release(bytes);bytes=0;
     }

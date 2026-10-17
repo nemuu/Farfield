@@ -6,7 +6,7 @@ import java.util.Comparator;
 /** Coarse coverage spans the requested distance; finer metadata stays in bounded distance shells. */
 public record StreamingWindow(int centerChunkX, int centerSectionY, int centerChunkZ, int nearChunks,
                               int distanceChunks, int minY, int height, int maxLevel) {
-    public static final int MAX_KNOWN_NODES = 65536;
+    public static final int MAX_KNOWN_NODES = 262144;
     public static StreamingWindow of(HierarchySelector.View view,int minY,int height) {
         return new StreamingWindow(Math.floorDiv((int)Math.floor(view.x()),256)*16+8,
                 Math.floorDiv((int)Math.floor(view.y()),256)*16+8,
@@ -31,8 +31,15 @@ public record StreamingWindow(int centerChunkX, int centerSectionY, int centerCh
         return key.distanceSquaredTo(x(),y(),z())<=radius*radius;
     }
     public Comparator<LodNodeKey> priority() {
-        return Comparator.comparingInt(LodNodeKey::level).reversed()
-                .thenComparingDouble(key->key.distanceSquaredTo(x(),y(),z()))
-                .thenComparingInt(LodNodeKey::x).thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z);
+        // Both bounded catalogues compare hundreds of thousands of keys at a window change.
+        // A single comparator avoids the nested dispatch of the five-part combinator chain.
+        double bx=x(),by=y(),bz=z();
+        return (a,b)->{
+            int order=Integer.compare(b.level(),a.level());
+            if(order==0)order=Double.compare(a.distanceSquaredTo(bx,by,bz),b.distanceSquaredTo(bx,by,bz));
+            if(order==0)order=Integer.compare(a.x(),b.x());
+            if(order==0)order=Integer.compare(a.y(),b.y());
+            return order==0?Integer.compare(a.z(),b.z()):order;
+        };
     }
 }

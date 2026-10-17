@@ -1,0 +1,197 @@
+package dev.farfield.lod.selection;
+
+import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.lod.hierarchy.LodNodeIndex;
+import it.unimi.dsi.fastutil.objects.*;
+import java.util.*;
+
+/** Atomic CPU residency admission. Coverage and ordering do not depend on a partly loaded cut. */
+public final class ResidentBudget {
+    private record Cost(long bytes,boolean empty) {}
+    private static final class Group {
+        final LodNodeKey key;final Set<Entry> members=new ReferenceArraySet<>();double rank;
+        Group(LodNodeKey key,double rank){this.key=key;this.rank=rank;}
+    }
+    private static final class Entry {
+        final LodNodeKey key;final Group group;long bytes;boolean empty;int ancestors;
+        Entry(LodNodeKey key,Group group){this.key=key;this.group=group;}
+    }
+    private final LodNodeIndex<Entry> entries;
+    private final Map<LodNodeKey,Group> groups=new Object2ObjectOpenHashMap<>();
+    private final IndexedPriorityHeap<Entry> order=new IndexedPriorityHeap<>(ResidentBudget::compare);
+    // Most sparse-world entries are unique coverage and cannot be retired. Keep
+    // the legal subset indexed rather than scanning those entries on every admission.
+    private final IndexedPriorityHeap<Entry> coveredOrder=new IndexedPriorityHeap<>(ResidentBudget::compare);
+    private final Object2IntOpenHashMap<LodNodeKey> errors=new Object2IntOpenHashMap<>();
+    private final Object2DoubleOpenHashMap<LodNodeKey> incomingPriorities=new Object2DoubleOpenHashMap<>();
+    private final int maxLevel;
+    private long bytes;
+    private int lastPlanExamined;
+    private int empty,nonEmpty;
+    private double x=8,y=8,z=8;
+    private ScreenSpaceView screen;
+    private Set<LodNodeKey> recent=Set.of();
+
+    public ResidentBudget(int maxLevel){this.maxLevel=maxLevel;entries=new LodNodeIndex<>(maxLevel);incomingPriorities.defaultReturnValue(Double.NaN);}
+    public void view(double x,double y,double z){
+        x=center(x);y=center(y);z=center(z);
+        if(x==this.x&&y==this.y&&z==this.z)return;
+        this.x=x;this.y=y;this.z=z;if(screen==null)reorder();
+    }
+    public void put(LodNodeKey key,long bytes,boolean empty){put(key,bytes,empty,0);}
+    public void put(LodNodeKey key,long bytes,boolean empty,int errorCode){
+        error(key,errorCode);
+        var entry=entries.get(key);
+        if(entry!=null){subtract(entry);}else{
+            var groupKey=groupKey(key);var group=groups.get(groupKey);
+            if(group==null){group=new Group(groupKey,rank(groupKey));groups.put(groupKey,group);}
+            entry=new Entry(key,group);entries.put(key,entry);group.members.add(entry);order.add(entry);
+            entry.ancestors=entries.ancestors(key);
+            if(entry.ancestors>0)coveredOrder.add(entry);
+            entries.under(key,false,(ignored,child)->{if(child.ancestors++==0)coveredOrder.add(child);});
+        }
+        entry.bytes=bytes;entry.empty=empty;
+        this.bytes+=bytes;if(empty)this.empty++;else nonEmpty++;
+    }
+    public void remove(LodNodeKey key){
+        error(key,0);errors.removeInt(key);
+        var entry=entries.remove(key);if(entry==null)return;
+        subtract(entry);order.remove(entry);coveredOrder.remove(entry);entry.group.members.remove(entry);
+        if(entry.group.members.isEmpty())groups.remove(entry.group.key);
+        entries.under(key,false,(ignored,child)->{if(--child.ancestors==0)coveredOrder.remove(child);});
+    }
+    private void subtract(Entry entry){bytes-=entry.bytes;if(entry.empty)empty--;else nonEmpty--;}
+    public void clear(){
+        entries.clear();groups.clear();order.clear();coveredOrder.clear();incomingPriorities.clear();errors.clear();lastPlanExamined=0;
+        screen=null;recent=Set.of();bytes=0;empty=nonEmpty=0;
+    }
+    private void error(LodNodeKey key,int code){
+        if(errors.getInt(key)==code)return;
+        var group=groups.get(key);
+        // Remove under the old comparator before changing a group's cached rank.
+        if(group!=null)removeOrder(group);
+        if(code==0)errors.removeInt(key);else errors.put(key,code);incomingPriorities.removeDouble(key);
+        if(group!=null){group.rank=rank(key);addOrder(group);}
+    }
+    public void screen(ScreenSpaceView next){if(next!=screen){screen=next;reorder();}}
+    public void recent(Set<LodNodeKey> next){
+        if(next==recent)return;
+        var affected=new ArrayList<Group>();
+        for(var group:groups.values())if(recent.contains(group.key)!=next.contains(group.key)){
+            removeOrder(group);affected.add(group);
+        }
+        recent=next;incomingPriorities.clear();
+        for(var group:affected){group.rank=rank(group.key);addOrder(group);}
+    }
+    private void removeOrder(Group group){for(var entry:group.members){order.remove(entry);coveredOrder.remove(entry);}}
+    private void addOrder(Group group){for(var entry:group.members){order.add(entry);if(entry.ancestors>0)coveredOrder.add(entry);}}
+    private void reorder(){
+        incomingPriorities.clear();
+        for(var group:groups.values())group.rank=rank(group.key);
+        order.reorder();coveredOrder.reorder();
+    }
+    private LodNodeKey groupKey(LodNodeKey key){return key.level()<maxLevel?key.parent():key;}
+    public double priority(LodNodeKey key){
+        var entry=entries.get(key);return entry==null?groupRank(groupKey(key)):entry.group.rank;
+    }
+    private double groupRank(LodNodeKey key){
+        var group=groups.get(key);if(group!=null)return group.rank;
+        double cached=incomingPriorities.getDouble(key);if(!Double.isNaN(cached))return cached;
+        double value=rank(key);incomingPriorities.put(key,value);return value;
+    }
+    private double rank(LodNodeKey key){
+        return screen==null?score(key,x,y,z):RecentDraws.priority(screen,key,errors.getInt(key),recent);
+    }
+    public double workPriority(LodNodeKey key,long groupBytes){
+        var group=groupKey(key);
+        return screen==null?groupRank(group):RecentDraws.retain(screen.workPriority(group,errors.getInt(group),groupBytes),recent.contains(group));
+    }
+
+    /** Null rejects the entire replacement, leaving the current resident and all other nodes intact. */
+    public List<LodNodeKey> admit(LodNodeKey key,long bytes,boolean empty,long byteLimit,int solidLimit,int emptyLimit){
+        var old=entries.get(key);
+        if(old==null||this.bytes+bytes-old.bytes>byteLimit)byteLimit=ResidencyAdmission.fillLimit(byteLimit);
+        return plan(key,new Cost(bytes,empty),byteLimit,solidLimit,emptyLimit,false);
+    }
+    /** Explicit budget reduction must fit the new cap; discard detail before coarse coverage. */
+    public List<LodNodeKey> trim(long byteLimit,int solidLimit,int emptyLimit){return plan(null,null,byteLimit,solidLimit,emptyLimit,true);}
+    public List<LodNodeKey> trimPreservingCoverage(long byteLimit,int solidLimit,int emptyLimit){return plan(null,null,byteLimit,solidLimit,emptyLimit,true,true);}
+    private List<LodNodeKey> plan(LodNodeKey requested,Cost incoming,long byteLimit,int solidLimit,int emptyLimit,boolean force){
+        return plan(requested,incoming,byteLimit,solidLimit,emptyLimit,force,false);
+    }
+    private List<LodNodeKey> plan(LodNodeKey requested,Cost incoming,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve){
+        lastPlanExamined=0;
+        long total=bytes;int solids=nonEmpty,empties=empty;
+        if(incoming!=null){
+            var old=entries.get(requested);
+            if(old!=null){total-=old.bytes;if(old.empty)empties--;else solids--;}
+            total+=incoming.bytes();if(incoming.empty())empties++;else solids++;
+        }
+        if(total<=byteLimit&&solids<=solidLimit&&empties<=emptyLimit)return List.of();
+        var victims=new ArrayList<LodNodeKey>();var removed=new HashSet<Entry>();var examined=new HashSet<LodNodeKey>();
+        var requestedGroup=requested==null?null:groupKey(requested);
+        double requestedRank=requested==null?0:groupRank(requestedGroup);
+        boolean coverage=requested!=null;
+        if(coverage)for(var a=requested;a.level()<maxLevel;){a=a.parent();if(entries.containsKey(a)){coverage=false;break;}}
+        for(var iterator=candidates(requested,force,preserve);iterator.hasNext();){
+            var entry=iterator.next();lastPlanExamined++;var key=entry.key;
+            if(!force&&!coverage&&compare(entry,requested,requestedGroup,requestedRank)<=0)break;
+            if(key.equals(requested)||removed.contains(entry))continue;
+            if(!ResidencyAdmission.relieves(entry.empty,solids>solidLimit,empties>emptyLimit,total>byteLimit))continue;
+            if(!force&&!requested.contains(key)&&entry.ancestors==0)continue;
+            if(preserve&&entry.ancestors==0)continue;
+            Iterable<Entry> branch;
+            var parent=key.level()<maxLevel?entry.group.key:null;
+            if(parent!=null&&entries.containsKey(parent)){
+                if(!examined.add(parent))continue;
+                // Retire the complete finer representation while retaining its parent.
+                if(!force&&parent.contains(requested)&&!parent.equals(requested))continue;
+                branch=entries.valuesUnder(parent,false);
+            }else{
+                branch=entries.valuesUnder(key,true);
+            }
+            boolean protectsIncoming=false;
+            if(!force)for(var victim:branch)if(victim.key.equals(requested)||!coverage&&compare(victim,requested,requestedGroup,requestedRank)<=0){protectsIncoming=true;break;}
+            if(protectsIncoming)continue;
+            for(var victim:branch)if(removed.add(victim)){
+                victims.add(victim.key);total-=victim.bytes;if(victim.empty)empties--;else solids--;
+            }
+            if(total<=byteLimit&&solids<=solidLimit&&empties<=emptyLimit)return List.copyOf(victims);
+        }
+        return null;
+    }
+    public int lastPlanExamined(){return lastPlanExamined;}
+    private Iterator<Entry> candidates(LodNodeKey requested,boolean force,boolean preserve){
+        if(force)return (preserve?coveredOrder:order).descendingIterator();
+        // An incoming coarse ancestor can replace its own formerly unique children.
+        // Merge only that exceptional subtree with the already covered global set.
+        var extra=new TreeSet<Entry>(ResidentBudget::compare);
+        entries.under(requested,false,(ignored,entry)->{if(entry.ancestors==0)extra.add(entry);});
+        var a=coveredOrder.descendingIterator();if(extra.isEmpty())return a;
+        var b=extra.descendingIterator();
+        return new Iterator<>(){
+            Entry left=a.hasNext()?a.next():null,right=b.hasNext()?b.next():null;
+            public boolean hasNext(){return left!=null||right!=null;}
+            public Entry next(){
+                if(!hasNext())throw new NoSuchElementException();
+                if(right==null||left!=null&&compare(left,right)>=0){var value=left;left=a.hasNext()?a.next():null;return value;}
+                var value=right;right=b.hasNext()?b.next():null;return value;
+            }
+        };
+    }
+    private static int compare(Entry a,Entry b){return compare(a,b.key,b.group.key,b.group.rank);}
+    private static int compare(Entry a,LodNodeKey b,LodNodeKey gb,double rank){
+        var key=a.key;var ga=a.group.key;int c=Double.compare(a.group.rank,rank);
+        if(c==0)c=Integer.compare(gb.level(),ga.level());
+        if(c==0)c=Integer.compare(ga.x(),gb.x());
+        if(c==0)c=Integer.compare(ga.y(),gb.y());
+        if(c==0)c=Integer.compare(ga.z(),gb.z());
+        if(c==0)c=Integer.compare(b.level(),key.level());
+        if(c==0)c=Integer.compare(key.x(),b.x());
+        if(c==0)c=Integer.compare(key.y(),b.y());
+        return c==0?Integer.compare(key.z(),b.z()):c;
+    }
+    public static double priority(LodNodeKey key,double x,double y,double z){return score(key,center(x),center(y),center(z));}
+    private static double center(double coordinate){return Math.floor(coordinate/16)*16+8;}
+    private static double score(LodNodeKey key,double x,double y,double z){double span=key.spanBlocks();return key.distanceSquaredTo(x,y,z)/(span*span);}
+}

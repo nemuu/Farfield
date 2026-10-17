@@ -21,6 +21,29 @@ public record LodNodeKey(int level, int x, int y, int z) {
         int span = 1 << level;
         return new LodNodeKey(level, Math.floorDiv(sectionX, span), Math.floorDiv(sectionY, span), Math.floorDiv(sectionZ, span));
     }
+    /**
+     * Mix each coordinate before combining it. The record's default polynomial
+     * gives nearby grid nodes correlated hashes (and identical hashes for e.g.
+     * y + 1, z - 31). Immutable sets use linear probing, so a live resident
+     * snapshot can otherwise spend hundreds of milliseconds probing clusters.
+     * Storage keys still encode the four coordinates directly.
+     */
+    @Override public int hashCode() {
+        int hash = mixCoordinate(0, level);
+        hash = mixCoordinate(hash, x);
+        hash = mixCoordinate(hash, y);
+        hash = mixCoordinate(hash, z);
+        hash ^= 16;
+        hash ^= hash >>> 16;
+        hash *= 0x85ebca6b;
+        hash ^= hash >>> 13;
+        hash *= 0xc2b2ae35;
+        return hash ^ (hash >>> 16);
+    }
+    private static int mixCoordinate(int hash, int coordinate) {
+        int mixed = Integer.rotateLeft(coordinate * 0xcc9e2d51, 15) * 0x1b873593;
+        return Integer.rotateLeft(hash ^ mixed, 13) * 5 + 0xe6546b64;
+    }
     public LodNodeKey parent() {
         if (level == MAX_LEVEL) throw new IllegalStateException("Maximum level has no parent");
         return new LodNodeKey(level + 1, Math.floorDiv(x, 2), Math.floorDiv(y, 2), Math.floorDiv(z, 2));

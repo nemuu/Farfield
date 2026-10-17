@@ -3,7 +3,6 @@ package dev.farfield.lod;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.TreeSet;
-import java.util.HashMap;
 
 /** Greedily merges exposed faces of equal color, independently of the game's rendering backend. */
 public final class TileMesher {
@@ -24,55 +23,67 @@ public final class TileMesher {
 
     private TileMesher() {}
 
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+
+    /** Conservative output bound without face extraction or allocating a copied voxel array. */
+    public static long maximumQuadCount(VoxelTile tile) {
+        long count=tile.detailMesh().quadCount();
+        int cells=tile.width()*tile.height()*tile.depth();
+        for(int i=0;i<cells;i++)if(tile.colorAt(i)!=0&&!tile.isDetailedCell(i))count+=6;
+        if(tile.hasFluid())count+=maximumQuadCount(tile.fluid());
+        return Math.min(count,QuadMesh.MAX_QUADS);
+    }
+    private static final java.util.function.BooleanSupplier NEVER_CANCELLED = () -> false;
+
     /** Emits packed greedy quads directly, without creating expanded positions or vertex colors. */
-    public static QuadMesh quads(VoxelTile tile) {
-        Objects.requireNonNull(tile, "tile");
-        QuadMesh solid = quadsChannel(tile, tile);
-        QuadMesh combined = tile.hasFluid() ? merge(solid, quadsChannel(tile.fluid(), tile)) : solid;
+    public static QuadMesh quads(VoxelTile tile) { return quads(tile, NEVER_CANCELLED); }
+
+    /** Cancellation is checked between slices, never from an individual surface comparison. */
+    public static QuadMesh quads(VoxelTile tile, java.util.function.BooleanSupplier cancelled) {
+        Objects.requireNonNull(tile, "tile"); Objects.requireNonNull(cancelled, "cancelled");
+        QuadMesh solid = quadsChannel(tile, tile, cancelled);
+        QuadMesh combined = tile.hasFluid() ? merge(solid, quadsChannel(tile.fluid(), tile, cancelled)) : solid;
+        checkCancelled(cancelled);
         return combined.spatiallyOrderTranslucent();
     }
 
-    private static QuadMesh quadsChannel(VoxelTile tile, VoxelTile detailOwner) {
-        int maskSize = Math.max(tile.width() * tile.height(),
-                Math.max(tile.width() * tile.depth(), tile.height() * tile.depth()));
-        int[] mask = new int[maskSize];
-        String[] tileKeys = tile.materialKeys();
-        boolean[] usedMaterials = new boolean[tileKeys.length];
-        int count = packedRectangles(tile, detailOwner, mask, null, usedMaterials, null, null);
-        QuadMesh details = tile.detailMesh();
-        if ((long) count + details.quadCount() > QuadMesh.MAX_QUADS) {
-            throw new IllegalArgumentException("Tile produces too many quads: " + count);
-        }
-        int total = count + details.quadCount();
-        int[] words = new int[total * QuadMesh.WORDS_PER_QUAD];
-        var usedKeys = new TreeSet<String>();
-        usedKeys.add("");
-        for (int i = 1; i < tileKeys.length; i++) if (usedMaterials[i]) usedKeys.add(tileKeys[i]);
-        String[] detailKeys = details.materialKeys();
-        for (int quad = 0; quad < details.quadCount(); quad++) usedKeys.add(detailKeys[details.materialId(quad)]);
-        if (usedKeys.size() > VoxelTile.MAX_MATERIALS) throw new IllegalArgumentException("Combined mesh palette exceeds limit");
-        String[] meshKeys = usedKeys.toArray(String[]::new);
-        var meshIds = new HashMap<String, Integer>();
-        for (int i = 0; i < meshKeys.length; i++) meshIds.put(meshKeys[i], i);
-        int[] remap = new int[tileKeys.length];
-        for (int i = 0; i < tileKeys.length; i++) remap[i] = meshIds.getOrDefault(tileKeys[i], 0);
-        int[] coarseLights=tile.cellSize()>1?new int[count]:null;
-        packedRectangles(tile, detailOwner, mask, words, null, remap, coarseLights);
-        int[] detailWords = details.words();
-        System.arraycopy(detailWords, 0, words, count * QuadMesh.WORDS_PER_QUAD, detailWords.length);
-        for (int quad = 0; quad < details.quadCount(); quad++) {
-            int offset = (count + quad) * QuadMesh.WORDS_PER_QUAD + 6;
-            words[offset] = (words[offset] & 0xffff0000) | meshIds.get(detailKeys[details.materialId(quad)]);
-        }
-        boolean litCorners=false;
-        for(int quad=0;quad<count;quad++)if((words[quad*QuadMesh.WORDS_PER_QUAD+6]&QuadMesh.COARSE_LIGHT_FLAG)!=0){litCorners=true;break;}
-        int[] attributes = details.quadCount() == 0 && !litCorners ? new int[0] : new int[total * QuadMesh.CORNER_WORDS];
-        if(litCorners)for(int quad=0;quad<count;quad++)if((words[quad*QuadMesh.WORDS_PER_QUAD+6]&QuadMesh.COARSE_LIGHT_FLAG)!=0){
-            for(int corner=0;corner<4;corner++)attributes[quad*QuadMesh.CORNER_WORDS+corner]=words[quad*QuadMesh.WORDS_PER_QUAD+7];
-            attributes[quad*QuadMesh.CORNER_WORDS+4]=coarseLights[quad];
-        }
-        for (int quad = 0; quad < details.quadCount(); quad++) details.copyCornerAttributes(quad, attributes, count + quad);
-        return new QuadMesh(words, total, meshKeys, attributes);
+    private static void checkCancelled(java.util.function.BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
+    }
+
+    private static QuadMesh quadsChannel(VoxelTile tile, VoxelTile owner, java.util.function.BooleanSupplier cancelled) {
+        Scratch scratch = SCRATCH.get();
+        try {
+            scratch.reset(tile.materialKeyCount());
+            packedRectangles(tile, owner, scratch, cancelled);
+            int count = scratch.count;
+            QuadMesh details = tile.detailMesh();
+            int total = Math.addExact(count, details.quadCount());
+            if (total > QuadMesh.MAX_QUADS) throw new IllegalArgumentException("Tile produces too many quads: " + total);
+            var used = new TreeSet<String>(); used.add("");
+            for (int i = 1; i < tile.materialKeyCount(); i++) if (scratch.used[i]) used.add(tile.materialKeyAt(i));
+            for (int q = 0; q < details.quadCount(); q++) used.add(details.materialKeyAt(details.materialId(q)));
+            if (used.size() > VoxelTile.MAX_MATERIALS) throw new IllegalArgumentException("Combined mesh palette exceeds limit");
+            String[] keys = used.toArray(String[]::new);
+            int[] remap = new int[tile.materialKeyCount()];
+            for (int i = 1; i < remap.length; i++) if (scratch.used[i]) remap[i] = Arrays.binarySearch(keys, tile.materialKeyAt(i));
+            int[] words = Arrays.copyOf(scratch.words, total * QuadMesh.WORDS_PER_QUAD);
+            for (int q = 0; q < count; q++) { int at = q * 8 + 6; words[at] = (words[at] & 0xffff0000) | remap[words[at] & 65535]; }
+            int[] detailRemap = new int[details.materialKeyCount()];
+            for (int i = 1; i < detailRemap.length; i++) detailRemap[i] = Arrays.binarySearch(keys, details.materialKeyAt(i));
+            for (int q = 0; q < details.quadCount(); q++) {
+                int at = (count + q) * 8;
+                for (int i = 0; i < 8; i++) words[at + i] = details.wordAt(q * 8 + i);
+                words[at + 6] = (words[at + 6] & 0xffff0000) | detailRemap[words[at + 6] & 65535];
+            }
+            int[] attributes = details.quadCount() == 0 && !scratch.lit ? new int[0] : new int[total * QuadMesh.CORNER_WORDS];
+            if (scratch.lit) for (int q = 0; q < count; q++) if ((words[q * 8 + 6] & QuadMesh.COARSE_LIGHT_FLAG) != 0) {
+                Arrays.fill(attributes, q * 5, q * 5 + 4, words[q * 8 + 7]);
+                attributes[q * 5 + 4] = scratch.lights[q];
+            }
+            for (int q = 0; q < details.quadCount(); q++) details.copyCornerAttributes(q, attributes, count + q);
+            return QuadMesh.takeOwnership(words, total, keys, attributes);
+        } finally { scratch.trim(); }
     }
 
     private static QuadMesh merge(QuadMesh first, QuadMesh second) {
@@ -81,106 +92,147 @@ public final class TileMesher {
         int count = Math.addExact(first.quadCount(), second.quadCount());
         if (count > QuadMesh.MAX_QUADS) throw new IllegalArgumentException("Combined solid/fluid geometry exceeds limit");
         var keys = new TreeSet<String>();
-        keys.addAll(Arrays.asList(first.materialKeys())); keys.addAll(Arrays.asList(second.materialKeys()));
+        for (int i=0;i<first.materialKeyCount();i++) keys.add(first.materialKeyAt(i));
+        for (int i=0;i<second.materialKeyCount();i++) keys.add(second.materialKeyAt(i));
         if (keys.size() > VoxelTile.MAX_MATERIALS) throw new IllegalArgumentException("Combined solid/fluid palette exceeds limit");
         String[] palette = keys.toArray(String[]::new);
-        var ids = new HashMap<String, Integer>();
-        for (int i = 0; i < palette.length; i++) ids.put(palette[i], i);
-        int[] words = new int[count * QuadMesh.WORDS_PER_QUAD];
-        int[] attributes = first.hasCornerAttributes() || second.hasCornerAttributes()
-                ? new int[count * QuadMesh.CORNER_WORDS] : new int[0];
+        int[] words = new int[count * 8];
+        int[] attributes = first.hasCornerAttributes() || second.hasCornerAttributes() ? new int[count * 5] : new int[0];
         int base = 0;
         for (QuadMesh mesh : new QuadMesh[]{first, second}) {
-            int[] data = mesh.words(); String[] source = mesh.materialKeys();
-            for (int quad = 0; quad < mesh.quadCount(); quad++) {
-                int offset = quad * QuadMesh.WORDS_PER_QUAD + 6;
-                data[offset] = (data[offset] & 0xffff0000) | ids.get(source[mesh.materialId(quad)]);
-                if (attributes.length != 0) mesh.copyCornerAttributes(quad, attributes, base / QuadMesh.WORDS_PER_QUAD + quad);
+            int[] remap = new int[mesh.materialKeyCount()];
+            for (int i=1;i<remap.length;i++) remap[i]=Arrays.binarySearch(palette,mesh.materialKeyAt(i));
+            for (int q=0;q<mesh.quadCount();q++) {
+                int at=(base+q)*8;
+                for (int i=0;i<8;i++) words[at+i]=mesh.wordAt(q*8+i);
+                words[at+6]=(words[at+6]&0xffff0000)|remap[words[at+6]&65535];
+                if(attributes.length!=0)mesh.copyCornerAttributes(q,attributes,base+q);
             }
-            System.arraycopy(data, 0, words, base, data.length); base += data.length;
+            base+=mesh.quadCount();
         }
-        return new QuadMesh(words, count, palette, attributes);
+        return QuadMesh.takeOwnership(words,count,palette,attributes);
     }
 
-    // Kept separate from the original expanded mesher so mesh() remains an independent
-    // geometry reference. Both traversals greedily consume equal-color face masks.
-    private static int packedRectangles(VoxelTile tile, VoxelTile detailOwner, int[] mask, int[] words,
-                                        boolean[] usedMaterials, int[] remap, int[] coarseLights) {
-        int[] dimensions = {tile.width(), tile.height(), tile.depth()};
-        int count = 0;
-        float[] corners = words == null ? null : new float[12];
-        for (int face = 0; face < 6; face++) {
-            int axis = face / 2;
-            int uAxis = (axis + 1) % 3;
-            int vAxis = (axis + 2) % 3;
-            int width = dimensions[uAxis];
-            int height = dimensions[vAxis];
-            for (int slice = 0; slice < dimensions[axis]; slice++) {
-                for (int v = 0; v < height; v++) {
-                    for (int u = 0; u < width; u++) {
-                        int x = axis == 0 ? slice : uAxis == 0 ? u : v;
-                        int y = axis == 1 ? slice : uAxis == 1 ? u : v;
-                        int z = axis == 2 ? slice : uAxis == 2 ? u : v;
-                        int index = x + z * tile.width() + y * tile.width() * tile.depth();
-                        mask[u + v * width] = !detailOwner.isDetailedCell(index) && tile.colorAt(index) != 0
-                                && !solidOccludesFluid(tile, detailOwner, index, face)
-                                && exposedMaterial(tile, detailOwner, x, y, z, index, face) ? index + 1 : 0;
-                    }
+    /** The bit path changes candidate enumeration, not greedy order or surface equivalence. */
+    private static void packedRectangles(VoxelTile tile, VoxelTile owner, Scratch out,
+                                         java.util.function.BooleanSupplier cancelled) {
+        boolean bits=tile==owner && tile.width()<=64 && tile.height()<=64 && tile.depth()<=64;
+        if(bits)out.buildMasks(tile,cancelled);
+        for(int face=0;face<6;face++) {
+            int axis=face/2,uAxis=(axis+1)%3,vAxis=(axis+2)%3;
+            int width=axisSize(tile,uAxis),height=axisSize(tile,vAxis);
+            int du=uAxis==0?1:uAxis==1?tile.width()*tile.depth():tile.width();
+            int dv=vAxis==0?1:vAxis==1?tile.width()*tile.depth():tile.width();
+            int ds=axis==0?1:axis==1?tile.width()*tile.depth():tile.width();
+            if(!bits && out.mask.length<width*height)out.mask=new int[width*height];
+            for(int slice=0;slice<axisSize(tile,axis);slice++) {
+                checkCancelled(cancelled);
+                if(!bits)for(int v=0;v<height;v++)for(int u=0;u<width;u++) {
+                    int x=axis==0?slice:uAxis==0?u:v,y=axis==1?slice:uAxis==1?u:v,z=axis==2?slice:uAxis==2?u:v;
+                    int cell=slice*ds+u*du+v*dv;
+                    out.mask[u+v*width]=!owner.isDetailedCell(cell)&&tile.colorAt(cell)!=0
+                            &&!solidOccludesFluid(tile,owner,cell,face)&&exposedMaterial(tile,owner,x,y,z,cell,face)?cell+1:0;
                 }
-                for (int v = 0; v < height; v++) {
-                    for (int u = 0; u < width;) {
-                        int cell = mask[u + v * width] - 1;
-                        if (cell < 0) {
-                            u++;
-                            continue;
-                        }
-                        int spanU = 1;
-                        while (u + spanU < width && sameSurface(tile, cell, mask[u + spanU + v * width] - 1)) spanU++;
-                        int spanV = 1;
-                        rows:
-                        while (v + spanV < height) {
-                            for (int offset = 0; offset < spanU; offset++) {
-                                if (!sameSurface(tile, cell, mask[u + offset + (v + spanV) * width] - 1)) break rows;
-                            }
-                            spanV++;
-                        }
-                        int material = tile.materialIdAt(cell);
-                        if (usedMaterials != null) usedMaterials[material] = true;
-                        if (words != null) {
-                            int x = axis == 0 ? slice : uAxis == 0 ? u : v;
-                            int y = axis == 1 ? slice : uAxis == 1 ? u : v;
-                            int z = axis == 2 ? slice : uAxis == 2 ? u : v;
-                            int sizeX = axis == 0 ? 1 : uAxis == 0 ? spanU : spanV;
-                            int sizeY = axis == 1 ? 1 : uAxis == 1 ? spanU : spanV;
-                            int sizeZ = axis == 2 ? 1 : uAxis == 2 ? spanU : spanV;
-                            for (int corner = 0; corner < 4; corner++) {
-                                int[] point = FACE_CORNERS[face][corner];
-                                corners[corner * 3] = (float) ((long) x + point[0] * sizeX) * tile.cellSize();
-                                corners[corner * 3 + 1] = (float) ((long) y + point[1] * sizeY) * tile.cellSize();
-                                corners[corner * 3 + 2] = (float) ((long) z + point[2] * sizeZ) * tile.cellSize();
-                            }
-                            int color = material == 0 ? shade(tile.colorAt(cell), FACE_BRIGHTNESS[face]) : tile.tintAt(cell);
-                            QuadMesh.writeQuad(words, count, corners, remap[material], tile.lightAt(cell),
-                                    face, tile.layerAt(cell), color, false);
-                            if(coarseLights!=null && material!=0) {
-                                int lights=cornerLights(tile,detailOwner,face,slice,u,v,spanU,spanV);
-                                if(lightRange(lights)>1) {
-                                    words[count*QuadMesh.WORDS_PER_QUAD+6]|=QuadMesh.COARSE_LIGHT_FLAG;
-                                    coarseLights[count]=lights;
-                                }
-                            }
-                        }
-                        count++;
-                        for (int row = 0; row < spanV; row++) {
-                            int start = u + (v + row) * width;
-                            Arrays.fill(mask, start, start + spanU, 0);
-                        }
-                        u += spanU;
+                long[] rows=out.faces[face];
+                for(int v=0;v<height;v++)for(int u=0;u<width;) {
+                    int row=slice*height+v,cell;
+                    if(bits) {
+                        long active=rows[row];if(active==0)break;
+                        u=Long.numberOfTrailingZeros(active);cell=slice*ds+u*du+v*dv;
+                    } else {cell=out.mask[u+v*width]-1;if(cell<0){u++;continue;}}
+                    int spanU=1;
+                    while(u+spanU<width && (bits ? (rows[row]&(1L<<(u+spanU)))!=0 && sameSurface(tile,cell,cell+spanU*du,face)
+                            : sameSurface(tile,cell,out.mask[u+spanU+v*width]-1,face)))spanU++;
+                    long range=spanU==64?-1L:((1L<<spanU)-1)<<u;
+                    int spanV=1;
+                    rowsLoop:while(v+spanV<height) {
+                        if(bits && (rows[row+spanV]&range)!=range)break;
+                        for(int offset=0;offset<spanU;offset++)if(!sameSurface(tile,cell,bits?cell+offset*du+spanV*dv:out.mask[u+offset+(v+spanV)*width]-1,face))break rowsLoop;
+                        spanV++;
                     }
+                    out.emit(tile,owner,face,slice,u,v,spanU,spanV,cell);
+                    for(int y=0;y<spanV;y++) {
+                        if(bits)rows[row+y]&=~range;
+                        else Arrays.fill(out.mask,u+(v+y)*width,u+(v+y)*width+spanU,0);
+                    }
+                    u+=spanU;
                 }
             }
         }
-        return count;
+    }
+
+    /** Thread-owned buffers, with a fixed retention ceiling even after a pathological tile. */
+    private static final class Scratch {
+        int[] words=new int[2048],lights=new int[256],mask=new int[0];
+        boolean[] used=new boolean[0]; boolean lit; int count;
+        final float[] corners=new float[12];
+        final long[][] faces=new long[6][],occlusion=new long[6][];
+        long[] occupied=new long[0];
+        void reset(int materials){count=0;lit=false;if(used.length<materials)used=new boolean[materials];else Arrays.fill(used,0,materials,false);}
+        void trim(){if(words.length>65536)words=new int[2048];if(lights.length>8192)lights=new int[256];if(mask.length>65536)mask=new int[0];}
+        void emit(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV,int cell) {
+            if(count>=QuadMesh.MAX_QUADS)throw new IllegalArgumentException("Tile produces too many quads");
+            if((count+1)*8>words.length)words=Arrays.copyOf(words,Math.min(QuadMesh.MAX_QUADS*8,Math.max((count+1)*8,words.length*2)));
+            int axis=face/2,uAxis=(axis+1)%3;
+            int x=axis==0?slice:uAxis==0?u:v,y=axis==1?slice:uAxis==1?u:v,z=axis==2?slice:uAxis==2?u:v;
+            int sx=axis==0?1:uAxis==0?spanU:spanV,sy=axis==1?1:uAxis==1?spanU:spanV,sz=axis==2?1:uAxis==2?spanU:spanV;
+            for(int c=0;c<4;c++) {
+                int[] point=FACE_CORNERS[face][c];
+                corners[c*3]=(float)((long)x+point[0]*sx)*tile.cellSize();
+                corners[c*3+1]=(float)((long)y+point[1]*sy)*tile.cellSize();
+                corners[c*3+2]=(float)((long)z+point[2]*sz)*tile.cellSize();
+            }
+            int material=tile.materialIdAt(cell);used[material]=true;
+            int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
+            QuadMesh.writeQuad(words,count,corners,material,tile.faceLight(cell,face),face,tile.layerAt(cell),color,false);
+            if(tile.cellSize()>1 && material!=0) {
+                int light=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);
+                if(lightRange(light)>1) {
+                    if(count>=lights.length)lights=Arrays.copyOf(lights,Math.max(count+1,lights.length*2));
+                    words[count*8+6]|=QuadMesh.COARSE_LIGHT_FLAG;lights[count]=light;lit=true;
+                }
+            }
+            count++;
+        }
+        void buildMasks(VoxelTile tile,java.util.function.BooleanSupplier cancelled) {
+            int w=tile.width(),h=tile.height(),d=tile.depth(),size=h*d;
+            if(occupied.length<size)occupied=new long[size];else Arrays.fill(occupied,0,size,0L);
+            for(int f=0;f<6;f++) {
+                if(occlusion[f]==null||occlusion[f].length<size)occlusion[f]=new long[size];else Arrays.fill(occlusion[f],0,size,0L);
+                int planeRows=axisSize(tile,f/2)*axisSize(tile,(f/2+2)%3);
+                if(faces[f]==null||faces[f].length<planeRows)faces[f]=new long[planeRows];else Arrays.fill(faces[f],0,planeRows,0L);
+            }
+            for(int y=0;y<h;y++) {
+                checkCancelled(cancelled);
+                for(int z=0;z<d;z++)for(int x=0;x<w;x++) {
+                    int row=z+y*d,cell=x+row*w;
+                    if(tile.colorAt(cell)==0||tile.isDetailedCell(cell))continue;
+                    long bit=1L<<x;occupied[row]|=bit;int obstruction=tile.occlusionAt(cell);
+                    for(int f=0;f<6;f++)if((obstruction&(1<<f))!=0)occlusion[f][row]|=bit;
+                }
+            }
+            for(int f=0;f<6;f++)for(int y=0;y<h;y++)for(int z=0;z<d;z++) {
+                int row=z+y*d;
+                long hidden=switch(f) {
+                    case 0 -> occlusion[1][row]<<1;
+                    case 1 -> occlusion[0][row]>>>1;
+                    case 2 -> y==0?0:occlusion[3][row-d];
+                    case 3 -> y+1==h?0:occlusion[2][row+d];
+                    case 4 -> z==0?0:occlusion[5][row-1];
+                    default -> z+1==d?0:occlusion[4][row+1];
+                };
+                long visible=occupied[row]&~hidden;
+                while(visible!=0) {
+                    int x=Long.numberOfTrailingZeros(visible);visible&=visible-1;
+                    int cell=x+row*w;
+                    if(tile.layerAt(cell)==2&&!exposedMaterial(tile,tile,x,y,z,cell,f))continue;
+                    int slice=f/2==0?x:f/2==1?y:z;
+                    int u=f/2==0?y:f/2==1?z:x;
+                    int v=f/2==0?z:f/2==1?x:y;
+                    faces[f][slice*axisSize(tile,(f/2+2)%3)+v]|=1L<<u;
+                }
+            }
+        }
     }
 
     /** Average exposed surface cells around each vertex; keep the uniform fast path for tiny differences. */
@@ -199,7 +251,7 @@ public final class TileMesher {
                 int z=axis==2?slice:uAxis==2?su:sv;
                 int index=x+z*tile.width()+y*tile.width()*tile.depth();
                 if(tile.colorAt(index)==0||owner.isDetailedCell(index)||!exposedMaterial(tile,owner,x,y,z,index,face))continue;
-                int light=tile.lightAt(index);block+=light&15;sky+=(light>>>4)&15;samples++;
+                int light=tile.faceLight(index,face);block+=light&15;sky+=(light>>>4)&15;samples++;
             }
             if(samples==0) {
                 int centerU=Math.clamp(vertexU==u+spanU?vertexU-1:vertexU,0,axisSize(tile,uAxis)-1);
@@ -207,7 +259,7 @@ public final class TileMesher {
                 int x=axis==0?slice:uAxis==0?centerU:centerV;
                 int y=axis==1?slice:uAxis==1?centerU:centerV;
                 int z=axis==2?slice:uAxis==2?centerU:centerV;
-                int fallback=tile.light(x,y,z);block=fallback&15;sky=(fallback>>>4)&15;samples=1;
+                int fallback=tile.faceLight(x+z*tile.width()+y*tile.width()*tile.depth(),face);block=fallback&15;sky=(fallback>>>4)&15;samples=1;
             }
             packed|=((Math.round((float)block/samples)&15)|((Math.round((float)sky/samples)&15)<<4))<<(corner*8);
         }
@@ -225,9 +277,9 @@ public final class TileMesher {
         return Math.max(maxBlock-minBlock,maxSky-minSky);
     }
 
-    private static boolean sameSurface(VoxelTile tile, int first, int other) {
+    private static boolean sameSurface(VoxelTile tile, int first, int other, int face) {
         if (other < 0 || tile.materialIdAt(first) != tile.materialIdAt(other)
-                || tile.layerAt(first) != tile.layerAt(other) || tile.lightAt(first) != tile.lightAt(other)) return false;
+                || tile.layerAt(first) != tile.layerAt(other) || tile.faceLight(first,face) != tile.faceLight(other,face)) return false;
         return tile.materialIdAt(first) == 0 ? tile.colorAt(first) == tile.colorAt(other) : tile.tintAt(first) == tile.tintAt(other);
     }
 
@@ -246,6 +298,30 @@ public final class TileMesher {
         return tile.layerAt(index) != 2 || tile.layerAt(other) != 2
                 || tile.materialIdAt(index) != tile.materialIdAt(other)
                 || (tile.materialIdAt(index) == 0 && tile.colorAt(index) != tile.colorAt(other));
+    }
+
+    static boolean patchFace(VoxelTile channel,VoxelTile owner,int cell,int face){
+        int x=cell%channel.width(),y=cell/(channel.width()*channel.depth()),z=cell/channel.width()%channel.depth();
+        return channel.colorAt(cell)!=0&&!owner.isDetailedCell(cell)&&!solidOccludesFluid(channel,owner,cell,face)
+                &&exposedMaterial(channel,owner,x,y,z,cell,face);
+    }
+    /** Unmerged source-cell face for a bounded coarse surface patch. Uses the ordinary mesher's lighting rules. */
+    static void writePatchFace(VoxelTile tile,VoxelTile owner,int cell,int face,int material,int[] words,int quad,int[] attributes,float[] positions){
+        int x=cell%tile.width(),y=cell/(tile.width()*tile.depth()),z=cell/tile.width()%tile.depth();
+        for(int c=0;c<4;c++){
+            var corner=FACE_CORNERS[face][c];positions[c*3]=(x+corner[0])*tile.cellSize();
+            positions[c*3+1]=(y+corner[1])*tile.cellSize();positions[c*3+2]=(z+corner[2])*tile.cellSize();
+        }
+        int color=tile.materialIdAt(cell)==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
+        int light=tile.faceLight(cell,face);
+        QuadMesh.writeQuad(words,quad,positions,material,light,face,tile.layerAt(cell),color,false);
+        int lights=light*0x01010101;
+        if(tile.cellSize()>1&&material!=0){
+            int axis=face/2,slice=axis==0?x:axis==1?y:z,u=axis==0?y:axis==1?z:x,v=axis==0?z:axis==1?x:y;
+            int sampled=cornerLights(tile,owner,face,slice,u,v,1,1);
+            if(lightRange(sampled)>1){words[quad*8+6]|=QuadMesh.COARSE_LIGHT_FLAG;lights=sampled;}
+        }
+        Arrays.fill(attributes,quad*5,quad*5+4,color);attributes[quad*5+4]=lights;
     }
 
     private static boolean solidOccludesFluid(VoxelTile channel, VoxelTile owner, int index, int face) {

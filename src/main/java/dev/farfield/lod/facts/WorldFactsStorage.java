@@ -20,25 +20,39 @@ public final class WorldFactsStorage implements AutoCloseable {
     public static final String NAMESPACE=WorldDatabase.NAMESPACE;
     public static final int MAX_PAYLOAD_BYTES=8*1024*1024,MAX_BATCH_SECTIONS=256;
     private static final long MAX_BATCH_BYTES=32L*1024*1024;
-    private static final int MAGIC=0x46464642,VERSION=1,HEADER_BYTES=28;
+    private static final int MAGIC=0x46464642,VERSION=2,HEADER_BYTES=28;
     private static final byte[] DIMENSION=ascii("facts.dimension"),EPOCH=ascii("facts.epoch"),NEXT_MAPPING=ascii("mappings.next");
+    private static final byte[] CORE_SECTIONS=ascii("cores.sections"),CORE_COLUMNS=ascii("cores.completeColumns");
     private final WorldDatabase database;
+    private final boolean legacyWrite;
+    private final LinkedHashMap<String,FactPage> pageCache=new LinkedHashMap<>(128,.75f,true);
+    private long pageCacheVersion=-1;
+    private long pageCacheBytes,pagesWritten,pagesReused,pageReadHits;
+    private static final long PAGE_CACHE_BYTES=8L*1024*1024;
     private final int minY,height;
     private long epoch,savedSections,skippedUnchanged,committedBatches,encodedBytes;
     private boolean closed;
     private final Set<WindowScan> scans=Collections.newSetFromMap(new IdentityHashMap<>());
     private final LinkedHashSet<LodNodeKey> rejectedKeys=new LinkedHashSet<>();
-    private record SourceMeta(long revision,String hash) {}
+    private record SourceMeta(long revision,String hash,boolean core) {}
+    private record StoredSource(long revision,CoreSectionSource core,WorldSectionFacts facts) {}
+    private final LinkedHashMap<LodNodeKey,StoredSource> coreCache=new LinkedHashMap<>(128,.75f,true);
+    private long coreCacheBytes,coresWritten,coresReused,coreReadHits;
+    private long coreSections,coreCompleteColumns;
 
-    public WorldFactsStorage(Path generationRoot,int minY,int height)throws IOException {
-        WorldSectionFacts.validateDimension(minY,height);this.minY=minY;this.height=height;
-        database=new WorldDatabase(generationRoot);
+
+    public WorldFactsStorage(Path generationRoot,int minY,int height)throws IOException {this(generationRoot,minY,height,false);}
+    private WorldFactsStorage(Path generationRoot,int minY,int height,boolean legacyWrite)throws IOException {
+        WorldSectionFacts.validateDimension(minY,height);this.minY=minY;this.height=height;this.legacyWrite=legacyWrite;
+        database=legacyWrite?WorldDatabase.legacyExport(generationRoot):new WorldDatabase(generationRoot);
         try{
             byte[] dimension=database.get(Family.META,DIMENSION);
             byte[] expected=ByteBuffer.allocate(8).putInt(minY).putInt(height).array();
             if(dimension==null){try(var batch=database.newBatch()){batch.put(Family.META,DIMENSION,expected).commit(true);}}
             else if(!Arrays.equals(dimension,expected))throw new IOException("World facts dimension mismatch");
             epoch=WorldDatabase.decodeCounter(database.get(Family.META,EPOCH),"facts epoch");
+            coreSections=WorldDatabase.decodeCounter(database.get(Family.META,CORE_SECTIONS),"core sections");
+            coreCompleteColumns=WorldDatabase.decodeCounter(database.get(Family.META,CORE_COLUMNS),"complete core columns");
         }catch(IOException|RuntimeException error){try{database.close();}catch(IOException cleanup){error.addSuppressed(cleanup);}throw error;}
     }
     public Path directory(){return database.directory();}
@@ -54,81 +68,303 @@ public final class WorldFactsStorage implements AutoCloseable {
     public boolean matches(WorldSectionFacts facts)throws IOException{
         ensureOpen();validateKey(facts.key());
         if(facts.dimensionMinY()!=minY||facts.dimensionHeight()!=height||rejectedKeys.contains(facts.key()))return false;
-        try{var previous=metadata(facts.key());return previous!=null&&previous.hash.equals(facts.contentHash());}
+        try{var previous=metadata(facts.key());return previous!=null&&!previous.core&&previous.hash.equals(facts.contentHash());}
         catch(IOException failure){reject(facts.key());throw failure;}
     }
+    /** Compatibility view for tools and remote readers. Client rebuilding uses loadNeighborhood off-thread expansion. */
     public Optional<WorldSectionFacts> load(LodNodeKey key)throws IOException {
-        ensureOpen();validateKey(key);try{return readFacts(key);}catch(IOException failure){reject(key);throw failure;}
+        var snapshot=loadNeighborhood(key);return snapshot.isEmpty()?Optional.empty():Optional.of(snapshot.get().assemble());
     }
-    private Optional<WorldSectionFacts> readFacts(LodNodeKey key)throws IOException {
-        SourceMeta meta=metadata(key);byte[] file=database.get(Family.FACTS,sectionKey(key));
-        if(file==null&&meta==null)return Optional.empty();
+    public long neighborhoodRevisionOf(LodNodeKey key)throws IOException {
+        return revisionOf(key)==0?0:database.nodeStamp(key);
+    }
+    public Optional<CoreSectionSource> loadCore(LodNodeKey key)throws IOException {
+        ensureOpen();validateKey(key);var stored=readSource(key);return Optional.ofNullable(stored==null?null:stored.core);
+    }
+    /** Called by the serial I/O owner. No writes can interleave this bounded neighborhood read. */
+    public Optional<SourceNeighborhood> loadNeighborhood(LodNodeKey key)throws IOException {
+        ensureOpen();validateKey(key);
+        var center=readSource(key);if(center==null)return Optional.empty();
+        var cores=new LinkedHashMap<LodNodeKey,CoreSectionSource>();var old=new LinkedHashMap<LodNodeKey,WorldSectionFacts>();
+        if(center.core!=null)cores.put(key,center.core);else old.put(key,center.facts);
+        if(database.coreRecordsEnabled()){
+            long owned=center.core!=null?center.core.estimatedBytes():center.facts.estimatedBytes();
+            var legacyKeys=new ArrayList<LodNodeKey>();
+            for(int y=-1;y<=1;y++)for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++){
+                if(x==0&&y==0&&z==0)continue;
+                var at=new LodNodeKey(0,key.x()+x,key.y()+y,key.z()+z);
+                if(at.originBlockY()<minY||(long)at.originBlockY()+16>(long)minY+height)continue;
+                var meta=metadata(at);if(meta==null)continue;
+                if(!meta.core){legacyKeys.add(at);continue;}
+                var item=readSource(at);if(item==null)continue;
+                owned=Math.addExact(owned,item.core!=null?item.core.estimatedBytes():item.facts.estimatedBytes());
+                if(owned>32L*1024*1024)throw new IOException("Source neighborhood exceeds work bound");
+                if(item.core!=null)cores.put(at,item.core);else old.put(at,item.facts);
+            }
+            if(!cores.isEmpty())for(var at:legacyKeys){
+                var item=readSource(at);if(item==null)continue;
+                owned=Math.addExact(owned,item.facts.estimatedBytes());
+                if(owned>32L*1024*1024)throw new IOException("Source neighborhood exceeds work bound");
+                old.put(at,item.facts);
+            }
+        }
+        return Optional.of(new SourceNeighborhood(key,database.nodeStamp(key),cores,old));
+    }
+    private StoredSource readSource(LodNodeKey key)throws IOException {
+        try{return readSourceRecord(key);}catch(IOException failure){reject(key);throw failure;}
+    }
+    private StoredSource readSourceRecord(LodNodeKey key)throws IOException {
+        SourceMeta meta=metadata(key);
+        if(meta!=null&&meta.core&&!rejectedKeys.contains(key)){
+            var cached=coreCache.get(key);if(cached!=null&&cached.revision==meta.revision){coreReadHits++;return cached;}
+        }
+        byte[] file=database.get(Family.FACTS,sectionKey(key));
+        if(file==null&&meta==null)return null;
         if(file==null||meta==null)throw new IOException("Incomplete facts record: "+key);
         if(file.length<HEADER_BYTES||file.length>HEADER_BYTES+(long)MAX_PAYLOAD_BYTES)throw new IOException("Invalid facts payload size");
         var header=ByteBuffer.wrap(file);int magic=header.getInt(),version=header.getInt(),rawLength=header.getInt(),compressedLength=header.getInt(),crc=header.getInt();long revision=header.getLong();
-        if(magic!=MAGIC||version!=VERSION||revision!=meta.revision)throw new IOException("Unsupported/inconsistent facts record");
-        if(rawLength<1||rawLength>MAX_PAYLOAD_BYTES||compressedLength<1||compressedLength>MAX_PAYLOAD_BYTES
+        if(magic!=MAGIC||(version!=1&&version!=VERSION&&version!=CoreSourceCodec.VERSION)||revision!=meta.revision
+                ||meta.core!=(version==CoreSourceCodec.VERSION))throw new IOException("Unsupported/inconsistent facts record");
+        int limit=meta.core?CoreSourceCodec.MAX_BYTES:MAX_PAYLOAD_BYTES;
+        if(rawLength<1||rawLength>limit||compressedLength<1||compressedLength>limit
                 ||HEADER_BYTES+(long)compressedLength!=file.length)throw new IOException("Invalid facts payload bounds");
         byte[] body;
         try{body=Zstd.decompress(Arrays.copyOfRange(file,HEADER_BYTES,file.length),rawLength);}
         catch(RuntimeException|LinkageError failure){throw new IOException("Invalid Zstd facts payload",failure);}
         if(body.length!=rawLength||checksum(body)!=crc)throw new IOException("Facts checksum/size mismatch");
+        if(meta.core){
+            var core=CoreSourceCodec.decode(body,meta.hash);
+            if(!core.key().equals(key)||core.minY()!=minY||core.height()!=height)throw new IOException("Core identity mismatch");
+            var stored=new StoredSource(meta.revision,core,null);cacheCore(key,stored);return stored;
+        }
         try(var input=new DataInputStream(new ByteArrayInputStream(body))){
-            var facts=WorldSectionFacts.readMapped(input,this::mapping);
+            var facts=version==1?WorldSectionFacts.readMapped(input,this::mapping):WorldSectionFacts.readPageManifest(input,this::mapping,this::readPage);
             if(input.read()!=-1)throw new IOException("Trailing facts data");
             if(!key.equals(facts.key())||facts.dimensionMinY()!=minY||facts.dimensionHeight()!=height||!facts.contentHash().equals(meta.hash))
                 throw new IOException("Facts identity/content mismatch");
-            return Optional.of(facts);
+            return new StoredSource(meta.revision,null,facts);
         }catch(IllegalArgumentException invalid){throw new IOException("Invalid facts data",invalid);}
+    }
+    private void cacheCore(LodNodeKey key,StoredSource stored){
+        var previous=coreCache.put(key,stored);if(previous!=null)coreCacheBytes-=previous.core.estimatedBytes();
+        coreCacheBytes+=stored.core.estimatedBytes();
+        while(!coreCache.isEmpty()&&(coreCacheBytes>4L*1024*1024||coreCacheBytes+pageCacheBytes>PAGE_CACHE_BYTES))
+            coreCacheBytes-=coreCache.pollFirstEntry().getValue().core.estimatedBytes();
+    }
+    private void evictCore(LodNodeKey key){var previous=coreCache.remove(key);if(previous!=null)coreCacheBytes-=previous.core.estimatedBytes();}
+    /** Native cores are authoritative only for their own cells; affected views have distinct stamps. */
+    public Set<LodNodeKey> affectedSourceKeys(Collection<LodNodeKey> changed){
+        if(!database.coreRecordsEnabled())return Set.copyOf(changed);
+        var targets=new LinkedHashSet<LodNodeKey>();
+        for(var key:changed)FactDependencies.section(key.x(),key.y(),key.z(),at->{
+            if(at.originBlockY()>=minY&&(long)at.originBlockY()+16<=(long)minY+height)targets.add(at);
+        });
+        return targets;
+    }
+    private void addAncestorStamps(Collection<LodNodeKey> leaves,Set<LodNodeKey> stamps){
+        for(var leaf:leaves)for(var node=leaf;;node=node.parent()){
+            stamps.add(node);if(node.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;
+        }
+    }
+    private record CoreCounts(long sections,long columns) {}
+    /** Persist exact per-column membership with the same source transaction; known air is also a section. */
+    private CoreCounts updateCoreCounts(WorldDatabase.Batch batch,Collection<LodNodeKey> keys,boolean present)throws IOException{
+        var columns=new LinkedHashMap<Long,BitSet>();int sectionCount=height/16;
+        long sections=coreSections,complete=coreCompleteColumns;
+        for(var key:keys){
+            long column=(long)key.x()<<32|key.z()&0xffffffffL;
+            BitSet bits=columns.get(column);
+            if(bits==null){
+                byte[] old=database.get(Family.META,coreColumnKey(column));
+                if(old!=null&&old.length>(sectionCount+7)/8)throw new IOException("Invalid core column bitmap");
+                bits=old==null?new BitSet(sectionCount):BitSet.valueOf(old);
+                if(bits.length()>sectionCount)throw new IOException("Core bitmap outside dimension");
+                columns.put(column,bits);
+            }
+            int section=key.y()-(minY>>4);boolean previous=bits.get(section);
+            if(previous==present)continue;
+            boolean wasComplete=bits.cardinality()==sectionCount;
+            bits.set(section,present);sections+=present?1:-1;
+            boolean nowComplete=bits.cardinality()==sectionCount;
+            if(wasComplete!=nowComplete)complete+=nowComplete?1:-1;
+        }
+        if(sections<0||complete<0)throw new IOException("Invalid core source counts");
+        for(var entry:columns.entrySet()){
+            byte[] key=coreColumnKey(entry.getKey());
+            if(entry.getValue().isEmpty())batch.delete(Family.META,key);else batch.put(Family.META,key,entry.getValue().toByteArray());
+        }
+        batch.put(Family.META,CORE_SECTIONS,counter(sections));batch.put(Family.META,CORE_COLUMNS,counter(complete));
+        return new CoreCounts(sections,complete);
+    }
+    private static byte[] coreColumnKey(long packed){return ByteBuffer.allocate(10).put((byte)'c').put((byte)'c').putLong(packed).array();}
+    /** Encoded off-thread, then atomically commit core, source revision and neighborhood/ancestor validity. */
+    public Set<LodNodeKey> saveCores(Collection<CoreSourceCodec.Encoded> input)throws IOException {
+        ensureOpen();if(legacyWrite||input.size()>MAX_BATCH_SECTIONS)throw new IllegalArgumentException("Invalid core batch");
+        var changed=new LinkedHashMap<LodNodeKey,CoreSourceCodec.Encoded>();var seen=new HashSet<LodNodeKey>();long bytes=0,skipped=0;
+        for(var core:input){
+            validateKey(core.key());if(core.minY()!=minY||core.height()!=height||!seen.add(core.key()))throw new IllegalArgumentException("Core identity/duplicate");
+            bytes=Math.addExact(bytes,core.estimatedBytes());if(bytes>MAX_BATCH_BYTES)throw new IOException("Encoded core batch exceeds byte bound");
+            var previous=rejectedKeys.contains(core.key())?null:metadata(core.key());
+            if(previous!=null&&previous.core&&previous.hash.equals(core.hash()))skipped++;else changed.put(core.key(),core);
+        }
+        if(changed.isEmpty()){coresReused+=skipped;return Set.of();}
+        database.enableCoreRecords();
+        if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");long nextEpoch=epoch+1;
+        CoreCounts counts;
+        try(var batch=database.newBatch()){
+            var pageDeltas=new LinkedHashMap<String,Long>();var stamps=new LinkedHashSet<LodNodeKey>();
+            for(var core:changed.values()){
+                for(var hash:previousPageHashes(core.key()))pageDeltas.merge(hash,-1L,Long::sum);
+                batch.put(Family.FACTS,sectionKey(core.key()),core.record(nextEpoch));
+                batch.put(Family.META,revisionKey(core.key()),ByteBuffer.allocate(41).putLong(nextEpoch)
+                        .put(HexFormat.of().parseHex(core.hash())).put((byte)CoreSourceCodec.VERSION).array());
+            }
+            for(var entry:pageDeltas.entrySet()){
+                String hash=entry.getKey();long count=Math.addExact(WorldDatabase.decodeCounter(database.get(Family.META,pageRefKey(hash)),"page references"),entry.getValue());
+                if(count<0)throw new IOException("Inconsistent fact page references");
+                if(count==0){batch.delete(Family.MAPPINGS,pageKey(hash));batch.delete(Family.META,pageRefKey(hash));}
+                else batch.put(Family.META,pageRefKey(hash),counter(count));
+            }
+            addAncestorStamps(affectedSourceKeys(changed.keySet()),stamps);
+            counts=updateCoreCounts(batch,changed.keySet(),true);
+            byte[] revision=counter(nextEpoch);for(var key:stamps)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
+            batch.put(Family.META,EPOCH,revision);batch.commit(true);
+        }
+        epoch=nextEpoch;coresWritten+=changed.size();coresReused+=skipped;savedSections+=changed.size();committedBatches++;
+        for(var core:changed.values())encodedBytes+=core.storedBytes();
+        coreSections=counts.sections;coreCompleteColumns=counts.columns;
+        changed.keySet().forEach(this::evictCore);rejectedKeys.removeAll(changed.keySet());return Set.copyOf(changed.keySet());
     }
     /** All changed facts, newly allocated IDs, revisions and ancestor invalidations commit together. */
     public Set<LodNodeKey> saveBatch(Collection<WorldSectionFacts> facts)throws IOException {
-        ensureOpen();Objects.requireNonNull(facts);if(facts.size()>MAX_BATCH_SECTIONS)throw new IllegalArgumentException("Facts batch exceeds section limit");
+        return saveBatch(facts,null);
+    }
+    @FunctionalInterface interface CommitMetadata { void write(WorldDatabase.Batch batch)throws IOException; }
+    /** Package-local extension: source receipts share the facts WAL transaction, including unchanged content. */
+    Set<LodNodeKey> saveBatch(Collection<WorldSectionFacts> facts,CommitMetadata metadata)throws IOException {
+        long encodeStarted=dev.farfield.diagnostics.PerformanceMetrics.start();
+        ensureOpen();checkPageCache();Objects.requireNonNull(facts);if(facts.size()>MAX_BATCH_SECTIONS)throw new IllegalArgumentException("Facts batch exceeds section limit");
         var requested=new LinkedHashMap<LodNodeKey,WorldSectionFacts>();
         for(var fact:facts){validateKey(fact.key());if(fact.dimensionMinY()!=minY||fact.dimensionHeight()!=height)throw new IllegalArgumentException("Facts dimension mismatch");
             if(requested.putIfAbsent(fact.key(),fact)!=null)throw new IllegalArgumentException("Duplicate facts section in batch");}
         var changed=new LinkedHashMap<LodNodeKey,WorldSectionFacts>();long skipped=0;
         for(var fact:requested.values()){
             var previous=rejectedKeys.contains(fact.key())?null:metadata(fact.key());
-            if(previous!=null&&previous.hash.equals(fact.contentHash()))skipped++;else changed.put(fact.key(),fact);
+            if(previous!=null&&!previous.core&&previous.hash.equals(fact.contentHash()))skipped++;else changed.put(fact.key(),fact);
         }
-        if(changed.isEmpty()){skippedUnchanged+=skipped;return Set.of();}
+        if(changed.isEmpty()){
+            if(metadata!=null)try(var batch=database.newBatch()){metadata.write(batch);dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.FACTS_ENCODE,encodeStarted);batch.commit(true);}
+            skippedUnchanged+=skipped;return Set.of();
+        }
         if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");long nextEpoch=epoch+1,totalBytes=0;
+        CoreCounts counts=null;
         try(var batch=database.newBatch()){
             var mappings=new MappingBatch(batch);var stamps=new LinkedHashSet<LodNodeKey>();
-            for(var fact:changed.values()){
+            var pageDeltas=new LinkedHashMap<String,Long>();var stagedPages=new LinkedHashMap<String,FactPage>();
+            for(var original:changed.values()){
+                var fact=legacyWrite?original:original.asPaged();
+                if(!legacyWrite){
+                    for(String hash:previousPageHashes(fact.key()))pageDeltas.merge(hash,-1L,Long::sum);
+                    for(var page:fact.pages()){
+                        String hash=page.contentHash();pageDeltas.merge(hash,1L,Long::sum);
+                        if(stagedPages.containsKey(hash)||!rejectedKeys.contains(fact.key())&&(pageCache.containsKey(hash)||database.get(Family.MAPPINGS,pageKey(hash))!=null)){pagesReused++;continue;}
+                        var pageBytes=new ByteArrayOutputStream();mappings.reservedFactsBytes=totalBytes;
+                        try(var out=new DataOutputStream(pageBytes)){page.write(out,mappings::id);}
+                        byte[] raw=pageBytes.toByteArray(),compressed=Zstd.compress(raw,1);
+                        byte[] encoded=ByteBuffer.allocate(12+compressed.length).putInt(raw.length).putInt(checksum(raw)).putInt(compressed.length).put(compressed).array();
+                        totalBytes+=encoded.length+33;if(totalBytes+mappings.stagedBytes>MAX_BATCH_BYTES)throw new IOException("Facts page batch exceeds byte budget");
+                        batch.put(Family.MAPPINGS,pageKey(hash),encoded);stagedPages.put(hash,page);pagesWritten++;
+                    }
+                }
                 mappings.reservedFactsBytes=totalBytes;
                 var bytes=new ByteArrayOutputStream(64*1024);
-                try(var output=new DataOutputStream(bytes)){fact.writeMapped(output,mappings::id);}byte[] body=bytes.toByteArray();
+                try(var output=new DataOutputStream(bytes)){if(legacyWrite)fact.writeMapped(output,mappings::id);else fact.writePageManifest(output,mappings::id);}byte[] body=bytes.toByteArray();
                 if(body.length>MAX_PAYLOAD_BYTES)throw new IOException("Facts payload exceeds byte limit");
                 byte[] compressed;
                 try{compressed=Zstd.compress(body,1);}catch(RuntimeException|LinkageError failure){throw new IOException("Cannot compress facts",failure);}
                 if(compressed.length<1||compressed.length>MAX_PAYLOAD_BYTES)throw new IOException("Compressed facts exceed byte limit");
-                byte[] record=ByteBuffer.allocate(HEADER_BYTES+compressed.length).putInt(MAGIC).putInt(VERSION).putInt(body.length)
+                byte[] record=ByteBuffer.allocate(HEADER_BYTES+compressed.length).putInt(MAGIC).putInt(legacyWrite?1:VERSION).putInt(body.length)
                         .putInt(compressed.length).putInt(checksum(body)).putLong(nextEpoch).put(compressed).array();
                 totalBytes+=record.length;if(totalBytes+mappings.stagedBytes>MAX_BATCH_BYTES)throw new IOException("Facts and mappings batch exceeds encoded byte budget");
                 batch.put(Family.FACTS,sectionKey(fact.key()),record);
                 batch.put(Family.META,revisionKey(fact.key()),ByteBuffer.allocate(40).putLong(nextEpoch).put(HexFormat.of().parseHex(fact.contentHash())).array());
-                for(LodNodeKey node=fact.key();;node=node.parent()){
-                    stamps.add(node);
-                    if(node.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;
-                }
+                addAncestorStamps(affectedSourceKeys(List.of(fact.key())),stamps);
+            }
+            for(var entry:pageDeltas.entrySet()){
+                String hash=entry.getKey();long count=Math.addExact(WorldDatabase.decodeCounter(database.get(Family.META,pageRefKey(hash)),"page references"),entry.getValue());
+                if(count<0)throw new IOException("Inconsistent fact page references");
+                if(count==0){batch.delete(Family.MAPPINGS,pageKey(hash));batch.delete(Family.META,pageRefKey(hash));stagedPages.remove(hash);var removed=pageCache.remove(hash);if(removed!=null)pageCacheBytes-=removed.estimatedBytes();}
+                else batch.put(Family.META,pageRefKey(hash),counter(count));
+                totalBytes+=80;if(totalBytes+mappings.stagedBytes>MAX_BATCH_BYTES)throw new IOException("Facts reference batch exceeds byte budget");
             }
             byte[] revision=counter(nextEpoch);for(var node:stamps)batch.put(Family.META,WorldDatabase.nodeStampKey(node),revision);
-            batch.put(Family.META,EPOCH,revision);mappings.finish();batch.commit(true);
+            if(database.coreRecordsEnabled())counts=updateCoreCounts(batch,changed.keySet(),false);
+            batch.put(Family.META,EPOCH,revision);mappings.finish();if(metadata!=null)metadata.write(batch);
+            dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.FACTS_ENCODE,encodeStarted);
+            batch.commit(true);stagedPages.forEach(this::cachePage);
         }
         epoch=nextEpoch;savedSections+=changed.size();skippedUnchanged+=skipped;committedBatches++;encodedBytes+=totalBytes;
-        rejectedKeys.removeAll(changed.keySet());
+        if(counts!=null){coreSections=counts.sections;coreCompleteColumns=counts.columns;}
+        rejectedKeys.removeAll(changed.keySet());changed.keySet().forEach(this::evictCore);
         return Collections.unmodifiableSet(new LinkedHashSet<>(changed.keySet()));
     }
+
+    private static byte[] pageKey(String hash){return ByteBuffer.allocate(33).put((byte)'p').put(HexFormat.of().parseHex(hash)).array();}
+    private static byte[] pageRefKey(String hash){return ByteBuffer.allocate(33).put((byte)'p').put(HexFormat.of().parseHex(hash)).array();}
+    private void checkPageCache(){if(pageCacheVersion!=database.mappingVersion()){pageCache.clear();pageCacheBytes=0;pageCacheVersion=database.mappingVersion();}}
+    private void cachePage(String hash,FactPage page){
+        checkPageCache();
+        var previous=pageCache.put(hash,page);if(previous!=null)pageCacheBytes-=previous.estimatedBytes();pageCacheBytes+=page.estimatedBytes();
+        while(pageCacheBytes+coreCacheBytes>PAGE_CACHE_BYTES&&!pageCache.isEmpty())pageCacheBytes-=pageCache.pollFirstEntry().getValue().estimatedBytes();
+    }
+    private FactPage readPage(String hash)throws IOException{
+        checkPageCache();
+        var cached=pageCache.get(hash);if(cached!=null){pageReadHits++;return cached;}
+        byte[] record=database.get(Family.MAPPINGS,pageKey(hash));
+        if(record==null||record.length<13||record.length>MAX_PAYLOAD_BYTES)throw new IOException("Missing or invalid shared fact page");
+        var header=ByteBuffer.wrap(record);int length=header.getInt(),crc=header.getInt(),size=header.getInt();
+        if(length<1||length>MAX_PAYLOAD_BYTES||size!=record.length-12)throw new IOException("Invalid fact page bounds");
+        try{
+            byte[] raw=Zstd.decompress(Arrays.copyOfRange(record,12,record.length),length);
+            if(checksum(raw)!=crc)throw new IOException("Fact page checksum mismatch");
+            try(var in=new DataInputStream(new ByteArrayInputStream(raw))){var page=FactPage.read(in,this::mapping);
+                if(in.read()!=-1||!page.contentHash().equals(hash))throw new IOException("Fact page content mismatch");cachePage(hash,page);return page;}
+        }catch(IllegalArgumentException|LinkageError error){throw new IOException("Invalid fact page",error);}
+    }
+    private List<String> previousPageHashes(LodNodeKey key)throws IOException{
+        byte[] record=database.get(Family.FACTS,sectionKey(key));if(record==null)return List.of();
+        // A damaged manifest cannot authorize deletion of any old page. Leave such pages orphaned for offline repair.
+        if(rejectedKeys.contains(key))return List.of();
+        if(record.length<HEADER_BYTES||ByteBuffer.wrap(record).getInt()!=MAGIC)throw new IOException("Invalid previous facts header");
+        var header=ByteBuffer.wrap(record);header.getInt();int version=header.getInt();if(version==1||version==CoreSourceCodec.VERSION)return List.of();
+        int length=header.getInt(),size=header.getInt(),crc=header.getInt();
+        if(version!=VERSION||length<256||length>MAX_PAYLOAD_BYTES||size!=record.length-HEADER_BYTES)throw new IOException("Invalid previous manifest bounds");
+        byte[] raw=Zstd.decompress(Arrays.copyOfRange(record,HEADER_BYTES,record.length),length);
+        if(checksum(raw)!=crc)throw new IOException("Invalid previous manifest checksum");
+        var result=new ArrayList<String>(8);for(int i=raw.length-256;i<raw.length;i+=32)result.add(HexFormat.of().formatHex(raw,i,i+32));return result;
+    }
+    /** Verified v1 export to a new destination. The active v2 and retained legacy checkpoint remain untouched. */
+    public long exportLegacy(Path destination)throws IOException{
+        ensureOpen();if(java.nio.file.Files.exists(destination))throw new IOException("Legacy export requires a new destination");
+        long count=0;try(var target=new WorldFactsStorage(destination,minY,height,true)){
+            byte[] after=null;
+            do{var keys=database.scanKeys(Family.FACTS,new byte[0],after,64);
+                var facts=new ArrayList<WorldSectionFacts>();for(byte[] encoded:keys.keys())facts.add(load(fromSectionKey(encoded)).orElseThrow());
+                target.saveBatch(facts);for(var fact:facts){if(!target.load(fact.key()).orElseThrow().contentHash().equals(fact.contentHash()))throw new IOException("Legacy export verification failed");count++;}
+                if(keys.complete())break;after=keys.nextAfter();
+            }while(true);
+        }
+        java.nio.file.Files.writeString(destination.resolve("facts-export.complete"),Long.toString(count));return count;
+    }
+
     private void reject(LodNodeKey key){
         rejectedKeys.remove(key);rejectedKeys.add(key);
         if(rejectedKeys.size()>4096)rejectedKeys.removeFirst();
     }
     private SourceMeta metadata(LodNodeKey key)throws IOException {
         byte[] bytes=database.get(Family.META,revisionKey(key));if(bytes==null)return null;
-        if(bytes.length!=40)throw new IOException("Invalid source revision metadata");var data=ByteBuffer.wrap(bytes);long revision=data.getLong();
-        if(revision<1)throw new IOException("Invalid source revision");byte[] hash=new byte[32];data.get(hash);return new SourceMeta(revision,HexFormat.of().formatHex(hash));
+        if(bytes.length!=40&&(bytes.length!=41||bytes[40]!=CoreSourceCodec.VERSION))throw new IOException("Invalid source revision metadata");var data=ByteBuffer.wrap(bytes);long revision=data.getLong();
+        if(revision<1)throw new IOException("Invalid source revision");byte[] hash=new byte[32];data.get(hash);return new SourceMeta(revision,HexFormat.of().formatHex(hash),bytes.length==41);
     }
     private final class MappingBatch {
         private final WorldDatabase.Batch batch;
@@ -179,9 +415,9 @@ public final class WorldFactsStorage implements AutoCloseable {
         try{return new LodNodeKey(0,Math.addExact(Math.multiplyExact(x,16),local&15),Math.addExact(Math.multiplyExact(y,16),local>>>8),Math.addExact(Math.multiplyExact(z,16),(local>>>4)&15));}
         catch(IllegalArgumentException|ArithmeticException invalid){throw new IOException("Invalid facts coordinates",invalid);}
     }
-    public Map<String,Long> storageStats(){return Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes);}
+    public Map<String,Long> storageStats(){var stats=new LinkedHashMap<String,Long>(Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes,"factPagesWritten",pagesWritten,"factPagesReused",pagesReused,"factPageReadHits",pageReadHits,"factPageCacheBytes",pageCacheBytes));stats.put("coresWritten",coresWritten);stats.put("coresReused",coresReused);stats.put("coreReadHits",coreReadHits);stats.put("coreCacheBytes",coreCacheBytes);stats.put("coreStoredSections",coreSections);stats.put("coreCompleteColumns",coreCompleteColumns);return stats;}
     public void flush()throws IOException{ensureOpen();database.flush();}
-    @Override public void close()throws IOException{if(closed)return;for(var scan:List.copyOf(scans))scan.close();closed=true;database.close();}
+    @Override public void close()throws IOException{if(closed)return;for(var scan:List.copyOf(scans))scan.close();closed=true;pageCache.clear();pageCacheBytes=0;coreCache.clear();coreCacheBytes=0;database.close();}
     private void validateKey(LodNodeKey key){Objects.requireNonNull(key);if(key.level()!=0||key.originBlockY()<minY||(long)key.originBlockY()+16>(long)minY+height)throw new IllegalArgumentException("Facts key outside dimension");}
     private void ensureOpen(){if(closed)throw new IllegalStateException("Facts storage is closed");}
     private static byte[] ascii(String value){return value.getBytes(StandardCharsets.US_ASCII);}
@@ -192,41 +428,37 @@ public final class WorldFactsStorage implements AutoCloseable {
 
     public final class WindowScan implements AutoCloseable {
         private final StreamingWindow window;
-        private final int minX,maxX,minZ,maxZ,minGroupY,maxGroupY;
-        private int x,y,z;private boolean exhausted,done;
-        private byte[] prefix,after;
+        private final int maxGroupX;
+        private boolean done;
+        private byte[] after;
         private final Set<LodNodeKey> batch=new LinkedHashSet<>();
         private final TreeSet<LodNodeKey> keys;
         private long scanned,omitted;
         private WindowScan(StreamingWindow window){
-            this.window=Objects.requireNonNull(window);if(window.minY()!=minY||window.height()!=height||window.distanceChunks()<1||window.distanceChunks()>2048)
+            this.window=Objects.requireNonNull(window);
+            if(window.minY()!=minY||window.height()!=height||window.distanceChunks()<1||window.distanceChunks()>2048)
                 throw new IllegalArgumentException("Facts scan window dimension/radius mismatch");
             double radius=(window.distanceChunks()+16)*16.0;
-            minX=groupCoordinate(window.x()-radius);maxX=groupCoordinate(window.x()+radius);minZ=groupCoordinate(window.z()-radius);maxZ=groupCoordinate(window.z()+radius);
-            minGroupY=Math.floorDiv(minY,256);maxGroupY=(int)Math.floorDiv((long)minY+height-1,256);
-            x=minX;z=minZ;y=minGroupY;keys=new TreeSet<>(window.priority());
+            int minGroupX=groupCoordinate(window.x()-radius);maxGroupX=groupCoordinate(window.x()+radius);
+            // Facts are ordered by group X/Z/Y. Seek to the first X stripe, then inspect only
+            // physical keys. Enumerating every possible empty group delayed large-window
+            // discovery by minutes even when only a few thousand source records existed.
+            after=ByteBuffer.allocate(4).putInt(minGroupX^Integer.MIN_VALUE).array();
+            keys=new TreeSet<>(window.priority());
         }
         private int groupCoordinate(double block){return (int)Math.max(-8388608,Math.min(8388607,Math.floor(block/256)));}
         public boolean advance(int budget)throws IOException {
-            ensureOpen();if(budget<1||budget>4096)throw new IllegalArgumentException("Invalid facts scan budget");batch.clear();if(done)return true;
-            int spent=0;
-            while(spent<budget&&!done){
-                if(prefix==null){
-                    if(exhausted){done=true;break;}spent++;
-                    var bounds=new LodNodeKey(4,x,y,z);byte[] nextPrefix=groupPrefix(x,y,z);advanceGroup();
-                    if(!window.includes(bounds))continue;prefix=nextPrefix;after=null;
-                }else{
-                    var page=database.scanKeys(Family.FACTS,prefix,after,budget-spent);spent+=Math.max(1,page.keys().size());
-                    for(byte[] value:page.keys()){
-                        scanned++;LodNodeKey key=fromSectionKey(value);validateKey(key);if(!window.includes(key))continue;
-                        keys.add(key);batch.add(key);if(keys.size()>StreamingWindow.MAX_KNOWN_NODES){keys.pollLast();omitted++;}
-                    }
-                    after=page.nextAfter();if(page.complete())prefix=null;
-                }
+            ensureOpen();if(budget<1||budget>4096)throw new IllegalArgumentException("Invalid facts scan budget");
+            batch.clear();if(done)return true;
+            var page=database.scanKeys(Family.FACTS,new byte[0],after,budget);
+            for(byte[] value:page.keys()){
+                LodNodeKey key=fromSectionKey(value);
+                if(Math.floorDiv(key.x(),16)>maxGroupX){done=true;break;}
+                scanned++;validateKey(key);if(!window.includes(key))continue;
+                keys.add(key);batch.add(key);if(keys.size()>StreamingWindow.MAX_KNOWN_NODES){keys.pollLast();omitted++;}
             }
-            return done;
+            after=page.nextAfter();done|=page.complete();return done;
         }
-        private void advanceGroup(){if(x<maxX)x++;else{x=minX;if(z<maxZ)z++;else{z=minZ;if(y<maxGroupY)y++;else exhausted=true;}}}
         public Set<LodNodeKey> batchKeys(){return Set.copyOf(batch);}
         public Set<LodNodeKey> keys(){return Set.copyOf(keys);}
         public long scannedFiles(){return scanned;}

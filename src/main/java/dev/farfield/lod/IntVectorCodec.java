@@ -4,7 +4,6 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.function.IntUnaryOperator;
 
@@ -18,7 +17,7 @@ final class IntVectorCodec {
 
     static void write(DataOutput out, int count, int bits, IntUnaryOperator source) throws IOException {
         if (count < 1 || count > VoxelTile.MAX_CELLS || bits < 0 || bits > 32) throw new IOException("Invalid vector shape");
-        var palette = new LinkedHashMap<Integer, Integer>();
+        Palette palette = null;
         boolean constant = true, paletteFits = true;
         int first = source.applyAsInt(0), nonzero = 0, previous = -1;
         long sparseBytes = 0;
@@ -31,17 +30,18 @@ final class IntVectorCodec {
                 sparseBytes += varSize(index - previous - 1) + scalarBytes(bits);
                 previous = index;
             }
-            if (paletteFits && !palette.containsKey(value)) {
-                if (palette.size() == MAX_PALETTE) { paletteFits = false; palette.clear(); }
-                else palette.put(value, palette.size());
+            if(paletteFits&&value!=first&&palette==null){palette=new Palette();palette.add(first);}
+            if (paletteFits && palette!=null && palette.find(value)<0) {
+                if (palette.size == MAX_PALETTE) { paletteFits = false; palette=null; }
+                else palette.add(value);
             }
         }
         if (nonzero == 0) { out.writeByte(ZERO); return; }
         if (constant) { out.writeByte(CONSTANT); writeScalar(out, first, bits); return; }
         long packedBytes = packedBytes(count, bits);
         sparseBytes += varSize(nonzero);
-        long paletteBytes = paletteFits ? varSize(palette.size()) + (long) palette.size() * scalarBytes(bits)
-                + packedBytes(count, bits(palette.size() - 1)) : Long.MAX_VALUE;
+        long paletteBytes = paletteFits ? varSize(palette.size) + (long) palette.size * scalarBytes(bits)
+                + packedBytes(count, bits(palette.size - 1)) : Long.MAX_VALUE;
         if (sparseBytes < packedBytes && sparseBytes < paletteBytes) {
             out.writeByte(SPARSE); writeVarInt(out, nonzero); previous = -1;
             for (int index = 0; index < count; index++) {
@@ -51,21 +51,39 @@ final class IntVectorCodec {
                 }
             }
         } else if (paletteBytes < packedBytes) {
-            out.writeByte(PALETTE); writeVarInt(out, palette.size());
-            for (int value : palette.keySet()) writeScalar(out, value, bits);
-            writePacked(out, count, bits(palette.size() - 1), index -> palette.get(source.applyAsInt(index)));
+            out.writeByte(PALETTE); writeVarInt(out, palette.size);
+            for (int i=0;i<palette.size;i++) writeScalar(out, palette.values[i], bits);
+            Palette selected=palette;
+            writePacked(out, count, bits(palette.size - 1), index -> selected.find(source.applyAsInt(index)));
         } else {
             out.writeByte(PACKED); writePacked(out, count, bits, source);
         }
     }
 
+    /** Small primitive first-use dictionary. No boxing per voxel and no allocation for constant channels. */
+    private static final class Palette {
+        final int[] values=new int[MAX_PALETTE];
+        final short[] slots=new short[512];
+        int size;
+        private int bucket(int value){int hash=value*0x9e3779b9;return (hash^(hash>>>16))&511;}
+        int find(int value){
+            for(int slot=bucket(value);;slot=(slot+1)&511){int encoded=slots[slot];if(encoded==0)return -1;if(values[encoded-1]==value)return encoded-1;}
+        }
+        void add(int value){int slot=bucket(value);while(slots[slot]!=0)slot=(slot+1)&511;values[size]=value;slots[slot]=(short)++size;}
+    }
+
     static int[] read(DataInput in, int count, int bits) throws IOException {
+        if (count < 1 || count > VoxelTile.MAX_CELLS || bits < 0 || bits > 32) throw new IOException("Invalid vector shape");
+        int[] result = new int[count];read(in,result,bits);return result;
+    }
+    /** Scratch destinations must not retain values from a preceding sparse/zero channel. */
+    static void read(DataInput in,int[] result,int bits)throws IOException {
+        int count=result.length;
         if (count < 1 || count > VoxelTile.MAX_CELLS || bits < 0 || bits > 32) throw new IOException("Invalid vector shape");
         int mode = in.readUnsignedByte();
         if (mode < ZERO || mode > SPARSE) throw new IOException("Unknown vector encoding");
-        int[] result = new int[count];
         switch (mode) {
-            case ZERO -> { }
+            case ZERO -> Arrays.fill(result,0);
             case CONSTANT -> Arrays.fill(result, readScalar(in, bits));
             case PACKED -> readPacked(in, result, bits);
             case PALETTE -> {
@@ -84,6 +102,7 @@ final class IntVectorCodec {
                 }
             }
             case SPARSE -> {
+                Arrays.fill(result,0);
                 int size = readVarInt(in), previous = -1;
                 if (size < 1 || size > count) throw new IOException("Invalid sparse vector size");
                 for (int item = 0; item < size; item++) {
@@ -96,25 +115,41 @@ final class IntVectorCodec {
             }
             default -> throw new AssertionError();
         }
-        return result;
     }
 
     private static void writePacked(DataOutput out, int count, int bits, IntUnaryOperator source) throws IOException {
+        if (bits == 0) return;
+        byte[] bytes = new byte[(int)Math.min(8192, packedBytes(count, bits))];
+        int cursor = 0;
         long buffer = 0;
         int buffered = 0;
         for (int index = 0; index < count; index++) {
             buffer |= Integer.toUnsignedLong(source.applyAsInt(index)) << buffered;
             buffered += bits;
-            while (buffered >= 8) { out.writeByte((int) buffer); buffer >>>= 8; buffered -= 8; }
+            while (buffered >= 8) {
+                bytes[cursor++] = (byte) buffer; buffer >>>= 8; buffered -= 8;
+                if (cursor == bytes.length) { out.write(bytes); cursor = 0; }
+            }
         }
-        if (buffered > 0) out.writeByte((int) buffer);
+        if (buffered > 0) bytes[cursor++] = (byte) buffer;
+        if (cursor != 0) out.write(bytes, 0, cursor);
     }
 
     private static void readPacked(DataInput in, int[] values, int bits) throws IOException {
+        if (bits == 0) { Arrays.fill(values, 0); return; }
+        long remaining = packedBytes(values.length, bits);
+        byte[] bytes = new byte[(int)Math.min(8192, remaining)];
+        int cursor = 0, available = 0;
         long buffer = 0, mask = bits == 32 ? 0xffffffffL : (1L << bits) - 1;
         int buffered = 0;
         for (int index = 0; index < values.length; index++) {
-            while (buffered < bits) { buffer |= (long) in.readUnsignedByte() << buffered; buffered += 8; }
+            while (buffered < bits) {
+                if (cursor == available) {
+                    available = (int)Math.min(bytes.length, remaining);
+                    in.readFully(bytes, 0, available); remaining -= available; cursor = 0;
+                }
+                buffer |= (long) Byte.toUnsignedInt(bytes[cursor++]) << buffered; buffered += 8;
+            }
             values[index] = (int) (buffer & mask); buffer >>>= bits; buffered -= bits;
         }
         if (buffer != 0) throw new IOException("Nonzero packed vector padding");

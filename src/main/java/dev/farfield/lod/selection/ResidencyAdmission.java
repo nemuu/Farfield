@@ -3,6 +3,8 @@ package dev.farfield.lod.selection;
 /** Feedback may request work, but it cannot bypass the same retention score used by eviction. */
 public final class ResidencyAdmission {
     private ResidencyAdmission() {}
+    /** New details leave room for existing meshes to grow without repeatedly evicting the boundary. */
+    public static long fillLimit(long budget) { return budget-budget/32; }
     public static boolean allows(boolean atCapacity,double candidatePriority,double worstRetainedPriority){
         return !atCapacity || candidatePriority < worstRetainedPriority;
     }

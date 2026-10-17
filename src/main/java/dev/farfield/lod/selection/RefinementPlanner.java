@@ -1,0 +1,168 @@
+package dev.farfield.lod.selection;
+
+import dev.farfield.lod.hierarchy.LodNodeKey;
+import java.util.*;
+import java.util.function.Predicate;
+import java.util.function.ToDoubleFunction;
+
+/** Budgeted octree expansion. Every admitted refinement contains all eight direct children. */
+public final class RefinementPlanner {
+    @FunctionalInterface public interface GroupPriority { double rank(LodNodeKey parent,long bytes); }
+    public record Status(int sourceGroups,int budgetGroups,int missingChildren,int unavailableChildren,long fallbackBytes,long frontierBytes) {
+        public static final Status EMPTY=new Status(0,0,0,0,0,0);
+    }
+    public record Plan(Set<LodNodeKey> targets,long bytes,int completeGroups,int deferredGroups,Set<LodNodeKey> sourceRequests,long coverageBytes,Set<LodNodeKey> sourceGaps,Status status) {
+        public Plan(Set<LodNodeKey> targets,long bytes,int completeGroups,int deferredGroups,Set<LodNodeKey> sourceRequests,long coverageBytes,Set<LodNodeKey> sourceGaps){
+            this(targets,bytes,completeGroups,deferredGroups,sourceRequests,coverageBytes,sourceGaps,new Status(0,deferredGroups,0,0,0,bytes));
+        }
+        public Plan(Set<LodNodeKey> targets,long bytes,int completeGroups,int deferredGroups,Set<LodNodeKey> sourceRequests,long coverageBytes){
+            this(targets,bytes,completeGroups,deferredGroups,sourceRequests,coverageBytes,sourceRequests);
+        }
+    }
+    private final int maxLevel;
+    private final Map<LodNodeKey,Node> nodes=new HashMap<>();
+    private final Set<Node> roots=new HashSet<>();
+    private static final class Node {
+        final LodNodeKey key;final Node parent;final Node[] children=new Node[8];
+        long bytes=-1;int links,readyDescendants;boolean ready;double rank,workRank;
+        Node(LodNodeKey key,Node parent){this.key=key;this.parent=parent;}
+    }
+    public RefinementPlanner(int maxLevel){this.maxLevel=maxLevel;}
+    private Node node(LodNodeKey key) {
+        Node n=nodes.get(key);if(n!=null)return n;
+        Node parent=key.level()==maxLevel?null:node(key.parent());
+        n=new Node(key,parent);nodes.put(key,n);
+        if(parent==null)roots.add(n);else {parent.children[octant(key)]=n;parent.links++;}
+        return n;
+    }
+    private static int octant(LodNodeKey k){return (k.x()&1)|((k.z()&1)<<1)|((k.y()&1)<<2);}
+    public void put(LodNodeKey key,long bytes){if(bytes<0)throw new IllegalArgumentException("Negative cost");node(key).bytes=bytes;}
+    /** Current-source GPU membership changes incrementally, independently of the last view plan. */
+    public void ready(LodNodeKey key,boolean present){
+        Node n=nodes.get(key);if(n==null)return;
+        if(n.ready==present)return;n.ready=present;
+        for(Node parent=n.parent;parent!=null;parent=parent.parent)parent.readyDescendants+=present?1:-1;
+    }
+    public void remove(LodNodeKey key) {
+        Node n=nodes.get(key);if(n==null)return;ready(key,false);n.bytes=-1;
+        while(n.bytes<0&&n.links==0){nodes.remove(n.key);if(n.parent==null){roots.remove(n);break;}
+            Node p=n.parent;p.children[octant(n.key)]=null;p.links--;n=p;}
+    }
+    public void clear(){nodes.clear();roots.clear();}
+    public Plan plan(long budget,ToDoubleFunction<LodNodeKey> priority,Predicate<LodNodeKey> refine) {
+        return plan(budget,budget,Set.of(),priority,refine);
+    }
+    public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,Predicate<LodNodeKey> refine) {
+        return plan(fillBudget,budget,retained,priority,refine,null);
+    }
+    public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,
+                     Predicate<LodNodeKey> refine,GroupPriority work) {
+        return plan(fillBudget,budget,retained,priority,refine,work,key->true);
+    }
+    public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,
+                     Predicate<LodNodeKey> refine,GroupPriority work,Predicate<LodNodeKey> requestable) {
+        return plan(fillBudget,budget,retained,priority,refine,work,requestable,key->false);
+    }
+    /** Replacement credit requires a current complete GPU subtree, and never removes base coverage. */
+    public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,
+                     Predicate<LodNodeKey> refine,GroupPriority work,Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable) {
+        Comparator<Node> order=Comparator.comparingDouble((Node n)->n.rank)
+                .thenComparing(Comparator.comparingInt((Node n)->n.key.level()).reversed())
+                .thenComparingInt(n->n.key.x()).thenComparingInt(n->n.key.y()).thenComparingInt(n->n.key.z());
+        // A newly received coarse ancestor can cover a larger, still sparse
+        // volume. Adopting it immediately would retire already useful children
+        // and then wait forever for unrelated missing octants. Keep the previous
+        // finer bases until a current GPU subtree can safely cover the ancestor.
+        // New sibling bases may still fill previously uncovered space meanwhile.
+        var heldAncestors=new HashSet<Node>();
+        for(var key:retained){
+            Node n=nodes.get(key);if(n==null||n.bytes<0)continue;
+            while(n.parent!=null){n=n.parent;if(!heldAncestors.add(n))break;}
+        }
+        var base=new ArrayList<Node>();var delayed=new ArrayList<Node>();
+        for(Node root:roots)coarse(root,base,delayed,retained,heldAncestors,refine,replaceable);
+        long heldCoverageBytes=0;for(Node n:base)heldCoverageBytes=Math.addExact(heldCoverageBytes,n.bytes);
+        // Actual pressure is allowed to coarsen; retaining detail must never
+        // turn a budget reduction into loss of required coverage.
+        if(heldCoverageBytes>budget){base.clear();delayed.clear();for(Node root:roots)coarse(root,base);}
+        var protectedRoots=Set.copyOf(base);
+        for(Node n:base)rank(n,priority,work);
+        base.sort(order);
+        var selected=new HashSet<LodNodeKey>();
+        var pending=new PriorityQueue<Node>(Comparator.comparingDouble((Node n)->n.workRank).thenComparing(order));
+        var requests=new LinkedHashSet<LodNodeKey>();
+        var gaps=new LinkedHashSet<LodNodeKey>();
+        long bytes=0,coverageBytes=0,fallbackBytes=0;int complete=0,deferred=0,sourceGroups=0,budgetGroups=0,missingChildren=0,unavailableChildren=0;
+        for(Node parent:delayed){
+            int missing=0,unavailable=0;
+            for(var key:parent.key.children()){
+                Node child=nodes.get(key);if(child!=null&&child.bytes>=0)continue;
+                missing++;if(!requestable.test(key))unavailable++;
+            }
+            if(missing>0){sourceGroups++;deferred++;missingChildren+=missing;unavailableChildren+=unavailable;
+                requestMissing(parent,requests,gaps,requestable);}
+        }
+        for(Node n:base)coverageBytes=Math.addExact(coverageBytes,n.bytes);
+        // Growth reserve applies to optional refinements. Required coverage may use
+        // the full budget, otherwise a smaller child group can displace an untouched base node.
+        for(Node n:base)if(n.bytes<=budget-bytes){selected.add(n.key);bytes+=n.bytes;pending.add(n);}else {deferred++;budgetGroups++;}
+        while(coverageBytes<=budget&&!pending.isEmpty()) {
+            Node parent=pending.remove();if(parent.key.level()==0||!refine.test(parent.key))continue;
+            long cost=0;boolean ready=true,existing=true,fits=true;
+            int missing=0,unavailable=0;
+            for(int i=0;i<8;i++){Node child=parent.children[i];if(child==null||child.bytes<0){
+                    ready=false;existing=false;missing++;
+                    var key=child==null?new LodNodeKey(parent.key.level()-1,parent.key.x()*2+(i&1),parent.key.y()*2+((i>>2)&1),parent.key.z()*2+((i>>1)&1)):child.key;
+                    if(!requestable.test(key))unavailable++;
+                    continue;}
+                existing&=child.ready||retained.contains(child.key)||replaceable.test(child.key);
+                if(child.bytes>budget-cost)fits=false;else cost+=child.bytes;}
+            if(!ready){sourceGroups++;missingChildren+=missing;unavailableChildren+=unavailable;}
+            boolean replace=ready&&!protectedRoots.contains(parent)&&replaceable.test(parent.key);
+            long extra=cost-(replace?parent.bytes:0);
+            if(!fits||extra>(existing?budget:fillBudget)-bytes){deferred++;budgetGroups++;continue;}
+            if(!ready){
+                deferred++;
+                // Sparse startup metadata is only a preload hint. Screen demand can
+                // discover children that never had a GPU node-table slot.
+                requestMissing(parent,requests,gaps,requestable);
+                continue;
+            }
+            // Base coverage survives edits and pressure. Intermediate backups can
+            // leave only after a complete current GPU subtree already exists.
+            bytes+=extra;if(replace)selected.remove(parent.key);else fallbackBytes+=parent.bytes;complete++;
+            for(Node child:parent.children){rank(child,priority,work);selected.add(child.key);pending.add(child);}
+        }
+        return new Plan(Set.copyOf(selected),bytes,complete,deferred,Collections.unmodifiableSet(requests),coverageBytes,Collections.unmodifiableSet(gaps),
+                new Status(sourceGroups,budgetGroups,missingChildren,unavailableChildren,fallbackBytes,bytes-fallbackBytes));
+    }
+    private static void rank(Node n,ToDoubleFunction<LodNodeKey> priority,GroupPriority work){
+        n.rank=priority.applyAsDouble(n.key);
+        if(work==null||n.key.level()==0){n.workRank=n.rank;return;}
+        long cost=0;
+        // Unknown geometry carries an estimate, never an invented admission cost.
+        // Actual admission below still requires all eight exact child costs.
+        for(Node child:n.children){long bytes=child==null||child.bytes<0?Math.max(65536,n.bytes):child.bytes;
+            cost=bytes>Long.MAX_VALUE-cost?Long.MAX_VALUE:cost+bytes;}
+        n.workRank=work.rank(n.key,cost);
+    }
+    private static void coarse(Node n,List<Node> out){
+        if(n.bytes>=0){out.add(n);return;}for(Node child:n.children)if(child!=null)coarse(child,out);
+    }
+    private static void coarse(Node n,List<Node> out,List<Node> delayed,Set<LodNodeKey> retained,
+                               Set<Node> heldAncestors,Predicate<LodNodeKey> refine,Predicate<LodNodeKey> readySubtree){
+        if(n.bytes>=0){
+            if(retained.contains(n.key)||(!heldAncestors.contains(n)&&n.readyDescendants==0)||!refine.test(n.key)||readySubtree.test(n.key)){out.add(n);return;}
+            delayed.add(n);
+        }
+        for(Node child:n.children)if(child!=null)coarse(child,out,delayed,retained,heldAncestors,refine,readySubtree);
+    }
+    private void requestMissing(Node parent,Set<LodNodeKey> requests,Set<LodNodeKey> gaps,Predicate<LodNodeKey> requestable){
+        boolean room=requests.size()<=1024-8,gapRoom=gaps.size()<=1024-8;
+        if(room||gapRoom)for(var key:parent.key.children()){
+            Node child=nodes.get(key);if(child!=null&&child.bytes>=0)continue;
+            if(gapRoom)gaps.add(key);
+            if(room&&requestable.test(key))requests.add(key);
+        }
+    }
+}

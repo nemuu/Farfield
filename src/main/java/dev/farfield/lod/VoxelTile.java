@@ -13,6 +13,7 @@ public final class VoxelTile {
     public static final int MAX_MATERIAL_KEY_BYTES = 4096;
     public static final int MAX_PALETTE_BYTES = 4 * 1024 * 1024;
     public static final int MAX_DETAIL_QUADS = 262_144; // Bounded geometry plus 20-byte corner attributes per quad.
+    public static final int MAX_COARSE_DETAIL_QUADS = 65_536;
 
     private final int chunkX;
     private final int chunkZ;
@@ -28,10 +29,13 @@ public final class VoxelTile {
     private final byte[] lights;
     private final byte[] layers;
     private final byte[] occlusionMasks;
+    private final long[] faceLights;
     private final int[] detailCells;
     private final java.util.BitSet detailed;
     private final QuadMesh detailMesh;
     private final VoxelTile fluid;
+    /** Accumulated reduction loss in block units, per octant; -1 is legacy/unknown. */
+    private final float[] lodErrors;
 
     public VoxelTile(int chunkX, int chunkZ, int minY, int width, int height,
                      int depth, int cellSize, int[] colors) {
@@ -47,7 +51,7 @@ public final class VoxelTile {
                 materialKeys, materialIds, tints, lights, layers, new int[0], QuadMesh.empty(), null, false);
     }
 
-    /** Listed L0 cells are completely replaced by detailMesh, including cells with no visible quads. */
+    /** Listed cells are completely replaced by a bounded surface mesh, including cells with no visible quads. */
     public VoxelTile(int chunkX, int chunkZ, int minY, int width, int height,
                      int depth, int cellSize, int[] colors, String[] materialKeys,
                      int[] materialIds, int[] tints, byte[] lights, byte[] layers,
@@ -78,8 +82,8 @@ public final class VoxelTile {
         this.detailMesh = Objects.requireNonNull(detailMesh, "detailMesh");
         if (detailCells.length > count || detailMesh.quadCount() > MAX_DETAIL_QUADS
                 || (detailCells.length == 0 && detailMesh.quadCount() != 0)
-                || (detailCells.length != 0 && cellSize != 1)) {
-            throw new IllegalArgumentException("Details require bounded L0 replacement cells and geometry");
+                || (cellSize>1&&detailMesh.quadCount()>MAX_COARSE_DETAIL_QUADS)) {
+            throw new IllegalArgumentException("Surface patches exceed replacement-cell or geometry bounds");
         }
         this.detailCells = detailCells.clone();
         this.detailed = new java.util.BitSet();
@@ -90,7 +94,7 @@ public final class VoxelTile {
             previous = index;
         }
         for (int quad = 0; quad < detailMesh.quadCount(); quad++) {
-            if (!detailMesh.isDetail(quad)) throw new IllegalArgumentException("Detail mesh contains a coarse record");
+            if (cellSize==1&&!detailMesh.isDetail(quad)) throw new IllegalArgumentException("Native detail mesh contains a coarse record");
         }
         if (detailMesh.quadCount() != 0) {
             var bounds = detailMesh.bounds();
@@ -109,6 +113,8 @@ public final class VoxelTile {
         this.depth = depth;
         this.cellSize = cellSize;
         this.fluid = null;
+        this.lodErrors = new float[8];
+        this.faceLights = null;
         this.colors = colors.clone();
         this.materialKeys = checkedMaterialKeys(materialKeys);
         if (colorOnly) {
@@ -147,6 +153,12 @@ public final class VoxelTile {
     }
 
     private VoxelTile(VoxelTile solid, VoxelTile fluid) {
+        this(solid, fluid, solid.faceLights);
+    }
+    private VoxelTile(VoxelTile solid, VoxelTile fluid, long[] faceLights) {
+        this(solid,fluid,faceLights,solid.lodErrors);
+    }
+    private VoxelTile(VoxelTile solid, VoxelTile fluid, long[] faceLights,float[] lodErrors) {
         if (fluid != null && (fluid.fluid != null || fluid.hasDetails()
                 || fluid.chunkX != solid.chunkX || fluid.chunkZ != solid.chunkZ || fluid.minY != solid.minY
                 || fluid.width != solid.width || fluid.height != solid.height || fluid.depth != solid.depth
@@ -158,8 +170,26 @@ public final class VoxelTile {
         this.colors = solid.colors; this.materialKeys = solid.materialKeys; this.materialIds = solid.materialIds;
         this.tints = solid.tints; this.lights = solid.lights; this.layers = solid.layers;
         this.occlusionMasks = solid.occlusionMasks;
+        this.faceLights = faceLights;
         this.detailCells = solid.detailCells; this.detailed = solid.detailed; this.detailMesh = solid.detailMesh;
         this.fluid = fluid;
+        this.lodErrors=lodErrors;
+    }
+
+    public float[] lodErrors(){return lodErrors.clone();}
+    public float channelLodError(){
+        float error=0;for(float value:lodErrors){if(value<0)return -1;error=Math.max(error,value);}
+        return error;
+    }
+    public float lodError(){
+        float error=channelLodError();if(error<0)return -1;
+        if(fluid!=null){float value=fluid.lodError();if(value<0)return -1;error=Math.max(error,value);}
+        return error;
+    }
+    public VoxelTile withLodErrors(float[] errors){
+        if(errors.length!=8)throw new IllegalArgumentException("Eight octant errors required");
+        for(float error:errors)if(!dev.farfield.lod.selection.ContentLod.validError(error))throw new IllegalArgumentException("Invalid reduction error");
+        return new VoxelTile(this,fluid,faceLights,errors.clone());
     }
 
     /** Adds an independent immutable fluid channel; null removes it. Existing accessors address solid data. */
@@ -169,6 +199,23 @@ public final class VoxelTile {
     /** Nullable; an absent channel contains no known fluid. */
     public VoxelTile fluid() { return fluid; }
     public boolean hasFluid() { return fluid != null; }
+
+    /** Optional six directional light bytes, WEST/EAST/DOWN/UP/NORTH/SOUTH. */
+    public VoxelTile withFaceLights(long[] values) {
+        if (values == null) return faceLights == null ? this : new VoxelTile(this, fluid, null);
+        if (values.length != colors.length) throw new IllegalArgumentException("Face light channel must match cell count");
+        for (long value : values) if ((value >>> 48) != 0) throw new IllegalArgumentException("Invalid face light bits");
+        return new VoxelTile(this, fluid, values.clone());
+    }
+    public boolean hasFaceLights() { return faceLights != null; }
+    public long[] faceLights() { return faceLights == null ? null : faceLights.clone(); }
+    public long packedFaceLights(int index) {
+        return faceLights == null ? lightAt(index) * 0x010101010101L : faceLights[index];
+    }
+    public int faceLight(int index, int face) {
+        if (face < 0 || face >= 6) throw new IllegalArgumentException("Invalid face");
+        return (int) (packedFaceLights(index) >>> (face * 8)) & 255;
+    }
 
     /**
      * Vertical cell slice, preserving both channels. Outside this known column's vertical
@@ -222,39 +269,60 @@ public final class VoxelTile {
             for (int corner = 0; corner < 4; corner++) for (int axis = 0; axis < 3; axis++)
                 positions[corner * 3 + axis] = detailMesh.position(quad, corner, axis) - (axis == 1 ? offset : 0);
             QuadMesh.writeQuad(words, out, positions, remap.get(sourceKeys[detailMesh.materialId(quad)]), detailMesh.light(quad),
-                    detailMesh.face(quad), detailMesh.layer(quad), detailMesh.color(quad), true);
+                    detailMesh.face(quad), detailMesh.layer(quad), detailMesh.color(quad), detailMesh.isDetail(quad));
+            words[out*8+6]|=detailMesh.wordAt(quad*8+6)&QuadMesh.COARSE_LIGHT_FLAG;
             detailMesh.copyCornerAttributes(quad, attributes, out);
         }
         QuadMesh nextMesh = selectedCount == 0 ? QuadMesh.empty() : new QuadMesh(words, selectedCount, selectedKeys, attributes);
         VoxelTile result = new VoxelTile(chunkX, chunkZ, nextMinY, width, cellCount, depth, cellSize,
                 nextColors, materialKeys, nextIds, nextTints, nextLights, nextLayers, nextDetails, nextMesh, nextOcclusion);
+        float[] sliceErrors=new float[8];java.util.Arrays.fill(sliceErrors,channelLodError());result=result.withLodErrors(sliceErrors);
+        if (faceLights != null) {
+            long[] nextFaces = new long[count];
+            for (int y = 0; y < cellCount; y++) {
+                int sourceY = firstCellY + y;
+                if (sourceY >= 0 && sourceY < height)
+                    System.arraycopy(faceLights, sourceY * width * depth, nextFaces, y * width * depth, width * depth);
+            }
+            result = result.withFaceLights(nextFaces);
+        }
         return fluid == null ? result : result.withFluid(fluid.sliceY(firstCellY, cellCount));
     }
 
     private int detailOwnerY(int quad, double centerY) {
+        return detailOwnerCell(quad)/(width*depth);
+    }
+    int detailOwnerCell(int quad) {
+        double centerY=0;for(int corner=0;corner<4;corner++)centerY+=detailMesh.position(quad,corner,1)/4.0;
         double centerX = 0, centerZ = 0;
         for (int corner = 0; corner < 4; corner++) {
             centerX += detailMesh.position(quad, corner, 0) / 4.0;
             centerZ += detailMesh.position(quad, corner, 2) / 4.0;
         }
+        // A boundary face belongs to the voxel behind its outward normal. Without
+        // this offset, upper faces move into the next section when both cells are detailed.
+        int face = detailMesh.face(quad);
+        if (face / 2 == 0) centerX -= (face % 2 == 0 ? -1 : 1) * 0.0001;
+        if (face / 2 == 1) centerY -= (face % 2 == 0 ? -1 : 1) * 0.0001;
+        if (face / 2 == 2) centerZ -= (face % 2 == 0 ? -1 : 1) * 0.0001;
         int cx = Math.clamp((int) Math.floor(centerX / cellSize), 0, width - 1);
         int cy = Math.clamp((int) Math.floor(centerY / cellSize), 0, height - 1);
         int cz = Math.clamp((int) Math.floor(centerZ / cellSize), 0, depth - 1);
-        if (detailed.get(cx + cz * width + cy * width * depth)) return cy;
+        if (detailed.get(cx + cz * width + cy * width * depth)) return cx+cz*width+cy*width*depth;
         // Overhanging models may have centers just outside their replacement cell.
         // Assign the complete quad once to a nearby detailed owner, never split its UVs.
         double best = Double.POSITIVE_INFINITY;
-        int ownerY = -1;
+        int ownerCell = -1;
         for (int y = Math.max(0, cy - 3); y <= Math.min(height - 1, cy + 3); y++)
             for (int z = Math.max(0, cz - 3); z <= Math.min(depth - 1, cz + 3); z++)
                 for (int x = Math.max(0, cx - 3); x <= Math.min(width - 1, cx + 3); x++) {
                     if (!detailed.get(x + z * width + y * width * depth)) continue;
                     double dx = (x + .5) * cellSize - centerX, dy = (y + .5) * cellSize - centerY;
                     double dz = (z + .5) * cellSize - centerZ, distance = dx * dx + dy * dy + dz * dz;
-                    if (distance < best) { best = distance; ownerY = y; }
+                    if (distance < best) { best = distance; ownerCell = x+z*width+y*width*depth; }
                 }
-        if (ownerY < 0) throw new IllegalArgumentException("Detail quad has no nearby replacement cell owner");
-        return ownerY;
+        if (ownerCell < 0) throw new IllegalArgumentException("Detail quad has no nearby replacement cell owner");
+        return ownerCell;
     }
 
     static String[] checkedMaterialKeys(String[] keys) {
@@ -312,6 +380,11 @@ public final class VoxelTile {
     public int occlusionMask(int x, int y, int z) { return Byte.toUnsignedInt(occlusionMasks[index(x, y, z)]); }
     public int[] detailCells() { return detailCells.clone(); }
     public QuadMesh detailMesh() { return detailMesh; }
+    public VoxelTile withSurfacePatches(int[] cells,QuadMesh mesh){
+        var result=new VoxelTile(chunkX,chunkZ,minY,width,height,depth,cellSize,colors,materialKeys,materialIds,tints,lights,layers,cells,mesh,occlusionMasks)
+                .withFaceLights(faceLights).withLodErrors(lodErrors);
+        return fluid==null?result:result.withFluid(fluid);
+    }
     public boolean hasDetails() { return detailCells.length != 0; }
     public boolean isDetailedCell(int index) {
         if (index < 0 || index >= colors.length) throw new IndexOutOfBoundsException("Cell outside tile");
@@ -348,10 +421,13 @@ public final class VoxelTile {
      * Doubles cell size, retaining any occupied child. RGB is the rounded mean of
      * occupied children; the fallback is opaque. Material/layer use majority
      * occupancy with top-first ties, tint averages the winning group, and each
-     * light channel takes its maximum. Odd dimensions round upward. L0 detail
-     * patches are deliberately discarded; coarse levels retain the stored proxy channels.
+     * light channel takes its maximum. Odd dimensions round upward. A bounded surface
+     * patch budget preserves gaps, thin models and water over the conservative proxy channels.
      */
     public VoxelTile coarsen() {
+        return coarsen(true);
+    }
+    private VoxelTile coarsen(boolean surfaces) {
         if (cellSize > MAX_CELL_SIZE / 2) {
             throw new IllegalStateException("Cannot further coarsen this tile");
         }
@@ -364,7 +440,9 @@ public final class VoxelTile {
         byte[] nextLights = new byte[nextColors.length];
         byte[] nextLayers = new byte[nextColors.length];
         byte[] nextOcclusion = new byte[nextColors.length];
+        long[] nextFaces = faceLights == null ? null : new long[nextColors.length];
         int[] childIndices = new int[8];
+        float[] nextErrors=new float[8];
         for (int y = 0; y < nextHeight; y++) {
             for (int z = 0; z < nextDepth; z++) {
                 for (int x = 0; x < nextWidth; x++) {
@@ -407,7 +485,7 @@ public final class VoxelTile {
                             }
                             // Prefer the top sample on ties so a grass/dirt boundary
                             // does not become dirt merely because of palette ordering.
-                            if (count > bestCount || (count == bestCount
+                            if (faceLights != null ? betterSurface(candidate, representative, count, bestCount) : count > bestCount || (count == bestCount
                                     && candidate / (width * depth) > representative / (width * depth))) {
                                 representative = candidate;
                                 bestCount = count;
@@ -418,6 +496,10 @@ public final class VoxelTile {
                         nextLayers[index] = (byte) layer;
                         nextOcclusion[index] = (byte) reducedOcclusion(x, y, z, representative);
                         nextLights[index] = (byte) (block | sky << 4);
+                        if (nextFaces != null) {
+                            nextFaces[index] = reducedFaceLights(x, y, z, representative);
+                            nextLights[index] = lights[representative];
+                        }
                         if (id == 0) nextTints[index] = color;
                         else {
                             int alpha = 0, tr = 0, tg = 0, tb = 0, count = 0;
@@ -432,13 +514,87 @@ public final class VoxelTile {
                                     | ((tg + count / 2) / count << 8) | (tb + count / 2) / count;
                         }
                     }
+                    float loss=reductionError(x,y,z,occupied,childIndices);
+                    int octant=(x*2>=nextWidth?1:0)|(y*2>=nextHeight?2:0)|(z*2>=nextDepth?4:0);
+                    nextErrors[octant]=loss<0||nextErrors[octant]<0?-1:Math.max(nextErrors[octant],loss);
                 }
             }
         }
         VoxelTile result = new VoxelTile(chunkX, chunkZ, minY, nextWidth, nextHeight, nextDepth,
                 cellSize * 2, nextColors, materialKeys, nextIds, nextTints, nextLights, nextLayers,
-                new int[0], QuadMesh.empty(), nextOcclusion);
-        return fluid == null ? result : result.withFluid(fluid.coarsen());
+                new int[0], QuadMesh.empty(), nextOcclusion).withLodErrors(nextErrors);
+        if (nextFaces != null) result = result.withFaceLights(nextFaces);
+        if(fluid!=null)result=result.withFluid(fluid.coarsen(false));
+        if(surfaces)result=CoarseSurfaces.reduce(this,result);
+        return result;
+    }
+
+    /** Conservative geometry loss plus material/light/detail sensitivity, not a photometric guarantee. */
+    private float reductionError(int x,int y,int z,int occupied,int[] children){
+        float inherited=0;
+        for(int dy=0;dy<2&&y*2+dy<height;dy++)for(int dz=0;dz<2&&z*2+dz<depth;dz++)for(int dx=0;dx<2&&x*2+dx<width;dx++){
+            int sx=x*2+dx,sy=y*2+dy,sz=z*2+dz;
+            float value=lodErrors[(sx*2>=width?1:0)|(sy*2>=height?2:0)|(sz*2>=depth?4:0)];
+            if(value<0)return -1;inherited=Math.max(inherited,value);
+        }
+        if(occupied==0)return inherited;
+        int samples=Math.min(2,width-x*2)*Math.min(2,height-y*2)*Math.min(2,depth-z*2);
+        // Occupancy dilation can move a surface along all three axes of one source cell.
+        if(occupied<samples)return inherited+1.733f*cellSize;
+        float loss=0;
+        int first=children[0];
+        long firstLight=packedFaceLights(first);
+        for(int i=0;i<occupied;i++){
+            int child=children[i];
+            if(materialIds[child]!=materialIds[first]||layers[child]!=layers[first])loss=Math.max(loss,1);
+            if(occlusionMasks[child]!=occlusionMasks[first]||layers[child]!=0)loss=Math.max(loss,1);
+            if(detailed.get(child)){
+                if(occlusionMasks[child]!=63)return inherited+1.733f*cellSize;
+                loss=Math.max(loss,.25f);
+            }
+            if(tints[child]!=tints[first]||colors[child]!=colors[first])for(int shift=0;shift<32;shift+=8){
+                loss=Math.max(loss,Math.abs(((tints[child]>>>shift)&255)-((tints[first]>>>shift)&255))/255f);
+                loss=Math.max(loss,Math.abs(((colors[child]>>>shift)&255)-((colors[first]>>>shift)&255))/255f);
+            }
+            long a=packedFaceLights(child),b=firstLight;
+            if(a!=b)
+            for(int shift=0;shift<48;shift+=4)loss=Math.max(loss,Math.abs(((a>>>shift)&15)-((b>>>shift)&15))/15f);
+        }
+        return inherited+loss*cellSize;
+    }
+
+    /** Keep an opaque surface and its upper material before considering volume majority. */
+    private boolean betterSurface(int candidate, int previous, int count, int bestCount) {
+        int coverage = Integer.bitCount(occlusionAt(candidate)), priorCoverage = Integer.bitCount(occlusionAt(previous));
+        if (coverage != priorCoverage) return coverage > priorCoverage;
+        int y = candidate / (width * depth), priorY = previous / (width * depth);
+        return y != priorY ? y > priorY : count > bestCount;
+    }
+
+    /** Average the four outward-facing samples; buried child light cannot brighten a surface. */
+    private long reducedFaceLights(int x, int y, int z, int representative) {
+        long packed = 0;
+        int[] origin = {x * 2, y * 2, z * 2}, size = {width, height, depth};
+        int[] point = new int[3];
+        for (int face = 0; face < 6; face++) {
+            int axis = face / 2, u = (axis + 1) % 3, v = (axis + 2) % 3;
+            int block = 0, sky = 0, samples = 0;
+            for (int dv = 0; dv < 2; dv++) for (int du = 0; du < 2; du++) {
+                point[u] = origin[u] + du; point[v] = origin[v] + dv;
+                if (point[u] >= size[u] || point[v] >= size[v]) continue;
+                for (int step = 0; step < 2; step++) {
+                    point[axis] = origin[axis] + ((face & 1) == 0 ? step : 1 - step);
+                    if (point[axis] >= size[axis]) continue;
+                    int child = point[0] + point[2] * width + point[1] * width * depth;
+                    if (colors[child] == 0) continue;
+                    int light = faceLight(child, face); block += light & 15; sky += light >>> 4; samples++; break;
+                }
+            }
+            int light = samples == 0 ? faceLight(representative, face)
+                    : (block + samples / 2) / samples | ((sky + samples / 2) / samples) << 4;
+            packed |= (long) light << (face * 8);
+        }
+        return packed;
     }
 
     /** A representative material cannot prove that holes in the other boundary children are opaque. */
