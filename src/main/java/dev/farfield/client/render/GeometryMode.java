@@ -49,6 +49,6 @@ enum GeometryMode {
         int requested;
         try { requested = Integer.parseInt(value); }
         catch (NumberFormatException invalid) { throw new IllegalArgumentException("farfield.gpuBudgetMiB must be an integer", invalid); }
-        return (long) Math.clamp(requested, 8, 128) * 1024 * 1024;
+        return (long) Math.clamp(requested, 8, dev.farfield.client.FarFieldConfig.MAX_GPU_MEMORY_MIB) * 1024 * 1024;
     }
 }

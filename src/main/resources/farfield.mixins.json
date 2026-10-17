@@ -18,7 +18,8 @@
     "LightEngineAccessor",
     "LayerLightSectionStorageAccessor",
     "SkyDataLayerStorageMapAccessor",
-    "SodiumRenderSectionMixin"
+    "SodiumRenderSectionMixin",
+    "LevelRendererSamplerAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

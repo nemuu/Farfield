@@ -24,10 +24,12 @@ final class MaterialTable implements AutoCloseable {
     static final int MAX_EXTRA_TEXELS = 65536;
     private static final int ATLAS_SIZE = 2048, MAX_BAKED_FACES = 8192;
     private record StateFace(String state, int face) {}
+    private record DescriptorKey(MaterialResolver.FaceMaterial face, int stateId) {}
     private final Map<StateFace, Integer> keys = new HashMap<>();
     static final int MAX_KEY_CACHE = MAX_FACES * 6;
-    private final Map<MaterialResolver.FaceMaterial, Integer> descriptors = new HashMap<>();
+    private final Map<DescriptorKey, Integer> descriptors = new HashMap<>();
     private final List<MaterialResolver.FaceMaterial> entries = new ArrayList<>();
+    private final List<Integer> stateIds = new ArrayList<>();
     private final List<Integer> extraStarts = new ArrayList<>();
     private final List<MaterialResolver.AdditionalLayer> extraLayers = new ArrayList<>();
     private GpuBuffer buffer;
@@ -51,7 +53,9 @@ final class MaterialTable implements AutoCloseable {
         if (known != null) return known;
         var descriptor = MaterialResolver.resolve(state, face);
         if (descriptor.missing()) missingFaces++;
-        Integer existing = descriptors.get(descriptor);
+        int stateId = MaterialResolver.registryStateId(state);
+        var descriptorKey = new DescriptorKey(descriptor, stateId);
+        Integer existing = descriptors.get(descriptorKey);
         int id;
         if (existing != null) id = existing;
         else if (entries.size() >= MAX_FACES || (long)(extraLayers.size()+descriptor.extraLayers().size())*3 > MAX_EXTRA_TEXELS) {
@@ -61,10 +65,11 @@ final class MaterialTable implements AutoCloseable {
         } else {
             id = entries.size();
             entries.add(descriptor);
+            stateIds.add(stateId);
             extraStarts.add(extraLayers.size()*3);
             extraLayers.addAll(descriptor.extraLayers());
             faceBakes.add(registerBake(descriptor.projection()));
-            descriptors.put(descriptor, id);
+            descriptors.put(descriptorKey, id);
         }
         // Descriptor identity remains stable; overflow/many equivalent keys cannot grow the CPU cache forever.
         if (keys.size() < MAX_KEY_CACHE) keys.put(key, id);
@@ -85,7 +90,15 @@ final class MaterialTable implements AutoCloseable {
     long missingFaces() { return missingFaces; }
     long allocatedBytes() { return (buffer == null ? 0 : (long) MAX_FACES * BYTES_PER_FACE)
             + (extraBuffer == null ? 0 : (long)MAX_EXTRA_TEXELS*16)
-            + (atlas == null ? 0 : (long) ATLAS_SIZE * ATLAS_SIZE * 4); }
+            + (atlas == null ? 0 : atlasBytes()); }
+    private static long atlasBytes() {
+        long bytes = 0;
+        for (int mip = 0; mip < dev.farfield.client.material.ProjectedMipmaps.LEVELS; mip++) {
+            long size = ATLAS_SIZE >> mip;
+            bytes += size * size * 4;
+        }
+        return bytes;
+    }
     GpuBuffer extraBuffer() { return extraBuffer; }
     GpuTextureView bakedTexture() { return atlasView; }
     int bakedFaceCount() { return baked.size(); }
@@ -99,13 +112,15 @@ final class MaterialTable implements AutoCloseable {
     private void initialize() {
         if (!entries.isEmpty()) return;
         entries.add(null); // Zero preserves legacy shaded ARGB without texture/lightmap sampling.
+        stateIds.add(0);
         extraStarts.add(0);
         faceBakes.add(0);
         var missing = MaterialResolver.missingFace(3);
         entries.add(missing);
+        stateIds.add(0);
         extraStarts.add(0);
         faceBakes.add(0);
-        descriptors.put(missing, 1);
+        descriptors.put(new DescriptorKey(missing, 0), 1);
     }
 
     GpuBuffer uploadPending() {
@@ -119,7 +134,8 @@ final class MaterialTable implements AutoCloseable {
         int bytes = (entries.size() - uploaded) * BYTES_PER_FACE;
         ByteBuffer data = MemoryUtil.memAlloc(bytes).order(ByteOrder.nativeOrder());
         try {
-            for (int i = uploaded; i < entries.size(); i++) put(data, entries.get(i), faceBakes.get(i),extraStarts.get(i));
+            for (int i = uploaded; i < entries.size(); i++)
+                put(data, entries.get(i), faceBakes.get(i), extraStarts.get(i), stateIds.get(i));
             data.flip();
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice((long) uploaded * BYTES_PER_FACE, bytes), data);
             uploaded = entries.size();
@@ -128,9 +144,9 @@ final class MaterialTable implements AutoCloseable {
     }
 
     static void put(ByteBuffer out, MaterialResolver.FaceMaterial material) {
-        put(out,material,0,0);
+        put(out,material,0,0,0);
     }
-    private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material,int bakeId,int extraStart) {
+    private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material,int bakeId,int extraStart,int stateId) {
         if (material == null) {
             for (int i = 0; i < BYTES_PER_FACE / 4; i++) out.putInt(0);
             return;
@@ -153,7 +169,7 @@ final class MaterialTable implements AutoCloseable {
         }
         out.putInt(flags).putFloat(material.shade()).putInt(packed).putFloat(depth);
         out.putInt(material.explicitTint() ? material.baseTint() : 0)
-                .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(0).putInt(0);
+                .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(stateId).putInt(0);
         out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(0).putInt(0);
     }
 
@@ -180,20 +196,23 @@ final class MaterialTable implements AutoCloseable {
         var device=RenderSystem.getDevice();
         if(atlas==null) {
             atlas=device.createTexture("FarField shared projected models",GpuTexture.USAGE_TEXTURE_BINDING|GpuTexture.USAGE_COPY_DST,
-                    GpuFormat.RGBA8_UNORM,ATLAS_SIZE,ATLAS_SIZE,1,1);
+                    GpuFormat.RGBA8_UNORM,ATLAS_SIZE,ATLAS_SIZE,1,dev.farfield.client.material.ProjectedMipmaps.LEVELS);
             atlasView=device.createTextureView(atlas);
         }
         if(uploadedBakes==baked.size())return;
         ByteBuffer data=MemoryUtil.memAlloc(32*16*4);
         try {
             for(int i=uploadedBakes;i<baked.size();i++) {
-                int[] base=baked.get(i).base(), tint=baked.get(i).tint();data.clear();
-                for(int y=0;y<16;y++)for(int x=0;x<32;x++) {
-                    int color=x<16?base[x+y*16]:tint[x-16+y*16];
-                    data.put((byte)(color>>>16)).put((byte)(color>>>8)).put((byte)color).put((byte)(color>>>24));
+                var levels=dev.farfield.client.material.ProjectedMipmaps.create(baked.get(i).base(),baked.get(i).tint());
+                for(int mip=0;mip<levels.length;mip++) {
+                    var level=levels[mip];int size=level.size();data.clear();
+                    for(int y=0;y<size;y++)for(int x=0;x<size*2;x++) {
+                        int color=x<size?level.base()[x+y*size]:level.tint()[x-size+y*size];
+                        data.put((byte)(color>>>16)).put((byte)(color>>>8)).put((byte)color).put((byte)(color>>>24));
+                    }
+                    data.flip();
+                    device.createCommandEncoder().writeToTexture(atlas,data,mip,0,(i%64)*size*2,(i/64)*size,size*2,size);
                 }
-                data.flip();
-                device.createCommandEncoder().writeToTexture(atlas,data,0,0,(i%64)*32,(i/64)*16,32,16);
             }
             uploadedBakes=baked.size();
         } finally {MemoryUtil.memFree(data);}
@@ -216,6 +235,7 @@ final class MaterialTable implements AutoCloseable {
         uploaded = 0;
         uploadedExtraLayers = 0;
         entries.clear();
+        stateIds.clear();
         extraStarts.clear();
         extraLayers.clear();
         descriptors.clear();

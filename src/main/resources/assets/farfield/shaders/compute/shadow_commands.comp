@@ -1,0 +1,20 @@
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(local_size_x=64) in;
+struct Caster { dvec4 minimum; dvec4 maximum; };
+struct Candidate { uvec4 draw; uvec4 batch; };
+layout(std430,binding=0) readonly buffer Casters { Caster casters[]; };
+layout(std430,binding=1) readonly buffer Candidates { Candidate candidates[]; };
+layout(std430,binding=2) writeonly buffer Commands { uvec4 commands[]; };
+layout(std430,binding=3) buffer Counts { uint counts[]; };
+layout(push_constant) uniform Params { dvec4 minimum; dvec4 maximum; uint count; } p;
+void main() {
+    uint index=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
+    if(index>=p.count) return;
+    Caster c=casters[index];
+    if(c.minimum.w==0.0 || any(lessThanEqual(c.maximum.xyz,p.minimum.xyz))
+            || any(greaterThanEqual(c.minimum.xyz,p.maximum.xyz))) return;
+    Candidate candidate=candidates[index];
+    uint slot=atomicAdd(counts[candidate.batch.x],1u);
+    commands[candidate.batch.y+slot]=candidate.draw;
+}

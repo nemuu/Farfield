@@ -18,7 +18,10 @@ final class GeometryEncoder {
     private GeometryEncoder() {}
 
     /** A homogeneous range allows vertex indexing without an extra per-quad address table. */
-    record PackedPart(int sourceQuad, int quadCount, int bytes, boolean rectangle, boolean detailAttributes) {
+    record PackedPart(int sourceQuad, int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int format) {
+        PackedPart(int sourceQuad,int quadCount,int bytes,boolean rectangle,boolean detailAttributes) {
+            this(sourceQuad,quadCount,bytes,rectangle,detailAttributes,rectangle?1:detailAttributes?3:0);
+        }
     }
 
     /** GPU-only order. Opaque/cutout quads may be regrouped; translucent quads keep their spatial order. */
@@ -156,8 +159,11 @@ final class GeometryEncoder {
      * DETAIL, nonrectangular and noncanonical records retain the full 32-byte format.
      */
     static long rectangleBits(int[] words, int quad) {
+        return rectangleBits(words,quad,false);
+    }
+    static long rectangleBits(int[] words, int quad, boolean allowCornerLight) {
         int base = quad * 8, metadata = words[base + 6];
-        if ((metadata & (QuadMesh.DETAIL_FLAG|QuadMesh.COARSE_LIGHT_FLAG)) != 0) return -1;
+        if ((metadata & (QuadMesh.DETAIL_FLAG|(allowCornerLight?0:QuadMesh.COARSE_LIGHT_FLAG))) != 0) return -1;
         int face = (metadata >>> 24) & 7;
         if (face > 5) return -1;
         int minX = 65535, minY = 65535, minZ = 65535, maxX = 0, maxY = 0, maxZ = 0;
@@ -180,8 +186,7 @@ final class GeometryEncoder {
                     || normalFixed(words, base, corner, 2) != minZ + ((bits & 4) != 0 ? dz : 0)) return -1;
         }
         int max = Math.max(Math.max(Math.max(minX, minY), minZ), Math.max(u, v));
-        int shift = 0;
-        while ((max >>> shift) > 1023) shift++;
+        int shift = max <= 1023 ? 0 : Integer.SIZE - Integer.numberOfLeadingZeros(max) - 10;
         if (((minX | minY | minZ | u | v) & ((1 << shift) - 1)) != 0) return -1;
         return (long) (minX >>> shift) | (long) (minY >>> shift) << 10 | (long) (minZ >>> shift) << 20
                 | (long) (u >>> shift) << 30 | (long) (v >>> shift) << 40 | (long) shift << 50;

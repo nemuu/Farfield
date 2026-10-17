@@ -31,7 +31,11 @@ void main() {
         uvec4 neighbour=rawAo[1+q.y*p.size.x+q.x];
         if(neighbour.y==0u)continue;
         float depthWeight=exp(-abs(uintBitsToFloat(neighbour.z)-viewDepth)/max(worldRadius*.2,.05));
-        float normalWeight=pow(max(0.0,dot(normal,octDecode(neighbour.w))),8.0);
+        // Integer exponent: three squarings avoid a general-purpose power.
+        float normalWeight=max(0.0,dot(normal,octDecode(neighbour.w)));
+        normalWeight*=normalWeight;
+        normalWeight*=normalWeight;
+        normalWeight*=normalWeight;
         float spatialWeight=float((x==0?2:1)*(y==0?2:1));
         float weight=depthWeight*normalWeight*spatialWeight;
         sum+=uintBitsToFloat(neighbour.x)*weight;weights+=weight;

@@ -1,0 +1,109 @@
+package dev.farfield.client.render;
+
+import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.lod.selection.*;
+import java.util.*;
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
+
+/** Worker-only retention of already uploaded, current-source geometry after foreground admission. */
+final class GeometryCachePlan {
+    record Retention(Set<LodNodeKey> targets, int cachedNodes, long cachedBytes) {}
+    private record Group(LodNodeKey key,double rank) {}
+
+    static Retention retain(RefinementPlanner.Plan demand,long budget,Set<LodNodeKey> ready,
+                            Map<LodNodeKey,Long> costs,Map<LodNodeKey,Integer> codes,
+                            SubtreeCoverage coverage,ScreenSpaceView view,Set<LodNodeKey> recent) {
+        var active=demand.targets();
+        if(ready.isEmpty()||demand.bytes()>budget)return new Retention(active,0,0);
+        var spare=allFit(demand,budget,ready,costs,codes,coverage);
+        if(spare!=null)return spare;
+        // This never owns a mesh or issues a request. CPU source eviction removes
+        // the cost/ready token, so caching cannot pin additional source payloads.
+        var parents=new HashSet<LodNodeKey>();
+        for(var key:ready)if(!active.contains(key)&&costs.containsKey(key)) {
+            for(var parent=key;parent.level()<GpuHierarchy.ROOT_LEVEL;) {
+                parent=parent.parent();
+                if(!parents.add(parent))break;
+            }
+        }
+        var groups=new ArrayList<Group>();
+        for(var key:parents)if(coverage.descendantsCover(key)&&!emptyAncestor(key,codes))
+            groups.add(new Group(key,RecentDraws.priority(view,key,recent)));
+        groups.sort(Comparator.comparingDouble(Group::rank)
+                .thenComparing(Comparator.comparingInt((Group g)->g.key().level()).reversed())
+                .thenComparingInt(g->g.key().x()).thenComparingInt(g->g.key().y()).thenComparingInt(g->g.key().z()));
+        var cached=new ObjectOpenHashSet<LodNodeKey>();long bytes=0;
+        var keptCoverage=new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
+        for(var key:active)if(ready.contains(key)&&costs.containsKey(key))keptCoverage.set(key,true);
+        var additions=new ArrayList<LodNodeKey>();
+        for(var group:groups) {
+            var parent=group.key();additions.clear();
+            long credit=cached.contains(parent)?costs.get(parent):0;
+            long remaining=budget-demand.bytes()-bytes+credit;
+            long added=0;boolean complete=true;
+            for(var child:parent.children()) {
+                long cost=collect(child,ready,costs,coverage,keptCoverage,additions,remaining-added);
+                if(cost<0){complete=false;break;}added+=cost;
+            }
+            if(!complete)continue;
+            // An optional intermediate copy can go only after its entire
+            // resident replacement cut has been admitted in this transaction.
+            if(cached.remove(parent)){bytes-=credit;keptCoverage.set(parent,false);}
+            for(var key:additions){cached.add(key);keptCoverage.set(key,true);}bytes+=added;
+        }
+        return finish(active,cached,bytes);
+    }
+    /** No eviction ranking or second coverage tree is needed when all existing copies fit. */
+    private static Retention allFit(RefinementPlanner.Plan demand,long budget,Set<LodNodeKey> ready,
+                                    Map<LodNodeKey,Long> costs,Map<LodNodeKey,Integer> codes,SubtreeCoverage coverage){
+        var active=demand.targets();long spare=budget-demand.bytes();
+        for(var key:ready)if(!active.contains(key)){
+            Long cost=costs.get(key);if(cost==null||cost>spare)return null;spare-=cost;
+        }
+        boolean hasEmpty=codes.containsValue(ContentLod.EMPTY_CODE);
+        var cached=new ObjectOpenHashSet<LodNodeKey>();long bytes=0;
+        for(var key:ready)if(!active.contains(key)&&key.level()<GpuHierarchy.ROOT_LEVEL){
+            var parent=key.parent();
+            if(hasEmpty&&emptyAncestor(parent,codes))continue;
+            // Spare capacity can preserve useful members while a sibling is
+            // still loading/updating. This is residency, never permission to
+            // draw an incomplete child group; traversal checks full coverage.
+            // Select the existing complete finer cut, not redundant intermediate
+            // copies. Verified-empty nodes themselves remain valid coverage.
+            if(coverage.descendantsCover(key)&&codes.getOrDefault(key,0)!=ContentLod.EMPTY_CODE)continue;
+            cached.add(key);bytes+=costs.get(key);
+        }
+        return finish(active,cached,bytes);
+    }
+    private static Retention finish(Set<LodNodeKey> active,Set<LodNodeKey> cached,long bytes){
+        if(cached.isEmpty())return new Retention(active,0,0);
+        var all=new ObjectOpenHashSet<LodNodeKey>(active.size()+cached.size());all.addAll(active);all.addAll(cached);
+        // This set has one owner and is never mutated after publication. Keep
+        // only its count for diagnostics, not a duplicate set of cached keys.
+        return new Retention(Collections.unmodifiableSet(all),cached.size(),bytes);
+    }
+    private static boolean emptyAncestor(LodNodeKey key,Map<LodNodeKey,Integer> codes){
+        for(;;){
+            if(codes.getOrDefault(key,0)==ContentLod.EMPTY_CODE)return true;
+            if(key.level()==GpuHierarchy.ROOT_LEVEL)return false;
+            key=key.parent();
+        }
+    }
+    /** Find a real resident cut, including paths whose intermediate meshes were compacted away. */
+    private static long collect(LodNodeKey key,Set<LodNodeKey> ready,Map<LodNodeKey,Long> costs,
+                                SubtreeCoverage coverage,SubtreeCoverage keptCoverage,
+                                List<LodNodeKey> additions,long remaining){
+        if(keptCoverage.covers(key))return 0;
+        if(ready.contains(key)&&costs.containsKey(key)) {
+            long bytes=costs.get(key);if(bytes>remaining)return -1;
+            additions.add(key);return bytes;
+        }
+        if(!coverage.descendantsCover(key))return -1;
+        long total=0;
+        for(var child:key.children()){
+            long cost=collect(child,ready,costs,coverage,keptCoverage,additions,remaining-total);
+            if(cost<0)return -1;total+=cost;
+        }
+        return total;
+    }
+}

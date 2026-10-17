@@ -6,9 +6,18 @@ import java.util.*;
 /** Camera-independent topology and stable-slot incremental node/part tables. */
 final class GpuHierarchy {
     static final int ROOT_LEVEL = dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL;
-    static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4;
+    static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4, TERMINAL_EMPTY = 8;
     record Node(LodNodeKey key, List<Integer> children, int firstPart, int partCount,
-                int flags, int childrenReady) {}
+                int flags, int childrenReady, long historyVersion) {
+        Node(LodNodeKey key,List<Integer> children,int firstPart,int partCount,int flags,int childrenReady){
+            this(key,children,firstPart,partCount,flags,childrenReady,1);
+        }
+        // GPU area selection no longer consumes reduction-loss metadata. Use
+        // those bits and the unused coverage bits for a 48-bit lifetime token,
+        // without increasing the 64-byte node or 48-byte history ABI.
+        int gpuFlags(){return (flags&255)|((int)historyVersion<<8);}
+        int gpuCoverage(){return childrenReady|((int)(historyVersion>>>24)<<8);}
+    }
     record Topology(List<Node> nodes, Map<LodNodeKey, Integer> indices, List<Integer> roots,
                     List<Integer> partIndices, List<LodNodeKey> keys) {}
 
@@ -23,13 +32,14 @@ final class GpuHierarchy {
      * completes: freed CPU slots may already name a different node meanwhile.
      */
     static final class Persistent {
-        static final int MAX_NODES = 262144, MAX_PARTS = 8_388_608;
+        static final int NODE_ID_BITS=21, MAX_NODES = 1<<NODE_ID_BITS, MAX_PARTS = 8_388_608;
         private static final Comparator<LodNodeKey> ORDER = Comparator.comparingInt(LodNodeKey::level).reversed()
                 .thenComparingInt(LodNodeKey::x).thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z);
         private static final class Entry {
             final LodNodeKey key;
             final int id;
-            int references, coverage, firstPart, capacity;
+            int references, coverage, firstPart, capacity, errorCode;
+            boolean terminalEmpty;
             List<Integer> parts = List.of();
             Node record;
             Entry(LodNodeKey key, int id) { this.key=key; this.id=id; }
@@ -43,27 +53,61 @@ final class GpuHierarchy {
         private int[] parts = new int[64];
         private int partSpan;
         private Set<LodNodeKey> ready=Set.of(), known=Set.of();
+        private final dev.farfield.lod.selection.SubtreeCoverage coverageProof=new dev.farfield.lod.selection.SubtreeCoverage(ROOT_LEVEL);
         private Set<LodNodeKey> partOwners=Set.of();
+        private SceneMap<LodNodeKey,List<Integer>> sceneOwners=SceneMap.empty();
+        private SceneSet<LodNodeKey> terminalEmpty=SceneSet.empty();
+        private long historySequence;
+        private long nextHistoryVersion(){
+            if(historySequence==0xffffffffffffL)throw new IllegalStateException("GPU history lifetime exhausted");
+            return ++historySequence;
+        }
+
+        Changes update(SceneSet<LodNodeKey> resident, SceneSet<LodNodeKey> disk,
+                       SceneMap<LodNodeKey,List<Integer>> owners) {
+            Set<LodNodeKey> changed=new HashSet<>();
+            resident.changesFrom(SceneSet.copyOf(ready),(key,present)->changed.add(key));
+            disk.changesFrom(SceneSet.copyOf(known),(key,present)->changed.add(key));
+            Map<LodNodeKey,List<Integer>> parts=new HashMap<>();
+            owners.changesFrom(sceneOwners,(key,value)->parts.put(key,value==null?List.of():value));
+            var result=apply(resident,disk,changed,parts);
+            sceneOwners=owners;
+            return result;
+        }
 
         Changes update(Set<LodNodeKey> resident, Set<LodNodeKey> disk, List<LodNodeKey> partNodes) {
             return update(resident,disk,partNodes,true,true,true);
         }
         Changes update(Set<LodNodeKey> resident, Set<LodNodeKey> disk, List<LodNodeKey> partNodes,
                        boolean readyChanged, boolean diskChanged, boolean partsChanged) {
+            // A mesh replacement changes geometry, not its ready token. Avoid
+            // generating membership deltas and copies for those revisions.
+            readyChanged = readyChanged && ready!=resident;
+            diskChanged = diskChanged && known!=disk;
             Set<LodNodeKey> changedMembership=new HashSet<>();
             if(readyChanged) symmetricDifference(ready,resident,changedMembership);
             if(diskChanged) symmetricDifference(known,disk,changedMembership);
-            Map<LodNodeKey,Integer> refs=new HashMap<>(), coverage=readyChanged?deltas(ready,resident):Map.of();
+            Map<LodNodeKey,List<Integer>> grouped=new HashMap<>();
+            if(partsChanged) {
+                for(var owner:partOwners)grouped.put(owner,new ArrayList<>());
+                for(int i=0;i<partNodes.size();i++) {
+                    var key=partNodes.get(i);
+                    if(!resident.contains(key)) throw new IllegalArgumentException("GPU geometry must belong to a ready node");
+                    grouped.computeIfAbsent(key,unused->new ArrayList<>()).add(i);
+                }
+                partOwners=Set.copyOf(partNodes);
+            }
+            return apply(resident,disk,changedMembership,grouped);
+        }
+        private Changes apply(Set<LodNodeKey> resident,Set<LodNodeKey> disk,
+                              Set<LodNodeKey> changedMembership,Map<LodNodeKey,List<Integer>> grouped) {
+            Map<LodNodeKey,Integer> refs=new HashMap<>(), coverage=new HashMap<>();
             for(var key:changedMembership) {
+                if (ready.contains(key) != resident.contains(key))
+                    pathDelta(coverage,key,resident.contains(key)?1:-1);
                 boolean before=ready.contains(key)||known.contains(key);
                 boolean after=resident.contains(key)||disk.contains(key);
                 if(before!=after) pathDelta(refs,key,after?1:-1);
-            }
-            Map<LodNodeKey,List<Integer>> grouped=new HashMap<>();
-            if(partsChanged) for(int i=0;i<partNodes.size();i++) {
-                var key=partNodes.get(i);
-                if(!resident.contains(key)) throw new IllegalArgumentException("GPU geometry must belong to a ready node");
-                grouped.computeIfAbsent(key,unused->new ArrayList<>()).add(i);
             }
             int nextSize=entries.size();
             for(var delta:refs.entrySet()) {
@@ -72,7 +116,8 @@ final class GpuHierarchy {
                 if(before==0 && after>0) nextSize++;
                 else if(before>0 && after==0) nextSize--;
             }
-            if(nextSize>MAX_NODES) throw new IllegalArgumentException("GPU node table exceeds 262144 nodes");
+            if(nextSize>MAX_NODES) throw new IllegalArgumentException("GPU node table exceeds "+MAX_NODES+" nodes");
+            for(var key:changedMembership)if(ready.contains(key)!=resident.contains(key))coverageProof.set(key,resident.contains(key));
             Changes changes=new Changes(new BitSet(),new BitSet(),new BitSet());
             Set<LodNodeKey> affected=new HashSet<>(refs.keySet()); affected.addAll(coverage.keySet());
             affected.addAll(changedMembership);
@@ -99,9 +144,7 @@ final class GpuHierarchy {
             for(var delta:coverage.entrySet()) {
                 Entry entry=entries.get(delta.getKey()); if(entry!=null) entry.coverage+=delta.getValue();
             }
-            Set<LodNodeKey> changedOwners=partsChanged?new HashSet<>(partOwners):Set.of();
-            if(partsChanged)changedOwners.addAll(grouped.keySet());
-            for(var owner:changedOwners) {
+            for(var owner:grouped.keySet()) {
                 Entry entry=entries.get(owner); if(entry==null) continue;
                 List<Integer> next=grouped.getOrDefault(entry.key,List.of());
                 if(entry.parts.equals(next)) continue;
@@ -122,9 +165,8 @@ final class GpuHierarchy {
                 }
                 entry.parts=List.copyOf(next);
             }
-            if(partsChanged)partOwners=Set.copyOf(grouped.keySet());
-            if(readyChanged)ready=Set.copyOf(resident);
-            if(diskChanged)known=Set.copyOf(disk);
+            ready=resident instanceof SceneSet<?>?resident:Set.copyOf(resident);
+            known=disk instanceof SceneSet<?>?disk:Set.copyOf(disk);
             for(var key:affected) {
                 Entry entry=entries.get(key); if(entry==null) continue;
                 List<Integer> children=new ArrayList<>(8); int mask=0;
@@ -132,26 +174,43 @@ final class GpuHierarchy {
                     var childKeys=key.children();
                     for(int i=0;i<8;i++) {
                         Entry child=entries.get(childKeys.get(i)); children.add(child==null?-1:child.id);
-                        if(resident.contains(childKeys.get(i))) mask|=1<<i;
+                        if(coverageProof.covers(childKeys.get(i))) mask|=1<<i;
                     }
                 } else for(int i=0;i<8;i++) children.add(-1);
-                int flags=(resident.contains(key)?READY:0)|(disk.contains(key)?ON_DISK:0)|(entry.coverage>0?HAS_READY_DESCENDANT:0);
-                Node record=new Node(key,List.copyOf(children),entry.firstPart,entry.parts.size(),flags,mask);
+                int flags=(resident.contains(key)?READY:0)|(disk.contains(key)?ON_DISK:0)|(entry.coverage>0?HAS_READY_DESCENDANT:0)
+                        |(entry.terminalEmpty?TERMINAL_EMPTY:0)|(entry.errorCode<<8);
+                // Invalidate a completed cut when coverage is lost, even if this
+                // node is offscreen throughout the eviction and later refill.
+                // Adding finer coverage or moving unrelated part slots is safe.
+                Node old=entry.record;
+                long historyVersion=old==null?nextHistoryVersion():old.historyVersion();
+                if(old!=null&&(((old.childrenReady()&~mask)!=0)||((old.flags()&READY)!=0&&(flags&READY)==0)))
+                    historyVersion=nextHistoryVersion();
+                Node record=new Node(key,List.copyOf(children),entry.firstPart,entry.parts.size(),flags,mask,historyVersion);
                 if(!record.equals(entry.record)) { entry.record=record; changes.nodes.set(entry.id); }
             }
             return changes;
         }
+        void error(LodNodeKey key,int code,Changes changes){
+            if(code<0||code>dev.farfield.lod.selection.ContentLod.MAX_CODE)throw new IllegalArgumentException("Invalid content error code");
+            Entry e=entries.get(key);if(e==null||e.errorCode==code)return;
+            e.errorCode=code;var n=e.record;
+            e.record=new Node(n.key(),n.children(),n.firstPart(),n.partCount(),(n.flags()&255)|(code<<8),n.childrenReady(),n.historyVersion());
+            changes.nodes().set(e.id);
+        }
+        void terminalEmpty(SceneSet<LodNodeKey> next,Changes changes){
+            next.changesFrom(terminalEmpty,(key,present)->{
+                Entry e=entries.get(key);if(e==null)return;
+                e.terminalEmpty=present;var n=e.record;
+                e.record=new Node(n.key(),n.children(),n.firstPart(),n.partCount(),
+                        (n.flags()&~TERMINAL_EMPTY)|(present?TERMINAL_EMPTY:0),n.childrenReady(),n.historyVersion());
+                changes.nodes().set(e.id);
+            });
+            terminalEmpty=next;
+        }
         private static void symmetricDifference(Set<LodNodeKey> previous,Set<LodNodeKey> next,Set<LodNodeKey> result) {
             for(var key:previous) if(!next.contains(key)) result.add(key);
             for(var key:next) if(!previous.contains(key)) result.add(key);
-        }
-        private static Map<LodNodeKey,Integer> deltas(Set<LodNodeKey> previous,Set<LodNodeKey> next) {
-            Map<LodNodeKey,Integer> result=new HashMap<>();
-            for(var key:previous) if(!next.contains(key)) pathDelta(result,key,-1);
-            for(var key:next) if(!previous.contains(key)) pathDelta(result,key,1);
-            // Keep zero deltas: a child replacement can change the parent's links
-            // while its total descendant count remains unchanged.
-            return result;
         }
         private static void pathDelta(Map<LodNodeKey,Integer> into,LodNodeKey key,int delta) {
             if(key.level()>ROOT_LEVEL) throw new IllegalArgumentException("Unsupported GPU hierarchy level");
@@ -201,12 +260,13 @@ final class GpuHierarchy {
         }
         List<LodNodeKey> keys = all.stream().sorted(Comparator.comparingInt(LodNodeKey::level).reversed()
                 .thenComparingInt(LodNodeKey::x).thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z)).toList();
-        if (keys.size() > 262144) throw new IllegalArgumentException("GPU node table exceeds 262144 nodes");
+        if (keys.size() > Persistent.MAX_NODES) throw new IllegalArgumentException("GPU node table exceeds "+Persistent.MAX_NODES+" nodes");
         Map<LodNodeKey, Integer> indices = new HashMap<>();
         Map<LodNodeKey, List<Integer>> parts = new HashMap<>();
         for (int i = 0; i < keys.size(); i++) indices.put(keys.get(i), i);
         for (int i = 0; i < partNodes.size(); i++) parts.computeIfAbsent(partNodes.get(i), unused -> new ArrayList<>()).add(i);
         Set<LodNodeKey> hasCoverage = new HashSet<>(resident);
+        var coverageProof=new dev.farfield.lod.selection.SubtreeCoverage(ROOT_LEVEL);coverageProof.replace(resident);
         for (LodNodeKey key : resident) while (key.level() < ROOT_LEVEL) { key = key.parent(); hasCoverage.add(key); }
         List<Node> nodes = new ArrayList<>();
         List<Integer> roots = new ArrayList<>(), partIndices = new ArrayList<>();
@@ -217,7 +277,7 @@ final class GpuHierarchy {
                 List<LodNodeKey> childKeys = key.children();
                 for (int i = 0; i < 8; i++) {
                     children.add(indices.getOrDefault(childKeys.get(i), -1));
-                    if (resident.contains(childKeys.get(i))) mask |= 1 << i;
+                    if (coverageProof.covers(childKeys.get(i))) mask |= 1 << i;
                 }
             } else for (int i = 0; i < 8; i++) children.add(-1);
             List<Integer> nodeParts = parts.getOrDefault(key, List.of());

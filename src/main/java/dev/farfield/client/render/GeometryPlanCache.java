@@ -16,7 +16,8 @@ final class GeometryPlanCache {
     GeometryPlanCache(GeometryMode mode) { this.mode = mode; pageBytes = mode.pageBytes; }
 
     Plan get(QuadMesh mesh) {
-        return plans.computeIfAbsent(mesh, value -> plan(value.words(), mode, pageBytes));
+        return plans.computeIfAbsent(mesh, value -> mode==GeometryMode.COMPACT&&PagedGeometryCodec.ENABLED
+                ?PagedGeometryCodec.plan(value,value.words(),pageBytes):plan(value.words(), mode, pageBytes));
     }
 
     static Plan plan(int[] words, GeometryMode mode) {
@@ -36,6 +37,7 @@ final class GeometryPlanCache {
     }
 
     void retain(Set<QuadMesh> meshes) { plans.keySet().retainAll(meshes); }
+    void remove(QuadMesh mesh) { plans.remove(mesh); }
     void clear() { plans.clear(); }
     int size() { return plans.size(); }
 }

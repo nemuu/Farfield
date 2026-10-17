@@ -1,0 +1,207 @@
+package dev.farfield.client.render;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.commands.GpuFence;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import net.minecraft.client.renderer.MappableRingBuffer;
+
+/** Four bound slabs per bank, immutable per-frame page tables and fence-delayed range recycling. */
+final class PagedGeometryStore implements AutoCloseable {
+    static final int SLABS=4;
+    final class Bank {
+        final GeometryPageTable table;
+        final GpuBuffer[] slabs=new GpuBuffer[SLABS];
+        final Map<GpuBuffer,SceneList<GeometryPageTable.Page>> uploaded=new IdentityHashMap<>();
+        MappableRingBuffer mappings;
+        boolean used;
+        boolean draining;
+        final int capacity;
+        final int slabBytes;
+        final GeometryTailTrim tailTrim=new GeometryTailTrim();
+        Bank(int bytes,int slabBytes){capacity=bytes;this.slabBytes=slabBytes;table=new GeometryPageTable(bytes);}
+        GpuBuffer buffer(int slot){
+            if(slabs[slot]==null)slabs[slot]=RenderSystem.getDevice().createBuffer(()->"FarField paged geometry",
+                    GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC,slabBytes);
+            return slabs[slot];
+        }
+        GpuBuffer token(){return buffer(0);}
+        void uploadMappings(){
+            SceneList<GeometryPageTable.Page> now=table.pages();int bytes=Math.max(16,now.size()*16);
+            if(mappings==null||mappings.size()<bytes){
+                if(mappings!=null)mappings.close();int capacity=4096;while(capacity<bytes)capacity*=2;
+                mappings=new MappableRingBuffer(()->"FarField geometry page mapping",GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_MAP_WRITE,capacity);uploaded.clear();
+            }
+            GpuBuffer current=mappings.currentBuffer();var before=uploaded.get(current);
+            if(before==now){used=true;return;}
+            try(var mapped=current.slice(0,bytes).map(false,true)){
+                ByteBuffer out=mapped.data().order(ByteOrder.nativeOrder());
+                if(before==null){for(int i=0;i<bytes;i+=4)out.putInt(i,0);mappingWrittenBytes+=bytes;}
+                now.changesFrom(before==null?SceneList.empty():before,index->{var page=now.get(index);int at=index*16;
+                    mappingWrittenBytes+=16;
+                    out.putInt(at,page==null?0:page.physical()/(slabBytes/GeometryPageTable.PAGE_BYTES));
+                    out.putInt(at+4,page==null?0:(page.physical()%(slabBytes/GeometryPageTable.PAGE_BYTES))*GeometryPageTable.PAGE_BYTES/4);
+                    out.putInt(at+8,page==null?0:page.generation());out.putInt(at+12,page==null?0:1);
+                });
+            }
+            uploaded.put(current,now);used=true;
+        }
+    }
+    record Allocation(Bank bank,GeometryPageTable.Range range){}
+    private record Retirement(GpuFence fence,List<Allocation> allocations,List<Runnable> moves){}
+    private final List<Bank> banks=new ArrayList<>();
+    private final Map<GpuBuffer,Bank> tokens=new IdentityHashMap<>();
+    private final List<Allocation> pending=new ArrayList<>();
+    private final List<Runnable> pendingMoves=new ArrayList<>();
+    private final ArrayDeque<Retirement> retired=new ArrayDeque<>();
+    private GeometryCapacity capacity;
+    private final int maximumSlabBytes;
+    private long reservedBankBytes;
+    private long trimmedBytes;
+    private long liveBytes,pendingBytes,movedBytes,uploadedBytes,uploadCalls,binds,stagingPeakBytes,mappingWrittenBytes;
+    private RenderPass boundPass;
+    private GpuBuffer boundToken;
+
+    PagedGeometryStore(long budget,int maximumSlabBytes){
+        capacity=GeometryCapacity.create(budget,maximumSlabBytes);
+        this.maximumSlabBytes=maximumSlabBytes;
+    }
+    boolean setBudget(long bytes){
+        var next=GeometryCapacity.create(bytes,maximumSlabBytes);
+        boolean repack=bytes<capacity.budgetBytes()||next.slabBytes()!=capacity.slabBytes();
+        if(repack){
+            // Existing bindings remain valid while the renderer copies the retained cut in bounded steps.
+            for(Bank bank:banks)bank.draining=true;
+            reservedBankBytes=0;
+        }
+        // Growing after a shrink must restore large banks as well as the byte cap;
+        // retaining tiny slabs permanently multiplies draw batches and descriptor binds.
+        capacity=next;
+        return repack;
+    }
+    boolean migrationRequired(Allocation allocation){return allocation.bank.draining;}
+    Allocation allocate(int bytes){
+        poll();
+        long current=0;for(Bank bank:banks)if(!bank.draining)current+=bank.table.usedBytes();
+        if(current+bytes>capacity.dataBytes())return null;
+        for(Bank bank:banks)if(!bank.draining){var range=bank.table.allocate(bytes);if(range!=null){liveBytes+=bytes;return new Allocation(bank,range);}}
+        int bankBytes=capacity.nextBankBytes(reservedBankBytes);
+        if(bankBytes<bytes)return null;
+        Bank bank=new Bank(bankBytes,capacity.slabBytes());var range=bank.table.allocate(bytes);if(range==null)return null;
+        banks.add(bank);reservedBankBytes+=bankBytes;tokens.put(bank.token(),bank);liveBytes+=bytes;return new Allocation(bank,range);
+    }
+    void write(Allocation allocation,ByteBuffer data){
+        int slabBytes=allocation.bank.slabBytes;
+        int source=data.position(),left=data.remaining(),offset=allocation.range.offset();
+        stagingPeakBytes=Math.max(stagingPeakBytes,left);
+        if(left!=allocation.range.bytes())throw new IllegalArgumentException("Geometry upload length mismatch");
+        while(left>0){int page=offset/GeometryPageTable.PAGE_BYTES,inPage=offset%GeometryPageTable.PAGE_BYTES;
+            int n=Math.min(left,GeometryPageTable.PAGE_BYTES-inPage),physical=allocation.bank.table.pages().get(page).physical();
+            int slab=physical/(slabBytes/GeometryPageTable.PAGE_BYTES),at=(physical%(slabBytes/GeometryPageTable.PAGE_BYTES))*GeometryPageTable.PAGE_BYTES+inPage;
+            RenderSystem.getDevice().createCommandEncoder().writeToBuffer(allocation.bank.buffer(slab).slice(at,n),data.slice(source,n));
+            offset+=n;source+=n;left-=n;uploadedBytes+=n;uploadCalls++;
+        }
+    }
+    void retire(Allocation allocation){pending.add(allocation);liveBytes-=allocation.range.bytes();pendingBytes+=allocation.range.bytes();}
+    void cancel(Allocation allocation){retire(allocation);}
+    void prepare(){for(Bank bank:banks)bank.uploadMappings();}
+    void bind(RenderPass pass,GpuBuffer token){
+        if(boundPass==pass&&boundToken==token)return;
+        Bank bank=tokens.get(token);if(bank==null)throw new IllegalStateException("Unknown geometry bank");
+        pass.setUniform("GeometryPages",bank.mappings.currentBuffer());
+        for(int i=0;i<SLABS;i++)pass.setUniform("QuadRecords"+i,bank.slabs[i]==null?bank.token():bank.slabs[i]);
+        binds++;boundPass=pass;boundToken=token;
+    }
+    void resetBindings(){boundPass=null;boundToken=null;}
+    void endFrame(){
+        resetBindings();
+        if(!pending.isEmpty()||!pendingMoves.isEmpty()){
+            retired.add(new Retirement(RenderSystem.getDevice().createCommandEncoder().createFence(),List.copyOf(pending),List.copyOf(pendingMoves)));
+            pending.clear();pendingMoves.clear();
+        }
+        for(Bank bank:banks)if(bank.used){bank.mappings.rotate();bank.used=false;}
+    }
+    void poll(){
+        while(!retired.isEmpty()&&retired.peek().fence.awaitCompletion(0)){
+            var item=retired.remove();item.fence.close();
+            for(var allocation:item.allocations){allocation.bank.table.release(allocation.range);pendingBytes-=allocation.range.bytes();}
+            item.moves.forEach(Runnable::run);
+        }
+        long now=System.nanoTime();
+        for(var iterator=banks.iterator();iterator.hasNext();) {
+            Bank bank=iterator.next();
+            if(bank.table.usedBytes()!=0||bank.table.retiredPages()!=0){
+                int needed=Math.max(1,(bank.table.physicalHighWater()*GeometryPageTable.PAGE_BYTES+bank.slabBytes-1)/bank.slabBytes);
+                int allocated=SLABS;while(allocated>0&&bank.slabs[allocated-1]==null)allocated--;
+                if(bank.tailTrim.ready(needed,allocated,now))trim(bank);
+                continue;
+            }
+            tokens.remove(bank.slabs[0]);
+            for(var slab:bank.slabs)if(slab!=null)slab.close();
+            if(bank.mappings!=null)bank.mappings.close();
+            if(!bank.draining)reservedBankBytes-=bank.capacity;
+            iterator.remove();
+        }
+    }
+    /** Lossless GPU copies keep the current material IDs; neither decoding nor re-encoding is needed. */
+    void copy(Allocation from,Allocation to) {
+        if(from.range.bytes()!=to.range.bytes())throw new IllegalArgumentException("Geometry copy size mismatch");
+        int source=from.range.offset(),target=to.range.offset(),left=from.range.bytes();
+        while(left>0) {
+            int n=Math.min(left,GeometryPageTable.PAGE_BYTES-Math.max(source%GeometryPageTable.PAGE_BYTES,target%GeometryPageTable.PAGE_BYTES));
+            var a=from.bank;var b=to.bank;
+            int ap=a.table.pages().get(source/GeometryPageTable.PAGE_BYTES).physical()*GeometryPageTable.PAGE_BYTES+source%GeometryPageTable.PAGE_BYTES;
+            int bp=b.table.pages().get(target/GeometryPageTable.PAGE_BYTES).physical()*GeometryPageTable.PAGE_BYTES+target%GeometryPageTable.PAGE_BYTES;
+            RenderSystem.getDevice().createCommandEncoder().copyToBuffer(a.buffer(ap/a.slabBytes).slice(ap%a.slabBytes,n),b.buffer(bp/b.slabBytes).slice(bp%b.slabBytes,n));
+            source+=n;target+=n;left-=n;movedBytes+=n;
+        }
+    }
+    /** At most one page, and only when it can evacuate the final slab; caller shares its upload budget. */
+    int compact(int byteBudget){
+        poll();if(byteBudget<GeometryPageTable.PAGE_BYTES)return 0;
+        for(Bank bank:banks){
+            int slabBytes=bank.slabBytes;
+            int high=bank.table.physicalHighWater(),perSlab=slabBytes/GeometryPageTable.PAGE_BYTES;
+            if(high<=perSlab||bank.table.retiredPages()!=0)continue;
+            var move=bank.table.beginMove((high-1)/perSlab*perSlab);if(move==null)continue;
+            try {
+            RenderSystem.getDevice().createCommandEncoder().copyToBuffer(
+                    bank.buffer(move.from()/perSlab).slice((move.from()%perSlab)*GeometryPageTable.PAGE_BYTES,GeometryPageTable.PAGE_BYTES),
+                    bank.buffer(move.to()/perSlab).slice((move.to()%perSlab)*GeometryPageTable.PAGE_BYTES,GeometryPageTable.PAGE_BYTES));
+            } catch(RuntimeException failure) {bank.table.cancelMove(move);throw failure;}
+            bank.table.publishMove(move);pendingMoves.add(()->bank.table.finishMove(move));
+            movedBytes+=GeometryPageTable.PAGE_BYTES;return GeometryPageTable.PAGE_BYTES;
+        }
+        return 0;
+    }
+    private void trim(Bank bank){int needed=(bank.table.physicalHighWater()*GeometryPageTable.PAGE_BYTES+bank.slabBytes-1)/bank.slabBytes;
+        for(int i=Math.max(1,needed);i<SLABS;i++)if(bank.slabs[i]!=null){trimmedBytes+=bank.slabs[i].size();bank.slabs[i].close();bank.slabs[i]=null;}
+    }
+    long allocatedBytes(){long bytes=0;for(Bank b:banks)for(var slab:b.slabs)if(slab!=null)bytes+=slab.size();return bytes;}
+    long liveBytes(){return liveBytes;}
+    long dataCapacityBytes(){return capacity.dataBytes();}
+    long retiredBytes(){return pendingBytes;}
+    long mappedBytes(){return banks.stream().mapToLong(b->(long)b.table.allocatedPages()*GeometryPageTable.PAGE_BYTES).sum();}
+    long mappingBytes(){return banks.stream().mapToLong(b->b.mappings==null?0:b.mappings.size()*3L).sum();}
+    long movedBytes(){return movedBytes;}
+    long trimmedBytes(){return trimmedBytes;}
+    long uploadCalls(){return uploadCalls;}
+    long binds(){return binds;}
+    long uploadedBytes(){return uploadedBytes;}
+    long stagingPeakBytes(){return stagingPeakBytes;}
+    long mappingWrittenBytes(){return mappingWrittenBytes;}
+    int bankCount(){return banks.size();}
+    long transitionBytes(){long bytes=0;for(Bank bank:banks)if(bank.draining)for(var slab:bank.slabs)if(slab!=null)bytes+=slab.size();return bytes;}
+    @Override public void close(){
+        for(var item:retired)item.fence.close();retired.clear();pending.clear();pendingMoves.clear();
+        for(Bank bank:banks){for(var slab:bank.slabs)if(slab!=null)slab.close();if(bank.mappings!=null)bank.mappings.close();}
+        banks.clear();tokens.clear();reservedBankBytes=0;
+    }
+}

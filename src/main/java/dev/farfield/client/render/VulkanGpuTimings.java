@@ -22,7 +22,10 @@ final class VulkanGpuTimings implements AutoCloseable {
         FINAL_HIZ("finalHiZ"), FINAL_TRAVERSAL("finalTraversal"),
         SSAO_SAMPLE("ssaoSample"), SSAO_FILTER("ssaoFilter"), OPAQUE("opaque"),
         CLASSIC_TRANSLUCENCY("classicTranslucency"), OIT_DEPTH_BOUNDS("oitDepthBounds"),
-        OIT_TRANSMITTANCE("oitTransmittance"), OIT_ACCUMULATION("oitAccumulation");
+        OIT_TRANSMITTANCE("oitTransmittance"), OIT_ACCUMULATION("oitAccumulation"),
+        TRANSLUCENT_SORT("translucentSort"), ORDERED_GATHER("orderedGather"),
+        SHADOW_COMMANDS("shadowCommands"), SHADOW_DRAW("shadowDraw"),
+        WORLD_FRAME_SPAN("worldThroughFrameEnd"), POST_FRAME_SPAN("postTranslucentThroughFrameEnd");
 
         final String label;
         Stage(String label) { this.label = label; }
@@ -88,6 +91,17 @@ final class VulkanGpuTimings implements AutoCloseable {
         }
 
         boolean hasQueries() { return used != 0; }
+        void beginSpan(VkCommandBuffer command,Stage stage) {
+            if(!failure.isEmpty())return;
+            vkResetQueryPool(device.vkDevice(),handle,stage.start(),1);
+            vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,handle,stage.start());
+        }
+        void endSpan(VkCommandBuffer command,Stage stage) {
+            if(!failure.isEmpty())return;
+            vkResetQueryPool(device.vkDevice(),handle,stage.end(),1);
+            vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,handle,stage.end());
+            used|=1L<<stage.ordinal();
+        }
 
         void beginCompute(VkCommandBuffer command, Stage stage) {
             if (!failure.isEmpty()) return;

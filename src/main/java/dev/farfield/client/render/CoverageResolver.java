@@ -1,10 +1,12 @@
 package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
-import java.util.HashSet;
-import java.util.HashMap;
-import java.util.LinkedHashSet;
+import dev.farfield.lod.selection.SubtreeCoverage;
+import dev.farfield.lod.selection.ContentLod;
+import dev.farfield.lod.selection.ScreenSpaceView;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -13,102 +15,192 @@ import java.util.Set;
 final class CoverageResolver {
     private CoverageResolver() {}
 
+    /** CPU drawing must use the same surviving coarse cover as GPU traversal after budget eviction. */
+    static final class ReadyFallbackCache {
+        private Set<LodNodeKey> desired, ready, active, result;
+        private Set<LodNodeKey> detailBase,detailReady,detailResult,wantedSplits=Set.of();
+        private ScreenSpaceView detailView;
+        private long detailRevision;
+        private final SubtreeCoverage coverage = new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
+        private final SceneNodeIndex<Boolean> readyIndex = new SceneNodeIndex<>();
+        /** Refine the safe source-distance cut with the same pixel demand as GPU traversal. */
+        Set<LodNodeKey> resolve(Set<LodNodeKey> desired, Set<LodNodeKey> ready, Set<LodNodeKey> active,
+                               ScreenSpaceView view,
+                               java.util.function.ToIntFunction<LodNodeKey> codes,long revision) {
+            Set<LodNodeKey> base=resolve(desired,ready,active);
+            if(detailBase==base&&detailReady==ready&&detailRevision==revision&&view.similar(detailView))return detailResult;
+            var selected=new HashSet<LodNodeKey>();var wanted=new HashSet<LodNodeKey>();
+            for(var key:base)refine(key,ready,view,codes,selected,wanted);
+            if(selected.equals(base))detailResult=base;
+            else if(!selected.equals(detailResult))detailResult=Set.copyOf(selected);
+            detailBase=base;detailReady=ready;detailView=view;detailRevision=revision;wantedSplits=wanted;
+            return detailResult;
+        }
+        private void refine(LodNodeKey key,Set<LodNodeKey> ready,ScreenSpaceView view,
+                            java.util.function.ToIntFunction<LodNodeKey> codes,Set<LodNodeKey> out,Set<LodNodeKey> wanted) {
+            boolean present=ready.contains(key);int code=present?codes.applyAsInt(key):0;
+            boolean split=key.level()>0&&(!present||code!=ContentLod.EMPTY_CODE&&view.visible(key)
+                    &&(ContentLod.FORCED_LEVEL>=0?key.level()>ContentLod.FORCED_LEVEL:
+                    LodHandoff.wantsChildren(wantedSplits.contains(key),view.demand(key,code))));
+            if(split)wanted.add(key);
+            if(present&&(!split||!coverage.descendantsCover(key))){out.add(key);return;}
+            // Missing intermediate backups can be crossed only by a proven
+            // complete child volume. Never make unknown octants into empty air.
+            if(coverage.descendantsCover(key))for(var child:key.children())refine(child,ready,view,codes,out,wanted);
+        }
+        Set<LodNodeKey> resolvedCut(Set<LodNodeKey> fallback){return detailResult==null?fallback:detailResult;}
+        Set<LodNodeKey> resolve(Set<LodNodeKey> desired, Set<LodNodeKey> ready, Set<LodNodeKey> active) {
+            if(this.desired==desired&&this.ready==ready&&this.active==active)return result;
+            if(this.ready!=ready) {
+                if(ready instanceof SceneSet<LodNodeKey> next && this.ready instanceof SceneSet<LodNodeKey> previous)
+                    next.changesFrom(previous,this::setReady);
+                else {
+                    coverage.replace(ready);readyIndex.clear();
+                    for(var key:ready)readyIndex.put(key,Boolean.TRUE);
+                }
+            }
+            var fallbacks=new HashSet<LodNodeKey>();
+            for(var key:desired) if(!ready.contains(key)) {
+                // An intentionally retired intermediate node is not missing
+                // coverage: its complete ready descendants are the replacement.
+                // Climbing past them would select a much coarser ancestor and
+                // suppress all the fine geometry in that ancestor's footprint.
+                if(coverage.covers(key)){frontier(key,ready,fallbacks);continue;}
+                boolean covered=false;
+                for(var parent=key;parent.level()<GpuHierarchy.ROOT_LEVEL;) {
+                    parent=parent.parent();
+                    if(coverage.covers(parent)){frontier(parent,ready,fallbacks);covered=true;break;}
+                }
+                // With no complete parent to retain, draw the known parts just
+                // as GPU traversal does through missing ancestors. This is not
+                // a complete-volume proof and does not invent the absent parts.
+                if(!covered)readyIndex.under(key,(node,ignored)->fallbacks.add(node));
+            }
+            if(fallbacks.isEmpty())result=active;
+            else {
+                var combined=new HashSet<>(active);combined.addAll(fallbacks);
+                var covered=new HashSet<LodNodeKey>();
+                for(var key:combined)if(ancestorIn(key,combined)!=null)covered.add(key);
+                combined.removeAll(covered);result=combined.equals(active)?active:Set.copyOf(combined);
+            }
+            this.desired=desired;this.ready=ready;this.active=active;return result;
+        }
+        private static void frontier(LodNodeKey key,Set<LodNodeKey> ready,Set<LodNodeKey> result) {
+            if(ready.contains(key)){result.add(key);return;}
+            // Called only after the complete-volume proof, never for unknown air.
+            for(var child:key.children())frontier(child,ready,result);
+        }
+        private void setReady(LodNodeKey key,boolean present) {
+            coverage.set(key,present);
+            if(present)readyIndex.put(key,Boolean.TRUE);else readyIndex.remove(key);
+        }
+        void clear() {
+            desired=ready=active=result=detailBase=detailReady=detailResult=null;detailView=null;wantedSplits=Set.of();coverage.clear();readyIndex.clear();
+        }
+    }
+
     /** One render-thread entry; snapshots also detach live resident key-set views. */
     static final class Cache {
         private Set<LodNodeKey> desired = Set.of();
         private Set<LodNodeKey> ready = Set.of();
         private Set<LodNodeKey> previous = Set.of();
+        private Plan plan;
         private Set<LodNodeKey> result;
 
         Set<LodNodeKey> resolve(Set<LodNodeKey> desired, Set<LodNodeKey> ready, Set<LodNodeKey> previous) {
-            if (result != null && this.desired.equals(desired)
-                    && this.ready.equals(ready) && this.previous.equals(previous)) {
-                return result;
-            }
-            Set<LodNodeKey> resolved = CoverageResolver.resolve(desired, ready, previous);
+            boolean sameDesired = this.desired.equals(desired);
+            boolean samePrevious = this.previous.equals(previous);
+            if (result != null && sameDesired && this.ready.equals(ready)
+                    && (samePrevious || result.equals(previous))) return result;
+            if (plan == null || !sameDesired || !samePrevious) plan = new Plan(desired, previous);
+            Set<LodNodeKey> resolved = plan.resolve(ready);
             this.desired = Set.copyOf(desired);
             this.ready = Set.copyOf(ready);
             this.previous = Set.copyOf(previous);
-            result = resolved;
+            if (result == null || !result.equals(resolved)) result = resolved;
             return result;
         }
 
         void clear() {
-            desired = Set.of();
-            ready = Set.of();
-            previous = Set.of();
+            desired = ready = previous = Set.of();
+            plan = null;
             result = null;
         }
     }
 
     static Set<LodNodeKey> resolve(Set<LodNodeKey> desired, Set<LodNodeKey> ready, Set<LodNodeKey> previous) {
-        // Cold restore has no old parent/child coverage to preserve. The cut
-        // remains a subset of desired as its GPU uploads arrive, so a direct
-        // intersection avoids rebuilding and walking the whole sparse tree on
-        // every upload frame.
-        if (desired.containsAll(previous)) {
-            if (ready.containsAll(desired)) return Set.copyOf(desired);
-            var direct = new HashSet<LodNodeKey>();
-            for (var key : desired) if (ready.contains(key)) direct.add(key);
-            return Set.copyOf(direct);
-        }
-        Set<LodNodeKey> ancestors = new HashSet<>();
-        Set<LodNodeKey> roots = new LinkedHashSet<>();
-        Map<LodNodeKey,List<LodNodeKey>> previousDescendants = new HashMap<>();
-        for (LodNodeKey old : previous) {
-            for (LodNodeKey key = old;; key = key.parent()) {
-                previousDescendants.computeIfAbsent(key, ignored -> new ArrayList<>()).add(old);
-                if (key.level() == dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL) break;
-            }
-        }
-        for (LodNodeKey key : desired) {
-            LodNodeKey ancestor = key;
-            ancestors.add(ancestor);
-            while (ancestor.level() < dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL) {
-                ancestor = ancestor.parent();
-                ancestors.add(ancestor);
-            }
-            roots.add(ancestor);
-        }
-        Set<LodNodeKey> result = new LinkedHashSet<>();
-        for (LodNodeKey root : roots) {
-            resolveNode(root, desired, ancestors, ready, previous, previousDescendants, result);
-        }
-        return Set.copyOf(result);
+        return new Plan(desired, previous).resolve(ready);
     }
 
-    private static void resolveNode(LodNodeKey node, Set<LodNodeKey> desired, Set<LodNodeKey> ancestors,
-                                    Set<LodNodeKey> ready, Set<LodNodeKey> previous,
-                                    Map<LodNodeKey,List<LodNodeKey>> previousDescendants, Set<LodNodeKey> result) {
-        if (!ancestors.contains(node)) return;
-        if (desired.contains(node)) {
-            if (ready.contains(node)) {
-                result.add(node);
-            } else {
-                // A pending merge keeps all existing children, including empty ones.
-                for (LodNodeKey old : previousDescendants.getOrDefault(node,List.of()))
-                    if (ready.contains(old)) result.add(old);
+    /**
+     * Both cuts are antichains: overlapping octree nodes are always ancestors.
+     * Only a split or merge needs historical coverage. Compile those relations
+     * once, then check ready tokens without recreating a complete sparse tree
+     * and a descendant list for every ancestor on every upload frame.
+     */
+    private static final class Plan {
+        private final List<LodNodeKey> direct = new ArrayList<>();
+        private final List<Transition> splits;
+        private final List<Transition> merges;
+
+        Plan(Set<LodNodeKey> desired, Set<LodNodeKey> previous) {
+            Map<LodNodeKey, Transition> splitByParent = new HashMap<>();
+            Map<LodNodeKey, Transition> mergeByParent = new HashMap<>();
+            for (LodNodeKey old : previous) {
+                if (desired.contains(old)) continue;
+                LodNodeKey parent = ancestorIn(old, desired);
+                if (parent == null) splitByParent.put(old, new Transition(old));
+                else mergeByParent.computeIfAbsent(parent, Transition::new).children.add(old);
             }
-            return;
-        }
-        if (previous.contains(node) && ready.contains(node) && !fullyReady(node, desired, ancestors, ready)) {
-            result.add(node);
-            return;
-        }
-        if (node.level() > 0) {
-            for (LodNodeKey child : node.children()) {
-                resolveNode(child, desired, ancestors, ready, previous, previousDescendants, result);
+            for (LodNodeKey key : desired) {
+                if (mergeByParent.containsKey(key)) continue;
+                LodNodeKey parent = ancestorIn(key, splitByParent.keySet());
+                if (parent == null) direct.add(key);
+                else {
+                    Transition split = splitByParent.get(parent);
+                    split.children.add(key);
+                    split.volume += key.volumeSections();
+                }
             }
+            splits = splitByParent.values().stream().filter(split -> !split.children.isEmpty()).toList();
+            merges = List.copyOf(mergeByParent.values());
+        }
+
+        Set<LodNodeKey> resolve(Set<LodNodeKey> ready) {
+            Set<LodNodeKey> result = new HashSet<>();
+            addReady(direct, ready, result);
+            for (Transition merge : merges) {
+                if (ready.contains(merge.parent)) result.add(merge.parent);
+                else addReady(merge.children, ready, result);
+            }
+            for (Transition split : splits) {
+                // Volumes suffice because desired is an antichain inside this
+                // parent. Missing octants never count as complete coverage.
+                if (ready.contains(split.parent) && (split.volume != split.parent.volumeSections()
+                        || !ready.containsAll(split.children))) result.add(split.parent);
+                else addReady(split.children, ready, result);
+            }
+            return Set.copyOf(result);
         }
     }
 
-    private static boolean fullyReady(LodNodeKey node, Set<LodNodeKey> desired,
-                                      Set<LodNodeKey> ancestors, Set<LodNodeKey> ready) {
-        if (desired.contains(node)) return ready.contains(node);
-        if (!ancestors.contains(node) || node.level() == 0) return false;
-        for (LodNodeKey child : node.children()) {
-            if (!fullyReady(child, desired, ancestors, ready)) return false;
+    private static final class Transition {
+        final LodNodeKey parent;
+        final List<LodNodeKey> children = new ArrayList<>();
+        long volume;
+        Transition(LodNodeKey parent) { this.parent = parent; }
+    }
+
+    private static LodNodeKey ancestorIn(LodNodeKey key, Set<LodNodeKey> nodes) {
+        if (nodes.isEmpty()) return null;
+        while (key.level() < GpuHierarchy.ROOT_LEVEL) {
+            key = key.parent();
+            if (nodes.contains(key)) return key;
         }
-        return true;
+        return null;
+    }
+
+    private static void addReady(List<LodNodeKey> keys, Set<LodNodeKey> ready, Set<LodNodeKey> result) {
+        for (LodNodeKey key : keys) if (ready.contains(key)) result.add(key);
     }
 }

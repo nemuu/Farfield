@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer OriginalDraws { uvec4 originalDraws[]; };
+layout(std430,binding=1) writeonly buffer IndexedDraws { uint indexedDraws[]; };
+layout(push_constant) uniform ConvertParameters { uint count; };
+void main() {
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x;
+    if(i>=count)return;
+    uvec4 source=originalDraws[i];
+    // Paged parts start at vertex zero; their geometry offset stays in the instance.
+    // The shared index sequence preserves both original triangles and all corners.
+    indexedDraws[i*5u]=source.x;
+    indexedDraws[i*5u+1u]=source.y;
+    indexedDraws[i*5u+2u]=0u;
+    indexedDraws[i*5u+3u]=0u;
+    indexedDraws[i*5u+4u]=source.w;
+}

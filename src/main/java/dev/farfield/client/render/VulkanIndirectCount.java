@@ -22,4 +22,10 @@ public final class VulkanIndirectCount {
         try { pass.drawIndirect(commands, maximum); }
         finally { CURRENT.remove(); }
     }
+    static void drawIndexed(RenderPass pass,GpuBufferSlice commands,int maximum,VulkanGpuBuffer counts,long offset) {
+        if(CURRENT.get()!=null)throw new IllegalStateException("Nested indirect count draw");
+        CURRENT.set(new Count(counts.vkBuffer(),offset));
+        try {pass.drawIndexedIndirect(commands,maximum);}
+        finally {CURRENT.remove();}
+    }
 }

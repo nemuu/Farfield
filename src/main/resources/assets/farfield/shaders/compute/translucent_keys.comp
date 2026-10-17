@@ -1,0 +1,39 @@
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(local_size_x=256) in;
+struct Center { ivec4 origin; vec4 local; };
+layout(std430,binding=0) readonly buffer Centers { Center centers[]; };
+layout(std430,binding=1) readonly buffer Commands { uvec4 commands[]; };
+layout(std430,binding=2) writeonly buffer Keys { uvec4 keys[]; };
+layout(std430,binding=3) buffer Count { uint visible; };
+layout(push_constant) uniform Params { dvec4 camera; dvec4 view; uint count; } p;
+shared uvec4 blockKeys[256];
+bool before(uvec4 a,uvec4 b) {
+    return a.y>b.y || (a.y==b.y && (a.x>b.x || (a.x==b.x && a.z<b.z)));
+}
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    uint index=(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)*256u+lane;
+    uvec4 key=uvec4(0u,0u,index,0xffffffffu);
+    if(index<p.count) {
+        Center c=centers[index]; uint instance=uint(c.origin.w);
+        if(commands[instance].x!=0u && commands[instance].y!=0u) {
+            // Match Java's double expression and evaluation order, without FMA.
+            precise dvec3 relative=(dvec3(c.origin.xyz)-p.camera.xyz)+dvec3(c.local.xyz);
+            precise double depth=-(p.view.x*relative.x+p.view.y*relative.y+p.view.z*relative.z+p.view.w);
+            uvec2 bits=unpackDouble2x32(depth);
+            key.xy=(bits.y&0x80000000u)!=0u ? ~bits : uvec2(bits.x,bits.y^0x80000000u);
+            key.w=instance;
+            atomicAdd(visible,1u);
+        }
+    }
+    blockKeys[lane]=key; barrier();
+    // Each block is stable through the unique original-list ordinal in z.
+    for(uint k=2u;k<=256u;k*=2u) for(uint j=k/2u;j>0u;j/=2u) {
+        uvec4 a=blockKeys[lane],b=blockKeys[lane^j];
+        bool first=((lane&k)==0u)==((lane&j)==0u);
+        uvec4 next=(before(a,b)==first)?a:b;
+        barrier(); blockKeys[lane]=next; barrier();
+    }
+    if(index<p.count) keys[index]=blockKeys[lane];
+}

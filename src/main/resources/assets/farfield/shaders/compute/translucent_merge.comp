@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer InputKeys { uvec4 source[]; };
+layout(std430,binding=1) writeonly buffer OutputKeys { uvec4 destination[]; };
+layout(push_constant) uniform Params { uint count,run; } p;
+bool before(uvec4 a,uvec4 b) {
+    return a.y>b.y || (a.y==b.y && (a.x>b.x || (a.x==b.x && a.z<b.z)));
+}
+void main() {
+    uint index=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
+    if(index>=p.count) return;
+    uint base=index/(p.run*2u)*(p.run*2u),own=(index-base)/p.run;
+    uint other=base+(1u-own)*p.run,lo=other,hi=min(other+p.run,p.count);
+    uvec4 key=source[index];
+    while(lo<hi) {uint mid=(lo+hi)/2u;if(before(source[mid],key))lo=mid+1u;else hi=mid;}
+    destination[base+(index-base)%p.run+lo-other]=key;
+}

@@ -1,0 +1,33 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D NativeDepth;
+layout(std430,binding=1) buffer Pyramid { float depths[]; };
+layout(push_constant) uniform Params {
+    uint sourceOffset,destinationOffset,sourceWidth,sourceHeight;
+    uint width,height,firstLevel,extraLevels;
+} p;
+shared float tile[64];
+void main() {
+    uvec2 local=gl_LocalInvocationID.xy,xy=gl_GlobalInvocationID.xy;
+    uvec2 clamped=min(xy,uvec2(p.width-1u,p.height-1u));
+    float depth=1.0;
+    if(p.firstLevel!=0u) depth=texelFetch(NativeDepth,ivec2(clamped),0).r;
+    else for(uint y=0u;y<2u;y++)for(uint x=0u;x<2u;x++) {
+        uvec2 source=min(clamped*2u+uvec2(x,y),uvec2(p.sourceWidth-1u,p.sourceHeight-1u));
+        depth=min(depth,depths[p.sourceOffset+source.y*p.sourceWidth+source.x]);
+    }
+    if(xy.x<p.width&&xy.y<p.height)depths[p.destinationOffset+xy.y*p.width+xy.x]=depth;
+    tile[local.y*8u+local.x]=depth;barrier();
+    uint offset=p.destinationOffset,w=p.width,h=p.height;
+    for(uint level=1u;level<=p.extraLevels;level++) {
+        uint extent=8u>>level;
+        bool participating=local.x<extent&&local.y<extent;
+        if(participating){uint at=local.y*16u+local.x*2u;depth=min(min(tile[at],tile[at+1u]),min(tile[at+8u],tile[at+9u]));}
+        barrier();
+        if(participating)tile[local.y*8u+local.x]=depth;
+        barrier();
+        offset+=w*h;w=(w+1u)/2u;h=(h+1u)/2u;
+        uvec2 destination=gl_WorkGroupID.xy*extent+local;
+        if(participating&&destination.x<w&&destination.y<h)depths[offset+destination.y*w+destination.x]=depth;
+    }
+}
