@@ -16,6 +16,10 @@ public final class ResourceCacheIdentity {
     // at the last released value so existing 0.15.9 caches remain addressable.
     // 0.15.10-0.15.17 change hot-window packing, rendering, scheduling and telemetry; baked model inputs stay compatible.
     private static final String BAKED_MODEL_COMPATIBILITY_VERSION = "0.15.9-alpha";
+    // Remote API v1 transports facts, not client model inputs. Its streaming-only
+    // releases must keep the established 0.2.1 resource namespace. Actual assets
+    // are still hashed below; baking interpretation remains gated by BAKER_SCHEMA.
+    private static final String REMOTE_MODEL_COMPATIBILITY_VERSION = "0.2.1-alpha";
     private static final String[] RESOURCE_DIRECTORIES = {
             "models", "blockstates", "textures", "atlases", "fluids", "fluidstates", "colormaps", "tint_sources"
     };
@@ -29,9 +33,18 @@ public final class ResourceCacheIdentity {
         var lighting=net.neoforged.neoforge.client.config.NeoForgeClientConfig.INSTANCE;
         return current+"-blend"+blend+"-el"+(lighting.enhancedLighting.getAsBoolean()?1:0)
                 +"-pa"+(lighting.handleAmbientOcclusionPerPart.getAsBoolean()?1:0)
+                +"-ao"+(options!=null && options.ambientOcclusion().get()?1:0)
                 +"-baker"+dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA;
     }
     public static long reloads() { return reloads; }
+
+    static String modelVersion(String id,String reportedVersion) {
+        return switch(id) {
+            case "farfield" -> BAKED_MODEL_COMPATIBILITY_VERSION;
+            case "farfield_server" -> REMOTE_MODEL_COMPATIBILITY_VERSION;
+            default -> reportedVersion;
+        };
+    }
 
     /** Called once after each model bake, before the next world tick can publish cached geometry. */
     public static void resourcesReloaded() {
@@ -66,8 +79,7 @@ public final class ResourceCacheIdentity {
                     // The isolated diagnostic has no resource inputs of its own;
                     // omitting it lets a copied user cache be profiled unchanged.
                     .filter(mod -> !mod.getModId().equals("farfield_smoke"))
-                    .map(mod -> mod.getModId() + "=" + (mod.getModId().equals("farfield")
-                            ? BAKED_MODEL_COMPATIBILITY_VERSION : mod.getVersion().toString()))
+                    .map(mod -> mod.getModId() + "=" + modelVersion(mod.getModId(),mod.getVersion().toString()))
                     .sorted().collect(Collectors.joining("\n"));
             current = ResourceFingerprint.compute("farfield-model-cache-0.7\n" + mods, inputs, 512L * 1024 * 1024);
         } catch (IOException | RuntimeException error) {

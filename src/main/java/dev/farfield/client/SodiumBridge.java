@@ -134,6 +134,7 @@ public final class SodiumBridge {
         }
 
         public long revision() {return revision;}
+        public float radius() {return radius;}
 
         public int[] readySectionMasks(int chunkX, int chunkZ, int minSectionY) {
             int[] masks=rawSectionMasks(chunkX,chunkZ,minSectionY);

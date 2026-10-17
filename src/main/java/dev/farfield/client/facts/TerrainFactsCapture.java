@@ -36,6 +36,12 @@ public final class TerrainFactsCapture {
         return level.getChunkSource().getLightEngine().lightOnInColumn(SectionPos.getZeroNode(chunkX, chunkZ));
     }
     public static Batch newBatch(ClientLevel level) { return new Batch(level); }
+    /** Session-local immutable-name reuse. Access only on the client thread. */
+    public static final class Names {
+        final IdentityHashMap<BlockState,String> states=new IdentityHashMap<>();
+        final IdentityHashMap<Holder<Biome>,String> biomes=new IdentityHashMap<>();
+    }
+    public static Batch newBatch(ClientLevel level,Names names){return new Batch(level,names);}
 
     /** Synchronous compatibility entry point; production may assemble the returned snapshot on a worker. */
     public static WorldSectionFacts capture(LevelChunk center, int sectionY) {
@@ -52,16 +58,34 @@ public final class TerrainFactsCapture {
         private final int minY, height;
         private final boolean hasSky;
         private final long biomeSeed;
+        private final FactsAssembler.PageBatch factPages=new FactsAssembler.PageBatch();
         private final Map<Long, LevelChunk> chunks = new HashMap<>();
         private final Map<SectionKey, FrozenSection> sections = new HashMap<>();
         private final Map<QuartKey, String> quartBiomes = new HashMap<>();
-        private final IdentityHashMap<BlockState, String> stateNames = new IdentityHashMap<>();
-        private final IdentityHashMap<Holder<Biome>, String> biomeNames = new IdentityHashMap<>();
+        private final IdentityHashMap<BlockState, String> stateNames;
+        private final IdentityHashMap<Holder<Biome>, String> biomeNames;
+        private final FriendlyByteBuf blockBuffer=new FriendlyByteBuf(Unpooled.buffer(8192));
 
-        private Batch(ClientLevel level) {
+        private Batch(ClientLevel level) {this(level,new Names());}
+        private Batch(ClientLevel level,Names names) {
             requireClientThread(); this.level = java.util.Objects.requireNonNull(level);
+            if(names.states.size()>8192)names.states.clear();if(names.biomes.size()>2048)names.biomes.clear();
+            stateNames=names.states;biomeNames=names.biomes;
             minY = level.getMinY(); height = level.getHeight(); hasSky = level.dimensionType().hasSkyLight();
             biomeSeed = ((BiomeManagerAccessor) level.getBiomeManager()).farfield$biomeZoomSeed();
+        }
+        public NativeSectionSnapshot core(LevelChunk center,int sectionY){
+            requireClientThread();
+            if(level==null||center.getLevel()!=level||chunk(center.getPos().x(),center.getPos().z())!=center)
+                throw new IllegalStateException("Core capture requires a loaded, lit chunk");
+            int cx=center.getPos().x(),cz=center.getPos().z();
+            var key=new SectionKey(cx,sectionY,cz);var frozen=freeze(center,key);var noise=new String[64];
+            // Core quart coordinates do not overlap another core and are already inside this
+            // loaded column. Avoid 64 temporary coordinate keys and repeated chunk lookups.
+            for(int y=0;y<4;y++)for(int z=0;z<4;z++)for(int x=0;x<4;x++)
+                noise[x+z*4+y*16]=biomeName(center.getNoiseBiome(cx*4+x,sectionY*4+y,cz*4+z));
+            return new NativeSectionSnapshot(new LodNodeKey(0,cx,sectionY,cz),minY,height,hasSky,biomeSeed,
+                    frozen.blocks(),frozen.blockLight(),frozen.skyLight(),noise);
         }
         public CapturedNeighborhood capture(LevelChunk center, int sectionY) {
             requireClientThread();
@@ -92,8 +116,9 @@ public final class TerrainFactsCapture {
             for (int y = 0; y < extent; y++) for (int z = 0; z < extent; z++) for (int x = 0; x < extent; x++)
                 biomes[x + z * extent + y * extent * extent] = biome(qx + x, qy + y, qz + z);
             return new CapturedNeighborhood(new LodNodeKey(0, cx, sectionY, cz), minY, height, hasSky, biomeSeed,
-                    blocks, blockLight, skyLight, biomes);
+                    blocks, blockLight, skyLight, biomes, factPages);
         }
+        public LevelChunk loadedChunk(int x,int z){requireClientThread();if(level==null)throw new IllegalStateException("Closed capture batch");return chunk(x,z);}
         private LevelChunk chunk(int x, int z) {
             long key = (long) x << 32 | z & 0xffffffffL;
             if (!chunks.containsKey(key)) {
@@ -109,7 +134,7 @@ public final class TerrainFactsCapture {
             return new FrozenSection(blocks, freezeLight(level, LightLayer.BLOCK, position), freezeLight(level, LightLayer.SKY, position));
         }
         private CapturedNeighborhood.BlockSection freezeBlocks(PalettedContainer<BlockState> source) {
-            var buffer = new FriendlyByteBuf(Unpooled.buffer(source.getSerializedSize()));
+            var buffer = blockBuffer;buffer.clear();
             try {
                 // Native write copies packed longs without unpacking/re-encoding 4096 block values.
                 source.write(buffer);
@@ -141,7 +166,7 @@ public final class TerrainFactsCapture {
                     names[i] = stateNames.computeIfAbsent(state, BlockStateParser::serialize);
                 }
                 return new CapturedNeighborhood.BlockSection(bits, names, storage, global ? paletteIds : null);
-            } finally { buffer.release(); }
+            } finally { buffer.clear(); }
         }
         private String biome(int x, int y, int z) {
             // ChunkAccess clamps noise-biome Y even for a final block sample outside the dimension.
@@ -151,16 +176,18 @@ public final class TerrainFactsCapture {
             var chunk = chunk(x >> 2, z >> 2);
             String name = null;
             if (chunk != null) {
-                var holder = chunk.getNoiseBiome(x, y, z);
-                if (!biomeNames.containsKey(holder)) biomeNames.put(holder, holder.unwrapKey().map(value -> value.identifier().toString()).orElse(null));
-                name = biomeNames.get(holder);
+                name = biomeName(chunk.getNoiseBiome(x,y,z));
             }
             quartBiomes.put(key, name);
             return name;
         }
+        private String biomeName(Holder<Biome> holder){
+            if(!biomeNames.containsKey(holder))biomeNames.put(holder,holder.unwrapKey().map(value->value.identifier().toString()).orElse(null));
+            return biomeNames.get(holder);
+        }
         @Override public void close() {
-            requireClientThread(); level = null;
-            chunks.clear(); sections.clear(); quartBiomes.clear(); stateNames.clear(); biomeNames.clear();
+            requireClientThread();if(level==null)return;level = null;blockBuffer.release();
+            chunks.clear(); sections.clear(); quartBiomes.clear();
         }
     }
 

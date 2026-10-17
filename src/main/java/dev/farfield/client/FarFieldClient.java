@@ -2,6 +2,7 @@ package dev.farfield.client;
 
 import dev.farfield.FarField;
 import dev.farfield.client.render.LodRenderer;
+import dev.farfield.client.render.ShaderPackBridge;
 import dev.farfield.client.material.MaterialResolver;
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import java.io.IOException;
@@ -25,6 +26,23 @@ public final class FarFieldClient {
     private static volatile boolean qualityTransparencyRequested = startupConfig.enabled() && startupConfig.preferOit();
 
     public static FarFieldConfig currentConfig() { return activeTerrain == null ? startupConfig : activeTerrain.config(); }
+    public static dev.farfield.client.monitor.MonitorSnapshot monitorSnapshot() {
+        var config=currentConfig();
+        var terrain=activeTerrain==null?new dev.farfield.client.monitor.MonitorSnapshot.Terrain(false,config.enabled(),false,0,
+                config.maxCpuMemoryMiB()*1048576L,0,config.maxResidentTiles(),0,0,0,0,0,0,0,0,0):activeTerrain.monitorSnapshot();
+        var geometry=activeRenderer==null?new dev.farfield.client.monitor.MonitorSnapshot.Geometry(0,0,0,0,
+                config.gpuBudgetMiB()*1048576L,0,0,0,0):activeRenderer.monitorSnapshot();
+        return new dev.farfield.client.monitor.MonitorSnapshot(System.nanoTime(),activeTerrain==null?0:activeTerrain.monitorEpoch(),terrain,geometry,
+                activeTerrain==null?dev.farfield.client.monitor.MonitorSnapshot.Memory.UNKNOWN:activeTerrain.memorySnapshot(),
+                activeTerrain==null?dev.farfield.client.render.ResidentPayloadStats.Snapshot.EMPTY:activeTerrain.payloadSnapshot(),
+                activeTerrain==null?dev.farfield.client.monitor.MonitorSnapshot.Work.UNKNOWN:activeTerrain.monitorWork(),
+                activeTerrain==null?dev.farfield.client.monitor.MonitorSnapshot.NativeIntake.UNKNOWN:activeTerrain.monitorNative());
+    }
+    public static dev.farfield.client.monitor.RequestObservation.Result monitorRequests(
+            dev.farfield.client.monitor.RequestObservation<LodNodeKey> observer) {
+        return activeTerrain==null?observer.sample(Set.of(),Set.of(),key->false,key->dev.farfield.client.monitor.RequestObservation.Stage.READY,System::nanoTime)
+                :activeTerrain.monitorRequests(observer);
+    }
     public static boolean qualityTransparencyRequested() { return qualityTransparencyRequested; }
 
     /** Invoked by the client settings screen; writing must succeed before applying. */
@@ -37,6 +55,49 @@ public final class FarFieldClient {
 
     public static boolean canResetCache() { return activeTerrain != null && activeTerrain.canResetCache(); }
 
+    /** Internal bridge for the public client-only remote API. */
+    public static dev.farfield.api.remote.RemoteSession openRemote(dev.farfield.api.remote.RemoteWorldIdentity identity) {
+        if(activeTerrain==null)throw new IllegalStateException("FarField terrain cache is not initialized");
+        return activeTerrain.openRemote(identity);
+    }
+    public static void closeRemote(dev.farfield.api.remote.RemoteSession session) {
+        if(activeTerrain!=null)activeTerrain.closeRemote(session);
+    }
+    public static int cachedRemoteColumnState(dev.farfield.api.remote.RemoteSession session,int x,int z){
+        return activeTerrain==null?-1:activeTerrain.cachedRemoteColumnState(session,x,z);
+    }
+    public static int[] missingRemoteColumnSections(dev.farfield.api.remote.RemoteSession session,int x,int z){
+        return activeTerrain==null?null:activeTerrain.missingRemoteColumnSections(session,x,z);
+    }
+    public static java.util.List<dev.farfield.lod.hierarchy.LodNodeKey> remoteDetailSections(dev.farfield.api.remote.RemoteSession session){
+        return activeTerrain==null?java.util.List.of():activeTerrain.remoteDetailSections(session);
+    }
+    public static java.util.concurrent.CompletableFuture<dev.farfield.api.remote.RemoteCommitResult> offerMissingRemote(
+            dev.farfield.api.remote.RemoteSession session,dev.farfield.api.remote.RemoteFactsBatch batch){
+        return activeTerrain==null?java.util.concurrent.CompletableFuture.completedFuture(dev.farfield.api.remote.RemoteCommitResult.of(
+                dev.farfield.api.remote.RemoteCommitResult.Status.UNAVAILABLE)):activeTerrain.offerRemote(session,batch,true);
+    }
+    public static long remoteColumnEpoch(dev.farfield.api.remote.RemoteSession session,int x,int z){
+        return activeTerrain==null?0:activeTerrain.remoteColumnEpoch(session,x,z);
+    }
+    public static java.util.concurrent.CompletableFuture<dev.farfield.api.remote.RemoteCommitResult> offerRemote(
+            dev.farfield.api.remote.RemoteSession session,dev.farfield.api.remote.RemoteFactsBatch batch) {
+        return activeTerrain==null?java.util.concurrent.CompletableFuture.completedFuture(dev.farfield.api.remote.RemoteCommitResult.of(
+                dev.farfield.api.remote.RemoteCommitResult.Status.UNAVAILABLE)):activeTerrain.offerRemote(session,batch);
+    }
+
+    public static java.util.concurrent.CompletableFuture<dev.farfield.api.remote.RemoteCommitResult> offerRemoteCoarse(
+            dev.farfield.api.remote.RemoteSession session,dev.farfield.api.remote.RemoteCoarseBatch batch){
+        return activeTerrain==null?java.util.concurrent.CompletableFuture.completedFuture(dev.farfield.api.remote.RemoteCommitResult.of(
+                dev.farfield.api.remote.RemoteCommitResult.Status.UNAVAILABLE)):activeTerrain.offerRemoteCoarse(session,batch);
+    }
+    /** Optional disposable seed estimate. */
+    public static java.util.concurrent.CompletableFuture<dev.farfield.api.remote.RemoteCommitResult> offerRemotePreview(
+            dev.farfield.api.remote.RemoteSession session,dev.farfield.api.remote.RemoteCoarseBatch batch){
+        return activeTerrain==null?java.util.concurrent.CompletableFuture.completedFuture(dev.farfield.api.remote.RemoteCommitResult.of(
+                dev.farfield.api.remote.RemoteCommitResult.Status.UNAVAILABLE)):activeTerrain.offerRemotePreview(session,batch);
+    }
+    public static int seedPreviewNodes(){return activeTerrain==null?0:activeTerrain.seedPreviewNodes();}
     /** Invalidate the current dimension's cache across all resource signatures. */
     public static void resetCache() throws IOException {
         if (activeTerrain == null) throw new IOException("FarField terrain cache is not initialized");
@@ -58,6 +119,13 @@ public final class FarFieldClient {
     public static void chunkChanged(ClientLevel level, int x, int z) {
         Minecraft.getInstance().execute(() -> { if (activeTerrain != null) activeTerrain.chunkChanged(level, x, z); });
     }
+    /** These synchronous hooks must execute while vanilla still owns its source storage. */
+    public static void beforeNativeUnload(ClientLevel level,int x,int z){
+        if(activeTerrain!=null&&Minecraft.getInstance().isSameThread())activeTerrain.beforeNativeUnload(level,x,z);
+    }
+    public static void beforeNativeDistance(ClientLevel level,int radius){
+        if(activeTerrain!=null&&Minecraft.getInstance().isSameThread())activeTerrain.beforeNativeDistance(level,radius);
+    }
     public static void sectionChanged(ClientLevel level, int x, int y, int z) {
         Minecraft.getInstance().execute(() -> { if (activeTerrain != null) activeTerrain.sectionChanged(level, x, y, z); });
     }
@@ -66,8 +134,7 @@ public final class FarFieldClient {
             if (activeTerrain == null) return;
             int lowY = Math.max(minY, Math.floorDiv(level.getMinY(), 16));
             int highY = Math.min(maxY, Math.floorDiv(level.getMaxY(), 16));
-            for (int x = minX; x <= maxX; x++) for (int y = lowY; y <= highY; y++) for (int z = minZ; z <= maxZ; z++)
-                activeTerrain.sectionChanged(level, x, y, z);
+            activeTerrain.sectionRangeChanged(level,minX,lowY,minZ,maxX,highY,maxZ);
         });
     }
     public static void chunkRangeChanged(ClientLevel level, int minX, int minZ, int maxX, int maxZ) {
@@ -94,6 +161,11 @@ public final class FarFieldClient {
 
     public static java.util.Map<String, Object> debugPipelineStats() {
         return activeTerrain == null ? java.util.Map.of() : activeTerrain.debugPipelineStats();
+    }
+
+    /** Opt-in cumulative render-thread event timings for the isolated performance probe. */
+    public static java.util.Map<String,Long> debugFrameEventTimings() {
+        return activeTerrain == null ? java.util.Map.of() : activeTerrain.debugFrameEventTimings();
     }
 
     public static long debugNodeRevision(LodNodeKey key) {
@@ -154,6 +226,7 @@ public final class FarFieldClient {
         });
         var renderer = new LodRenderer();
         activeRenderer = renderer;
+        ShaderPackBridge.attach(renderer);
         renderer.register(NeoForge.EVENT_BUS);
         modBus.addListener(LodRenderer::registerPipelines);
         startupConfig = FarFieldConfig.load();
@@ -161,8 +234,10 @@ public final class FarFieldClient {
         var terrain = new TerrainCache(startupConfig, renderer);
         activeTerrain = terrain;
         terrain.register(NeoForge.EVENT_BUS);
-        new TargetTelemetry(terrain, renderer).register(NeoForge.EVENT_BUS);
+        // Full-scene fingerprints are diagnostics and can themselves stall a loaded frame.
+        if(Boolean.getBoolean("farfield.targetTelemetry"))new TargetTelemetry(terrain, renderer).register(NeoForge.EVENT_BUS);
         ImportProgressUi.register(NeoForge.EVENT_BUS);
+        dev.farfield.client.monitor.MonitorUi.register(modBus,NeoForge.EVENT_BUS);
         SodiumSettingsIntegration.registerFeedback(NeoForge.EVENT_BUS);
         FarField.LOGGER.info("FarField client ready: native RenderPearl renderer with Sodium integration");
     }

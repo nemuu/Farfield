@@ -41,8 +41,10 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
         display.addOption(bool(builder, storage, "capture", FarFieldConfig::captureEnabled, defaults.captureEnabled()));
         display.addOption(integer(builder, storage, "distance", FarFieldConfig::distanceChunks, defaults.distanceChunks(),
                 FarFieldConfig.MIN_DISTANCE_CHUNKS, FarFieldConfig.MAX_DISTANCE_CHUNKS));
-        display.addOption(integer(builder, storage, "nodes", FarFieldConfig::maxResidentTiles, defaults.maxResidentTiles(), 64, 4096));
-        display.addOption(integer(builder, storage, "memory", FarFieldConfig::maxCpuMemoryMiB, defaults.maxCpuMemoryMiB(), 32, 1024));
+        display.addOption(integer(builder, storage, "visible_distance", FarFieldConfig::visibleDistanceChunks, defaults.visibleDistanceChunks(),
+                FarFieldConfig.MIN_DISTANCE_CHUNKS, FarFieldConfig.MAX_DISTANCE_CHUNKS));
+        display.addOption(integer(builder, storage, "nodes", FarFieldConfig::maxResidentTiles, defaults.maxResidentTiles(), 64, FarFieldConfig.MAX_RESIDENT_TILES));
+        display.addOption(integer(builder, storage, "memory", FarFieldConfig::maxCpuMemoryMiB, defaults.maxCpuMemoryMiB(), 32, FarFieldConfig.MAX_CPU_MEMORY_MIB));
         page.addOptionGroup(display);
         var capture = builder.createOptionGroup().setName(text("capture_group"));
         capture.addOption(integer(builder, storage, "sections", FarFieldConfig::sectionsPerTick, defaults.sectionsPerTick(), 4, 16)
@@ -59,11 +61,15 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
                 .setEnabledProvider(state -> state.readBooleanOption(optionId("ssao")), optionId("ssao"))
                 .setControlHiddenWhenDisabled(false));
         appearance.addOption(integer(builder, storage, "gpu_budget", FarFieldConfig::gpuBudgetMiB,
-                defaults.gpuBudgetMiB(), 8, 128));
+                defaults.gpuBudgetMiB(), 8, FarFieldConfig.MAX_GPU_MEMORY_MIB));
         appearance.addOption(integer(builder, storage, "lod_pixels", FarFieldConfig::lodPixels,
                 defaults.lodPixels(), 8, 512));
         page.addOptionGroup(appearance);
         var actions = builder.createOptionGroup().setName(text("actions_group"));
+        actions.addOption(builder.createExternalButtonOption(optionId("monitor"))
+                .setName(Component.translatable("farfield.monitor.title"))
+                .setTooltip(Component.translatable("farfield.monitor.entry_hint"))
+                .setScreenConsumer(parent->dev.farfield.client.monitor.MonitorUi.open(parent,SodiumSettingsIntegration::monitorApplied)));
         actions.addOption(builder.createExternalButtonOption(optionId("reset_cache"))
                 .setName(Component.translatable("farfield.settings.reset_cache"))
                 .setTooltip(Component.translatable("farfield.settings.reset_cache_hint"))
@@ -84,6 +90,24 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
     }
 
     private static Component text(String name) { return Component.translatable("farfield.sodium." + name); }
+
+    /** Refresh saved bindings after the child monitor applies, preserving unrelated Sodium drafts. */
+    @SuppressWarnings({"rawtypes","unchecked"})
+    private static void monitorApplied(FarFieldConfig before,FarFieldConfig after) {
+        var config=ConfigManager.CONFIG;if(config==null)return;
+        var replaced=new java.util.HashSet<net.caffeinemc.mods.sodium.client.config.structure.Option>();
+        if(before.maxCpuMemoryMiB()!=after.maxCpuMemoryMiB())replaced.add(config.getOption(optionId("memory")));
+        if(before.maxResidentTiles()!=after.maxResidentTiles())replaced.add(config.getOption(optionId("nodes")));
+        if(before.gpuBudgetMiB()!=after.gpuBudgetMiB())replaced.add(config.getOption(optionId("gpu_budget")));
+        if(before.distanceChunks()!=after.distanceChunks())replaced.add(config.getOption(optionId("distance")));
+        if(before.visibleDistanceChunks()!=after.visibleDistanceChunks())replaced.add(config.getOption(optionId("visible_distance")));
+        if(before.lodPixels()!=after.lodPixels())replaced.add(config.getOption(optionId("lod_pixels")));
+        var drafts=new java.util.IdentityHashMap<StatefulOption,Object>();
+        for(var mod:config.getModOptions())for(var page:mod.pages())if(page instanceof OptionPage options)
+            for(var group:options.groups())for(var option:group.options())
+                if(option instanceof StatefulOption stateful&&stateful.hasChanged()&&!replaced.contains(option))drafts.put(stateful,stateful.getValidatedValue());
+        config.resetAllOptionsFromBindings();drafts.forEach(StatefulOption::modifyValue);
+    }
 
     private static BooleanOptionBuilder bool(ConfigBuilder builder, SettingsStorage storage, String name,
                                               Function<FarFieldConfig, Boolean> read, boolean defaultValue) {
@@ -111,7 +135,7 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
                     number("refresh", current.refreshSeconds()), bool("render", current.enabled()), bool("capture", current.captureEnabled()),
                     bool("ssao", current.ssaoEnabled()), number("ssao_strength", current.ssaoStrength()),
                     number("gpu_budget",current.gpuBudgetMiB()),number("lod_pixels",current.lodPixels()),
-                    bool("prefer_oit",current.preferOit()));
+                    bool("prefer_oit",current.preferOit()),number("visible_distance",current.visibleDistanceChunks()),current.seedPreview());
             staged.clear();
             try {
                 FarFieldClient.applyConfig(next);
@@ -138,6 +162,7 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
         var draft = failure.draft();
         restore("render", draft.enabled()); restore("capture", draft.captureEnabled());
         restore("distance", draft.distanceChunks()); restore("nodes", draft.maxResidentTiles());
+        restore("visible_distance", draft.visibleDistanceChunks());
         restore("memory", draft.maxCpuMemoryMiB()); restore("sections", draft.sectionsPerTick());
         restore("refresh", draft.refreshSeconds());
         restore("ssao", draft.ssaoEnabled()); restore("ssao_strength", draft.ssaoStrength());

@@ -23,6 +23,8 @@ import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.util.ARGB;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.level.block.RenderShape;
@@ -84,7 +86,7 @@ public final class NativeDetailCapture {
     }
     private static ModelBlockRenderer liveBlocks() {
         if (!Minecraft.getInstance().isSameThread()) throw new IllegalStateException("Live native capture requires client thread");
-        return new ModelBlockRenderer(true, false, Minecraft.getInstance().getBlockColors());
+        return new ModelBlockRenderer(Minecraft.getInstance().options.ambientOcclusion().get(), false, Minecraft.getInstance().getBlockColors());
     }
     /** Worker path: renderers are exclusive to this task and access only frozen model inputs. */
     public NativeDetailCapture(BlockAndTintGetter world, Predicate<BlockPos> known, int chunkX, int chunkZ, int minY, int cellSize,
@@ -93,8 +95,7 @@ public final class NativeDetailCapture {
         this.cellSize = cellSize;
         this.world = world; this.known = known; this.originX = chunkX * 16; this.originZ = chunkZ * 16; this.minY = minY;
         knownLayers = new byte[world.getHeight()][];
-        // Cache a fixed-quality native AO result, independent of the client's current AO preference.
-        // Native model, emission and per-quad AO rules still decide which surfaces receive AO.
+        // AO preference is part of the derived-cache resource identity.
         // Retain boundary faces: the neighboring displayed coarse proxy may differ from its source blocks.
         this.blocks = java.util.Objects.requireNonNull(blocks);
         this.fluids = java.util.Objects.requireNonNull(fluids);
@@ -110,7 +111,7 @@ public final class NativeDetailCapture {
             BlockPos pos = base.offset(dx, dy, dz);
             BlockState state = world.getBlockState(pos);
             if (!state.isAir() && (!state.getFluidState().isEmpty()
-                    || state.getRenderShape() == RenderShape.MODEL && !state.isCollisionShapeFullBlock(world, pos))) selected = true;
+                    || state.getRenderShape() == RenderShape.MODEL)) selected = true;
         }
         if (!selected) return;
         for (int dy = -LIGHTING_HALO; dy < cellSize + LIGHTING_HALO; dy++)
@@ -153,6 +154,9 @@ public final class NativeDetailCapture {
                             throw new EntityProxyFallback();
                     }
                     int beforeModel = pending.size();
+                    // Cull resource-declared boundary faces before native AO work. Keep section
+                    // seams because an adjacent displayed coarse proxy may have a different shape.
+                    model = visibleModel(model, world, pos, state);
                     blocks.tesselateBlock((ox, oy, oz, quad, instance) -> blockQuad(pending, source, ox, oy, oz, quad, instance),
                             x + dx, y + dy, z + dz, world, pos, state, model, state.getSeed(pos));
                     if (state.hasBlockEntity() && pending.size() == beforeModel) throw new EntityProxyFallback();
@@ -190,6 +194,50 @@ public final class NativeDetailCapture {
             unsupportedFallbacks.increment();
             if (unsupportedFallbacks.sum() <= 4) FarField.LOGGER.warn("FarField cannot capture detail at {}; retaining complete cell proxy", base, exception);
         }
+    }
+
+    private static net.minecraft.client.renderer.block.dispatch.BlockStateModel visibleModel(
+            net.minecraft.client.renderer.block.dispatch.BlockStateModel source, BlockAndTintGetter world,
+            BlockPos pos, BlockState state) {
+        int visible = 0;
+        for (Direction direction : Direction.values()) {
+            int coordinate = direction.getAxis() == Direction.Axis.X ? pos.getX()
+                    : direction.getAxis() == Direction.Axis.Y ? pos.getY() : pos.getZ();
+            boolean seam = (coordinate & 15) == (direction.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 15 : 0);
+            if (seam || Block.shouldRenderFace(world, pos, state, world.getBlockState(pos.relative(direction)), direction))
+                visible |= 1 << direction.ordinal();
+        }
+        return new VisibleModel(source, visible);
+    }
+
+    private record VisibleModel(net.minecraft.client.renderer.block.dispatch.BlockStateModel source, int visible)
+            implements net.minecraft.client.renderer.block.dispatch.BlockStateModel {
+        @Override public void collectParts(net.minecraft.util.RandomSource random,
+                List<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart> output) {
+            var parts = new ArrayList<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart>();
+            source.collectParts(random, parts); append(parts, output);
+        }
+        @Override public void collectParts(BlockAndTintGetter world, BlockPos pos, BlockState state,
+                net.minecraft.util.RandomSource random, List<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart> output) {
+            var parts = new ArrayList<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart>();
+            source.collectParts(world, pos, state, random, parts); append(parts, output);
+        }
+        private void append(List<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart> parts,
+                List<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart> output) {
+            for (var part : parts) output.add(new VisiblePart(part, visible));
+        }
+        @Override public net.minecraft.client.resources.model.sprite.Material.Baked particleMaterial() { return source.particleMaterial(); }
+        @Override public int materialFlags() { return source.materialFlags(); }
+    }
+    private record VisiblePart(net.minecraft.client.renderer.block.dispatch.BlockStateModelPart source, int visible)
+            implements net.minecraft.client.renderer.block.dispatch.BlockStateModelPart {
+        @Override public List<BakedQuad> getQuads(Direction direction) {
+            return direction == null || (visible & (1 << direction.ordinal())) != 0 ? source.getQuads(direction) : List.of();
+        }
+        @Override public boolean useAmbientOcclusion() { return source.useAmbientOcclusion(); }
+        @Override public net.minecraft.util.TriState ambientOcclusion() { return source.ambientOcclusion(); }
+        @Override public net.minecraft.client.resources.model.sprite.Material.Baked particleMaterial() { return source.particleMaterial(); }
+        @Override public int materialFlags() { return source.materialFlags(); }
     }
 
     private boolean known(int x, int y, int z) {

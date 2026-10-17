@@ -30,6 +30,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.data.AtlasIds;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.CardinalLighting;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -44,6 +45,7 @@ public final class MaterialResolver {
     };
     private static final Map<String, StateMaterial> RESOLVED = new HashMap<>();
     private static final Map<BlockState, String> KEYS = new IdentityHashMap<>();
+    private static final Map<BlockState,CaptureTemplate> CAPTURE_TEMPLATES=new IdentityHashMap<>();
     private static final Set<TextureAtlasSprite> ANIMATED_SPRITES = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private static volatile long generation;
     private static final int MAX_RESOLVED = 16384;
@@ -59,7 +61,8 @@ public final class MaterialResolver {
         final long generation; final StateMaterial base; final List<ProjectedModel.Surface> input;
         final List<List<ProjectedModel.Surface>> animated; final boolean fluid;
         volatile ProjectedModel.Face[] result; volatile boolean done;
-        volatile Throwable failure; boolean submitted;
+        volatile Throwable failure; volatile boolean cancelled; boolean submitted;
+        private final java.util.concurrent.atomic.AtomicBoolean released=new java.util.concurrent.atomic.AtomicBoolean();
         ProjectionWork(StateMaterial base, List<ProjectedModel.Surface> input,
                        List<List<ProjectedModel.Surface>> animated, boolean fluid) {
             this.generation=MaterialResolver.generation; this.base=base; this.input=input; this.animated=animated; this.fluid=fluid;
@@ -75,13 +78,19 @@ public final class MaterialResolver {
                 }
                 result=faces;
             } catch(Throwable error) { failure=error; }
-            finally { inputBytes.addAndGet(-INPUT_RESERVATION); done=true; }
+            finally { done=true;if(cancelled||this.generation!=MaterialResolver.generation)release(); }
         }
+        void release(){if(released.compareAndSet(false,true))releaseInput();}
     }
     private static boolean reserveInput() {
-        while(true) { long current=inputBytes.get(); if(current>MAX_INPUT_BYTES-INPUT_RESERVATION)return false;
-            if(inputBytes.compareAndSet(current,current+INPUT_RESERVATION))return true; }
+        if(!TerrainWorkExecutor.memoryBudget().tryAcquire(INPUT_RESERVATION))return false;
+        while(true) {long current=inputBytes.get();
+            if(current>MAX_INPUT_BYTES-INPUT_RESERVATION){TerrainWorkExecutor.memoryBudget().release(INPUT_RESERVATION);return false;}
+            if(inputBytes.compareAndSet(current,current+INPUT_RESERVATION))return true;
+        }
     }
+    private static void releaseInput(){inputBytes.addAndGet(-INPUT_RESERVATION);TerrainWorkExecutor.memoryBudget().release(INPUT_RESERVATION);}
+
     /** Publish a bounded number of completed pure CPU projections on the resource owner. */
     public static void pump() {
         requireClientThread(); int published=0; long deadline=System.nanoTime()+1_000_000;
@@ -91,6 +100,7 @@ public final class MaterialResolver {
             if(!work.submitted) { work.submitted=TerrainWorkExecutor.tryExecuteProjection(work::execute); }
             if(!work.done)continue;
             iterator.remove(); published++;
+            try {
             if(work.generation!=generation)continue;
             if(work.failure!=null) { bakeFallbacks++; if(bakeFallbacks<=4)FarField.LOGGER.warn("Shared model projection failed; keeping textured proxy",work.failure); continue; }
             FaceMaterial[] faces=work.base.faces().clone(); int layer=work.base.layer();
@@ -106,6 +116,7 @@ public final class MaterialResolver {
             }
             var base=work.base;
             RESOLVED.put(entry.getKey(),new StateMaterial(base.state(),faces,base.tintIndex(),layer,base.fluid(),base.tintIndices()));
+            }finally{work.release();}
         }
     }
     // This identity sentinel is never passed to the rasterizer.
@@ -169,10 +180,14 @@ public final class MaterialResolver {
     /** Call from the client mod-bus ModelEvent.BakingCompleted, after new model/atlas data is installed. */
     public static void clear() {
         requireClientThread();
-        for(var work:PENDING.values())if(!work.submitted)inputBytes.addAndGet(-INPUT_RESERVATION);
+        for(var work:PENDING.values()){
+            work.cancelled=true;
+            if(!work.submitted||work.done)work.release();
+        }
         PENDING.clear();
         RESOLVED.clear();
         KEYS.clear();
+        CAPTURE_TEMPLATES.clear();FrozenNativeModels.clearShared();
         ANIMATED_SPRITES.clear();
         SHARED_FACES.clear(); bakedModels=bakeFallbacks=reusedFaces=tintVariants=tintFallbacks=animatedFaces=animatedFallbacks=0;
         generation++;
@@ -188,6 +203,22 @@ public final class MaterialResolver {
         if (face < 0 || face > 5) throw new IllegalArgumentException("Invalid face: " + face);
         if(!prepare(key))throw new PendingModelException();
         return material(key).faces()[face];
+    }
+
+    /** Registry identity for optional consumers of the baked material table. Zero means unknown. */
+    public static int registryStateId(String key) {
+        requireClientThread();
+        var resolved = material(key).state();
+        if (resolved != null) return Block.getId(resolved);
+        // DETAIL descriptors retain their source key even though their per-face
+        // texture is already captured from the native mesh.
+        if (!DetailMaterialKey.isDetail(key)) return 0;
+        try {
+            return Block.getId(BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK,
+                    sourceStateKey(key), false).blockState());
+        } catch (CommandSyntaxException | IllegalArgumentException missing) {
+            return 0;
+        }
     }
 
     /** Sodium otherwise stops atlas animation when a sprite is present only in distant geometry. */
@@ -266,11 +297,14 @@ public final class MaterialResolver {
         }
     }
     public static CaptureTemplate snapshot(BlockState state) {
-        requireClientThread(); String key=key(state); if(!prepare(key))throw new PendingModelException();
+        requireClientThread();var cached=CAPTURE_TEMPLATES.get(state);if(cached!=null)return cached;
+        String key=key(state); if(!prepare(key))throw new PendingModelException();
         var material=material(key); int occlusion=0;
         for(int face=0;face<6;face++)if(material.faces()[face].projection()!=null && material.faces()[face].projection().occludes())occlusion|=1<<face;
-        return new CaptureTemplate(key,material.layer(),(byte)occlusion,material.tintIndex(),material.tintIndices(),
+        var template=new CaptureTemplate(key,material.layer(),(byte)occlusion,material.tintIndex(),material.tintIndices(),
                 Minecraft.getInstance().getBlockColors().getTintSources(state),material.fluid());
+        if(CAPTURE_TEMPLATES.size()<MAX_RESOLVED)CAPTURE_TEMPLATES.put(state,template);
+        return template;
     }
 
     private static StateMaterial material(String key) {
@@ -297,7 +331,7 @@ public final class MaterialResolver {
         if (DetailMaterialKey.isDetail(key)) return detailMaterial(key);
         if(!reserveInput())throw new PendingModelException();
         try { return buildPrepared(key); }
-        finally { if(!PENDING.containsKey(key))inputBytes.addAndGet(-INPUT_RESERVATION); }
+        finally { if(!PENDING.containsKey(key))releaseInput(); }
     }
     private static StateMaterial buildPrepared(String requestedKey) {
         String key=requestedKey;

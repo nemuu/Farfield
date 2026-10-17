@@ -1,43 +1,41 @@
 package dev.farfield.client;
 
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
+import dev.farfield.lod.selection.SnapshotBudget;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import static dev.farfield.client.BoundedCpuExecutor.Kind.*;
 
-/** Shared, bounded CPU work. Saturation never executes a job on the submitting/render thread. */
+/** Shared bounded CPU services. No queued work ever executes on the submitting thread. */
 public final class TerrainWorkExecutor {
-    private static final AtomicInteger IDS = new AtomicInteger();
-    private static final ThreadPoolExecutor POOL = new ThreadPoolExecutor(2,2,0,TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(16), task -> {
-                var thread = new Thread(task,"FarField terrain CPU " + IDS.incrementAndGet());
-                thread.setDaemon(true);thread.setPriority(Thread.NORM_PRIORITY-1);return thread;
-            },new ThreadPoolExecutor.AbortPolicy());
     private static final int PROJECTION_WORKERS=Math.clamp(Runtime.getRuntime().availableProcessors()/2,2,8);
-    private static final ThreadPoolExecutor PROJECTION_POOL = new ThreadPoolExecutor(
-            PROJECTION_WORKERS,PROJECTION_WORKERS,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(32),task->{
-                var thread=new Thread(task,"FarField model projection " + IDS.incrementAndGet());
-                thread.setDaemon(true);thread.setPriority(Thread.NORM_PRIORITY-1);return thread;
-            },new ThreadPoolExecutor.AbortPolicy());
+    private static final int WORKERS=Math.clamp(Integer.getInteger("farfield.buildWorkers",Runtime.getRuntime().availableProcessors()-2),2,PROJECTION_WORKERS+4);
+    private static final SnapshotBudget MEMORY=new SnapshotBudget(224L*1024*1024);
+    // Each pool worker plus the two preload owners can retain a bounded mesher scratch.
+    public static final long SCRATCH_RESERVATION=(WORKERS+2L)*2*1024*1024;
+    static {if(!MEMORY.tryAcquire(SCRATCH_RESERVATION))throw new ExceptionInInitializerError("Scratch exceeds work budget");}
+    private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
+            new int[]{2,PROJECTION_WORKERS,2,2},new int[]{16,32,64,8},250_000_000L);
     private TerrainWorkExecutor() {}
-    public static boolean tryExecute(Runnable task) {
-        try { POOL.execute(task);return true; }
-        catch (RejectedExecutionException full) { return false; }
-    }
-    public static boolean tryExecuteProjection(Runnable task) {
-        try {PROJECTION_POOL.execute(task);return true;}
-        catch(RejectedExecutionException full){return false;}
-    }
-    public static int projectionActive(){return PROJECTION_POOL.getActiveCount();}
-    public static int projectionQueued(){return PROJECTION_POOL.getQueue().size();}
-    public static int queued() { return POOL.getQueue().size(); }
-    public static int active() { return POOL.getActiveCount(); }
-    public static int remainingCapacity() { return POOL.getQueue().remainingCapacity(); }
-    public static void shutdown() { POOL.shutdown();PROJECTION_POOL.shutdown(); }
-    public static boolean awaitTermination(long timeout,TimeUnit unit)throws InterruptedException {
-        long deadline=System.nanoTime()+unit.toNanos(timeout);
-        if(!POOL.awaitTermination(timeout,unit))return false;
-        return PROJECTION_POOL.awaitTermination(Math.max(0,deadline-System.nanoTime()),TimeUnit.NANOSECONDS);
-    }
+    public static SnapshotBudget memoryBudget(){return MEMORY;}
+    public static boolean tryExecute(Runnable task){return POOL.tryExecute(TERRAIN,1,task);}
+    public static boolean tryExecuteCapture(Runnable task){return POOL.tryExecute(TERRAIN,0,task);}
+    public static boolean tryExecuteProjection(Runnable task){return POOL.tryExecute(PROJECTION,0,task);}
+    public static boolean tryExecuteMesh(int priority,Runnable task){return POOL.tryExecute(MESH,priority,task);}
+    public static boolean tryExecuteEncoding(Runnable task){return POOL.tryExecute(ENCODE,0,task);}
+    public static boolean tryExecuteCacheEncoding(Runnable task){return POOL.tryExecute(ENCODE,3,task);}
+    public static int projectionActive(){return POOL.active(PROJECTION);}
+    public static int projectionQueued(){return POOL.queued(PROJECTION);}
+    public static int meshActive(){return POOL.active(MESH);}
+    public static int meshQueued(){return POOL.queued(MESH);}
+    public static int meshRemainingCapacity(){return POOL.remaining(MESH);}
+    public static int queued(){return POOL.queued(TERRAIN);}
+    public static int active(){return POOL.active(TERRAIN);}
+    public static int activeTasks(){return POOL.activeTasks();}
+    public static int remainingCapacity(){return POOL.remaining(TERRAIN);}
+    public static long oldestQueuedNanos(){return POOL.oldestQueuedNanos();}
+    public static int workers(){return WORKERS;}
+    public static void setPressure(boolean pressured){POOL.setActiveLimit(pressured?Math.max(2,WORKERS/2):WORKERS);}
+    public static int activeLimit(){return POOL.activeLimit();}
+    public static boolean idle(){return POOL.idle();}
+    public static void shutdown(){POOL.close();}
+    public static boolean awaitTermination(long timeout,TimeUnit unit)throws InterruptedException{return POOL.awaitTermination(timeout,unit);}
 }

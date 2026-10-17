@@ -49,6 +49,7 @@ public final class TerrainRebaker {
     private final Map<String,Biome> biomes=new HashMap<>();
     private final CardinalLighting cardinal;
     private final int blend;
+    private final boolean ambientOcclusion;
     private final Biome fallback;
     private final Function<String,Biome> biomeLookup;
     private Preparation preparing;
@@ -58,6 +59,7 @@ public final class TerrainRebaker {
     public TerrainRebaker(ClientLevel environment) {
         requireClientThread(); cardinal=environment.cardinalLighting();
         blend=Math.clamp(Minecraft.getInstance().options.biomeBlendRadius().get(),0,7);
+        ambientOcclusion=Minecraft.getInstance().options.ambientOcclusion().get();
         var registry=environment.registryAccess().lookupOrThrow(Registries.BIOME);
         fallback=registry.get(Identifier.withDefaultNamespace("plains")).orElseThrow().value();
         biomeLookup=key->{var id=Identifier.tryParse(key);return id==null?fallback:registry.get(id).map(holder->holder.value()).orElse(fallback);};
@@ -67,10 +69,26 @@ public final class TerrainRebaker {
 
     /** Returns null while inputs/models are pending. Call again with the same facts under a client budget. */
     public PreparedBake prepareColumn(List<WorldSectionFacts> input) {
+        return prepareColumn(input,1);
+    }
+    /** Representative cells use resource materials/tint/light without inventing native model detail. */
+    public PreparedBake prepareCoarse(WorldSectionFacts facts,int scale){
+        if(scale<2||scale>128||Integer.bitCount(scale)!=1)throw new IllegalArgumentException("Invalid coarse scale");
+        return prepareColumn(List.of(facts),scale);
+    }
+    private PreparedBake prepareColumn(List<WorldSectionFacts> input,int scale){
         requireClientThread(); MaterialResolver.pump();
-        if(preparing==null || !preparing.input.equals(input) || preparing.generation!=MaterialResolver.generation())
-            preparing=new Preparation(input);
-        if(!preparing.advance())return null;
+        if(preparing==null || !preparing.input.equals(input) || preparing.generation!=MaterialResolver.generation()||preparing.scale!=scale)
+            preparing=new Preparation(input,scale);
+        try {
+            if(!preparing.advance())return null;
+        } catch(MaterialResolver.PendingModelException pending) {
+            // Resolving a canonical template can enqueue a projection even when
+            // the source palette's spelling was already prepared. Keep the same
+            // bounded preparation instead of treating asynchronous work as failure.
+            preparing.modelsPending=true;
+            return null;
+        }
         var result=preparing.finish();preparing=null;return result;
     }
     public boolean preparationWaitingForModels() { return preparing!=null && preparing.modelsPending; }
@@ -116,12 +134,12 @@ public final class TerrainRebaker {
         final List<BlockState> needed=new ArrayList<>();
         final List<String> stateKeys=new ArrayList<>(),biomeKeys=new ArrayList<>();
         final FactsWorld world;
-        final int originX,originZ,minY,count;
+        final int originX,originZ,minY,count,scale;
         int stateCursor,biomeCursor,modelCursor,cellCursor; long potentialQuads;
         boolean backgroundSafe=true,modelsPending;
-        Preparation(List<WorldSectionFacts> input) {
+        Preparation(List<WorldSectionFacts> input,int scale) {
             if(input.isEmpty())throw new IllegalArgumentException("Cannot rebake an empty source column");
-            this.input=List.copyOf(input);
+            this.input=List.copyOf(input);this.scale=scale;
             sections=input.stream().sorted(java.util.Comparator.comparingInt(f->f.key().y())).toList();
             var first=sections.getFirst();
             for(int i=0;i<sections.size();i++) {
@@ -134,9 +152,9 @@ public final class TerrainRebaker {
                 java.util.Collections.addAll(biomeKeys,fact.biomes());
             }
             resolvedStates.putIfAbsent("minecraft:air",Blocks.AIR.defaultBlockState());
-            world=new FactsWorld(sections,resolvedStates,resolvedBiomes,cardinal,blend,fallback);
+            world=new FactsWorld(sections,resolvedStates,resolvedBiomes,cardinal,scale>1?0:blend,fallback,scale);
             originX=first.key().x()*16;originZ=first.key().z()*16;minY=first.key().originBlockY();
-            count=Math.multiplyExact(sections.size(),4096);nativeModels=new BlockStateModel[count];
+            count=Math.multiplyExact(sections.size(),4096);nativeModels=new BlockStateModel[scale>1?0:count];
         }
         void add(BlockState state,String key) {
             if(keys.putIfAbsent(state,key)==null)needed.add(state);
@@ -154,13 +172,14 @@ public final class TerrainRebaker {
                 }}
             }
             if(stateCursor<stateKeys.size())return false;
+            world.resolvePalettes();
             while(biomeCursor<biomeKeys.size() && operations++<96 && System.nanoTime()<deadline) {
                 String key=biomeKeys.get(biomeCursor++);resolvedBiomes.computeIfAbsent(key,TerrainRebaker.this::biome);
             }
             if(biomeCursor<biomeKeys.size())return false;
             operations=0;
             while(modelCursor<needed.size() && operations++<32 && System.nanoTime()<deadline) {
-                var state=needed.get(modelCursor);String key=keys.get(state);
+                var state=needed.get(modelCursor);String key=MaterialResolver.key(state);
                 if(templates.containsKey(state)) {modelCursor++;continue;}
                 if(!MaterialResolver.prepare(key)) {modelsPending=true;modelCursor++;continue;}
                 var template=MaterialResolver.snapshot(state); templates.put(state,template);
@@ -177,14 +196,14 @@ public final class TerrainRebaker {
             if(modelCursor<needed.size()) {modelsPending=false;return false;}
             if(templates.size()<needed.size()) {modelCursor=0;modelsPending=true;return false;}
             modelsPending=false;
-            if(!backgroundSafe)return true;
+            if(!backgroundSafe||scale>1)return true;
             var pos=new BlockPos.MutableBlockPos();int advanced=0;
             while(cellCursor<count && advanced++<256 && System.nanoTime()<deadline) {
                 int index=cellCursor++,x=index&15,z=(index>>>4)&15,y=index>>>8;
                 pos.set(originX+x,minY+y,originZ+z);var state=world.getBlockState(pos);
                 if(state.isAir())continue;
                 boolean fluid=!state.getFluidState().isEmpty();
-                if(!fluid && (state.getRenderShape()!=RenderShape.MODEL || state.isCollisionShapeFullBlock(world,pos)))continue;
+                if(!fluid && state.getRenderShape()!=RenderShape.MODEL)continue;
                 if(fluid)potentialQuads+=16;
                 if(state.getRenderShape()==RenderShape.MODEL) {
                     try {
@@ -205,7 +224,7 @@ public final class TerrainRebaker {
         PreparedBake finish() {
             return new PreparedBake(sections,generation,java.util.Collections.unmodifiableMap(new HashMap<>(resolvedStates)),
                     Map.copyOf(resolvedBiomes),Map.copyOf(keys),Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tintSources),
-                    nativeModels,backgroundSafe,cardinal,blend,fallback,snapshots.estimatedBytes(),potentialQuads);
+                    nativeModels,backgroundSafe,cardinal,scale>1?0:blend,fallback,snapshots.estimatedBytes(),potentialQuads,ambientOcclusion,scale);
         }
     }
 
@@ -230,17 +249,20 @@ public final class TerrainRebaker {
         private final BlockColors colors;
         private final BlockStateModel[] nativeModels;
         private final boolean backgroundSafe;
+        private final boolean ambientOcclusion;
         private final CardinalLighting cardinal;
         private final int blend;
+        private final int scale;
         private final Biome fallback;
         private final long modelBytes,potentialQuads;
         private PreparedBake(List<WorldSectionFacts> sections,long generation,Map<String,BlockState> states,Map<String,Biome> biomes,
                              Map<BlockState,String> keys,Map<BlockState,MaterialResolver.CaptureTemplate> templates,Map<Fluid,FluidModel> fluidModels,
                              BlockColors colors,BlockStateModel[] nativeModels,boolean backgroundSafe,CardinalLighting cardinal,int blend,Biome fallback,
-                             long modelBytes,long potentialQuads) {
+                             long modelBytes,long potentialQuads,boolean ambientOcclusion,int scale) {
             this.sections=sections;this.generation=generation;this.states=states;this.biomes=biomes;this.keys=keys;this.templates=templates;
             this.fluidModels=fluidModels;this.colors=colors;this.nativeModels=nativeModels;this.backgroundSafe=backgroundSafe;
             this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;this.modelBytes=modelBytes;this.potentialQuads=potentialQuads;
+            this.ambientOcclusion=ambientOcclusion;this.scale=scale;
         }
         public boolean backgroundSafe() {return backgroundSafe;}
         public long generation() {return generation;}
@@ -250,12 +272,14 @@ public final class TerrainRebaker {
         public VoxelTile bake() {
             if(!backgroundSafe)requireClientThread();
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
-            var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback);
+            var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback,scale);
+            world.resolvePalettes();
             var first=sections.getFirst();int minY=first.key().originBlockY(),height=sections.size()*16;
             int originX=first.key().x()*16,originZ=first.key().z()*16;
             var solid=new ChunkCapture.Channel(height*256);var fluid=new ChunkCapture.Channel(height*256);
             NativeDetailCapture details;
-            if(backgroundSafe) {
+            if(scale>1)details=null;
+            else if(backgroundSafe) {
                 var access=new NativeDetailCapture.ModelAccess() {
                     @Override public String key(BlockState state) {return keys.get(state);}
                     @Override public BlockStateModel blockModel(BlockState state,BlockPos pos) {
@@ -267,7 +291,7 @@ public final class TerrainRebaker {
                 };
                 var fallbackFluid=fluidModels.values().stream().findFirst().orElse(null);
                 details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1,
-                        new ModelBlockRenderer(true,false,colors),new FluidRenderer(new FluidStateModelSet(fluidModels,fallbackFluid)),access);
+                        new ModelBlockRenderer(ambientOcclusion,false,colors),new FluidRenderer(new FluidStateModelSet(fluidModels,fallbackFluid)),access);
             } else details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1);
             var pos=new BlockPos.MutableBlockPos();
             for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
@@ -284,7 +308,7 @@ public final class TerrainRebaker {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
                     else if(visible)set(solid,index,state,world,pos,light);
                     if(hasFluid)set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light);
-                    details.captureCell(x,y,z,index);
+                    if(details!=null)details.captureCell(x,y,z,index);
                 }
             }
             var tile=solid.tile(first.key().x(),first.key().z(),minY,height,details);
@@ -296,6 +320,7 @@ public final class TerrainRebaker {
             if(!backgroundSafe) {channel.set(index,state,world,pos,light);return;}
             var map=state.getMapColor(world,pos);var template=templates.get(state);
             channel.setPrepared(index,map==MapColor.NONE?0x858585:map.col,template.capture(state,world,pos),light);
+            channel.setFaceLights(index,ChunkCapture.captureFaceLights(world,pos,state));
         }
     }
     private static final class FactsWorld implements BlockAndTintGetter {
@@ -307,15 +332,34 @@ public final class TerrainRebaker {
         private final Map<String,BlockState> states;
         private final Map<String,Biome> biomes;
         private final Biome fallback;
+        private final int scale;
+        private BlockState[][] palettes;
         private FactsWorld(List<WorldSectionFacts> sections,Map<String,BlockState> states,Map<String,Biome> biomes,
-                           CardinalLighting cardinal,int blend,Biome fallback) {
+                           CardinalLighting cardinal,int blend,Biome fallback,int scale) {
             this.sections=sections;first=sections.getFirst();this.states=states;this.biomes=biomes;
-            this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;
+            this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;this.scale=scale;
         }
-        private BlockState state(String key) { return states.get(key); }
+        /** Only called after every palette key has been resolved on the resource owner. */
+        private void resolvePalettes() {
+            if(palettes!=null)return;
+            palettes=new BlockState[sections.size()][];
+            for(int section=0;section<sections.size();section++){
+                var names=sections.get(section).blockStates();var values=new BlockState[names.length];
+                for(int i=0;i<names.length;i++)values[i]=states.get(names[i]);
+                palettes[section]=values;
+            }
+        }
         private Biome biome(String key) { return key==null?fallback:biomes.getOrDefault(key,fallback); }
         private WorldSectionFacts section(BlockPos pos) {
-            return sections.get(Math.clamp((pos.getY() >> 4) - first.key().y(), 0, sections.size() - 1));
+            return sections.size()==1?first:sections.get(sectionIndex(pos));
+        }
+        private int sectionIndex(BlockPos pos) {return sections.size()==1?0:Math.clamp((pos.getY()>>4)-first.key().y(),0,sections.size()-1);}
+        private BlockState resolvedState(BlockPos pos) {
+            if(outsideHeight(pos))return Blocks.AIR.defaultBlockState();
+            int section=sectionIndex(pos);var facts=sections.get(section);
+            if(!contains(facts,pos))return null;
+            int id=facts.blockIdAt(pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16);
+            return id<0?null:palettes[section][id];
         }
         private boolean contains(WorldSectionFacts facts, BlockPos pos) {
             int x = pos.getX() - facts.key().x() * 16, y = pos.getY() - facts.key().originBlockY(), z = pos.getZ() - facts.key().z() * 16;
@@ -327,7 +371,7 @@ public final class TerrainRebaker {
             return contains(facts, pos) ? facts.blockStateAt(pos.getX() - facts.key().x() * 16,
                     pos.getY() - facts.key().originBlockY(), pos.getZ() - facts.key().z() * 16) : null;
         }
-        private boolean known(BlockPos pos) { String key = sourceState(pos); return key != null && state(key) != null; }
+        private boolean known(BlockPos pos) { return resolvedState(pos)!=null; }
         private boolean outsideHeight(BlockPos pos) {
             return pos.getY() < first.dimensionMinY() || (long) pos.getY() >= (long) first.dimensionMinY() + first.dimensionHeight();
         }
@@ -358,7 +402,7 @@ public final class TerrainRebaker {
                 for (int z = pos.getZ() - blend; z <= pos.getZ() + blend; z++)
                     for (int x = pos.getX() - blend; x <= pos.getX() + blend; x++) {
                         String key = sourceBiome(sample.set(x, pos.getY(), z));
-                        int color = resolver.getColor(biome(key == null ? fallback : key), x, z);
+                        int color = resolver.getColor(biome(key == null ? fallback : key), x*(double)scale+(scale-1)*.5, z*(double)scale+(scale-1)*.5);
                         red += color >> 16 & 255; green += color >> 8 & 255; blue += color & 255;
                     }
                 return 0xff000000 | red / count << 16 | green / count << 8 | blue / count;
@@ -366,10 +410,11 @@ public final class TerrainRebaker {
         }
         @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
         @Override public BlockState getBlockState(BlockPos pos) {
-            String key = sourceState(pos);
-            if (key == null) return Blocks.AIR.defaultBlockState();
-            var state = state(key);
-            return state == null ? Blocks.STONE.defaultBlockState() : state;
+            var state=resolvedState(pos);
+            if(state!=null)return state;
+            // Unknown samples are air for neighbor queries; unresolved registry keys
+            // still use the existing stone fallback and remain unknown to culling.
+            return sourceState(pos)==null?Blocks.AIR.defaultBlockState():Blocks.STONE.defaultBlockState();
         }
         @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
         @Override public int getHeight() { return first.dimensionHeight(); }

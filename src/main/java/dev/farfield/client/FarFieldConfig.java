@@ -13,17 +13,34 @@ import java.util.Properties;
 /** Bounded terrain capture and node residency; section snapshots and residency use explicit current settings. */
 public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCpuMemoryMiB, int sectionsPerTick,
                              int refreshSeconds, boolean enabled, boolean captureEnabled,
-                             boolean ssaoEnabled, int ssaoStrength, int gpuBudgetMiB, int lodPixels, boolean preferOit) {
+                             boolean ssaoEnabled, int ssaoStrength, int gpuBudgetMiB, int lodPixels, boolean preferOit,
+                             int visibleDistanceChunks,boolean seedPreview) {
     public static final int MIN_DISTANCE_CHUNKS = 8, MAX_DISTANCE_CHUNKS = 2048;
+    public static final int MAX_RESIDENT_TILES=65536, MAX_CPU_MEMORY_MIB=4096, MAX_GPU_MEMORY_MIB=4096;
     public FarFieldConfig {
         distanceChunks = Math.clamp(distanceChunks, MIN_DISTANCE_CHUNKS, MAX_DISTANCE_CHUNKS);
-        maxResidentTiles = Math.clamp(maxResidentTiles, 64, 4096);
-        maxCpuMemoryMiB = Math.clamp(maxCpuMemoryMiB, 32, 1024);
+        visibleDistanceChunks = Math.clamp(visibleDistanceChunks, MIN_DISTANCE_CHUNKS, MAX_DISTANCE_CHUNKS);
+        maxResidentTiles = Math.clamp(maxResidentTiles, 64, MAX_RESIDENT_TILES);
+        maxCpuMemoryMiB = Math.clamp(maxCpuMemoryMiB, 32, MAX_CPU_MEMORY_MIB);
         sectionsPerTick = Math.clamp(sectionsPerTick, 4, 16);
         refreshSeconds = Math.clamp(refreshSeconds, 5, 600);
         ssaoStrength = Math.clamp(ssaoStrength, 0, 100);
-        gpuBudgetMiB = Math.clamp(gpuBudgetMiB, 8, 128);
+        gpuBudgetMiB = Math.clamp(gpuBudgetMiB, 8, MAX_GPU_MEMORY_MIB);
         lodPixels = Math.clamp(lodPixels, 8, 512);
+    }
+
+    public FarFieldConfig(int distanceChunks,int maxResidentTiles,int maxCpuMemoryMiB,int sectionsPerTick,
+                          int refreshSeconds,boolean enabled,boolean captureEnabled,boolean ssaoEnabled,int ssaoStrength,
+                          int gpuBudgetMiB,int lodPixels,boolean preferOit,int visibleDistanceChunks){
+        this(distanceChunks,maxResidentTiles,maxCpuMemoryMiB,sectionsPerTick,refreshSeconds,enabled,captureEnabled,ssaoEnabled,
+                ssaoStrength,gpuBudgetMiB,lodPixels,preferOit,visibleDistanceChunks,false);
+    }
+    /** Legacy callers retain their original drawing range. */
+    public FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCpuMemoryMiB, int sectionsPerTick,
+                          int refreshSeconds, boolean enabled, boolean captureEnabled,
+                          boolean ssaoEnabled, int ssaoStrength, int gpuBudgetMiB, int lodPixels, boolean preferOit) {
+        this(distanceChunks,maxResidentTiles,maxCpuMemoryMiB,sectionsPerTick,refreshSeconds,enabled,captureEnabled,
+                ssaoEnabled,ssaoStrength,gpuBudgetMiB,lodPixels,preferOit,distanceChunks);
     }
 
     public FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCpuMemoryMiB, int sectionsPerTick,
@@ -37,7 +54,7 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
                           int refreshSeconds, boolean enabled, boolean captureEnabled,
                           boolean ssaoEnabled, int ssaoStrength) {
         this(distanceChunks, maxResidentTiles, maxCpuMemoryMiB, sectionsPerTick, refreshSeconds,
-                enabled, captureEnabled, ssaoEnabled, ssaoStrength, 128, 64);
+                enabled, captureEnabled, ssaoEnabled, ssaoStrength, 128, 32);
     }
 
     public FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCpuMemoryMiB, int sectionsPerTick,
@@ -57,6 +74,19 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
         return Math.max(distanceChunks, Math.min(MAX_DISTANCE_CHUNKS - 1, Math.max(0, nativeRenderDistance)) + 1);
     }
 
+    /** Drawing never exceeds the loading window or cuts into the native view boundary. */
+    public int effectiveVisibleDistanceChunks(int nativeRenderDistance) {
+        return Math.max(Math.min(visibleDistanceChunks,distanceChunks),
+                Math.min(MAX_DISTANCE_CHUNKS - 1,Math.max(0,nativeRenderDistance)) + 1);
+    }
+
+    public FarFieldConfig withVisibleDistanceChunks(int distance) {
+        return new FarFieldConfig(distanceChunks,maxResidentTiles,maxCpuMemoryMiB,sectionsPerTick,refreshSeconds,
+                enabled,captureEnabled,ssaoEnabled,ssaoStrength,gpuBudgetMiB,lodPixels,preferOit,distance,seedPreview);
+    }
+    public FarFieldConfig withSeedPreview(boolean value){return new FarFieldConfig(distanceChunks,maxResidentTiles,maxCpuMemoryMiB,
+            sectionsPerTick,refreshSeconds,enabled,captureEnabled,ssaoEnabled,ssaoStrength,gpuBudgetMiB,lodPixels,preferOit,visibleDistanceChunks,value);}
+
     public static Path path() { return FMLPaths.CONFIGDIR.get().resolve("farfield.properties"); }
 
     public static FarFieldConfig load() {
@@ -73,15 +103,17 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
     public static FarFieldConfig read(Path path) throws IOException {
         var values = properties(path);
         boolean enabled = bool(values, "enabled", true);
-        return new FarFieldConfig(integer(values, "distanceChunks", 64, MIN_DISTANCE_CHUNKS, MAX_DISTANCE_CHUNKS),
-                integer(values, "maxResidentTiles", 4096, 64, 4096),
-                integer(values, "maxCpuMemoryMiB", 128, 32, 1024),
+        int distance = integer(values, "distanceChunks", 64, MIN_DISTANCE_CHUNKS, MAX_DISTANCE_CHUNKS);
+        return new FarFieldConfig(distance,
+                integer(values, "maxResidentTiles", 4096, 64, MAX_RESIDENT_TILES),
+                integer(values, "maxCpuMemoryMiB", 128, 32, MAX_CPU_MEMORY_MIB),
                 integer(values, "sectionsPerTick", 4, 4, 16),
                 integer(values, "refreshSeconds", 30, 5, 600), enabled,
                 bool(values, "captureEnabled", enabled), bool(values, "ssaoEnabled", true),
                 integer(values, "ssaoStrength", 50, 0, 100),
-                integer(values, "gpuBudgetMiB", 128, 8, 128), integer(values, "lodPixels", 64, 8, 512),
-                bool(values,"preferOit",true));
+                integer(values, "gpuBudgetMiB", 128, 8, MAX_GPU_MEMORY_MIB), integer(values, "lodPixels", 32, 8, 512),
+                bool(values,"preferOit",true),
+                integer(values,"visibleDistanceChunks",distance,MIN_DISTANCE_CHUNKS,MAX_DISTANCE_CHUNKS),bool(values,"seedPreview",false));
     }
 
     /** Replace atomically where supported; preserve unknown keys from later versions. */
@@ -89,6 +121,8 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
         path = path.toAbsolutePath();
         var values = properties(path);
         values.setProperty("distanceChunks", Integer.toString(distanceChunks));
+        values.setProperty("visibleDistanceChunks", Integer.toString(visibleDistanceChunks));
+        values.setProperty("seedPreview",Boolean.toString(seedPreview));
         values.setProperty("maxResidentTiles", Integer.toString(maxResidentTiles));
         values.setProperty("maxCpuMemoryMiB", Integer.toString(maxCpuMemoryMiB));
         values.setProperty("sectionsPerTick", Integer.toString(sectionsPerTick));

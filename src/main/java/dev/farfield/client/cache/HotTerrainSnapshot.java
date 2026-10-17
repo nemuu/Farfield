@@ -6,6 +6,7 @@ import dev.farfield.lod.QuadMesh;
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import dev.farfield.lod.selection.StreamingWindow;
 import java.io.BufferedOutputStream;
+import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -23,25 +24,31 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.zip.CRC32C;
 import java.util.zip.CheckedOutputStream;
+import java.util.zip.CheckedInputStream;
 
-/** One verified window of premeshed CPU geometry; disposable when database content changes. */
+/** Bounded completed geometry; V7 records per-node provenance so unrelated work cannot invalidate it. */
 public final class HotTerrainSnapshot {
-    private static final int MAGIC = 0x46464853, VERSION = 4;
+    private static final int MAGIC = 0x46464853, VERSION = 8;
     private static final int MATERIAL_MAGIC = 0x46464d53, MATERIAL_VERSION = 1;
     private static final int RECENT_MAGIC = 0x46465248, RECENT_VERSION = 1;
     private static final long MAX_FILE_BYTES = 256L * 1024 * 1024;
-    private static final int MAX_NODES = 65_536, MAX_MATERIALS = 65_536, MAX_STRING_BYTES = 4096;
+    private static final int MAX_NODES = StreamingWindow.MAX_KNOWN_NODES, MAX_MATERIALS = 65_536, MAX_STRING_BYTES = 4096;
+    private static final long WRITE_BYTES = 192L * 1024 * 1024;
     private static final int MAX_PARTS = 65_536, MAX_PART_BYTES = 1024 * 1024;
-    private static final String FILE = "hot-terrain-v4.bin";
+    private static final String FILE = "hot-terrain-v7.bin";
     private static final String MATERIAL_FILE = "hot-materials-v1.bin";
     private static final String RECENT_FILE = "recent-hot-terrain-v1.bin";
 
     public record Recent(Path bakedDirectory,long sourceRevision,long derivedRevision,StreamingWindow window) {}
 
     public record Data(StreamingWindow window, Set<LodNodeKey> known, Map<LodNodeKey,RenderTile> tiles,
-                       Map<LodNodeKey,PackedGeometry> packed) {
+                       Map<LodNodeKey,PackedGeometry> packed,boolean indexComplete) {
         public Data(StreamingWindow window, Set<LodNodeKey> known, Map<LodNodeKey,RenderTile> tiles) {
-            this(window,known,tiles,Map.of());
+            this(window,known,tiles,Map.of(),true);
+        }
+        public Data(StreamingWindow window, Set<LodNodeKey> known, Map<LodNodeKey,RenderTile> tiles,
+                    Map<LodNodeKey,PackedGeometry> packed) {
+            this(window,known,tiles,packed,true);
         }
         public Data {
             known = Set.copyOf(known);
@@ -53,13 +60,109 @@ public final class HotTerrainSnapshot {
         }
     }
 
+    @FunctionalInterface public interface StampLookup { RenderTile.CacheStamp get(LodNodeKey key)throws IOException; }
+    public record ReadResult(Data data,String reason,int storedTiles,int staleTiles,int outsideTiles) {}
+
+    /** Run on the database owner. A partial index is never promoted to complete by validating its meshes. */
+    public static ReadResult verify(Data data,StreamingWindow expected,StampLookup lookup,boolean trustIndex)throws IOException {
+        if(data.window().minY()!=expected.minY()||data.window().height()!=expected.height()||data.window().maxLevel()!=expected.maxLevel())
+            throw new IOException("Hot terrain dimension mismatch");
+        var tiles=new HashMap<LodNodeKey,RenderTile>();var packed=new HashMap<LodNodeKey,PackedGeometry>();
+        int stale=0,outside=0;
+        for(var entry:data.tiles().entrySet()) {
+            var key=entry.getKey();var tile=entry.getValue();
+            if(!expected.includes(key)){outside++;continue;}
+            var stored=tile.cacheStamp();
+            if(stored==null&&!trustIndex){stale++;continue;}
+            var current=lookup.get(key);
+            if(current==null||stored!=null&&!stored.equals(current)){stale++;continue;}
+            tiles.put(key,stored==null?tile.withCacheStamp(current.source(),current.derived()):tile);
+            if(data.packed().containsKey(key))packed.put(key,data.packed().get(key));
+        }
+        boolean complete=trustIndex&&data.indexComplete()&&data.window().equals(expected)&&stale==0;
+        var known=complete?data.known():tiles.keySet();
+        String reason=tiles.isEmpty()?"no-valid-nodes":complete?"hit-full-index":"hit-partial-index";
+        return new ReadResult(new Data(expected,known,tiles,packed,complete),reason,data.tiles().size(),stale,outside);
+    }
+
     private HotTerrainSnapshot() {}
+
+    /** Retain a bounded startup working set; the full key index still resumes disk streaming. */
+    public static Data bounded(Data data) { return bounded(data, WRITE_BYTES); }
+    public static Data bounded(Data data,Set<LodNodeKey> recent) { return bounded(data,WRITE_BYTES,recent); }
+    /** A snapshot from a larger profile must not bypass the current CPU admission limits. */
+    public static Data residentView(Data data,long byteLimit,int solidLimit,int emptyLimit,long generation) {
+        var ordered=new TreeSet<LodNodeKey>(data.window().priority());ordered.addAll(data.tiles().keySet());
+        var tiles=new HashMap<LodNodeKey,RenderTile>();var packed=new HashMap<LodNodeKey,PackedGeometry>();
+        long bytes=0;int solids=0,empties=0;
+        for(var key:ordered) {
+            var tile=data.tiles().get(key);var geometry=data.packed().get(key);
+            if(geometry!=null&&tile.artifact()==null)tile=new RenderTile(key,tile.minY(),tile.mesh(),
+                    new dev.farfield.client.render.BuildArtifact(tile.mesh(),geometry,generation,0,0),tile.lodError(),tile.cacheStamp());
+            boolean empty=tile.mesh().quadCount()==0;
+            long cost=dev.farfield.lod.VoxelMemory.estimatedBytes(tile.mesh())+(tile.artifact()==null?0:tile.artifact().estimatedBytes());
+            if(cost>byteLimit-bytes||empty&&empties>=emptyLimit||!empty&&solids>=solidLimit)continue;
+            bytes+=cost;if(empty)empties++;else solids++;
+            tiles.put(key,tile);if(geometry!=null)packed.put(key,geometry);
+        }
+        return new Data(data.window(),data.known(),tiles,packed,data.indexComplete());
+    }
+    static Data bounded(Data data,long limit) {
+        return bounded(data,limit,Set.of());
+    }
+    static Data bounded(Data data,long limit,Set<LodNodeKey> recent) {
+        long bytes=72L+16L*data.known().size();
+        if(bytes>limit)throw new IllegalArgumentException("Hot terrain metadata exceeds budget");
+        var tiles=new HashMap<LodNodeKey,RenderTile>();
+        var packed=new HashMap<LodNodeKey,PackedGeometry>();
+        var ordered=new TreeSet<LodNodeKey>(data.window().priority());ordered.addAll(data.tiles().keySet());
+        var costs=new HashMap<LodNodeKey,Long>();
+        var geometries=new HashMap<LodNodeKey,PackedGeometry>();
+        for(var key:ordered){
+            var tile=data.tiles().get(key);var geometry=data.packed().get(key);
+            if(geometry==null&&tile.artifact()!=null)geometry=tile.artifact().geometry();
+            long cost=120L+tile.mesh().byteSize();
+            for(String material:tile.mesh().materialKeys())cost+=4L+material.getBytes(StandardCharsets.UTF_8).length;
+            // A missing packed copy must fit even with one aligned part and one material per quad.
+            cost+=geometry==null?163L*tile.mesh().quadCount():geometry.bytes()+28L*geometry.parts().size()+8L*geometry.usedMaterials().size();
+            costs.put(key,cost);if(geometry!=null)geometries.put(key,geometry);
+        }
+        var groups=new java.util.ArrayList<java.util.List<LodNodeKey>>();
+        var w=data.window();
+        var view=new dev.farfield.lod.selection.HierarchySelector.View(w.x(),w.y(),w.z(),0,w.distanceChunks(),w.maxLevel());
+        var cover=new TreeSet<LodNodeKey>(w.priority());
+        cover.addAll(dev.farfield.lod.selection.HierarchySelector.coarsestCover(data.tiles().keySet(),view));
+        for(var key:cover)groups.add(java.util.List.of(key));
+        // Empty proofs are tiny but are required to make an entire child group usable.
+        for(var key:ordered)if(data.tiles().get(key).mesh().quadCount()==0)groups.add(java.util.List.of(key));
+        var parents=new TreeSet<LodNodeKey>(w.priority());
+        for(var key:recent)if(key.level()<w.maxLevel())parents.add(key.parent());
+        for(var parent:parents){
+            var children=parent.children();
+            if(data.tiles().keySet().containsAll(children))groups.add(children);
+        }
+        // Useful partial groups can still be streamed later, after complete recent groups.
+        for(var key:ordered)groups.add(java.util.List.of(key));
+        for(var group:groups){
+            long cost=0;for(var key:group)if(!tiles.containsKey(key))cost+=costs.get(key);
+            if(cost>limit-bytes)continue;bytes+=cost;
+            for(var key:group){
+                tiles.put(key,data.tiles().get(key));
+                var geometry=geometries.get(key);if(geometry!=null)packed.put(key,geometry);
+            }
+        }
+        return new Data(data.window(),data.known(),tiles,packed,data.indexComplete());
+    }
 
     public static Path path(Path bakedDirectory) { return bakedDirectory.resolve(FILE); }
     private static Path materialPath(Path bakedDirectory) { return bakedDirectory.resolve(MATERIAL_FILE); }
 
     public static void write(Path bakedDirectory, long sourceRevision, long derivedRevision, Data data) throws IOException {
+        write(bakedDirectory,sourceRevision,derivedRevision,data,new dev.farfield.lod.selection.SnapshotBudget(64L*1024*1024));
+    }
+    public static void write(Path bakedDirectory,long sourceRevision,long derivedRevision,Data data,dev.farfield.lod.selection.SnapshotBudget workBudget)throws IOException {
         if (sourceRevision < 0 || derivedRevision < 0) throw new IllegalArgumentException("Negative terrain revision");
+        data=bounded(data);
         Path target = path(bakedDirectory).toAbsolutePath().normalize();
         Files.createDirectories(target.getParent());
         Path temporary = Files.createTempFile(target.getParent(), ".hot-terrain-", ".tmp");
@@ -71,13 +174,20 @@ public final class HotTerrainSnapshot {
                 var out = new DataOutputStream(buffered);
                 out.writeInt(MAGIC); out.writeInt(VERSION); out.writeLong(sourceRevision); out.writeLong(derivedRevision);
                 writeWindow(out, data.window());
+                out.writeInt(data.indexComplete()?1:0);
                 out.writeInt(data.known().size()); out.writeInt(data.tiles().size());
                 for (var key : data.known()) writeKey(out, key);
                 for (var entry : data.tiles().entrySet()) {
                     var tile = entry.getValue();
                     if (!entry.getKey().equals(tile.key())) throw new IOException("Hot terrain key mismatch");
-                    writeKey(out, entry.getKey()); out.writeInt(tile.minY());
-                    var mesh = tile.mesh(); out.writeInt(mesh.quadCount());
+                    writeKey(out, entry.getKey()); out.writeInt(tile.minY());out.writeFloat(tile.lodError());
+                    out.writeLong(tile.cacheStamp()==null?-1:tile.cacheStamp().source());
+                    out.writeLong(tile.cacheStamp()==null?-1:tile.cacheStamp().derived());
+                    var mesh = tile.mesh();
+                    try(var lease=dev.farfield.lod.selection.SnapshotLease.tryAcquire(workBudget,mesh.sourceWorkBytes())){
+                    if(lease==null)throw new IOException("Hot source expansion deferred by work budget");
+                    try(var scope=mesh.openSource(lease)){
+                    out.writeInt(mesh.quadCount());
                     var materials = mesh.materialKeys(); out.writeInt(materials.length);
                     for (String material : materials) {
                         byte[] encoded = material.getBytes(StandardCharsets.UTF_8);
@@ -105,11 +215,12 @@ public final class HotTerrainSnapshot {
                     for (var part : packed.parts()) {
                         if (part.bytes() > MAX_PART_BYTES) throw new IOException("Packed hot terrain part exceeds limit");
                         out.writeInt(part.quadCount());out.writeInt(part.bytes());
-                        out.writeBoolean(part.rectangle());out.writeBoolean(part.detailAttributes());
+                        out.writeInt(part.format());
                         out.writeInt(part.layerMask());
                         out.writeFloat(part.centerX());out.writeFloat(part.centerY());out.writeFloat(part.centerZ());
                         out.write(part.data());
                     }
+                    }}
                 }
                 out.flush();
                 raw.write(ByteBuffer.allocate(4).putInt((int) crc.getValue()).array());
@@ -132,7 +243,7 @@ public final class HotTerrainSnapshot {
         return worlds!=null&&worlds.getFileName().toString().equals("worlds-v3")?worlds.getParent():null;
     }
 
-    private static void writeRecent(Path bakedDirectory,long sourceRevision,long derivedRevision,
+    public static void writeRecent(Path bakedDirectory,long sourceRevision,long derivedRevision,
                                     StreamingWindow window) throws IOException {
         Path root=cacheRoot(bakedDirectory);
         if(root==null)return;
@@ -261,28 +372,53 @@ public final class HotTerrainSnapshot {
 
     /** A mismatch or missing file is a cache miss; malformed bytes are reported to the caller. */
     public static Data read(Path bakedDirectory, long sourceRevision, long derivedRevision, StreamingWindow expected) throws IOException {
+        return readDetailed(bakedDirectory,sourceRevision,derivedRevision,expected,null).data();
+    }
+
+    /** Without a live database lookup (menu preloading), retain the strict global revision checks. */
+    public static ReadResult readDetailed(Path bakedDirectory,long sourceRevision,long derivedRevision,
+                                          StreamingWindow expected,StampLookup lookup)throws IOException {
+        return readDetailed(bakedDirectory,sourceRevision,derivedRevision,expected,lookup,new dev.farfield.lod.selection.SnapshotBudget(32L*1024*1024));
+    }
+    public static ReadResult readDetailed(Path bakedDirectory,long sourceRevision,long derivedRevision,
+                                          StreamingWindow expected,StampLookup lookup,dev.farfield.lod.selection.SnapshotBudget workBudget)throws IOException {
         Path source = path(bakedDirectory);
-        if (!Files.isRegularFile(source)) return null;
+        if (!Files.isRegularFile(source)) source=bakedDirectory.resolve("hot-terrain-v6.bin");
+        if (!Files.isRegularFile(source)) source=bakedDirectory.resolve("hot-terrain-v5.bin");
+        if (!Files.isRegularFile(source)) source=bakedDirectory.resolve("hot-terrain-v4.bin");
+        if (!Files.isRegularFile(source)) return new ReadResult(null,"missing-file",0,0,0);
         long size = Files.size(source);
         if (size < 64 || size > MAX_FILE_BYTES) throw new IOException("Invalid hot terrain file size");
-        // A stale global revision or a different window is common after captures
-        // and travel. Reject it before reading and hashing a 100+ MiB payload.
+        boolean matchingRevisions,matchingWindow;
         try (var header = new DataInputStream(Files.newInputStream(source))) {
-            if (header.readInt() != MAGIC || header.readInt() != VERSION
-                    || header.readLong() != sourceRevision || header.readLong() != derivedRevision)
-                return null;
+            int magic=header.readInt(),version=header.readInt();
+            if (magic != MAGIC || version<4||version>VERSION)return new ReadResult(null,"format-mismatch",0,0,0);
+            long storedSource=header.readLong(),storedDerived=header.readLong();
+            matchingRevisions=storedSource==sourceRevision&&storedDerived==derivedRevision;
             byte[] encodedWindow = header.readNBytes(32);
-            if (encodedWindow.length != 32 || !readWindow(ByteBuffer.wrap(encodedWindow)).equals(expected)) return null;
+            if(encodedWindow.length!=32)throw new IOException("Truncated hot terrain window");
+            var storedWindow=readWindow(ByteBuffer.wrap(encodedWindow));matchingWindow=storedWindow.equals(expected);
+            if(storedWindow.minY()!=expected.minY()||storedWindow.height()!=expected.height()||storedWindow.maxLevel()!=expected.maxLevel())
+                return new ReadResult(null,"dimension-mismatch",0,0,0);
+            // Legacy snapshots lack per-node provenance and cannot be partially trusted.
+            if(lookup==null||version<7) {
+                if(storedSource!=sourceRevision)return new ReadResult(null,"source-revision-mismatch",0,0,0);
+                if(storedDerived!=derivedRevision)return new ReadResult(null,"derived-revision-mismatch",0,0,0);
+                if(!matchingWindow)return new ReadResult(null,"window-mismatch",0,0,0);
+            }
         }
-        byte[] bytes = Files.readAllBytes(source);
-        var crc = new CRC32C(); crc.update(bytes, 0, bytes.length - 4);
-        var buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        int expectedCrc = ByteBuffer.wrap(bytes, bytes.length - 4, 4).getInt();
-        if ((int) crc.getValue() != expectedCrc) throw new IOException("Hot terrain checksum mismatch");
-        if (buffer.getInt() != MAGIC || buffer.getInt() != VERSION) return null;
-        if (buffer.getLong() != sourceRevision || buffer.getLong() != derivedRevision) return null;
+        // Stream the bounded snapshot without retaining a second file-sized heap array.
+        try (var buffer = new SnapshotInput(source,size-4)) {
+        if (buffer.getInt() != MAGIC) throw new IOException("Hot terrain changed during read");
+        int version=buffer.getInt();if(version<4||version>VERSION)throw new IOException("Hot terrain format changed during read");
+        long storedSource=buffer.getLong(),storedDerived=buffer.getLong();
         StreamingWindow window = readWindow(buffer);
-        if (!window.equals(expected)) return null;
+        matchingRevisions=storedSource==sourceRevision&&storedDerived==derivedRevision;matchingWindow=window.equals(expected);
+        if(window.minY()!=expected.minY()||window.height()!=expected.height()||window.maxLevel()!=expected.maxLevel())
+            throw new IOException("Hot terrain dimension changed during read");
+        if((lookup==null||version<7)&&(storedSource!=sourceRevision||storedDerived!=derivedRevision||!window.equals(expected)))
+            throw new IOException("Hot terrain identity changed during read");
+        boolean completeIndex=version<7||checkedCount(buffer.getInt(),1)==1;
         int knownCount = checkedCount(buffer.getInt(), MAX_NODES), tileCount = checkedCount(buffer.getInt(), MAX_NODES);
         var known = new HashSet<LodNodeKey>(knownCount);
         for (int i = 0; i < knownCount; i++) known.add(readKey(buffer));
@@ -291,7 +427,15 @@ public final class HotTerrainSnapshot {
         var packedTiles = new HashMap<LodNodeKey,PackedGeometry>(tileCount);
         for (int i = 0; i < tileCount; i++) {
             LodNodeKey key = readKey(buffer);
-            int minY = buffer.getInt(), quads = checkedCount(buffer.getInt(), QuadMesh.MAX_QUADS);
+            int minY = buffer.getInt();float error=version>=6?buffer.getFloat():-1;
+            if(!dev.farfield.lod.selection.ContentLod.validError(error))throw new IOException("Invalid hot terrain reduction error");
+            RenderTile.CacheStamp stamp=null;
+            if(version>=7) {
+                long fact=buffer.getLong(),derived=buffer.getLong();
+                if(fact>=0&&derived>=0)stamp=new RenderTile.CacheStamp(fact,derived);
+                else if(fact!=-1||derived!=-1)throw new IOException("Invalid hot terrain node stamp");
+            }
+            int quads = checkedCount(buffer.getInt(), QuadMesh.MAX_QUADS);
             int materialCount = checkedCount(buffer.getInt(), MAX_MATERIALS);
             if (materialCount == 0) throw new IOException("Empty hot terrain material palette");
             String[] materials = new String[materialCount];
@@ -304,19 +448,19 @@ public final class HotTerrainSnapshot {
             long wordsLength = (long) quads * QuadMesh.WORDS_PER_QUAD;
             if (wordsLength * 4 > buffer.remaining()) throw new IOException("Truncated hot terrain mesh");
             int[] words = new int[(int) wordsLength];
-            for (int word = 0; word < words.length; word++) words[word] = buffer.getInt();
+            buffer.get(words);
             int cornerLength = checkedCount(buffer.getInt(), QuadMesh.MAX_QUADS * QuadMesh.CORNER_WORDS);
             if (cornerLength != 0 && cornerLength != quads * QuadMesh.CORNER_WORDS)
                 throw new IOException("Invalid hot terrain corner attributes");
             if ((long) cornerLength * 4 > buffer.remaining()) throw new IOException("Truncated hot terrain corners");
             int[] corners = new int[cornerLength];
-            for (int corner = 0; corner < corners.length; corner++) corners[corner] = buffer.getInt();
+            buffer.get(corners);
             var bounds=new QuadMesh.Bounds(buffer.getFloat(),buffer.getFloat(),buffer.getFloat(),
                     buffer.getFloat(),buffer.getFloat(),buffer.getFloat());
             long hash=buffer.getLong();
             var mesh = quads == 0 ? QuadMesh.empty()
                     : QuadMesh.fromVerifiedSnapshot(words,quads,materials,corners,bounds,hash);
-            if (tiles.put(key, new RenderTile(key, minY, mesh)) != null || !known.contains(key))
+            if (tiles.put(key, new RenderTile(key, minY, mesh,null,error,stamp)) != null || !known.contains(key))
                 throw new IOException("Duplicate or unknown hot terrain tile");
             int partCount = checkedCount(buffer.getInt(), MAX_PARTS);
             int textured=checkedCount(buffer.getInt(),quads), detail=checkedCount(buffer.getInt(),quads);
@@ -328,17 +472,96 @@ public final class HotTerrainSnapshot {
             var parts=new java.util.ArrayList<PackedGeometry.Part>(partCount);
             for(int part=0;part<partCount;part++) {
                 int count=checkedCount(buffer.getInt(),quads), length=checkedCount(buffer.getInt(),MAX_PART_BYTES);
-                boolean rectangle=buffer.get()!=0, detailAttributes=buffer.get()!=0;
+                int format;
+                if(version==4){boolean rectangle=buffer.get()!=0,detailAttributes=buffer.get()!=0;format=rectangle?1:detailAttributes?3:0;}
+                else format=buffer.getInt();
+                boolean rectangle=(format&3)==1||(format&3)==2,detailAttributes=(format&3)==3||(format&12)!=0;
                 int layerMask=buffer.getInt();
                 float cx=buffer.getFloat(),cy=buffer.getFloat(),cz=buffer.getFloat();
                 if(length>buffer.remaining())throw new IOException("Truncated packed hot terrain part");
                 byte[] data=new byte[length];buffer.get(data);
-                parts.add(new PackedGeometry.Part(count,length,rectangle,detailAttributes,layerMask,cx,cy,cz,data));
+                parts.add(new PackedGeometry.Part(count,length,rectangle,detailAttributes,layerMask,cx,cy,cz,data,format));
             }
-            packedTiles.put(key,new PackedGeometry(parts,used,quads,textured,detail,cutout,translucent));
+            var packed=new PackedGeometry(parts,used,quads,textured,detail,cutout,translucent);
+            // V4 contains the lossless source mesh; migrate on the cache worker, never in a draw.
+            packedTiles.put(key,(version==4?PackedGeometry.pack(mesh):packed.forActiveCodec(mesh)).compactForResidency());
+            if(QuadMesh.compactResidencyEnabled()&&mesh.byteSize()>=16384){
+                try(var lease=dev.farfield.lod.selection.SnapshotLease.tryAcquire(workBudget,mesh.byteSize()*3L+65536)){
+                    if(lease!=null){var compact=mesh.compactForResidency();
+                        if(compact!=mesh){var old=tiles.get(key);tiles.put(key,new RenderTile(key,old.minY(),compact,null,old.lodError(),old.cacheStamp()));}}
+                }
+            }
         }
-        if (buffer.position() != bytes.length - 4) throw new IOException("Hot terrain trailing bytes");
-        return new Data(window, known, tiles, packedTiles);
+        if (buffer.remaining() != 0) throw new IOException("Hot terrain trailing bytes");
+        buffer.verify();
+        var data=new Data(window, known, tiles, packedTiles,completeIndex);
+        if(lookup==null)return new ReadResult(data,completeIndex?"hit-full-index":"hit-partial-index",tiles.size(),0,0);
+        var result=verify(data,expected,lookup,matchingRevisions&&matchingWindow);
+        String reason=!matchingRevisions?"partial-revision-changed":!matchingWindow?"partial-window-changed":result.reason();
+        return new ReadResult(result.data().tiles().isEmpty()?null:result.data(),reason,result.storedTiles(),result.staleTiles(),result.outsideTiles());
+        }
+
+    }
+
+    private static final class SnapshotInput implements AutoCloseable {
+        private final CRC32C crc=new CRC32C();
+        private final java.io.InputStream raw;
+        private final DataInputStream in;
+        private final byte[] integers=new byte[128*1024];
+        private final java.nio.IntBuffer integerView=ByteBuffer.wrap(integers).asIntBuffer();
+        private long remaining;
+        SnapshotInput(Path source,long bytes)throws IOException {
+            remaining=bytes;
+            raw=Files.newInputStream(source);
+            // Hash blocks before buffering. With CheckedInputStream outside the
+            // buffer every decoded int updated CRC once per byte. Limit the
+            // payload so read-ahead never includes the checksum footer itself.
+            var payload=new java.io.InputStream(){
+                private long unread=bytes;
+                @Override public int read()throws IOException{
+                    if(unread==0)return -1;int value=raw.read();if(value>=0)unread--;return value;
+                }
+                @Override public int read(byte[] target,int offset,int length)throws IOException{
+                    java.util.Objects.checkFromIndexSize(offset,length,target.length);
+                    if(length==0)return 0;if(unread==0)return -1;
+                    int count=raw.read(target,offset,(int)Math.min(length,unread));if(count>0)unread-=count;return count;
+                }
+                @Override public void close()throws IOException{raw.close();}
+            };
+            in=new DataInputStream(new BufferedInputStream(new CheckedInputStream(payload,crc),128*1024));
+        }
+        long remaining(){return remaining;}
+        private void take(long bytes)throws IOException {
+            if(bytes>remaining)throw new java.io.EOFException("Truncated hot terrain snapshot");
+            remaining-=bytes;
+        }
+        int getInt()throws IOException{take(4);return in.readInt();}
+        long getLong()throws IOException{take(8);return in.readLong();}
+        float getFloat()throws IOException{return Float.intBitsToFloat(getInt());}
+        byte get()throws IOException{take(1);return in.readByte();}
+        void get(byte[] target)throws IOException{take(target.length);in.readFully(target);}
+        void get(int[] target)throws IOException {
+            take((long)target.length*Integer.BYTES);
+            for(int offset=0;offset<target.length;) {
+                int count=Math.min(integerView.capacity(),target.length-offset);
+                in.readFully(integers,0,count*Integer.BYTES);
+                integerView.get(0,target,offset,count);
+                offset+=count;
+            }
+        }
+        void verify()throws IOException {
+            int expected=(int)crc.getValue();
+            var footer=new DataInputStream(raw);
+            if(remaining!=0||footer.readInt()!=expected||footer.read()!=-1)throw new IOException("Hot terrain checksum mismatch");
+        }
+        public void close()throws IOException{in.close();}
+    }
+    private static LodNodeKey readKey(SnapshotInput in)throws IOException {
+        try{return new LodNodeKey(in.getInt(),in.getInt(),in.getInt(),in.getInt());}
+        catch(IllegalArgumentException invalid){throw new IOException("Invalid hot terrain node",invalid);}
+    }
+    private static StreamingWindow readWindow(SnapshotInput in)throws IOException {
+        return new StreamingWindow(in.getInt(),in.getInt(),in.getInt(),in.getInt(),in.getInt(),in.getInt(),in.getInt(),in.getInt());
     }
 
     private static int checkedCount(int value, int maximum) throws IOException {

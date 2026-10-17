@@ -6,7 +6,8 @@ import java.util.Map;
 
 /** Opt-in CPU wall-time telemetry. Percentiles describe the most recent 4096 calls per stage. */
 public final class PerformanceMetrics {
-    public enum Stage { CAPTURE, FACTS_CAPTURE, FACTS_ASSEMBLE, BAKE_PREPARE, FACTS_READ, FACTS_WRITE, REBAKE, HIERARCHY_UPDATE, MESH, SELECTION, PRELOAD, DISK_LOAD, DISK_SAVE }
+    public enum Stage { CAPTURE, FACTS_CAPTURE, CORE_ENCODE, CORE_WRITE, FACTS_ASSEMBLE, BAKE_PREPARE, FACTS_READ, FACTS_WRITE, REBAKE, HIERARCHY_UPDATE, MESH, GEOMETRY_ENCODE, CPU_QUEUE_WAIT, IO_QUEUE_WAIT, COMPLETION_WAIT, MESH_READY_WAIT, BUILD_TO_UPLOAD, GPU_UPLOAD, FACTS_TO_GPU_SELECTION, SELECTION, PRELOAD, DISK_LOAD, DISK_SAVE,
+        REMOTE_QUEUE_WAIT, REMOTE_APPLY, REMOTE_CHECK, REMOTE_INVALIDATE, REMOTE_CALLBACK_WAIT, FACTS_INDEX, FACTS_INDEX_WAIT, FACTS_ENCODE, DERIVED_ENCODE, DATABASE_WRITE, DATABASE_WAL_SAMPLE, DATABASE_MEMTABLE_SAMPLE, DATABASE_STALL_SAMPLE, DATABASE_WRITER_WAIT_SAMPLE, LOAD_SLICE, PUBLICATION, CAPTURE_FINGERPRINT, GEOMETRY_CACHE_WRITE }
     private static final boolean ENABLED = Boolean.getBoolean("farfield.metrics");
     private static final Timing[] TIMINGS = Arrays.stream(Stage.values()).map(ignored -> new Timing(4096)).toArray(Timing[]::new);
 
@@ -16,6 +17,7 @@ public final class PerformanceMetrics {
     public static void end(Stage stage, long startedAt) {
         if (ENABLED) TIMINGS[stage.ordinal()].record(Math.max(0, System.nanoTime() - startedAt));
     }
+    public static void elapsed(Stage stage,long nanos){if(ENABLED)TIMINGS[stage.ordinal()].record(Math.max(0,nanos));}
     public static Map<String, TimingSnapshot> snapshot() {
         var result = new LinkedHashMap<String, TimingSnapshot>();
         for (var stage : Stage.values()) result.put(stage.name(), TIMINGS[stage.ordinal()].snapshot());

@@ -19,6 +19,7 @@ import net.minecraft.world.level.material.MapColor;
 /** Reads Minecraft objects only on the client thread; workers receive plain immutable data. */
 public final class ChunkCapture {
     private static final Direction[] LIGHT_DIRECTIONS = Direction.values();
+    private static final Direction[] SURFACE_DIRECTIONS = {Direction.WEST, Direction.EAST, Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH};
     private ChunkCapture() {}
 
     public static VoxelTile capture(LevelChunk chunk) {
@@ -86,10 +87,24 @@ public final class ChunkCapture {
         return block | sky << 4;
     }
 
+    /** Facing light, never light from an unrelated side of an opaque voxel. */
+    public static long captureFaceLights(BlockAndTintGetter world, BlockPos pos, BlockState state) {
+        long result = 0;
+        boolean full = state.isCollisionShapeFullBlock(world, pos);
+        for (int face = 0; face < 6; face++) {
+            BlockPos sample = full ? pos.relative(SURFACE_DIRECTIONS[face]) : pos;
+            int block = Math.max(state.getLightEmission(world, pos), world.getBrightness(LightLayer.BLOCK, sample));
+            int sky = world.getBrightness(LightLayer.SKY, sample);
+            result |= (long) (block | sky << 4) << (face * 8);
+        }
+        return result;
+    }
+
     /** Shared mutable capture builder; immutable results are the only objects sent to workers. */
     public static final class Channel {
         private final int[] colors, ids, tints;
         private final byte[] lights, layers, occlusion;
+        private final long[] faceLights;
         private final ArrayList<String> palette = new ArrayList<>();
         private final Map<String, Integer> paletteIds = new HashMap<>();
         private boolean occupied;
@@ -97,11 +112,13 @@ public final class ChunkCapture {
             if (count < 1 || count > VoxelTile.MAX_CELLS) throw new IllegalArgumentException("Unsupported capture height");
             colors = new int[count]; ids = new int[count]; tints = new int[count];
             lights = new byte[count]; layers = new byte[count]; occlusion = new byte[count]; palette.add("");
+            faceLights = new long[count];
         }
         public void set(int index, BlockState state, BlockAndTintGetter world, BlockPos pos, int light) {
             var map = state.getMapColor(world, pos);
             var material = MaterialResolver.capture(state, world, pos);
             put(index, map == MapColor.NONE ? 0x858585 : map.col, material, light);
+            faceLights[index] = captureFaceLights(world, pos, state);
         }
         /** Map-color volume, never a full-face occluder or a persisted BER frame. */
         public void setEntityProxy(int index, BlockState state, BlockAndTintGetter world, BlockPos pos, int light) {
@@ -113,6 +130,7 @@ public final class ChunkCapture {
         public void setPrepared(int index, int mapColor, MaterialResolver.CaptureMaterial material, int light) {
             put(index, mapColor, material, light);
         }
+        public void setFaceLights(int index, long value) { faceLights[index] = value; }
         public void setMissing(int index, String key, int light) {
             put(index, 0xff00ff, new MaterialResolver.CaptureMaterial(key, 0xffffffff, (byte) 0), light);
         }
@@ -121,12 +139,13 @@ public final class ChunkCapture {
             ids[index] = paletteIds.computeIfAbsent(material.key(), key -> { int id = palette.size(); palette.add(key); return id; });
             tints[index] = material.tint(); layers[index] = material.layer(); lights[index] = (byte) light;
             occlusion[index] = material.occlusion();
+            faceLights[index] = (light & 255L) * 0x010101010101L;
         }
         public boolean any() { return occupied; }
         public VoxelTile tile(int x, int z, int minY, int height, NativeDetailCapture details) {
             return new VoxelTile(x, z, minY, 16, height, 16, 1, colors, palette.toArray(String[]::new), ids,
                     tints, lights, layers, details == null ? new int[0] : details.detailCells(),
-                    details == null ? dev.farfield.lod.QuadMesh.empty() : details.mesh(), occlusion);
+                    details == null ? dev.farfield.lod.QuadMesh.empty() : details.mesh(), occlusion).withFaceLights(faceLights);
         }
     }
 }

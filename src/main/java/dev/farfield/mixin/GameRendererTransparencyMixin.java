@@ -1,6 +1,7 @@
 package dev.farfield.mixin;
 
 import dev.farfield.client.FarFieldClient;
+import dev.farfield.client.render.ShaderPackBridge;
 import net.minecraft.client.renderer.GameRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -14,7 +15,7 @@ public abstract class GameRendererTransparencyMixin {
     private void farfield$preferOit(CallbackInfoReturnable<Boolean> result) {
         if(result.getReturnValue())return;
         var renderer=(GameRenderer)(Object)this;
-        if(FarFieldClient.qualityTransparencyRequested()
+        if(FarFieldClient.qualityTransparencyRequested() && !ShaderPackBridge.shaderOwnsTransparency()
                 && !renderer.gameRenderState().levelRenderState.renderWireframeTerrain)
             result.setReturnValue(true);
     }

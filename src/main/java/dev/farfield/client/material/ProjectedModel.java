@@ -146,10 +146,11 @@ public final class ProjectedModel {
             }
             int x0=Math.clamp((int)Math.floor(minS*SIZE),0,SIZE), x1=Math.clamp((int)Math.ceil(maxS*SIZE),0,SIZE);
             int y0=Math.clamp((int)Math.floor(minT*SIZE),0,SIZE), y1=Math.clamp((int)Math.ceil(maxT*SIZE),0,SIZE);
+            Triangle first=Triangle.prepare(s,t,surface.colors,0,1,2),second=Triangle.prepare(s,t,surface.colors,0,2,3);
             for (int y=y0;y<y1;y++) for(int x=x0;x<x1;x++) {
                 float ps=(x+.5f)/SIZE, pt=(y+.5f)/SIZE;
-                Sample sample = sample(surface,s,t,depth,ps,pt,0,1,2,order);
-                if(sample==null) sample=sample(surface,s,t,depth,ps,pt,0,2,3,order);
+                Sample sample = sample(surface,first,depth,ps,pt,order);
+                if(sample==null) sample=sample(surface,second,depth,ps,pt,order);
                 if(sample==null || (sample.color>>>24)==0) continue;
                 int index=x+y*SIZE;
                 if(pixels[index]==null) pixels[index]=new ArrayList<>();
@@ -178,7 +179,10 @@ public final class ProjectedModel {
             }
             if(a<=0) {occludes=false;continue;}
             Sample nearest=samples.getLast();
-            occludes &= a>.999 && nearest.depth<=.001 && nearest.layer==0;
+            // A cutout draw layer does not imply holes: grass sides include an
+            // opaque backing. Complete boundary coverage can hide neighbours;
+            // translucent layers and actual cutout holes still cannot.
+            occludes &= a>.999 && nearest.depth<=.001 && nearest.layer!=2;
             depthSum+=nearest.depth;covered++;
             minX=Math.min(minX,i%SIZE);minY=Math.min(minY,i/SIZE);maxX=Math.max(maxX,i%SIZE+1);maxY=Math.max(maxY,i/SIZE+1);
             base[i]=pack(a*255,br,bg,bb);tint[i]=pack(0,tr,tg,tb);
@@ -189,17 +193,40 @@ public final class ProjectedModel {
         int bounds=covered==0?0:minX | minY<<5 | maxX<<10 | maxY<<15;
         return new Face(base,tint,depth,bounds,layer,occludes && covered==SIZE*SIZE,false);
     }
-    private static Sample sample(Surface q,float[] s,float[] t,float[] depth,float x,float y,int a,int b,int c,int order) {
-        float denominator=(t[b]-t[c])*(s[a]-s[c])+(s[c]-s[b])*(t[a]-t[c]);
-        if(Math.abs(denominator)<1e-9) return null;
-        float wa=((t[b]-t[c])*(x-s[c])+(s[c]-s[b])*(y-t[c]))/denominator;
-        float wb=((t[c]-t[a])*(x-s[c])+(s[a]-s[c])*(y-t[c]))/denominator, wc=1-wa-wb;
+    private record Triangle(int a,int b,int c,float originS,float originT,
+                            float ax,float ay,float bx,float by,float denominator,float reciprocal,boolean whiteVertexColor) {
+        static Triangle prepare(float[] s,float[] t,int[] colors,int a,int b,int c) {
+            float ax=t[b]-t[c],ay=s[c]-s[b],bx=t[c]-t[a],by=s[a]-s[c];
+            float denominator=ax*by+ay*(t[a]-t[c]);
+            if(Math.abs(denominator)<1e-9) return null;
+            // Bounded geometry and the degeneracy guard keep this reciprocal finite.
+            // Only powers of two have an exact reciprocal: arbitrary reciprocals can
+            // move a texture lookup or cutout across a boundary after float rounding.
+            float reciprocal=(Float.floatToRawIntBits(denominator)&0x7fffff)==0?1f/denominator:0;
+            return new Triangle(a,b,c,s[c],t[c],ax,ay,bx,by,denominator,reciprocal,
+                    colors[a]==-1 && colors[b]==-1 && colors[c]==-1);
+        }
+    }
+
+    private static Sample sample(Surface q,Triangle triangle,float[] depth,float x,float y,int order) {
+        if(triangle==null)return null;
+        int a=triangle.a,b=triangle.b,c=triangle.c;
+        float dx=x-triangle.originS,dy=y-triangle.originT;
+        float wa=triangle.ax*dx+triangle.ay*dy,wb=triangle.bx*dx+triangle.by*dy;
+        if(triangle.reciprocal!=0) {wa*=triangle.reciprocal;wb*=triangle.reciprocal;}
+        else {wa/=triangle.denominator;wb/=triangle.denominator;}
+        float wc=1-wa-wb;
         if(wa<-.00001 || wb<-.00001 || wc<-.00001) return null;
         float u=q.uv[a*2]*wa+q.uv[b*2]*wb+q.uv[c*2]*wc, v=q.uv[a*2+1]*wa+q.uv[b*2+1]*wb+q.uv[c*2+1]*wc;
-        int pixel=q.texture.sample(u,v), color=0;
-        for(int shift=0;shift<32;shift+=8) {
-            float vertex=((q.colors[a]>>>shift)&255)*wa+((q.colors[b]>>>shift)&255)*wb+((q.colors[c]>>>shift)&255)*wc;
-            color|=Math.clamp(Math.round(((pixel>>>shift)&255)*vertex/255f),0,255)<<shift;
+        int pixel=q.texture.sample(u,v), color=pixel;
+        // Interpolated white stays white after 8-bit rounding for accepted
+        // barycentrics. Preserve general interpolation for every other color.
+        if(!triangle.whiteVertexColor) {
+            color=0;
+            for(int shift=0;shift<32;shift+=8) {
+                float vertex=((q.colors[a]>>>shift)&255)*wa+((q.colors[b]>>>shift)&255)*wb+((q.colors[c]>>>shift)&255)*wc;
+                color|=Math.clamp(Math.round(((pixel>>>shift)&255)*vertex/255f),0,255)<<shift;
+            }
         }
         if(q.layer==1 && (color>>>24)<128) return null;
         return new Sample(depth[a]*wa+depth[b]*wb+depth[c]*wc,color,q.tinted,q.layer,order);

@@ -16,6 +16,7 @@ public abstract class VulkanFeaturesMixin {
     private static void farfield$optionalIndirectCount(CallbackInfoReturnable<Set<FeatureSet>> cir) {
         var sets = new HashSet<>(cir.getReturnValue());
         sets.add(VulkanIndirectCount.FEATURE);
+        sets.add(dev.farfield.client.render.VulkanSubmission.PRECISE_KEYS);
         cir.setReturnValue(sets);
     }
 }

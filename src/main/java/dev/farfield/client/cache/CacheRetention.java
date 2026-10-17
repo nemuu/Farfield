@@ -67,6 +67,8 @@ public final class CacheRetention {
         long now=System.currentTimeMillis(),reclaimed=0;int count=0;
         for(var candidate:candidates){
             if(Thread.currentThread().isInterrupted())break;
+            if(Files.exists(candidate.directory.resolve("facts-v2-migration.protected"),LinkOption.NOFOLLOW_LINKS)
+                    ||Files.exists(candidate.directory.resolve("facts-core-migration.protected"),LinkOption.NOFOLLOW_LINKS))continue;
             if(total<=budgetBytes&&now-candidate.accessed<retentionMillis)continue;
             // Every candidate was discovered under root without traversing links. Recheck before mutation.
             Path target=candidate.directory.toAbsolutePath().normalize();
@@ -87,7 +89,8 @@ public final class CacheRetention {
         try(var entries=Files.newDirectoryStream(target)){
             for(Path entry:entries){
                 String name=entry.getFileName().toString();
-                if(name.equals("world-db-v1")||name.equals("facts-v1"))deleteTree(root,entry);
+                if(name.equals("world-db-v1")||name.equals("world-db-v2")||name.equals("world-db-v2-before-core")
+                        ||name.matches("core-checkpoint-[0-9a-fA-F-]{36}")||name.matches("w2t-[0-9a-f]{8}")||name.equals("facts-v1"))deleteTree(root,entry);
                 else if(name.matches("resources-[A-Za-z0-9_-]{1,160}")&&Files.isDirectory(entry,LinkOption.NOFOLLOW_LINKS)){
                     CachePaths.unlinked(entry);
                     try(var caches=Files.newDirectoryStream(entry)){

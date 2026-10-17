@@ -16,6 +16,8 @@ import net.minecraft.world.level.storage.LevelResource;
 final class WorldCachePath {
     private static WeakReference<ClientLevel> identityLevel = new WeakReference<>(null);
     private static WorldIdentity identity;
+    private static WeakReference<ClientLevel> remoteLevel = new WeakReference<>(null);
+    private static String remoteSource;
     private WorldCachePath() {}
 
     static Path resolve(Minecraft mc) throws IOException {
@@ -26,13 +28,19 @@ final class WorldCachePath {
         return store(mc).reset(ResourceCacheIdentity.current());
     }
 
-    static void forgetLevel() { identityLevel.clear(); identity = null; }
+    static void forgetLevel() { identityLevel.clear(); identity = null; remoteLevel.clear(); remoteSource = null; }
+
+    static void remoteSource(ClientLevel level,String source) {
+        identityLevel.clear(); identity=null; remoteLevel=new WeakReference<>(level); remoteSource=source;
+    }
 
     private static NamespaceGenerations store(Minecraft mc) throws IOException {
         if (mc.level == null) throw new IOException("Cannot select a cache without a client world");
         if (identityLevel.get() != mc.level || identity == null) {
             String source;
-            if (mc.getSingleplayerServer() != null) {
+            if (remoteLevel.get()==mc.level && remoteSource!=null) {
+                source=remoteSource;
+            } else if (mc.getSingleplayerServer() != null) {
                 source = WorldIdentity.localSource(mc.getSingleplayerServer().getWorldPath(LevelResource.ROOT).toRealPath());
             } else if (mc.getCurrentServer() != null && !mc.getCurrentServer().ip.isBlank()) {
                 source = WorldIdentity.serverSource(mc.getCurrentServer().ip);

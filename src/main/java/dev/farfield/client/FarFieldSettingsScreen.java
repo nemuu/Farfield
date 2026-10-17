@@ -13,7 +13,7 @@ import net.minecraft.network.chat.Component;
 /** Draft changes only take effect after Save; works both in-world and from the Mods screen. */
 public final class FarFieldSettingsScreen extends Screen {
     private final Screen parent;
-    private int distance, nodes, memory, sections, refresh, ssaoStrength, gpuBudget, lodPixels;
+    private int distance, visibleDistance, nodes, memory, sections, refresh, ssaoStrength, gpuBudget, lodPixels;
     private boolean render, capture, ssao, preferOit;
     private Component status;
     private boolean statusFailed;
@@ -28,6 +28,7 @@ public final class FarFieldSettingsScreen extends Screen {
 
     private void draft(FarFieldConfig config) {
         distance = config.distanceChunks(); nodes = config.maxResidentTiles(); memory = config.maxCpuMemoryMiB();
+        visibleDistance = config.visibleDistanceChunks();
         sections = config.sectionsPerTick(); refresh = config.refreshSeconds();
         render = config.enabled(); capture = config.captureEnabled();
         ssao = config.ssaoEnabled(); ssaoStrength = config.ssaoStrength();
@@ -46,16 +47,29 @@ public final class FarFieldSettingsScreen extends Screen {
         addRenderableWidget(Button.builder(toggle("capture", capture), button -> {
             capture = !capture; button.setMessage(toggle("capture", capture));
         }).bounds(x + halfWidth + gap, y, panelWidth - halfWidth - gap, 20).build());
-        var distanceSlider=new IntSlider(x, y + 22, panelWidth, "distance", FarFieldConfig.MIN_DISTANCE_CHUNKS,
+        var distanceSlider=new IntSlider(x, y + 22, halfWidth, "distance", FarFieldConfig.MIN_DISTANCE_CHUNKS,
                 FarFieldConfig.MAX_DISTANCE_CHUNKS, distance, value -> distance = value);
         distanceSlider.setTooltip(Tooltip.create(Component.translatable("farfield.sodium.distance.tooltip")));
         addRenderableWidget(distanceSlider);
-        addRenderableWidget(new IntSlider(x, y + 44, panelWidth, "nodes", 64, 4096, nodes, value -> nodes = value));
-        addRenderableWidget(new IntSlider(x, y + 66, panelWidth, "memory", 32, 1024, memory, value -> memory = value));
+        var visibleSlider=new IntSlider(x+halfWidth+gap,y+22,panelWidth-halfWidth-gap,"visible_distance",
+                FarFieldConfig.MIN_DISTANCE_CHUNKS,FarFieldConfig.MAX_DISTANCE_CHUNKS,visibleDistance,value->visibleDistance=value);
+        visibleSlider.setTooltip(Tooltip.create(Component.translatable("farfield.sodium.visible_distance.tooltip")));
+        addRenderableWidget(visibleSlider);
+        addRenderableWidget(new IntSlider(x, y + 44, panelWidth, "nodes", 64, FarFieldConfig.MAX_RESIDENT_TILES, nodes, value -> nodes = value));
+        addRenderableWidget(new IntSlider(x, y + 66, panelWidth, "memory", 32, FarFieldConfig.MAX_CPU_MEMORY_MIB, memory, value -> memory = value));
         addRenderableWidget(new IntSlider(x, y + 88, halfWidth, "sections", 4, 16, sections, value -> sections = value));
         addRenderableWidget(new IntSlider(x + halfWidth + gap, y + 88, panelWidth - halfWidth - gap, "refresh", 5, 600, refresh, value -> refresh = value));
         addRenderableWidget(Button.builder(Component.translatable("farfield.settings.appearance"),
-                button -> minecraft.gui.setScreen(new AppearanceScreen())).bounds(x, y + 110, panelWidth, 20).build());
+                button -> minecraft.gui.setScreen(new AppearanceScreen())).bounds(x, y + 110, halfWidth, 20).build());
+        addRenderableWidget(Button.builder(Component.translatable("farfield.monitor.title"),
+                button -> dev.farfield.client.monitor.MonitorUi.open(this,(before,after)->{
+                    if(before.distanceChunks()!=after.distanceChunks())distance=after.distanceChunks();
+                    if(before.visibleDistanceChunks()!=after.visibleDistanceChunks())visibleDistance=after.visibleDistanceChunks();
+                    if(before.maxCpuMemoryMiB()!=after.maxCpuMemoryMiB())memory=after.maxCpuMemoryMiB();
+                    if(before.maxResidentTiles()!=after.maxResidentTiles())nodes=after.maxResidentTiles();
+                    if(before.gpuBudgetMiB()!=after.gpuBudgetMiB())gpuBudget=after.gpuBudgetMiB();
+                    if(before.lodPixels()!=after.lodPixels())lodPixels=after.lodPixels();
+                })).bounds(x+halfWidth+gap,y+110,halfWidth,20).build());
         resetCacheButton = addRenderableWidget(Button.builder(Component.translatable("farfield.settings.reset_cache"), button -> confirmCacheReset())
                 .bounds(x, y + 154, halfWidth, 20)
                 .tooltip(Tooltip.create(Component.translatable("farfield.settings.reset_cache_hint"))).build());
@@ -86,7 +100,7 @@ public final class FarFieldSettingsScreen extends Screen {
     private void save() {
         try {
             FarFieldClient.applyConfig(new FarFieldConfig(distance, nodes, memory, sections, refresh,
-                    render, capture, ssao, ssaoStrength, gpuBudget, lodPixels,preferOit));
+                    render, capture, ssao, ssaoStrength, gpuBudget, lodPixels,preferOit,visibleDistance,FarFieldClient.currentConfig().seedPreview()));
             onClose();
         } catch (IOException ex) {
             FarField.LOGGER.warn("Cannot save FarField settings", ex);
@@ -137,7 +151,7 @@ public final class FarFieldSettingsScreen extends Screen {
                 preferOit=!preferOit;button.setMessage(toggle("prefer_oit",preferOit));
             }).bounds(x,y+24,panel,20).tooltip(Tooltip.create(Component.translatable("farfield.sodium.prefer_oit.tooltip"))).build());
             addRenderableWidget(strength);
-            addRenderableWidget(new IntSlider(x,y+72,panel,"gpu_budget",8,128,gpuBudget,value -> gpuBudget=value));
+            addRenderableWidget(new IntSlider(x,y+72,panel,"gpu_budget",8,FarFieldConfig.MAX_GPU_MEMORY_MIB,gpuBudget,value -> gpuBudget=value));
             addRenderableWidget(new IntSlider(x,y+96,panel,"lod_pixels",8,512,lodPixels,value -> lodPixels=value));
             addRenderableWidget(Button.builder(Component.translatable("gui.back"), button -> onClose())
                     .bounds(x, y + 122, panel, 20).build());
