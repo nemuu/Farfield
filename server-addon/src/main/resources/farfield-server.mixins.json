@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.farfield.server.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": ["ChunkMapSaveMixin", "ServerChunkChangesMixin"],
+  "injectors": {"defaultRequire": 1}
+}

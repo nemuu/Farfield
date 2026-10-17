@@ -1,0 +1,640 @@
+package dev.farfield.server.client;
+
+import dev.farfield.api.remote.*;
+import dev.farfield.client.facts.FactsAssembler;
+import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.server.FarFieldServer;
+import dev.farfield.server.protocol.*;
+import dev.farfield.server.storage.ColumnFiles;
+import dev.farfield.server.storage.ColumnIoExecutor;
+import dev.farfield.server.storage.ColumnWriteback;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.neoforged.neoforge.client.network.ClientPacketDistributor;
+
+/** Main-thread session/transport owner plus one bounded worker for native files, decompression and facts. */
+public final class ClientReceiver {
+    private static final dev.farfield.diagnostics.PerformanceMetrics.Stage CALLBACK_STAGE=callbackStage();
+    private static dev.farfield.diagnostics.PerformanceMetrics.Stage callbackStage(){
+        try{return dev.farfield.diagnostics.PerformanceMetrics.Stage.valueOf("REMOTE_CALLBACK_WAIT");}
+        catch(IllegalArgumentException olderCore){return null;}
+    }
+    private static final java.lang.reflect.Method CACHED_COLUMN_STATE=cachedColumnStateMethod();
+    private static final java.lang.reflect.Method MISSING_SECTIONS=optionalMethod("missingColumnSections",RemoteSession.class,int.class,int.class);
+    private static final java.lang.reflect.Method OFFER_MISSING=optionalMethod("offerMissing",RemoteSession.class,RemoteFactsBatch.class);
+    private static final java.lang.reflect.Method DETAIL_SECTIONS=optionalMethod("detailSourceSections",RemoteSession.class);
+    private static java.lang.reflect.Method optionalMethod(String name,Class<?>... parameters){
+        try{return FarFieldRemoteAccess.class.getMethod(name,parameters);}catch(NoSuchMethodException olderApi){return null;}
+    }
+    private static final java.lang.reflect.Method COLUMN_EPOCH=columnEpochMethod();
+    private static java.lang.reflect.Method columnEpochMethod(){
+        try{return FarFieldRemoteAccess.class.getMethod("columnEpoch",RemoteSession.class,int.class,int.class);}
+        catch(NoSuchMethodException olderApi){return null;}
+    }
+    private static long columnEpoch(State s,long key){
+        if(COLUMN_EPOCH==null)return 0;
+        try{return (Long)COLUMN_EPOCH.invoke(null,s.token,ChunkPos.getX(key),ChunkPos.getZ(key));}
+        catch(ReflectiveOperationException error){throw new IllegalStateException("Remote column guard API failed",error);}
+    }
+    private static boolean currentEpoch(State s,long key,long epoch){return COLUMN_EPOCH==null||epoch>0&&epoch==columnEpoch(s,key);}
+    private static java.lang.reflect.Method cachedColumnStateMethod(){
+        try{return FarFieldRemoteAccess.class.getMethod("cachedColumnState",RemoteSession.class,int.class,int.class);}
+        catch(NoSuchMethodException olderApi){return null;}
+    }
+    private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Remote cache maintenance failed",error));
+    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",8,cacheWrites,()->false);
+    private final TransferBudget.Pool receivePool=new TransferBudget.Pool(TransferBudget.PLAYER_BYTES);
+    private final ConcurrentLinkedQueue<Runnable> completions=new ConcurrentLinkedQueue<>();
+    private State state;
+    private ClientLevel helloLevel;
+    private int requestedRadius=-1;
+    private int assemblyAllowance;
+    private long tick,lastHello,nativeColumns,cacheHits,committedSections,localDeferrals,cacheRepairs,errors;
+    public static volatile String diagnostics="inactive";
+
+    public void tick(){
+        tick++;if(state!=null){state.budget.beginTick();assemblyAllowance=state.budget.remaining();}var mc=Minecraft.getInstance();
+        // Disconnect/dimension change must invalidate queued worker callbacks before acknowledgements run.
+        if(state!=null&&(state.level!=mc.level||state.connection!=mc.getConnection()))close();
+        drainCompletions();
+        if(mc.level==null||mc.player==null||mc.getConnection()==null){helloLevel=null;requestedRadius=-1;return;}
+        var config=dev.farfield.client.FarFieldClient.currentConfig();
+        int desired=config.enabled()||config.captureEnabled()?Math.clamp(config.distanceChunks(),2,2048):0;
+        if(requestedRadius!=desired&&state!=null)close();
+        boolean replay=state!=null&&state.coarse!=null&&state.coarse.needsReplay()&&tick-lastHello>=120;
+        if((helloLevel!=mc.level||requestedRadius!=desired||state==null&&desired>0&&tick-lastHello>200||replay)&&mc.getConnection().hasChannel(Packets.Hello.TYPE)){
+            helloLevel=mc.level;requestedRadius=desired;lastHello=tick;
+            ClientPacketDistributor.sendToServer(mc.getConnection().hasChannel(Packets.HelloV2.TYPE)&&mc.getConnection().hasChannel(Packets.WorldV2.TYPE)
+                    ?new Packets.HelloV2(desired):new Packets.Hello(desired));
+        }
+        if(desired==0)return;
+        var s=state;if(s==null||s.files==null)return;
+        hints(s);
+        demand(s);
+        restoreCached(s);
+        detailRecovery(s);
+        advance(mc,s);
+        if(s.coarse!=null)s.coarse.frame();
+        if(tick%100==0){diagnostics="nativeColumns="+nativeColumns+", cacheHits="+cacheHits+", committedSections="+committedSections+", pending="+(s.pending.size()+s.frontier.size()+s.refresh.size()+s.edits.size())+", frontier="+s.frontier.size()+", continuations="+s.resumes.size()+", localDeferrals="+localDeferrals+", cacheRepairs="+cacheRepairs+", errors="+errors+", wireInFlight="+receivePool.used()+", wirePeak="+receivePool.peak();
+            diagnostics+=", "+s.budget.status()+", eligibleEdits="+s.editReadiness.lastReady();
+            if(s.reads!=null)diagnostics+=", snapshotHits="+s.reads.hits()+", snapshotMisses="+s.reads.misses()+", snapshotBytes="+s.reads.bytes();
+            diagnostics+=", refreshMerged="+s.refreshWindow.merged()+", unchangedHalos="+s.unchangedHalos+", resumedUnchangedHalos="+s.resumedUnchangedHalos+", fusedPrepareBatches="+s.fusedPrepareBatches;
+            diagnostics+=", sharedPageHits="+s.pages.hits()+", sharedPageMisses="+s.pages.misses()+", sharedPageBytes="+s.pages.bytes();
+            diagnostics+=", recoveryColumns="+s.recoveryColumns+", recoverySections="+s.recoverySectionsDone;
+            diagnostics+=", detailDemandColumns="+s.detailSections.size();
+            if(s.coarse!=null)diagnostics+=", "+s.coarse.status();
+            if(Boolean.getBoolean("farfield.server.diagnostics"))FarFieldServer.LOGGER.info("FarField remote: {}",diagnostics);}
+    }
+    private void demand(State s){
+        if(tick-s.lastDemandTick<5||!s.connection.hasChannel(Packets.ViewDemand.TYPE))return;
+        var renderer=dev.farfield.client.FarFieldClient.debugRenderer();var view=renderer==null?null:renderer.residencyView();
+        var mc=Minecraft.getInstance();if(view==null||mc.player==null)return;var config=dev.farfield.client.FarFieldClient.currentConfig();
+        float yaw=Math.round(net.minecraft.util.Mth.wrapDegrees(mc.player.getYRot()));
+        var demand=new dev.farfield.server.SourceDemand(config.effectiveVisibleDistanceChunks(mc.options.getEffectiveRenderDistance()),
+                Math.clamp(Math.round(view.focalPixels()/16)*16,16,32768),Math.clamp(Math.round(view.aspect()*64)/64f,.25f,8),Math.clamp(view.viewportHeight(),1,16384),config.lodPixels(),yaw,config.seedPreview());
+        s.lastDemandTick=tick;if(demand.equals(s.lastDemand))return;s.lastDemand=demand;
+        ClientPacketDistributor.sendToServer(new Packets.ViewDemand(s.world.nonce(),demand));
+    }
+    private void hints(State s){
+        if(!s.connection.hasChannel(Packets.CacheHints.TYPE)||s.hintsBusy)return;
+        var player=Minecraft.getInstance().player;if(player==null)return;int x=player.chunkPosition().x(),z=player.chunkPosition().z();
+        if(!s.hintsStarted||Math.max(Math.abs((long)x-s.hintsX),Math.abs((long)z-s.hintsZ))>=8){s.hintsStarted=true;s.hintsX=x;s.hintsZ=z;s.hintsOffset=0;s.hintsDone=false;}
+        if(s.hintsDone)return;
+        int hx=s.hintsX,hz=s.hintsZ,offset=s.hintsOffset;s.hintsBusy=true;
+        submit(s,()->{var page=s.files.hints(s.world.dimension(),hx,hz,Math.min(64,s.world.radius())+1,offset);complete(s,()->{
+            s.hintsBusy=false;s.hintsOffset=page.next();s.hintsDone=page.done();
+            // Raw cache presence is not proof that facts were ever committed. Check
+            // only this bounded window, without trusting it over existing local facts.
+            if(CACHED_COLUMN_STATE!=null){
+                for(long key:page.columns())if(!outside(s,key)){s.cachedRestore.add(key);s.cachedNative.add(key);}
+                if(page.done()){
+                    var ordered=new ArrayList<>(s.cachedRestore);
+                    ordered.sort(Comparator.comparingLong(key->{long dx=(long)ChunkPos.getX(key)-hx,dz=(long)ChunkPos.getZ(key)-hz;return dx*dx+dz*dz;}));
+                    s.cachedRestore.clear();s.cachedRestore.addAll(ordered);
+                }
+            }
+            ClientPacketDistributor.sendToServer(new Packets.CacheHints(s.world.nonce(),hx,hz,offset==0,page.done(),page.columns()));
+        });},()->s.hintsBusy=false);
+    }
+    private void restoreCached(State s){
+        if(!s.hintsDone)return; // Sort the complete bounded window before admitting distant rows.
+        int inspected=0;
+        for(var it=s.cachedRestore.iterator();it.hasNext()&&inspected++<64;){
+            long key=it.next();if(outsideCenter(s,key)){it.remove();continue;}
+            if(MISSING_SECTIONS!=null&&OFFER_MISSING!=null){
+                int[] missing;
+                try{missing=(int[])MISSING_SECTIONS.invoke(null,s.token,ChunkPos.getX(key),ChunkPos.getZ(key));}
+                catch(ReflectiveOperationException error){throw new IllegalStateException("Partial column recovery API failed",error);}
+                if(missing==null)break;
+                it.remove();
+                if(missing.length>0&&!s.edits.contains(key)&&!Objects.equals(s.processingKey,key)){
+                    s.recoverySections.put(key,missing);s.refresh.remove(key);s.refreshWindow.remove(key);
+                    if(missing.length==s.world.height()/16){s.pending.remove(key);s.frontier.add(key);}
+                    else if(!s.frontier.contains(key))s.pending.add(key);
+                }
+                continue;
+            }
+            int status;
+            try{status=(Integer)CACHED_COLUMN_STATE.invoke(null,s.token,ChunkPos.getX(key),ChunkPos.getZ(key));}
+            catch(ReflectiveOperationException error){throw new IllegalStateException("Cached column recovery API failed",error);}
+            if(status<0)break; // Facts index is still opening; preserve candidates for the next tick.
+            it.remove();
+            if(status==1&&!s.edits.contains(key)){
+                // Missing facts are first coverage even when the raw payload is already cached.
+                s.pending.remove(key);s.refresh.remove(key);s.frontier.add(key);
+                s.refreshWindow.remove(key);
+            }
+        }
+    }
+    @SuppressWarnings("unchecked") private void detailRecovery(State s){
+        if(DETAIL_SECTIONS==null||MISSING_SECTIONS==null||OFFER_MISSING==null||tick-s.lastDetailTick<10)return;
+        s.lastDetailTick=tick;s.detailSections.clear();
+        try{
+            var demand=(List<LodNodeKey>)DETAIL_SECTIONS.invoke(null,s.token);
+            for(var section:demand){
+                long key=ChunkPos.pack(section.x(),section.z());if(outsideCenter(s,key))continue;
+                s.detailSections.computeIfAbsent(key,k->new LinkedHashSet<>()).add(section.y());
+            }
+            if(s.connection.hasChannel(Packets.DetailSources.TYPE)){
+                s.sourceRepairs.discover(new ArrayList<>(s.detailSections.keySet()),1024,
+                        key->!outside(s,key),s.cachedNative::contains);
+                var missing=s.sourceRepairs.requests(tick,64,key->!outside(s,key));
+                if(!missing.isEmpty()){s.detailRequestsSent+=missing.size();ClientPacketDistributor.sendToServer(new Packets.DetailSources(s.world.nonce(),missing.stream().mapToLong(Long::longValue).toArray()));}
+            }
+            for(var entry:s.detailSections.entrySet()){
+                long key=entry.getKey();if(Objects.equals(s.processingKey,key)||s.frontier.contains(key)||s.pending.contains(key)||s.edits.contains(key)||s.refresh.contains(key))continue;
+                int x=ChunkPos.getX(key),z=ChunkPos.getZ(key);boolean ready=true;
+                for(int dz=-1;dz<=1&&ready;dz++)for(int dx=-1;dx<=1;dx++)if(!s.cachedNative.contains(ChunkPos.pack(x+dx,z+dz))){ready=false;break;}
+                if(!ready)continue;
+                int[] missing=(int[])MISSING_SECTIONS.invoke(null,s.token,x,z);
+                if(missing!=null&&missing.length>0){s.recoverySections.put(key,missing);s.pending.add(key);}
+            }
+        }catch(ReflectiveOperationException error){throw new IllegalStateException("Detail recovery API failed",error);}
+    }
+    /** Finish ready I/O on the client owner without waiting for another 50 ms tick. */
+    public void frame(){
+        var mc=Minecraft.getInstance();
+        if(state!=null&&(state.level!=mc.level||state.connection!=mc.getConnection()))close();
+        var config=dev.farfield.client.FarFieldClient.currentConfig();
+        int desired=config.enabled()||config.captureEnabled()?Math.clamp(config.distanceChunks(),2,2048):0;
+        if(state!=null&&requestedRadius!=desired)close();
+        boolean completed=drainCompletions();
+        var s=state;
+        if(completed&&s!=null&&s.files!=null&&desired>0&&mc.player!=null)advance(mc,s);
+        if(s!=null&&s.coarse!=null)s.coarse.frame();
+    }
+    private boolean drainCompletions(){
+        boolean completed=false;
+        // One bounded worker and two facts commits normally publish at most a few callbacks.
+        // Bound stale-session cleanup too, so reconnect storms cannot monopolize a frame.
+        for(int i=0;i<32;i++){var next=completions.poll();if(next==null)break;next.run();completed=true;}
+        return completed;
+    }
+    private void advance(Minecraft mc,State s){
+        int px=mc.player.chunkPosition().x(),pz=mc.player.chunkPosition().z();
+        if(s.x!=px||s.z!=pz){
+            s.editReadiness.invalidate();
+            s.x=px;s.z=pz;s.pending.removeIf(k->outsideCenter(s,k));s.frontier.removeIf(k->outsideCenter(s,k));s.refresh.removeIf(k->outsideCenter(s,k));s.edits.removeIf(k->outsideCenter(s,k));
+            s.applied.keySet().removeIf(k->outside(s,k));s.retry.keySet().removeIf(k->outside(s,k));s.priorities.keySet().removeIf(k->outside(s,k));
+            s.reuse.removeIf(k->outside(s,k));
+            s.resumes.keySet().removeIf(k->outside(s,k));
+            s.recoverySections.keySet().removeIf(k->outside(s,k));
+            s.cachedNative.removeIf(k->outside(s,k));s.detailSections.keySet().removeIf(k->outside(s,k));
+            s.sourceRepairs.removeIf(k->outside(s,k));
+            s.cachedRestore.removeIf(k->outside(s,k));
+            s.refreshWindow.removeIf(k->outside(s,k));
+            for(var in:List.copyOf(s.incoming.values()))if(outside(s,ChunkPos.pack(in.offer.x(),in.offer.z())))reject(s,in);
+        }
+        if(s.work!=null){var work=s.work;for(var batch:work.window.batches()){
+            if(s.offers>=AssemblyWindow.CAPACITY)break;
+            if(!batch.offered&&!batch.done&&tick>=batch.retryAt)commit(s,work,batch);
+            if(s.work!=work)break;
+        }}
+        if(!s.assembling&&s.work==null&&s.ready==null){
+            // Three actual edit admissions, then one initial/continued column. Lighting stays behind terrain.
+            var queues=new ArrayList<LinkedHashSet<Long>>(4);if(s.urgentAdmissions<3)queues.add(s.edits);
+            for(var lane:ColumnAdmission.order(s.ordinaryAdmissions))queues.add(switch(lane){
+                case FRONTIER -> s.frontier;case CONTINUATION -> s.pending;case LIGHTING -> s.refresh;
+            });
+            if(s.urgentAdmissions>=3)queues.add(s.edits);
+            var projection=s.lastDemand==null?null:s.lastDemand.project(1);
+            search: for(var queue:queues)for(long key:ColumnAdmission.candidates(queue,s.laneAdmissions.getOrDefault(queue,0L),k->{
+                long dx=(long)ChunkPos.getX(k)-s.x,dz=(long)ChunkPos.getZ(k)-s.z;double distance=Math.hypot(dx,dz);
+                if(projection==null||queue==s.edits||Boolean.getBoolean("farfield.disableColumnPriority"))return 0;
+                double detail=projection.columnFactor(ChunkPos.getX(k),ChunkPos.getZ(k),s.x,s.z,distance);
+                var resume=s.resumes.get(k);double completion=resume==null?1:Math.max(.25,(double)(resume.order.length-resume.cursor)/resume.order.length);
+                return (1+distance)*completion/detail;
+            },s.detailSections.keySet())){
+                if(outside(s,key)){queue.remove(key);continue;}
+                if(s.retry.getOrDefault(key,0L)>tick){ColumnAdmission.rotate(queue,key);continue;}
+                if(queue==s.refresh&&!s.refreshWindow.ready(key,tick)){ColumnAdmission.rotate(queue,key);continue;}
+                int x=ChunkPos.getX(key),z=ChunkPos.getZ(key);
+                if(mc.level.getChunkSource().hasChunk(x,z)){s.retry.put(key,tick+100);ColumnAdmission.rotate(queue,key);continue;}
+                long epoch=columnEpoch(s,key);
+                if(COLUMN_EPOCH!=null&&epoch==0){s.retry.put(key,tick+5);ColumnAdmission.rotate(queue,key);continue;}
+                queue.remove(key);s.laneAdmissions.merge(queue,1L,Long::sum);boolean urgent=queue==s.edits;
+                s.refreshWindow.remove(key);
+                if(urgent)s.editReadiness.invalidate();
+                if(urgent)s.urgentAdmissions++;else {s.urgentAdmissions=0;s.ordinaryAdmissions++;}
+                Set<Integer> editsPriority=s.priorities.getOrDefault(key,Set.of());
+                var combined=new HashSet<>(editsPriority);combined.addAll(s.detailSections.getOrDefault(key,Set.of()));
+                Set<Integer> priority=Set.copyOf(combined);
+                long applied=s.applied.getOrDefault(key,0L);
+                var appliedProof=s.reuse.completed(key);
+                s.assembling=true;s.processingKey=key;
+                boolean frontier=queue==s.frontier;
+                var resume=s.resumes.get(key);var ticket=prepareTicket(s,resume==null&&!urgent?4:AssemblyBudget.BATCH_SECTIONS);
+                int[] recovery=s.recoverySections.get(key);
+                submit(s,()->{
+                    var prepared=prepare(s,key,urgent,priority,applied,appliedProof,epoch,resume,ticket,recovery);
+                    complete(s,()->acceptPrepared(s,key,editsPriority,applied,appliedProof,epoch,prepared,ticket),()->{if(ticket!=null)ticket.lease.close();});
+                },()->{
+                    finishTicket(s,ticket,null);s.assembling=false;s.processingKey=null;s.retry.put(key,tick+200);
+                    (urgent?s.edits:frontier?s.frontier:s.pending).add(key);
+                },()->{if(ticket!=null)ticket.lease.close();});break search;
+            }
+        }
+        if(s.work!=null&&!s.assembling&&s.work.window.room()&&s.work.window.prepared()<s.work.order.length&&assemblyAllowance>0
+                &&!(s.work.preview&&!s.work.urgent&&s.work.cursor<4&&s.work.window.prepared()>=4))assemble(s);
+    }
+    public void world(Packets.World world){
+        world(world,1,false);
+    }
+    public void world(Packets.WorldV2 world){world(world.world(),world.slots(),true);}
+    private void world(Packets.World world,int slots,boolean v2){
+        var config=dev.farfield.client.FarFieldClient.currentConfig();if(!config.enabled()&&!config.captureEnabled())return;
+        var mc=Minecraft.getInstance();if(mc.level==null||!world.dimension().equals(mc.level.dimension().identifier().toString()))return;
+        if(world.radius()<2||world.radius()>2048||world.sky()!=mc.level.dimensionType().hasSkyLight())return;
+        try{
+            var identity=new RemoteWorldIdentity(world.server(),world.world(),world.epoch(),world.dimension(),world.zoomSeed(),world.minY(),world.height());
+            if(state!=null&&state.world.nonce().equals(world.nonce()))return;
+            close();var token=FarFieldRemoteAccess.open(identity);var s=new State(mc.level,world,token,slots,v2,receivePool);state=s;assemblyAllowance=s.budget.remaining();
+            var cache=mc.gameDirectory.toPath().resolve("farfield-server-cache").resolve(ColumnCodec.hash((identity.sourceKey()+":"+world.dimension()+":"+world.zoomSeed()+":"+world.minY()+":"+world.height()).getBytes(StandardCharsets.UTF_8)));
+            if(world.radius()>64)s.coarse=new CoarseReceiver(world,token,cache,s.window);
+            submit(s,()->{var files=new ColumnFiles(cache,256L*1024*1024);cacheWrites.watch(files);complete(s,()->{
+                s.files=files;s.reads=new ColumnReadCache(files,8L*1024*1024,512);FarFieldServer.LOGGER.info("FarField remote world ready {}",world.dimension());
+                var waiting=List.copyOf(s.earlyOffers);s.earlyOffers.clear();for(var offer:waiting)receiveOffer(s,offer);
+            });},()->close());
+        }catch(RuntimeException error){errors++;FarFieldServer.LOGGER.warn("Cannot open remote world",error);}
+    }
+    public void offer(Packets.Offer offer){
+        var s=state;if(s==null||!s.world.nonce().equals(offer.nonce()))return;
+        // Metadata arrives in channel order. Completions and fragments use independent IDs.
+        if(offer.transfer()<=s.newestOffer)return;
+        s.newestOffer=offer.transfer();
+        if(s.slots==1){for(var in:List.copyOf(s.incoming.values()))reject(s,in);s.earlyOffers.clear();}
+        receiveOffer(s,offer);
+    }
+    public void retire(Packets.Retire retire){
+        var s=state;if(s==null||!s.world.nonce().equals(retire.nonce()))return;
+        if(retire.coarse()){if(s.coarse!=null)s.coarse.retire(retire.transfer());return;}
+        s.earlyOffers.removeIf(o->o.transfer()==retire.transfer());
+        var in=s.incoming.get(retire.transfer());if(in!=null)reject(s,in);
+    }
+    public void previewOffer(Packets.PreviewOffer offer){var s=state;if(s!=null&&s.coarse!=null)s.coarse.offer(offer.offer(),true);}
+    public void previewInfo(Packets.PreviewInfo info){var s=state;if(s==null||!s.world.nonce().equals(info.nonce()))return;
+        dev.farfield.client.monitor.SeedPreviewStatus.publish(switch(info.state()){
+            case 0 -> dev.farfield.client.monitor.SeedPreviewStatus.State.READY;
+            case 1 -> dev.farfield.client.monitor.SeedPreviewStatus.State.SERVER_DISABLED;
+            case 2 -> dev.farfield.client.monitor.SeedPreviewStatus.State.UNSUPPORTED;
+            default -> dev.farfield.client.monitor.SeedPreviewStatus.State.RADIUS_TOO_SMALL;
+        });
+    }
+    public void coarseOffer(Packets.CoarseOffer offer){var s=state;if(s!=null&&s.coarse!=null)s.coarse.offer(offer);}
+    public void coarseFragment(Packets.CoarseFragment fragment){var s=state;if(s!=null&&s.coarse!=null)s.coarse.fragment(fragment);}
+    public void coarseUnknown(Packets.CoarseUnknown unknown){var s=state;if(s!=null&&s.coarse!=null)s.coarse.unknown(unknown);}
+    private void receiveOffer(State s,Packets.Offer offer){
+        long key=ChunkPos.pack(offer.x(),offer.z());if(outside(s,key)){receipt(s,offer,2);return;}
+        // Startup retains bounded metadata only; actual buffers require a shared lease first.
+        if(s.files==null){if(s.earlyOffers.size()<s.slots)s.earlyOffers.add(offer);else receipt(s,offer,2);return;}
+        if(s.incoming.size()>=s.slots){receipt(s,offer,2);return;}
+        for(var old:s.incoming.values())if(old.offer.x()==offer.x()&&old.offer.z()==offer.z()){receipt(s,offer,2);return;}
+        var lease=s.window.acquire(offer.wireBytes());if(lease==null){receipt(s,offer,2);return;}
+        var incoming=new Incoming(offer,lease);s.incoming.put(offer.transfer(),incoming);
+        submit(s,incoming,()->{
+            VersionedColumn old=null;
+            try{old=s.files.read(s.world.dimension(),offer.x(),offer.z());if(old!=null){var decoded=s.decoded.decode(old.data());validate(s,offer,decoded);}}
+            catch(IOException|IllegalArgumentException corrupt){s.files.discard(s.world.dimension(),offer.x(),offer.z());old=null;}
+            if(old!=null&&old.revision()>offer.revision())throw new IOException("Server revision regressed; reset source identity after restoring installation state");
+            if(old!=null&&old.revision()==offer.revision()&&!old.data().hash().equals(offer.hash()))throw new IOException("Same revision has different contents");
+            if(old!=null&&old.data().hash().equals(offer.hash())){
+                incoming.cacheHit=true;
+                if(old.revision()!=offer.revision())persist(s,incoming,new VersionedColumn(offer.revision(),old.data()),()->cacheHits++);
+                else complete(s,()->{if(current(s,incoming)){cacheHits++;accepted(s,incoming);}});
+            }else {
+                incoming.refresh=old!=null;incoming.newCoverage=old==null;
+                complete(s,()->{if(!current(s,incoming))return;incoming.bytes=new byte[offer.wireBytes()];receipt(s,offer,0);});
+            }
+        },()->reject(s,incoming));
+    }
+    public void fragment(Packets.Fragment fragment){
+        var s=state;if(s==null||!s.world.nonce().equals(fragment.nonce()))return;var in=s.incoming.get(fragment.transfer());
+        if(in==null||in.offer.transfer()!=fragment.transfer()||in.bytes==null)return;
+        if(fragment.offset()!=in.offset||fragment.bytes().length>in.bytes.length-in.offset){reject(s,in);return;}
+        System.arraycopy(fragment.bytes(),0,in.bytes,in.offset,fragment.bytes().length);in.offset+=fragment.bytes().length;
+        if(in.offset!=in.bytes.length)return;
+        byte[] data=in.bytes;in.bytes=null;
+        submit(s,in,()->{
+            var encoded=new ColumnCodec.Encoded(in.offer.hash(),in.offer.rawBytes(),data);var decoded=s.decoded.decode(encoded);validate(s,in.offer,decoded);
+            var previous=s.files.read(s.world.dimension(),decoded.x,decoded.z);
+            if(previous!=null&&(previous.revision()>in.offer.revision()||previous.revision()==in.offer.revision()&&!previous.data().hash().equals(encoded.hash())))throw new IOException("Non-monotonic native cache");
+            in.changedSections=previous==null?Set.of():decoded.changedSections(s.decoded.decode(previous.data()));
+            in.terrainChanged=!in.changedSections.isEmpty();
+            persist(s,in,new VersionedColumn(in.offer.revision(),encoded),()->nativeColumns++);
+        },()->reject(s,in));
+    }
+    private void persist(State s,Incoming in,VersionedColumn column,Runnable acceptedCount){
+        var held=in.lease.retain();
+        cacheWrites.enqueue(s.files,s.world.dimension(),in.offer.x(),in.offer.z(),column,()->!s.closed&&!in.cancelled)
+                .whenComplete((ignored,error)->{try{complete(s,()->{
+                    if(!current(s,in))return;
+                    if(error!=null){errors++;FarFieldServer.LOGGER.warn("Remote cache write failed",error);reject(s,in);}
+                    else{acceptedCount.run();accepted(s,in);}
+                });}finally{held.close();}});
+    }
+    private void accepted(State s,Incoming in){
+        if(!current(s,in))return;s.incoming.remove(in.offer.transfer());in.lease.close();receipt(s,in.offer,1);
+        s.cachedNative.add(ChunkPos.pack(in.offer.x(),in.offer.z()));
+        s.sourceRepairs.received(ChunkPos.pack(in.offer.x(),in.offer.z()));
+        if(in.cacheHit)s.validatedCache++;else s.received++;
+        if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField remote native nonce={} x={} z={} revision={} terrainChanged={}",
+                s.world.nonce(),in.offer.x(),in.offer.z(),in.offer.revision(),in.terrainChanged);
+        if(in.terrainChanged)s.editReadiness.invalidate();
+        // The edited center is first; the eight neighboring fact halos remain required updates.
+        for(int index=0;index<9;index++){
+            int slot=index==0?4:index<=4?index-1:index;
+            int dx=slot%3-1,dz=slot/3-1;long key=ChunkPos.pack(in.offer.x()+dx,in.offer.z()+dz);if(!outsideCenter(s,key)){
+            // A current source offer is ordinary validation/update work, not a stale-cache recovery hint.
+            s.recoverySections.remove(key);
+            if(in.terrainChanged){
+                s.refreshWindow.remove(key);
+                s.pending.remove(key);s.frontier.remove(key);s.refresh.remove(key);s.edits.add(key);
+                s.priorities.merge(key,in.changedSections,(a,b)->{var merged=new HashSet<>(a);merged.addAll(b);return Set.copyOf(merged);});
+            }
+            else if(!s.edits.contains(key)){
+                if(in.newCoverage){s.pending.remove(key);s.refresh.remove(key);s.refreshWindow.remove(key);s.frontier.add(key);}
+                else if(!s.frontier.contains(key)){if(in.refresh){s.pending.remove(key);s.refresh.add(key);s.refreshWindow.changed(key,tick);}else if(!s.refresh.contains(key))s.pending.add(key);}
+            }
+        }}
+    }
+    private static void validate(State s,Packets.Offer offer,NativeColumn c)throws IOException{
+        if(c.x!=offer.x()||c.z!=offer.z()||c.minY!=s.world.minY()||c.height!=s.world.height()||c.sky!=s.world.sky())throw new IOException("Column belongs to a different world/coordinate");
+    }
+    private record AssemblyTicket(int reserved,long tick,dev.farfield.lod.selection.SnapshotLease lease){}
+    private record ReadyAssembly(RemoteFactsBatch facts,int end,long nanos){}
+    private record Prepared(Work work,AssemblyReuse.Proof proof,boolean unchanged,boolean repaired,boolean resumed,ReadyAssembly first,Long missing){
+        Prepared(Work work,AssemblyReuse.Proof proof,boolean unchanged,boolean repaired,boolean resumed,ReadyAssembly first){this(work,proof,unchanged,repaired,resumed,first,null);}
+        static Prepared missing(int x,int z,boolean corrupt){return new Prepared(null,null,false,corrupt,false,null,ChunkPos.pack(x,z));}
+    }
+    private AssemblyTicket prepareTicket(State s,int requested){
+        if(Boolean.getBoolean("farfield.disableRemotePrepareBatch")||s.budget.remaining()==0)return null;
+        var lease=dev.farfield.lod.selection.SnapshotLease.tryAcquire(s.assemblyBytes,RemoteFactsBatch.MAX_BYTES+1024*1024);
+        if(lease==null)return null;var ticket=new AssemblyTicket(s.budget.claim(requested),tick,lease);
+        assemblyAllowance=s.budget.remaining();return ticket;
+    }
+    private void finishTicket(State s,AssemblyTicket ticket,ReadyAssembly ready){
+        if(ticket==null)return;
+        if(ready==null){s.budget.unused(ticket.reserved,tick==ticket.tick);ticket.lease.close();}
+        else s.budget.sample(ticket.reserved,ready.facts.sections().size(),ready.nanos,tick==ticket.tick);
+        assemblyAllowance=s.budget.remaining();
+    }
+    /** Everything here reads detached/cache-owned input. The owner checks the epoch again before offer. */
+    private Prepared prepare(State s,long key,boolean urgent,Set<Integer> priority,long applied,AssemblyReuse.Proof appliedProof,long epoch,
+                             Resume resume,AssemblyTicket ticket,int[] recovery)throws IOException{
+        var columns=new ArrayList<NativeColumn>();var storedColumns=new VersionedColumn[9];
+        long[] versions=new long[9];int n=0,x=ChunkPos.getX(key),z=ChunkPos.getZ(key);long retained=0;
+        // Check all dependencies before doing expensive decompression. Warm neighbors need no new offer.
+        for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++){
+            VersionedColumn stored;
+            final int cx=x+dx,cz=z+dz;
+            try{stored=s.reads.read(s.world.dimension(),cx,cz,value->{
+                var decoded=s.decoded.decode(value.data());
+                if(decoded.x!=cx||decoded.z!=cz||decoded.minY!=s.world.minY()||decoded.height!=s.world.height()||decoded.sky!=s.world.sky())throw new IOException("Invalid cached halo");
+            });}
+            catch(IOException|IllegalArgumentException corrupt){s.files.discard(s.world.dimension(),x+dx,z+dz);return Prepared.missing(x+dx,z+dz,true);}
+            if(stored==null)return Prepared.missing(x+dx,z+dz,false);
+            retained+=stored.data().wireBytes();if(retained>64L*1024*1024)throw new IOException("Remote halo exceeds memory budget");
+            versions[n]=stored.revision();storedColumns[n++]=stored;
+        }
+        long version=Neighborhood.revision(versions);
+        String content=NeighborhoodContent.fingerprint(storedColumns);
+        var proof=new AssemblyReuse.Proof(version,content,epoch);
+        boolean unchanged=appliedProof!=null&&appliedProof.matches(proof);
+        if(recovery==null&&(COLUMN_EPOCH==null&&version<=applied||unchanged)){
+            // Revision reservations advance on server revalidation even for identical payloads.
+            // Only reuse a full commit proved in this session; never infer completion from raw files.
+            return new Prepared(null,proof,unchanged,false,false,null);
+        }
+        var pages=Boolean.getBoolean("farfield.disableRemotePageCache")?new FactsAssembler.PageBatch():s.pages.batch(x,z,storedColumns);
+        n=0;
+        for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++){
+            var stored=storedColumns[n];storedColumns[n]=null;
+            NativeColumn c;
+            try{
+                c=s.decoded.decode(stored.data());
+                if(c.x!=x+dx||c.z!=z+dz||c.minY!=s.world.minY()||c.height!=s.world.height()||c.sky!=s.world.sky())throw new IOException("Invalid cached halo");
+            }catch(IOException|IllegalArgumentException corrupt){s.files.discard(s.world.dimension(),x+dx,z+dz);return Prepared.missing(x+dx,z+dz,true);}
+            retained+=c.bytes()-stored.data().wireBytes();if(retained>64L*1024*1024)throw new IOException("Remote halo exceeds memory budget");
+            columns.add(c);n++;
+        }
+        var neighborhood=new Neighborhood(x,z,columns);
+        int[] order=SectionOrder.create(s.world.minY(),s.world.height(),columns.get(4).highestOccupiedSection(),priority);
+        boolean continuing=resume!=null&&(COLUMN_EPOCH==null?resume.version==version:resume.proof.matches(proof));
+        boolean missingOnly=continuing?resume.missingOnly:recovery!=null;
+        if(!continuing&&missingOnly)order=SectionOrder.recovery(order,recovery);
+        var work=new Work(key,continuing?proof.withExact(resume.proof.exact()):proof,neighborhood,pages,continuing?SectionOrder.prioritizeRemaining(resume.order,resume.cursor,priority):order,continuing?resume.cursor:0,
+                urgent,!continuing&&!missingOnly,applied>0&&!urgent,missingOnly);
+        // One pre-authorized slice avoids a prepare -> owner -> worker round trip.
+        var first=ticket==null?null:assembleRange(s,work,work.cursor,ticket.reserved,ticket.lease);
+        return new Prepared(work,proof,false,false,continuing&&resume.version!=version,first);
+    }
+    private void acceptPrepared(State s,long key,Set<Integer> priority,long applied,AssemblyReuse.Proof appliedProof,long epoch,Prepared prepared,AssemblyTicket ticket){
+        s.assembling=false;finishTicket(s,ticket,prepared.first);
+        boolean retained=false;
+        try{
+            if(prepared.repaired)cacheRepairs++;
+            if(prepared.missing!=null){
+                s.reuse.started(key);
+                s.cachedNative.remove(prepared.missing);
+                if(!outside(s,prepared.missing)&&!s.sourceRepairs.missing(prepared.missing)){
+                    s.pending.add(key);s.retry.put(key,tick+200);
+                }
+            }
+            if(prepared.proof==null){s.processingKey=null;return;}
+            s.priorities.remove(key,priority);s.resumes.remove(key);
+            if(!currentEpoch(s,key,epoch)){invalidateWork(s,key);return;}
+            if(outside(s,key)){s.processingKey=null;return;}
+            if(prepared.work==null){
+                s.processingKey=null;
+                if(prepared.unchanged){s.applied.put(key,prepared.proof.version());s.reuse.completed(key,prepared.proof.withExact(appliedProof.exact()));if(prepared.proof.version()>applied)s.unchangedHalos++;}
+                return;
+            }
+            if(prepared.resumed)s.resumedUnchangedHalos++;
+            s.reuse.started(key);s.work=prepared.work;
+            if(prepared.first!=null){
+                s.work.window.add(prepared.first.facts,prepared.first.end,ticket.lease);s.ready=s.work.window.head();retained=true;s.fusedPrepareBatches++;
+            }
+        }finally{if(ticket!=null&&!retained)ticket.lease.close();}
+    }
+    private void invalidateWork(State s,long key){
+        if(s.work!=null)s.work.window.close();
+        s.reuse.started(key);s.applied.remove(key);s.resumes.remove(key);s.work=null;s.ready=null;s.processingKey=null;
+        if(!outside(s,key)){s.pending.add(key);s.retry.put(key,tick+5);}
+    }
+    private ReadyAssembly assembleRange(State s,Work work,int from,int reserved,dev.farfield.lod.selection.SnapshotLease lease){
+        int limit=Math.min(work.order.length,from+reserved);
+        if(work.preview&&!work.urgent&&from<4)limit=Math.min(limit,4);
+        long started=System.nanoTime();var batch=new ArrayList<RemoteFactsBatch.Section>();int end=from;
+        for(int index=from;index<limit;index++){
+            int sy=work.order[index];var key=new LodNodeKey(0,ChunkPos.getX(work.key),sy,ChunkPos.getZ(work.key));
+            var facts=FactsAssembler.assemblePages(key,s.world.minY(),s.world.height(),s.world.sky(),work.neighborhood.sources(sy,s.world.zoomSeed()),work.pages);
+            // The immutable content hash is pure CPU work. Compute it inside the measured
+            // assembly slice so the serial database owner need not encode it before commit.
+            facts.contentHash();batch.add(new RemoteFactsBatch.Section(work.version,facts));
+            end=index+1;if(System.nanoTime()-started>=AssemblyBudget.BATCH_NANOS)break;
+        }
+        var ready=new RemoteFactsBatch(batch,work.refresh);
+        if(!lease.resize(ready.estimatedBytes()))throw new IllegalStateException("Assembled facts exceed reservation");
+        return new ReadyAssembly(ready,end,System.nanoTime()-started);
+    }
+    private void assemble(State s){
+        var work=s.work;
+        if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,work.key);return;}
+        var lease=dev.farfield.lod.selection.SnapshotLease.tryAcquire(s.assemblyBytes,RemoteFactsBatch.MAX_BYTES+1024*1024);
+        if(lease==null)return;
+        s.assembling=true;int from=work.window.prepared(),remaining=work.order.length-from;
+        if(work.preview&&!work.urgent&&from<4)remaining=Math.min(remaining,4-from);
+        int reserved=s.budget.claim(remaining);long admittedTick=tick;
+        // A batch stays small. Frames consume the same adaptive tick quota, never replenish it.
+        assemblyAllowance=s.budget.remaining();
+        submit(s,()->{
+            var ready=assembleRange(s,work,from,reserved,lease);
+            complete(s,()->{
+                s.assembling=false;s.budget.sample(reserved,ready.facts.sections().size(),ready.nanos,tick==admittedTick);assemblyAllowance=s.budget.remaining();
+                if(s.work==work){work.window.add(ready.facts,ready.end,lease);s.ready=work.window.head();}else lease.close();
+            },lease::close);
+        },()->{lease.close();s.assembling=false;invalidateWork(s,work.key);s.retry.put(work.key,tick+200);},lease::close);
+    }
+    private void commit(State s,Work work,AssemblyWindow.Batch entry){
+        var batch=entry.facts;
+        if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,work.key);return;}
+        entry.offered=true;s.offers++;s.offering=true;
+        CompletableFuture<RemoteCommitResult> future;
+        try{future=offer(s,work,batch);}catch(RuntimeException error){future=CompletableFuture.failedFuture(error);}
+        future.whenComplete((result,error)->{long completed=dev.farfield.diagnostics.PerformanceMetrics.start();complete(s,()->{
+            if(CALLBACK_STAGE!=null)dev.farfield.diagnostics.PerformanceMetrics.end(CALLBACK_STAGE,completed);
+            entry.offered=false;s.offering=--s.offers>0;
+            if(s.work!=work){entry.release();return;}
+            if(error!=null){errors++;entry.retryAt=tick+100;FarFieldServer.LOGGER.warn("Remote facts commit failed",error);return;}
+            switch(result.status()){
+                case COMMITTED -> {
+                    committedSections+=batch.sections().size();s.finishedSections+=batch.sections().size();
+                    work.window.confirmed(entry);work.cursor=work.window.confirmed();s.ready=work.window.head();
+                    if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,work.key);return;}
+                    // DUPLICATE can preserve a newer native observation, and STALE can preserve a
+                    // newer remote revision. Neither proves our incoming content was actually stored.
+                    if(batch.sections().stream().anyMatch(section->result.sections().get(section.facts().key())!=RemoteCommitResult.SectionStatus.STORED))
+                        work.proof=work.proof.withExact(false);
+                    if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField remote committed nonce={} x={} z={} revision={} sections={}",
+                            s.world.nonce(),ChunkPos.getX(work.key),ChunkPos.getZ(work.key),work.version,batch.sections().stream().map(section->section.facts().key().y()).toList());
+                    if(work.missingOnly)s.recoverySectionsDone+=batch.sections().size();
+                    if(work.cursor>=work.order.length){
+                        s.applied.put(work.key,work.version);
+                        // Filling holes did not compare the preserved sections to this raw payload.
+                        if(work.missingOnly){s.recoveryColumns++;s.reuse.started(work.key);s.recoverySections.remove(work.key);}
+                        else s.reuse.completed(work.key,work.proof);
+                        s.finishedColumns++;s.work=null;s.processingKey=null;
+                    }
+                    else if(work.window.empty()&&!s.assembling&&!work.urgent&&s.resumes.size()<4096&&(s.editReadiness.any(tick,s.edits,s.retry,s.editEligible)||work.preview&&work.cursor>=4&&(!s.frontier.isEmpty()||!s.pending.isEmpty()||!s.refresh.isEmpty()))){
+                        // Surface-first coverage retains only a cursor. Ordinary turns finish the lower
+                        // sections; returning to a changed halo starts over at the new revision.
+                        s.resumes.put(work.key,new Resume(work.key,work.version,work.proof,work.order,work.cursor,work.missingOnly));s.pending.add(work.key);s.work=null;s.processingKey=null;
+                    }
+                }
+                case LOCAL_PRIORITY -> {localDeferrals++;invalidateWork(s,work.key);s.retry.put(work.key,tick+100);}
+                case STALE_SESSION -> close();
+                case RETRY -> entry.retryAt=tick+1;
+                default -> entry.retryAt=tick+20;
+            }
+        },entry::release);});
+    }
+    @SuppressWarnings("unchecked") private static CompletableFuture<RemoteCommitResult> offer(State s,Work work,RemoteFactsBatch batch){
+        if(!work.missingOnly)return FarFieldRemoteAccess.offer(s.token,batch);
+        try{return (CompletableFuture<RemoteCommitResult>)OFFER_MISSING.invoke(null,s.token,batch);}
+        catch(ReflectiveOperationException error){return CompletableFuture.failedFuture(error);}
+    }
+    private static boolean current(State s,Incoming in){return s.incoming.get(in.offer.transfer())==in;}
+    /** Called by the visible monitor's one-second reply, never by a permanent sampling loop. */
+    public dev.farfield.monitor.Pregeneration.Reception reception(dev.farfield.monitor.Pregeneration.Supply supply){
+        var s=state;if(s==null||supply==null||!s.world.nonce().equals(supply.nonce()))return null;
+        var detail=AssemblyProgress.snapshot(s.frontier,s.pending,s.refresh,s.edits,s.resumes.keySet(),s.applied.keySet(),s.processingKey,s.work!=null&&s.work.cursor>0,s.finishedColumns,s.finishedSections);
+        return new dev.farfield.monitor.Pregeneration.Reception(s.received,s.validatedCache,detail.total(),s.applied.size(),s.coarse==null?0:s.coarse.appliedNodes(),receivePool.used(),detail,
+                new dev.farfield.monitor.Pregeneration.Recovery(Math.min(64,s.world.radius()),s.detailSections.size(),s.sourceRepairs.size(),s.detailRequestsSent,s.sourceRepairs.repaired(),s.sourceRepairs.overflow()));
+    }
+    private void reject(State s,Incoming in){in.cancelled=true;if(current(s,in)){s.incoming.remove(in.offer.transfer());in.bytes=null;in.lease.close();receipt(s,in.offer,2);}}
+    private static void receipt(State s,Packets.Offer offer,int result){
+        var mc=Minecraft.getInstance();
+        if(!s.closed&&s.level==mc.level&&s.connection==mc.getConnection()&&s.connection!=null)
+            ClientPacketDistributor.sendToServer(new Packets.Receipt(s.world.nonce(),offer.transfer(),result));
+    }
+    private static boolean outside(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),true);}
+    private static boolean outsideCenter(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),false);}
+    private void close(){dev.farfield.client.monitor.SeedPreviewStatus.publish(dev.farfield.client.monitor.SeedPreviewStatus.State.UNAVAILABLE);var old=state;state=null;if(old!=null){old.closed=true;old.pages.close();if(old.work!=null)old.work.window.close();for(var in:List.copyOf(old.incoming.values()))reject(old,in);old.earlyOffers.clear();if(old.coarse!=null)old.coarse.close();FarFieldRemoteAccess.close(old.token);}diagnostics="inactive";}
+    private void complete(State s,Runnable r){complete(s,r,()->{});}
+    private void complete(State s,Runnable r,Runnable discarded){completions.add(()->{var mc=Minecraft.getInstance();if(state==s&&!s.closed&&s.level==mc.level&&s.connection==mc.getConnection())r.run();else discarded.run();});}
+    private void submit(State s,IoAction work,Runnable failure){
+        submit(s,null,work,failure);
+    }
+    private void submit(State s,Incoming in,IoAction work,Runnable failure){
+        submit(s,in,work,failure,()->{});
+    }
+    private void submit(State s,IoAction work,Runnable failure,Runnable discarded){submit(s,null,work,failure,discarded);}
+    private void submit(State s,Incoming in,IoAction work,Runnable failure,Runnable discarded){
+        var held=in==null?null:in.lease.retain();
+        try{worker.execute(()->{try{if(s.closed||in!=null&&in.cancelled){discarded.run();return;}work.run();}
+            catch(Exception error){complete(s,()->{errors++;FarFieldServer.LOGGER.warn("FarField remote transfer/assembly failed",error);failure.run();},discarded);}
+            finally{if(held!=null)held.close();}});}
+        catch(RejectedExecutionException full){if(held!=null)held.close();failure.run();}
+    }
+    private interface IoAction{void run()throws Exception;}
+    private static final class State {
+        final ClientLevel level;final net.minecraft.client.multiplayer.ClientPacketListener connection;final Packets.World world;final RemoteSession token;
+        final LinkedHashSet<Long> pending=new LinkedHashSet<>(),frontier=new LinkedHashSet<>(),refresh=new LinkedHashSet<>(),edits=new LinkedHashSet<>();final Map<Long,Long> retry=new HashMap<>(),applied=new HashMap<>();
+        final Map<LinkedHashSet<Long>,Long> laneAdmissions=new IdentityHashMap<>();
+        final AssemblyReuse reuse=new AssemblyReuse();
+        final LinkedHashSet<Long> cachedRestore=new LinkedHashSet<>();
+        final Map<Long,Resume> resumes=new LinkedHashMap<>();
+        final Map<Long,int[]> recoverySections=new HashMap<>();
+        final Set<Long> cachedNative=new HashSet<>();
+        final SourceRepairQueue sourceRepairs=new SourceRepairQueue();long detailRequestsSent;
+        final Map<Long,Set<Integer>> detailSections=new LinkedHashMap<>();long lastDetailTick=-100;
+        final Map<Long,Set<Integer>> priorities=new HashMap<>();int urgentAdmissions;long ordinaryAdmissions;
+        boolean hintsStarted,hintsBusy,hintsDone;int hintsX,hintsZ,hintsOffset;
+        long received,validatedCache,finishedColumns,finishedSections,unchangedHalos,resumedUnchangedHalos,fusedPrepareBatches;
+        long recoveryColumns,recoverySectionsDone;
+        long lastDemandTick=-100;dev.farfield.server.SourceDemand lastDemand;
+        Long processingKey;
+        final DecodedColumns decoded=new DecodedColumns(32L*1024*1024,512);
+        final RemotePageCache pages=new RemotePageCache(dev.farfield.client.TerrainWorkExecutor.memoryBudget());
+        final AssemblyBudget budget=new AssemblyBudget();
+        final dev.farfield.lod.selection.SnapshotBudget assemblyBytes=new dev.farfield.lod.selection.SnapshotBudget(40L*1024*1024,dev.farfield.client.TerrainWorkExecutor.memoryBudget());
+        int offers;
+        final dev.farfield.lod.selection.RefreshWindow<Long> refreshWindow=new dev.farfield.lod.selection.RefreshWindow<>(32768,2,10);
+        final EditReadiness editReadiness=new EditReadiness();
+        final java.util.function.LongPredicate editEligible;
+        final Map<Long,Incoming> incoming=new LinkedHashMap<>();final List<Packets.Offer> earlyOffers=new ArrayList<>();final TransferBudget window;final int slots;
+        volatile boolean closed;ColumnFiles files;ColumnReadCache reads;CoarseReceiver coarse;int x,z;Work work;RemoteFactsBatch ready;boolean assembling,offering;long newestOffer;
+        State(ClientLevel level,Packets.World world,RemoteSession token,int slots,boolean v2,TransferBudget.Pool pool){this.level=level;this.connection=Minecraft.getInstance().getConnection();this.world=world;this.token=token;this.slots=slots;window=new TransferBudget(pool,v2?slots:2,TransferBudget.PLAYER_BYTES);editEligible=key->!outside(this,key)&&!level.getChunkSource().hasChunk(ChunkPos.getX(key),ChunkPos.getZ(key));var p=Minecraft.getInstance().player;if(p!=null){x=p.chunkPosition().x();z=p.chunkPosition().z();}}
+    }
+    private static final class Incoming {final Packets.Offer offer;final TransferBudget.Lease lease;byte[] bytes;int offset;volatile boolean cancelled;boolean refresh,terrainChanged,cacheHit,newCoverage;Set<Integer> changedSections=Set.of();Incoming(Packets.Offer offer,TransferBudget.Lease lease){this.offer=offer;this.lease=lease;}}
+    private record Resume(long key,long version,AssemblyReuse.Proof proof,int[] order,int cursor,boolean missingOnly){}
+    private static final class Work {
+        final long key,version;AssemblyReuse.Proof proof;final Neighborhood neighborhood;final FactsAssembler.PageBatch pages;final int[] order;final boolean urgent,preview,refresh,missingOnly;final AssemblyWindow window;int cursor;
+        Work(long key,AssemblyReuse.Proof proof,Neighborhood neighborhood,FactsAssembler.PageBatch pages,int[] order,int cursor,boolean urgent,boolean preview,boolean refresh,boolean missingOnly){this.key=key;this.version=proof.version();this.proof=proof;this.neighborhood=neighborhood;this.pages=pages;this.order=order;this.cursor=cursor;this.window=new AssemblyWindow(cursor);this.urgent=urgent;this.preview=preview;this.refresh=refresh;this.missingOnly=missingOnly;}
+    }
+}

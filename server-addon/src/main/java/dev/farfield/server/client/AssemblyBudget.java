@@ -1,0 +1,33 @@
+package dev.farfield.server.client;
+
+/** Client-owner state. Frames consume a tick's shared quota; only ticks replenish it. */
+final class AssemblyBudget {
+    // Full-height continuations may coalesce cheap sections into fewer WAL round trips.
+    // The shared tick allowance and the assembler's 8 ms slice remain unchanged.
+    static final int MAX_SECTIONS=16,BATCH_SECTIONS=8;
+    static final long BATCH_NANOS=8_000_000L,TICK_NANOS=20_000_000L;
+    private double nanosPerSection=5_000_000;
+    private int spent,remaining=4;
+    private long measuredSections,measuredNanos;
+    void beginTick(){spent=0;remaining=quota();}
+    int remaining(){return remaining;}
+    int claim(int requested){int count=Math.min(Math.min(BATCH_SECTIONS,remaining),requested);spent+=count;remaining-=count;return count;}
+    void unused(int reserved,boolean sameTick){
+        if(reserved<0||reserved>BATCH_SECTIONS)throw new IllegalArgumentException("Invalid assembly refund");
+        if(sameTick){spent-=reserved;remaining=Math.min(remaining+reserved,Math.max(0,quota()-spent));}
+    }
+    void sample(int reserved,int sections,long nanos,boolean sameTick){
+        if(sections<1||reserved<sections||reserved>BATCH_SECTIONS||nanos<0)throw new IllegalArgumentException("Invalid assembly sample");
+        // A timed slice may stop early. Refund only its own tick; never add old credits to a new tick.
+        if(sameTick){spent-=reserved-sections;remaining+=reserved-sections;}
+        double cost=Math.max(1,(double)nanos/sections);measuredSections+=sections;measuredNanos+=nanos;
+        // Wall time includes GC/descheduling. Work slower than the conservative four-section
+        // floor cannot lower that floor further; do not let one pause poison later fast work.
+        double bounded=Math.min(cost,(double)TICK_NANOS/4);
+        nanosPerSection=nanosPerSection*.75+bounded*.25;
+        remaining=Math.min(remaining,Math.max(0,quota()-spent));
+        if(cost>TICK_NANOS/4)remaining=0;
+    }
+    private int quota(){return (int)Math.clamp((long)(TICK_NANOS/nanosPerSection),4,MAX_SECTIONS);}
+    String status(){return "assemblyQuota="+quota()+", sectionEstimateUs="+(long)(nanosPerSection/1000)+", sectionMeanUs="+(measuredSections==0?0:measuredNanos/measuredSections/1000);}
+}

@@ -1,0 +1,45 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev'
+}
+
+group = 'dev.farfield'
+version = '0.2.19-alpha-throughput'
+base.archivesName = 'farfield-server'
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+sourceSets.test {
+    compileClasspath += configurations.compileClasspath
+    runtimeClasspath += configurations.compileClasspath
+}
+repositories { mavenCentral() }
+
+dependencies {
+    jarJar(implementation(project(':monitor-common')))
+    compileOnly project(':')
+    testImplementation(project(':')) { transitive = false }
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+neoForge {
+    version = project.neo_version
+    mods {
+        farfield_server { sourceSet(sourceSets.main) }
+    }
+    runs {
+        server {
+            server()
+            gameDirectory = layout.buildDirectory.dir('run-server').get().asFile
+            programArguments.add '--nogui'
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+tasks.withType(Test).configureEach { useJUnitPlatform() }
+def addonVersion = project.version.toString()
+tasks.named('processResources') {
+    inputs.property 'version', addonVersion
+    filesMatching('META-INF/neoforge.mods.toml') { expand version: addonVersion }
+}

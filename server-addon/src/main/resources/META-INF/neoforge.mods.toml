@@ -1,0 +1,27 @@
+license="All Rights Reserved"
+
+[[mods]]
+modId="farfield_server"
+version="${version}"
+displayName="FarField Server"
+description='''
+Automatically generates and normally saves multiplayer terrain, then streams resource-independent distant terrain to FarField clients.
+Includes bounded generation, optional protocol negotiation, durable client caching and live terrain updates.
+'''
+
+[[mixins]]
+config="farfield-server.mixins.json"
+
+[[dependencies.farfield_server]]
+modId="neoforge"
+type="required"
+versionRange="[26.3.0.6-beta]"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.farfield_server]]
+modId="minecraft"
+type="required"
+versionRange="[26.3]"
+ordering="NONE"
+side="BOTH"

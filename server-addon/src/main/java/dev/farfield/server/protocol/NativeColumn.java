@@ -1,0 +1,118 @@
+package dev.farfield.server.protocol;
+
+import java.util.*;
+
+/** Immutable resource-independent native sections. No block entities, inventory, structures, or world seed. */
+public final class NativeColumn {
+    public final int x, z, minY, height;
+    public final boolean sky;
+    private final Map<Integer, Section> sections;
+    private final Section[] vertical;
+
+    public NativeColumn(int x, int z, int minY, int height, boolean sky, Map<Integer, Section> sections) {
+        if (Math.abs((long) x) > 1_875_000 || Math.abs((long) z) > 1_875_000
+                || minY % 16 != 0 || minY < -2048 || height < 16 || height > 4096 || height % 16 != 0
+                || (long) minY + height > 4096 || sections.size() > height / 16 + 2)
+            throw new IllegalArgumentException("Invalid column geometry");
+        for (int y : sections.keySet()) if (y < minY / 16 - 1 || y > (minY + height) / 16)
+            throw new IllegalArgumentException("Section outside column");
+        this.x=x;this.z=z;this.minY=minY;this.height=height;this.sky=sky;this.sections=Map.copyOf(sections);
+        vertical=new Section[height/16+2];for(var entry:sections.entrySet())vertical[entry.getKey()-minY/16+1]=entry.getValue();
+    }
+    public Map<Integer,Section> sections(){return sections;}
+    /** A scheduling hint only; every section, including air, is still committed. */
+    public int highestOccupiedSection(){
+        int result=minY/16;
+        for(var entry:sections.entrySet())if(entry.getKey()>=minY/16&&entry.getKey()<(minY+height)/16)
+            for(String state:entry.getValue().states)
+                if(!state.equals("minecraft:air")&&!state.equals("minecraft:cave_air")&&!state.equals("minecraft:void_air")){
+                    result=Math.max(result,entry.getKey());break;
+                }
+        return result;
+    }
+    /** Changed terrain/biome sections, excluding light-only churn. */
+    public Set<Integer> changedSections(NativeColumn other){
+        if(x!=other.x||z!=other.z||minY!=other.minY||height!=other.height||sky!=other.sky)
+            throw new IllegalArgumentException("Different column geometry");
+        var result=new TreeSet<Integer>();result.addAll(sections.keySet());result.addAll(other.sections.keySet());
+        result.removeIf(y->sameTerrain(sections.get(y),other.sections.get(y)));return Set.copyOf(result);
+    }
+    private static boolean sameTerrain(Section a,Section b){
+        return a==b||a!=null&&b!=null&&Arrays.equals(a.states,b.states)&&Arrays.equals(a.blocks,b.blocks)
+                &&Arrays.equals(a.biomes,b.biomes)&&Arrays.equals(a.noise,b.noise);
+    }
+    /** Schedule actual terrain edits ahead of ordinary lighting churn during initial coverage. */
+    public boolean sameTerrain(NativeColumn other){
+        if(x!=other.x||z!=other.z||minY!=other.minY||height!=other.height||sky!=other.sky||!sections.keySet().equals(other.sections.keySet()))return false;
+        for(var entry:sections.entrySet())if(!sameTerrain(entry.getValue(),other.sections.get(entry.getKey())))return false;
+        return true;
+    }
+    public long bytes(){return 152+vertical.length*8L+sections.values().stream().mapToLong(Section::bytes).sum();}
+    private Section section(int y){return vertical[y-(minY>>4)+1];}
+    public String block(int x,int y,int z){
+        if(y<minY||y>=minY+height)return "minecraft:air";
+        var s=section(y>>4);return s==null||s.states.length==0?"minecraft:air":s.states[index(s.states.length,4,s.blocks,(x&15)+(z&15)*16+(y&15)*256)];
+    }
+    public String biome(int quartX,int quartY,int quartZ){
+        int y=Math.clamp(quartY,minY>>2,((minY+height)>>2)-1);var s=section(y>>2);
+        return s==null||s.biomes.length==0?"minecraft:plains":s.biomes[index(s.biomes.length,1,s.noise,(quartX&3)+(quartZ&3)*4+(y&3)*16)];
+    }
+    public int light(int x,int y,int z,boolean sky){
+        if(sky&&!this.sky||y<minY)return 0;if(y>=minY+height)return sky?15:0;
+        var section=section(y>>4);byte[] data=section==null?null:sky?section.sun:section.light;
+        if(data!=null)return nibble(data,(x&15)+(z&15)*16+(y&15)*256);
+        if(!sky)return 0;
+        for(int above=(y>>4)+1;above<=(minY+height)/16;above++){
+            var s=section(above);if(s!=null&&s.sun!=null)return nibble(s.sun,(x&15)+(z&15)*16);
+        }
+        return 15;
+    }
+    /** Page-local translation; native data and its palettes remain immutable. No client API dependency. */
+    public BlockIds blockIds(java.util.function.ToIntFunction<String> palette){return new BlockIds(palette);}
+    public final class BlockIds {
+        private final java.util.function.ToIntFunction<String> palette;
+        private final int[][] remaps=new int[vertical.length][];
+        private final int air;
+        private BlockIds(java.util.function.ToIntFunction<String> palette){this.palette=palette;air=palette.applyAsInt("minecraft:air");}
+        public int get(int x,int y,int z){
+            if(y<minY||y>=minY+height)return air;
+            int slot=(y>>4)-(minY>>4)+1;var s=vertical[slot];
+            if(s==null||s.states.length==0)return air;
+            int[] mapping=remaps[slot];if(mapping==null){mapping=new int[s.states.length];Arrays.fill(mapping,-1);remaps[slot]=mapping;}
+            int id=index(s.states.length,4,s.blocks,(x&15)+(z&15)*16+(y&15)*256),mapped=mapping[id];
+            if(mapped<0)mapping[id]=mapped=palette.applyAsInt(s.states[id]);return mapped;
+        }
+    }
+    private static int nibble(byte[] bytes,int index){return (bytes[index>>1]>>>((index&1)*4))&15;}
+    static int bits(int count,int minimum){return count<=1?0:Math.max(minimum,32-Integer.numberOfLeadingZeros(count-1));}
+    static int index(int count,int minimum,long[] words,int index){
+        int bits=bits(count,minimum);return bits==0?0:(int)((words[index/(64/bits)]>>>((index%(64/bits))*bits))&((1L<<bits)-1));
+    }
+    public static final class Section {
+        final String[] states,biomes;final long[] blocks,noise;final byte[] light,sun;
+        public static Section dense(String[] blockValues,String[] biomeValues,byte[] light,byte[] sun){
+            if(blockValues.length!=4096||biomeValues.length!=64)throw new IllegalArgumentException("Invalid dense section");
+            String[] states=new TreeSet<>(List.of(blockValues)).toArray(String[]::new),biomes=new TreeSet<>(List.of(biomeValues)).toArray(String[]::new);
+            return new Section(states,pack(blockValues,states,4),biomes,pack(biomeValues,biomes,1),light,sun);
+        }
+        private static long[] pack(String[] values,String[] palette,int minimum){
+            int bits=bits(palette.length,minimum);if(bits==0)return new long[0];int per=64/bits;long[] words=new long[(values.length+per-1)/per];
+            for(int i=0;i<values.length;i++)words[i/per]|=(long)Arrays.binarySearch(palette,values[i])<<((i%per)*bits);return words;
+        }
+        public Section(String[] states,long[] blocks,String[] biomes,long[] noise,byte[] light,byte[] sun){
+            validate(states,blocks,4096,4);validate(biomes,noise,64,1);
+            if(light!=null&&light.length!=2048||sun!=null&&sun.length!=2048)throw new IllegalArgumentException("Invalid light layer");
+            this.states=states.clone();this.blocks=blocks.clone();this.biomes=biomes.clone();this.noise=noise.clone();
+            this.light=light==null?null:light.clone();this.sun=sun==null?null:sun.clone();
+        }
+        private static void validate(String[] palette,long[] data,int count,int minimum){
+            if(palette.length>count)throw new IllegalArgumentException("Palette too large");
+            for(String key:palette)if(key==null||key.isEmpty()||key.length()>4096)throw new IllegalArgumentException("Invalid palette key");
+            int bits=bits(palette.length,minimum),expected=bits==0?0:(count+64/bits-1)/(64/bits);
+            if(data.length!=expected)throw new IllegalArgumentException("Invalid packed array");
+            if(bits>0)for(int i=0;i<count;i++)if(index(palette.length,minimum,data,i)>=palette.length)throw new IllegalArgumentException("Invalid palette index");
+        }
+        long bytes(){long size=128+(blocks.length+noise.length)*8L+(light==null?0:2048)+(sun==null?0:2048);
+            for(String s:states)size+=64+s.length()*2L;for(String s:biomes)size+=64+s.length()*2L;return size;}
+    }
+}
