@@ -9,3 +9,5 @@ plugins {
 }
 
 rootProject.name = 'FarField'
+include 'server-addon'
+include 'monitor-common'

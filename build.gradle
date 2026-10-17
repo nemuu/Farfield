@@ -14,6 +14,10 @@ java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 
 // An opt-in development mod drives a disposable Vulkan test world. It is never packaged.
 sourceSets {
+    remoteProbe {
+        compileClasspath += sourceSets.main.output + configurations.compileClasspath
+        runtimeClasspath += sourceSets.main.output + configurations.runtimeClasspath
+    }
     smoke {
         compileClasspath += sourceSets.main.output + configurations.compileClasspath
         runtimeClasspath += sourceSets.main.output + configurations.runtimeClasspath
@@ -40,6 +44,7 @@ repositories {
 }
 
 dependencies {
+    jarJar(implementation(project(':monitor-common')))
     // Include the complete JNI distributions in the release, not only development runs.
     // Exact versions keep Java bindings and bundled native libraries together.
     jarJar(implementation('org.rocksdb:rocksdbjni')) {
@@ -66,6 +71,7 @@ neoForge {
     version = project.neo_version
 
     mods {
+        farfield_remote_probe { sourceSet(sourceSets.remoteProbe) }
         "${mod_id}" {
             sourceSet(sourceSets.main)
         }
@@ -81,6 +87,13 @@ neoForge {
     }
 
     runs {
+        remoteProbeClient {
+            client()
+            sourceSet = sourceSets.remoteProbe
+            gameDirectory = layout.buildDirectory.dir('remote-probe-default').get().asFile
+            loadedMods = [mods.farfield, mods.farfield_remote_probe]
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '854', '--height', '480'
+        }
         client {
             client()
             loadedMods = [mods.farfield]
@@ -180,6 +193,9 @@ neoForge {
             systemProperty 'farfield.smoke.profileLoad', providers.gradleProperty('farfieldProfileLoad').getOrElse('false')
             systemProperty 'farfield.smoke.profileMovement', providers.gradleProperty('farfieldProfileMovement').getOrElse('false')
             systemProperty 'farfield.smoke.profileMovementShort', providers.gradleProperty('farfieldProfileMovementShort').getOrElse('false')
+            systemProperty 'farfield.smoke.profileHandoff', providers.gradleProperty('farfieldProfileHandoff').getOrElse('false')
+            systemProperty 'farfield.smoke.frameAttribution', providers.gradleProperty('farfieldFrameAttribution').getOrElse('false')
+            systemProperty 'farfield.traceFrameEvents', providers.gradleProperty('farfieldFrameAttribution').getOrElse('false')
             systemProperty 'farfield.smoke.profileFastPaths', providers.gradleProperty('farfieldProfileFastPaths').getOrElse('false')
             systemProperty 'farfield.smoke.profileStaticReuse', providers.gradleProperty('farfieldProfileStaticReuse').getOrElse('false')
             systemProperty 'farfield.smoke.captureStaticImages', providers.gradleProperty('farfieldCaptureStaticImages').getOrElse('false')
@@ -194,6 +210,30 @@ neoForge {
             systemProperty 'farfield.smoke.lodPixels', providers.gradleProperty('farfieldStutterLodPixels').getOrElse('64')
             programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', providers.gradleProperty('farfieldStutterWidth').getOrElse('1280'),
                     '--height', providers.gradleProperty('farfieldStutterHeight').getOrElse('720')
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        shaderProfileClient {
+            client()
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('build/shader-profile-0.15.26/game')
+            systemProperty 'farfield.test.scenario', 'shader-profile'
+            systemProperty 'farfield.smoke.expectedRunDir', gameDirectory.get().asFile.absolutePath
+            systemProperty 'farfield.gpuTimestamps', 'true'
+            systemProperty 'shaderloader.background', 'true'
+            systemProperty 'farfield.smoke.profileTransparency', 'true'
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1920', '--height', '1080'
+            loadedMods = [mods.farfield, mods.farfield_smoke]
+        }
+        shaderLiveClient {
+            client()
+            sourceSet = sourceSets.smoke
+            gameDirectory = project.file('build/shader-live/game')
+            systemProperty 'farfield.test.scenario', 'shader-live'
+            systemProperty 'farfield.smoke.expectedRunDir', gameDirectory.get().asFile.absolutePath
+            systemProperty 'farfield.metrics', 'true'
+            systemProperty 'farfield.traceFrameEvents', 'true'
+            systemProperty 'shaderloader.background', 'true'
+            programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1920', '--height', '1009'
             loadedMods = [mods.farfield, mods.farfield_smoke]
         }
         cacheIdentityClient {
@@ -311,6 +351,7 @@ def stutterFramePayloadProfile = providers.gradleProperty('farfieldProfileFrameP
 def stutterLoadProfile = providers.gradleProperty('farfieldProfileLoad').getOrElse('false') == 'true'
 def stutterMovementProfile = providers.gradleProperty('farfieldProfileMovement').getOrElse('false') == 'true'
 def stutterMovementShort = providers.gradleProperty('farfieldProfileMovementShort').getOrElse('false') == 'true'
+def stutterHandoffProfile = providers.gradleProperty('farfieldProfileHandoff').getOrElse('false') == 'true'
 def stutterStaticReuseProfile = providers.gradleProperty('farfieldProfileStaticReuse').getOrElse('false') == 'true'
 tasks.named('runStutterClient') {
     doFirst {
@@ -318,7 +359,7 @@ tasks.named('runStutterClient') {
     }
     doLast {
         def report = stutterReport.exists() ? new groovy.json.JsonSlurper().parse(stutterReport) : [:]
-        def required = stutterLoadProfile ? (stutterStaticReuseProfile ? ['uncached', 'cached', 'lodOff'] : ['load']) : stutterMovementProfile
+        def required = stutterHandoffProfile ? ['handoff4', 'handoff6', 'handoff12', 'handoffOff4'] : stutterLoadProfile ? (stutterStaticReuseProfile ? ['uncached', 'cached', 'lodOff'] : ['load']) : stutterMovementProfile
                 ? (stutterMovementShort ? ['travel', 'vanillaTravel'] : ['stationary', 'turning', 'travel', 'travelCapture', 'vanillaTravel']) : stutterFramePayloadProfile
                 ? ['captureOn', 'payloadOn', 'payloadOff', 'payloadOnRepeat', 'lodOff']
                 : stutterSecondPassProfile
