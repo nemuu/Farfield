@@ -1106,7 +1106,7 @@ public final class LodRenderer implements AutoCloseable {
             ResidentMesh old = before < 0 ? null : gpuResidentOrder.get(before);
             boolean admitted = stableSlots.replace(key,now == null || now.bytes() == 0 ? List.of() : now.parts());
             int index = stableSlots.nodeId(key);
-            if (now != null && admitted) gpuReadyKeys = gpuReadyKeys.with(key);
+            if (now != null && admitted) {gpuReadyKeys = gpuReadyKeys.with(key);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);}
             else gpuReadyKeys = gpuReadyKeys.without(key);
             if (before >= 0) {
                 dirtyFrameNodes.add(before);
@@ -2933,6 +2933,7 @@ public final class LodRenderer implements AutoCloseable {
         if(result==null||result.revision()==refinementAppliedRevision||result.budget()!=residentBudgetBytes||result.view()!=residencyView)return;
         long started=System.nanoTime();refinementAppliedRevision=result.revision();var plan=result.plan();
         geometryDemandTargets=plan.targets();geometryTargets=result.residency().targets();
+        dev.farfield.diagnostics.TargetTimeline.markAll(geometryDemandTargets,dev.farfield.diagnostics.TargetTimeline.Event.PLANNED);
         geometryCachedNodes=result.residency().cachedNodes();geometryCachedBytes=result.residency().cachedBytes();
         refinementPlannedBytes=plan.bytes();refinementCoverageBytes=plan.coverageBytes();refinementGroups=plan.completeGroups();refinementDeferredGroups=plan.deferredGroups();
         refinementStatus=plan.status();

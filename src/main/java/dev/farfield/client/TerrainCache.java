@@ -425,7 +425,7 @@ final class TerrainCache {
                 // distance shells. Their exact records can be loaded without a full rescan.
                 if (failedLoads.contains(key) || budgetDeferred.contains(key) || !inViewRoot(key,currentView)) continue;
                 debugAwaitingFeedback.remove(key);
-                if (gpuRequests.size() < 1024 && gpuRequests.add(key)) gpuRequestsReceived++;
+                if (gpuRequests.size() < 1024 && gpuRequests.add(key)) {gpuRequestsReceived++;dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_REQUESTED);}
             }
         }
         boolean needsRequiredCut=!diskKeys.isEmpty()&&!desiredKeys.isEmpty()&&!allDesiredResident();
@@ -1464,6 +1464,7 @@ final class TerrainCache {
             long started=PerformanceMetrics.start(),workStarted=System.nanoTime();
             try{
                 if(task.knownAir!=null){
+                    dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKED);
                     task.stage="WAITING_COMMIT";readyRebuilds.addLast(new ReadyRebuild(task,task.knownAir,System.nanoTime()));
                     task.knownAir=null;knownAirRebuilds++;activeBake=null;bakesStartedThisTick++;continue;
                 }
@@ -1482,7 +1483,7 @@ final class TerrainCache {
                     task.stage="WAITING_BAKE";
                     task.current.activeBakes.incrementAndGet();
                     if(!TerrainWorkExecutor.tryExecute(()->bakeTask(task))){task.current.activeBakes.decrementAndGet();return;}
-                    backgroundBakes++;
+                    backgroundBakes++;dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);
                 }else{compatibilityBakes++;task.current.activeBakes.incrementAndGet();bakeTask(task);}
                 activeBake=null;bakesStartedThisTick++;
             }catch(Throwable failure){activeBake=null;failTask(task,failure);}
@@ -1518,7 +1519,7 @@ final class TerrainCache {
             if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
             complete(()->{
                 if(task.current.cancelled||session!=task.current){retireTask(task);return;}
-                task.stage="WAITING_COMMIT";readyRebuilds.addLast(new ReadyRebuild(task,tile,System.nanoTime()));
+                task.stage="WAITING_COMMIT";readyRebuilds.addLast(new ReadyRebuild(task,tile,System.nanoTime()));dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKED);
             });
         }catch(Throwable failure){failTask(task,failure);}
         finally{task.current.activeBakes.decrementAndGet();PerformanceMetrics.end(PerformanceMetrics.Stage.REBAKE,started);}
@@ -1573,7 +1574,7 @@ final class TerrainCache {
         long factBytes(){if(shared==null)return facts.estimatedBytes();long bytes=facts.estimatedBytes();var seen=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<dev.farfield.lod.facts.FactPage,Boolean>());for(var page:facts.pages())if(seen.add(page))bytes-=page.estimatedBytes();return bytes;}
         TerrainTask(Session current,LodNodeKey key,long revision,boolean live,SnapshotLease lease){
             this.current=current;this.key=key;this.revision=revision;this.live=live;this.lease=lease;current.inFlight.incrementAndGet();current.terrainTasks.add(this);
-            current.activeRebuilds.admit(key,revision);
+            current.activeRebuilds.admit(key,revision);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.FACTS_READ);
         }
         @Override public void close(){
             if(!closed.compareAndSet(false,true))return;
@@ -1630,6 +1631,7 @@ final class TerrainCache {
                     if(windowEpoch!=epoch)return;
                     addSourceKeys(discovered);factsIndexReady=scanDone;nextFactsIndexTick=ticks;
                     for(var key:missing)if(!pendingRebakes.contains(key)&&!rebakeKeys.offerRankedRepair(key,16384))factsRecheckNeeded=true;
+                    dev.farfield.diagnostics.TargetTimeline.markAll(missing,dev.farfield.diagnostics.TargetTimeline.Event.REBUILD_QUEUED);
                 });
             }catch(IOException|RuntimeException error){
                 FarField.LOGGER.warn("Cannot index saved world facts; retrying",error);current.factsScanEpoch=-1;
@@ -1639,7 +1641,7 @@ final class TerrainCache {
     }
 
     private void addSourceKeys(Collection<LodNodeKey> keys){
-        knownFactKeys.addAll(keys);
+        knownFactKeys.addAll(keys);dev.farfield.diagnostics.TargetTimeline.markAll(keys,dev.farfield.diagnostics.TargetTimeline.Event.FACT_INDEXED);
     }
 
     /** Reads persisted source data on the I/O owner; shared preparation consumes the client budget. */
@@ -1652,7 +1654,7 @@ final class TerrainCache {
         int available=Math.min(REBAKE_BATCH_SIZE,REBAKE_PREFETCH_LIMIT-pendingRebakes.size());
         var selected=rebakeKeys.takeRequests(available,key->window.includes(key)&&ticks>=rebakeAfter.getOrDefault(key,0L)
                 &&!pendingRebakes.contains(key)&&!hasNativePending(key)&&!pendingColumns.contains(ChunkPos.pack(key.x(),key.z())));
-        for(var request:selected){var key=request.key();rebakeAfter.remove(key);refreshRebuilds.remove(key);pendingRebakes.add(key);}
+        for(var request:selected){var key=request.key();rebakeAfter.remove(key);refreshRebuilds.remove(key);pendingRebakes.add(key);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.REBUILD_ADMITTED);}
         if(selected.isEmpty())return;
         // Geometry reads and completion wakeups can keep the ordinary queue full.
         // Already-admitted source keys get the same bounded I/O turns as read
@@ -1712,7 +1714,7 @@ final class TerrainCache {
             complete(()->{
                 if(task.current.cancelled||session!=task.current){retireTask(task);return;}
                 if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
-                readyBakes.addLast(task);
+                readyBakes.addLast(task);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.ASSEMBLED);
             });
         }catch(Throwable failure){failTask(task,failure);}
         finally{PerformanceMetrics.end(PerformanceMetrics.Stage.FACTS_ASSEMBLE,started);}
@@ -1778,7 +1780,7 @@ final class TerrainCache {
             if(accepted.isEmpty())return;
             var changed=current.storage.updateBricks(accepted.values());
             var invalidated=current.storage.drainInvalidations();invalidateVersions(current,invalidated);recordStorageStats(current);
-            var changedKeys=Set.copyOf(changed.keySet());var acceptedKeys=Set.copyOf(accepted.keySet());
+            var changedKeys=Set.copyOf(changed.keySet());var acceptedKeys=Set.copyOf(accepted.keySet());dev.farfield.diagnostics.TargetTimeline.markAll(acceptedKeys,dev.farfield.diagnostics.TargetTimeline.Event.COMMITTED);
             complete(()->{if(session==current){invalidateNodes(invalidated);addDiskKeys(changedKeys);rebakedSections+=acceptedKeys.size();}});
             mesh(current,changed,(built,error)->{
                 if(session!=current)return;pendingRebakes.removeAll(acceptedKeys);
@@ -1836,6 +1838,7 @@ final class TerrainCache {
             // These are immutable worker-owned results. Publication never copies or
             // ranks the entire world on the client thread.
             desiredKeys=plan.desired();streamingKeys=plan.streaming();session.buildDesired=desiredKeys;
+            dev.farfield.diagnostics.TargetTimeline.markAll(streamingKeys,dev.farfield.diagnostics.TargetTimeline.Event.PRELOAD_STREAMING);
             desiredResidency.desire(desiredKeys,resident::containsKey);
             preloadBootstrap=plan.bootstrap();preloadCursor.update(plan.candidates(),moved);
             var prediction=motionPrefetch.update(view.x(),view.y(),view.z(),System.nanoTime());
@@ -1910,7 +1913,7 @@ final class TerrainCache {
         var requested=List.copyOf(admitted);
         if(requested.isEmpty())return;
         var current=session;
-        pendingJobs.addAll(requested);
+        pendingJobs.addAll(requested);dev.farfield.diagnostics.TargetTimeline.markAll(requested,dev.farfield.diagnostics.TargetTimeline.Event.LOAD_REQUESTED);
         requested.forEach(key->current.loadStages.put(key,"QUEUED_IO"));
         for(var key:requested){if(prefetchKeys.contains(key)&&!streamingKeys.contains(key)){current.speculative.put(key,current.predictionEpoch);prefetchRequested++;}else current.speculative.remove(key);}
         if(!submit(()->loadBatchJob(current,requested))){pendingJobs.removeAll(requested);requested.forEach(current.speculative::remove);requested.forEach(current.loadStages::remove);}
@@ -2163,7 +2166,7 @@ final class TerrainCache {
         if(window==null)return;boolean changed=false;
         if(session!=null)keys=session.storage.withExteriorChildren(keys);
         renderer.streamingSourceAvailable(keys,true);
-        for(var key:keys)if(window.includes(key)&&diskKeys.add(key)){
+        for(var key:keys)if(window.includes(key)&&diskKeys.add(key)){dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.DISK_KNOWN);
             diskBounds.add(key);
             preloadService.disk(key,true);
             failedLoads.remove(key);
@@ -2221,7 +2224,7 @@ final class TerrainCache {
         budgetDeferred.remove(key);
         gpuRequests.remove(key);
         refreshingResidents.remove(key);
-        var previous = resident.put(key, tile);
+        var previous = resident.put(key, tile);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.CPU_RESIDENT);
         residentPayloads.replace(previous,tile,previous==null?0:meshBytes(previous),cost);
         checkpointIndex.put(tile);
         completedNodeLoads++;
@@ -2777,6 +2780,8 @@ final class TerrainCache {
     }
     private void shutdown(){
         if(shuttingDown)return;shuttingDown=true;
+        try{dev.farfield.diagnostics.TargetTimeline.write(Minecraft.getInstance().gameDirectory.toPath().resolve("farfield-target-timeline.json"));}
+        catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot write FarField target timeline",error);}
         reset(null);preloadService.close();
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
         try{
