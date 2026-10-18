@@ -227,6 +227,7 @@ final class TerrainCache {
     private static final int REBAKE_BATCH_SIZE=8,REBAKE_PREFETCH_LIMIT=16;
     private final TickWorkBudget clientWorkBudget=new TickWorkBudget(4_000_000L);
     private int bakesStartedThisTick;
+    private long loadOverflowBatches;
     private boolean captureFirst=true;
     private final ArrayDeque<TerrainTask> readyBakes=new ArrayDeque<>();
     private final ArrayDeque<ReadyRebuild> readyRebuilds=new ArrayDeque<>();
@@ -1861,8 +1862,9 @@ final class TerrainCache {
         // Verified pages require no mesh worker. Keep ordinary voxel decode batches bounded
         // separately, so a formerly warm cache cannot expand the fallback input allocation.
         int admission=cacheHits>=128&&cacheHits>cacheMisses*8?256:Math.max(16,TerrainWorkExecutor.meshRemainingCapacity());
-        int limit = worker.getQueue().remainingCapacity()==0?0:Math.min(admission,
-                Math.min(publicationPressure?8:256,512-pendingJobs.size()));
+        // pendingJobs bounds outstanding loads. A full ordinary owner queue (often wakeups) no
+        // longer stops admission: overflow loads continue through the owner's read turns.
+        int limit = Math.min(admission,Math.min(publicationPressure?8:256,512-pendingJobs.size()));
         if(!memoryPressure.optionalAllowed())limit=Math.min(limit,8);
         if (limit == 0) return;
         var bootstrap=preloadBootstrap;
@@ -1894,7 +1896,8 @@ final class TerrainCache {
         preloadScanned+=scanned;
         var loadRanks=new HashMap<LodNodeKey,Double>();
         var ranked=dev.farfield.lod.selection.LoadCandidates.select(candidates,Math.min(1024,limit*4),MAX_LEVEL,
-                key->bootstrap.contains(key)?0:gpuRequests.contains(key)?1:prefetchKeys.contains(key)&&!desiredKeys.contains(key)?3:2,
+                key->bootstrap.contains(key)?0:gpuRequests.contains(key)?1:prefetchKeys.contains(key)&&!desiredKeys.contains(key)?4
+                        :preloadAppliedScreen!=null&&preloadAppliedScreen.visible(key)?2:3,
                 key->loadPriority(key,loadRanks));
         var admitted=new ArrayList<LodNodeKey>(limit);long hintDeadline=System.nanoTime()+1_000_000L;
         for(var key:ranked){
@@ -1916,7 +1919,8 @@ final class TerrainCache {
         pendingJobs.addAll(requested);dev.farfield.diagnostics.TargetTimeline.markAll(requested,dev.farfield.diagnostics.TargetTimeline.Event.LOAD_REQUESTED);
         requested.forEach(key->current.loadStages.put(key,"QUEUED_IO"));
         for(var key:requested){if(prefetchKeys.contains(key)&&!streamingKeys.contains(key)){current.speculative.put(key,current.predictionEpoch);prefetchRequested++;}else current.speculative.remove(key);}
-        if(!submit(()->loadBatchJob(current,requested))){pendingJobs.removeAll(requested);requested.forEach(current.speculative::remove);requested.forEach(current.loadStages::remove);}
+        Runnable load=()->loadBatchJob(current,requested);
+        if(!submit(load)){readContinuations.add(load);loadOverflowBatches++;submit(()->{});}
         // Pending jobs own their request until publication, failure or explicit budget deferral.
     }
 
@@ -2567,7 +2571,7 @@ final class TerrainCache {
         result.put("rebuildQueued",rebakeKeys.size());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
         result.put("refreshRebuildRequests",refreshRebuilds.requests());result.put("refreshRebuildMerged",refreshRebuilds.merged());
         result.put("seedPreviewNodes",seedPreviewNodes());
-        result.put("rebuildReadingOrBaking",pendingRebakes.size());
+        result.put("rebuildReadingOrBaking",pendingRebakes.size());result.put("loadOverflowBatches",loadOverflowBatches);
         result.put("loadFailedOrAbsent",failedLoads.size());result.put("geometryLoadsPending",pendingJobs.size());
         result.put("derivedRecordsAbsent",missingDerived.size());result.put("geometryLoadErrors",loadRetries.size());
         var stages=new LinkedHashMap<String,Integer>();

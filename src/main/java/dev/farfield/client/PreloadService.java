@@ -82,7 +82,8 @@ final class PreloadService implements AutoCloseable {
                     if(known.contains(entry.getKey()))candidates.add(entry.getKey());
                 }else candidates.remove(entry.getKey());
                 var ranks=new HashMap<LodNodeKey,Double>();
-                var ordered=LoadCandidates.select(candidates,candidates.size(),maxLevel,key->bootstrap.contains(key)?0:2,key->{
+                // On-screen nodes (and, by the conservative bounds test, their ancestors) precede off-screen work.
+                var ordered=LoadCandidates.select(candidates,candidates.size(),maxLevel,key->bootstrap.contains(key)?0:camera!=null&&camera.visible(key)?1:2,key->{
                     var parent=key.level()<maxLevel?key.parent():key;
                     return ranks.computeIfAbsent(parent,p->{
                         long bytes=0;for(var child:p.children()){var hint=content.get(child);bytes+=hint==null?65536:hint.bytes();}
