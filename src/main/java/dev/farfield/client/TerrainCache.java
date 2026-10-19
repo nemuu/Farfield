@@ -1404,6 +1404,10 @@ final class TerrainCache {
             long started=PerformanceMetrics.start();Set<LodNodeKey> changed;
             try{changed=current.facts.saveCores(latest);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.CORE_WRITE,started);}
             var views=current.facts.affectedSourceKeys(changed);
+            if(dev.farfield.diagnostics.LiveRebuildProbe.enabled()){
+                var sizes=new ArrayList<long[]>(latest.size());for(var core:latest)sizes.add(new long[]{core.sourceBytes(),core.rawBytes(),core.compressedBytes()});
+                dev.farfield.diagnostics.LiveRebuildProbe.committed(current,current.minY,current.height,sizes,keys,views,System.nanoTime());
+            }
             current.sourceWrites+=changed.size();current.activeRebuilds.invalidate(views);current.storage.invalidateSourceChanges(views);
             var invalidated=current.storage.drainInvalidations();invalidateVersions(current,invalidated);recordStorageStats(current);
             if(PerformanceMetrics.enabled())for(var ticket:batch.tickets())if(changed.contains(ticket.key()))
@@ -2786,6 +2790,8 @@ final class TerrainCache {
         if(shuttingDown)return;shuttingDown=true;
         try{dev.farfield.diagnostics.TargetTimeline.write(Minecraft.getInstance().gameDirectory.toPath().resolve("farfield-target-timeline.json"));}
         catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot write FarField target timeline",error);}
+        try{dev.farfield.diagnostics.LiveRebuildProbe.write(Minecraft.getInstance().gameDirectory.toPath().resolve("farfield-live-probe.json"));}
+        catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot write FarField live rebuild probe",error);}
         reset(null);preloadService.close();
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
         try{

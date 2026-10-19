@@ -16,10 +16,11 @@ public final class CoreSourceCodec {
     public static final class Encoded {
         private final LodNodeKey key;
         private final int minY,height,rawBytes,crc;
+        private final long sourceBytes;
         private final byte[] compressed;
         private final String hash;
         private Encoded(CoreSectionSource core,byte[] raw,byte[] compressed){
-            key=core.key();minY=core.minY();height=core.height();rawBytes=raw.length;this.compressed=compressed;
+            key=core.key();minY=core.minY();height=core.height();rawBytes=raw.length;this.compressed=compressed;sourceBytes=core.estimatedBytes();
             var checksum=new CRC32C();checksum.update(raw);crc=(int)checksum.getValue();hash=CoreSourceCodec.hash(raw);
         }
         public LodNodeKey key(){return key;}
@@ -28,6 +29,10 @@ public final class CoreSourceCodec {
         public String hash(){return hash;}
         public long estimatedBytes(){return 256L+compressed.length;}
         public int storedBytes(){return 28+compressed.length;}
+        /** In-memory ownership of the encoded core (diagnostics; not part of the record). */
+        public long sourceBytes(){return sourceBytes;}
+        public int rawBytes(){return rawBytes;}
+        public int compressedBytes(){return compressed.length;}
         byte[] record(long revision){
             return ByteBuffer.allocate(28+compressed.length).putInt(0x46464642).putInt(VERSION)
                     .putInt(rawBytes).putInt(compressed.length).putInt(crc).putLong(revision).put(compressed).array();
