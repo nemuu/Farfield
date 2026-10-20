@@ -53,6 +53,12 @@ public final class TerrainRebaker {
     private final Biome fallback;
     private final Function<String,Biome> biomeLookup;
     private Preparation preparing;
+    /** Scan cells and freeze native models on the bake worker instead of the client thread (default off). */
+    public static final boolean OFFTHREAD_SCAN=Boolean.getBoolean("farfield.offthreadPrepare");
+    /** The worker scan exceeded the snapshot limit; prepare again on the client to take the compatibility path. */
+    public static final class ClientPreparationRequired extends RuntimeException {
+        ClientPreparationRequired(){super("Native model scan needs the client preparation path",null,false,false);}
+    }
     private static final Class<?> WATER_TINT=FluidTintSources.water().getClass();
     private static final Class<?> CONSTANT_FLUID_TINT=FluidTintSources.constant(0).getClass();
 
@@ -66,20 +72,23 @@ public final class TerrainRebaker {
     }
     public int biomeBlendRadius() { return blend; }
     public PreparedBake prepare(WorldSectionFacts facts) { return prepareColumn(List.of(facts)); }
+    /** As {@link #prepare(WorldSectionFacts)}; with {@code deferScan} the cell scan runs in {@link PreparedBake#bake()}. */
+    public PreparedBake prepare(WorldSectionFacts facts,boolean deferScan) { return prepareColumn(List.of(facts),1,deferScan); }
 
     /** Returns null while inputs/models are pending. Call again with the same facts under a client budget. */
     public PreparedBake prepareColumn(List<WorldSectionFacts> input) {
-        return prepareColumn(input,1);
+        return prepareColumn(input,1,false);
     }
     /** Representative cells use resource materials/tint/light without inventing native model detail. */
     public PreparedBake prepareCoarse(WorldSectionFacts facts,int scale){
         if(scale<2||scale>128||Integer.bitCount(scale)!=1)throw new IllegalArgumentException("Invalid coarse scale");
-        return prepareColumn(List.of(facts),scale);
+        return prepareColumn(List.of(facts),scale,false);
     }
-    private PreparedBake prepareColumn(List<WorldSectionFacts> input,int scale){
+    private PreparedBake prepareColumn(List<WorldSectionFacts> input,int scale,boolean deferScan){
         requireClientThread(); MaterialResolver.pump();
-        if(preparing==null || !preparing.input.equals(input) || preparing.generation!=MaterialResolver.generation()||preparing.scale!=scale)
-            preparing=new Preparation(input,scale);
+        if(preparing==null || !preparing.input.equals(input) || preparing.generation!=MaterialResolver.generation()||preparing.scale!=scale
+                ||preparing.deferScan!=deferScan)
+            preparing=new Preparation(input,scale,deferScan);
         try {
             if(!preparing.advance())return null;
         } catch(MaterialResolver.PendingModelException pending) {
@@ -135,11 +144,13 @@ public final class TerrainRebaker {
         final List<String> stateKeys=new ArrayList<>(),biomeKeys=new ArrayList<>();
         final FactsWorld world;
         final int originX,originZ,minY,count,scale;
+        final boolean deferScan;
+        Function<BlockState,BlockStateModel> deferredModels;
         int stateCursor,biomeCursor,modelCursor,cellCursor; long potentialQuads;
         boolean backgroundSafe=true,modelsPending;
-        Preparation(List<WorldSectionFacts> input,int scale) {
+        Preparation(List<WorldSectionFacts> input,int scale,boolean deferScan) {
             if(input.isEmpty())throw new IllegalArgumentException("Cannot rebake an empty source column");
-            this.input=List.copyOf(input);this.scale=scale;
+            this.input=List.copyOf(input);this.scale=scale;this.deferScan=deferScan;
             sections=input.stream().sorted(java.util.Comparator.comparingInt(f->f.key().y())).toList();
             var first=sections.getFirst();
             for(int i=0;i<sections.size();i++) {
@@ -197,35 +208,61 @@ public final class TerrainRebaker {
             if(templates.size()<needed.size()) {modelCursor=0;modelsPending=true;return false;}
             modelsPending=false;
             if(!backgroundSafe||scale>1)return true;
+            if(deferScan){
+                // Resource state is read here; cells are scanned by the bake worker against this model set.
+                if(deferredModels==null){var set=Minecraft.getInstance().getModelManager().getBlockStateModelSet();deferredModels=set::get;potentialQuads=estimateQuads();}
+                return true;
+            }
             var pos=new BlockPos.MutableBlockPos();int advanced=0;
+            Function<BlockState,BlockStateModel> models=Minecraft.getInstance().getModelManager().getBlockStateModelSet()::get;
             while(cellCursor<count && advanced++<256 && System.nanoTime()<deadline) {
-                int index=cellCursor++,x=index&15,z=(index>>>4)&15,y=index>>>8;
-                pos.set(originX+x,minY+y,originZ+z);var state=world.getBlockState(pos);
-                if(state.isAir())continue;
-                boolean fluid=!state.getFluidState().isEmpty();
-                if(!fluid && state.getRenderShape()!=RenderShape.MODEL)continue;
-                if(fluid)potentialQuads+=16;
-                if(state.getRenderShape()==RenderShape.MODEL) {
-                    try {
-                        var source=Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(state);
-                        // Persist only resource-defined static block-state geometry for
-                        // block entities. A custom model may inspect unsaved entity data.
-                        if(state.hasBlockEntity() && !source.getClass().getName().startsWith("net.minecraft.client.resources.model.")
-                                && !source.getClass().getName().startsWith("net.minecraft.client.renderer.block.dispatch."))
-                            continue;
-                        var frozen=snapshots.capture(source,world,pos,state);nativeModels[index]=frozen;
-                        potentialQuads+=FrozenNativeModels.quadCount(frozen);
-                    } catch(FrozenNativeModels.CapacityException limit) {backgroundSafe=false;return true;}
-                    catch(RuntimeException unsupported) {nativeModels[index]=null;}
-                }
+                try {potentialQuads+=freezeCell(cellCursor++,pos,world,models,snapshots,nativeModels,originX,minY,originZ);}
+                catch(FrozenNativeModels.CapacityException limit) {backgroundSafe=false;return true;}
             }
             return cellCursor==count;
+        }
+        /** Scheduling estimate for a deferred scan: six faces per model cell, sixteen per fluid cell. */
+        private long estimateQuads(){
+            long quads=0;
+            for(var section:sections){
+                var keys=section.blockStates();var weight=new int[keys.length];
+                for(int i=0;i<keys.length;i++){var state=resolvedStates.get(keys[i]);
+                    if(state==null||state.isAir())continue;
+                    weight[i]=(state.getRenderShape()==RenderShape.MODEL?6:0)+(state.getFluidState().isEmpty()?0:16);}
+                for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){int id=section.blockIdAt(x,y,z);if(id>=0)quads+=weight[id];}
+            }
+            return quads;
         }
         PreparedBake finish() {
             return new PreparedBake(sections,generation,java.util.Collections.unmodifiableMap(new HashMap<>(resolvedStates)),
                     Map.copyOf(resolvedBiomes),Map.copyOf(keys),Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tintSources),
-                    nativeModels,backgroundSafe,cardinal,scale>1?0:blend,fallback,snapshots.estimatedBytes(),potentialQuads,ambientOcclusion,scale);
+                    nativeModels,backgroundSafe,cardinal,scale>1?0:blend,fallback,snapshots.estimatedBytes(),potentialQuads,ambientOcclusion,scale,
+                    backgroundSafe&&scale==1?deferredModels:null);
         }
+    }
+    /** Freezes one cell's native model; returns its potential quad count. Shared by client and worker scans. */
+    private static long freezeCell(int index,BlockPos.MutableBlockPos pos,BlockAndTintGetter world,Function<BlockState,BlockStateModel> models,
+                                   FrozenNativeModels snapshots,BlockStateModel[] out,int originX,int minY,int originZ){
+        int x=index&15,z=(index>>>4)&15,y=index>>>8;
+        pos.set(originX+x,minY+y,originZ+z);var state=world.getBlockState(pos);
+        if(state.isAir())return 0;
+        boolean fluid=!state.getFluidState().isEmpty();
+        if(!fluid && state.getRenderShape()!=RenderShape.MODEL)return 0;
+        long quads=fluid?16:0;
+        if(state.getRenderShape()==RenderShape.MODEL) {
+            try {
+                var source=models.apply(state);
+                // Persist only resource-defined static block-state geometry for
+                // block entities. A custom model may inspect unsaved entity data.
+                if(state.hasBlockEntity() && !source.getClass().getName().startsWith("net.minecraft.client.resources.model.")
+                        && !source.getClass().getName().startsWith("net.minecraft.client.renderer.block.dispatch."))
+                    return quads;
+                var frozen=snapshots.capture(source,world,pos,state);out[index]=frozen;
+                quads+=FrozenNativeModels.quadCount(frozen);
+            } catch(FrozenNativeModels.CapacityException limit) {throw limit;}
+            catch(RuntimeException unsupported) {out[index]=null;}
+        }
+        return quads;
     }
 
     /** Never calls BlockColors.register: Sodium hooks that method as a global registration event. */
@@ -255,10 +292,12 @@ public final class TerrainRebaker {
         private final int scale;
         private final Biome fallback;
         private final long modelBytes,potentialQuads;
+        private final Function<BlockState,BlockStateModel> deferredModels;
         private PreparedBake(List<WorldSectionFacts> sections,long generation,Map<String,BlockState> states,Map<String,Biome> biomes,
                              Map<BlockState,String> keys,Map<BlockState,MaterialResolver.CaptureTemplate> templates,Map<Fluid,FluidModel> fluidModels,
                              BlockColors colors,BlockStateModel[] nativeModels,boolean backgroundSafe,CardinalLighting cardinal,int blend,Biome fallback,
-                             long modelBytes,long potentialQuads,boolean ambientOcclusion,int scale) {
+                             long modelBytes,long potentialQuads,boolean ambientOcclusion,int scale,Function<BlockState,BlockStateModel> deferredModels) {
+            this.deferredModels=deferredModels;
             this.sections=sections;this.generation=generation;this.states=states;this.biomes=biomes;this.keys=keys;this.templates=templates;
             this.fluidModels=fluidModels;this.colors=colors;this.nativeModels=nativeModels;this.backgroundSafe=backgroundSafe;
             this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;this.modelBytes=modelBytes;this.potentialQuads=potentialQuads;
@@ -276,6 +315,12 @@ public final class TerrainRebaker {
             world.resolvePalettes();
             var first=sections.getFirst();int minY=first.key().originBlockY(),height=sections.size()*16;
             int originX=first.key().x()*16,originZ=first.key().z()*16;
+            if(deferredModels!=null){
+                var snapshots=new FrozenNativeModels();var scan=new BlockPos.MutableBlockPos();
+                try {for(int index=0;index<nativeModels.length;index++)freezeCell(index,scan,world,deferredModels,snapshots,nativeModels,originX,minY,originZ);}
+                catch(FrozenNativeModels.CapacityException limit) {throw new ClientPreparationRequired();}
+                if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during model scan");
+            }
             var solid=new ChunkCapture.Channel(height*256);var fluid=new ChunkCapture.Channel(height*256);
             NativeDetailCapture details;
             if(scale>1)details=null;

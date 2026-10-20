@@ -29,13 +29,14 @@ public final class FrozenNativeModels {
     private int quads;
 
     /** Resource owner only. Active jobs retain their separately charged immutable snapshots. */
-    public static void clearShared() {
+    public static synchronized void clearShared() {
         SHARED.clear();SHARED_MODELS.clear();sharedQuads=0;
         if(sharedBytes>0)dev.farfield.client.TerrainWorkExecutor.memoryBudget().release(sharedBytes);
         sharedBytes=0;
     }
-    public static long sharedBytes(){return sharedBytes;}
-    public static long sharedHits(){return sharedHits;}
+    // The shared caches are read by client-thread and bake-worker scans (farfield.offthreadPrepare).
+    public static synchronized long sharedBytes(){return sharedBytes;}
+    public static synchronized long sharedHits(){return sharedHits;}
 
     public long estimatedBytes() { return 256L * quads + 256L * parts.size(); }
 
@@ -46,9 +47,11 @@ public final class FrozenNativeModels {
         source.collectParts(world, pos, state, random, selected);
         if(selected.size()==1&&staticPart(selected.getFirst())) {
             var part=(FrozenPart)snapshotPart(selected.getFirst(),true);
-            var model=SHARED_MODELS.get(part);
-            if(model==null){model=new FrozenModel(List.of(part),part.quadCount(),part.materialFlags());if(SHARED.get(selected.getFirst())==part)SHARED_MODELS.put(part,model);}
-            return model;
+            synchronized(FrozenNativeModels.class){
+                var model=SHARED_MODELS.get(part);
+                if(model==null){model=new FrozenModel(List.of(part),part.quadCount(),part.materialFlags());if(SHARED.get(selected.getFirst())==part)SHARED_MODELS.put(part,model);}
+                return model;
+            }
         }
         var copied = new ArrayList<BlockStateModelPart>(selected.size());
         int count=0,flags=0;
@@ -65,15 +68,19 @@ public final class FrozenNativeModels {
         return knownStatic?parts.computeIfAbsent(part,this::copyShared):copy(part);
     }
     private FrozenPart copyShared(BlockStateModelPart part) {
-        var cached=SHARED.get(part);
+        FrozenPart cached;
+        synchronized(FrozenNativeModels.class){cached=SHARED.get(part);if(cached!=null)sharedHits++;}
         if(cached!=null){
             if((long)quads+cached.quadCount()>MAX_QUADS)throw new CapacityException();
-            quads+=cached.quadCount();sharedHits++;return cached;
+            quads+=cached.quadCount();return cached;
         }
         var frozen=copy(part);long bytes=384L+256L*frozen.quadCount();
-        if(SHARED.size()<4096&&sharedQuads+frozen.quadCount()<=MAX_QUADS
-                &&dev.farfield.client.TerrainWorkExecutor.memoryBudget().tryAcquire(bytes)){
-            SHARED.put(part,frozen);sharedQuads+=frozen.quadCount();sharedBytes+=bytes;
+        synchronized(FrozenNativeModels.class){
+            var raced=SHARED.get(part);if(raced!=null)return raced; // another scan published it; keep identity sharing
+            if(SHARED.size()<4096&&sharedQuads+frozen.quadCount()<=MAX_QUADS
+                    &&dev.farfield.client.TerrainWorkExecutor.memoryBudget().tryAcquire(bytes)){
+                SHARED.put(part,frozen);sharedQuads+=frozen.quadCount();sharedBytes+=bytes;
+            }
         }
         return frozen;
     }

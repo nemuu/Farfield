@@ -241,6 +241,7 @@ final class TerrainCache {
     /** Why the last bake-start pass of a tick stopped; counted once per tick (diagnostic only). */
     private enum BakeStop { NOT_RUN, EMPTY, TICK_CAP, BUDGET, MEMORY, SLOTS, MODELS }
     private BakeStop bakeStop=BakeStop.NOT_RUN;
+    private final AtomicLong offthreadScanFallbacks=new AtomicLong();
     private final long[] bakeStopTicks=new long[BakeStop.values().length];
     private long bakeStarvedTicks,bakePrepareCalls,bakePrepareNanos,bakeStartedTotal;
     private long loadOverflowBatches;
@@ -1570,7 +1571,7 @@ final class TerrainCache {
                 if(task.prepared==null){
                     if(!ensureBakeRoom(task,task.factBytes()+BAKE_WORK_BYTES)){bakeStop=BakeStop.MEMORY;return;}
                     long prepareStarted=System.nanoTime();
-                    task.prepared=task.current.rebaker.prepare(task.facts);
+                    task.prepared=task.current.rebaker.prepare(task.facts,TerrainRebaker.OFFTHREAD_SCAN&&!task.clientScan);
                     bakePrepareCalls++;bakePrepareNanos+=System.nanoTime()-prepareStarted;
                     if(task.prepared==null){
                         if(task.current.rebaker.preparationWaitingForModels()){task.stage="WAITING_MODELS";bakeStop=BakeStop.MODELS;return;}
@@ -1614,7 +1615,15 @@ final class TerrainCache {
         try{
             if(task.current.cancelled){retireTask(task);return;}
             if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
-            var tile=task.prepared.bake();task.prepared=null;
+            dev.farfield.lod.VoxelTile tile;
+            try{tile=task.prepared.bake();}
+            catch(TerrainRebaker.ClientPreparationRequired overflow){
+                // Too many native quads for a worker snapshot: prepare again on the client (compatibility path).
+                task.prepared=null;task.clientScan=true;offthreadScanFallbacks.incrementAndGet();task.stage="WAITING_PREPARATION";
+                complete(()->{if(task.current.cancelled||session!=task.current)retireTask(task);else readyBakes.addFirst(task);});
+                return;
+            }
+            task.prepared=null;
             long bytes=task.factBytes()+snapshotBytes(tile);
             if(!task.lease.resize(bytes))throw new IllegalStateException("Baked terrain exceeds reserved snapshot budget");
             if(task.current.cancelled){retireTask(task);return;}
@@ -1671,6 +1680,7 @@ final class TerrainCache {
         final long queuedAt=System.nanoTime();
         RebuildQueue.Request request;
         boolean liveDirect;
+        volatile boolean clientScan;
         volatile String stage="WAITING_PREPARATION";
         final java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
         volatile dev.farfield.lod.facts.SourceNeighborhood source;volatile WorldSectionFacts facts;volatile dev.farfield.lod.facts.SharedFactBudget.Lease shared;TerrainRebaker.PreparedBake prepared;VoxelTile knownAir;
@@ -2620,7 +2630,8 @@ final class TerrainCache {
         result.put("earlyUnchangedCaptures",earlyUnchangedCaptures);
         {var gate=new LinkedHashMap<String,Long>();for(var stop:BakeStop.values())gate.put(stop.name(),bakeStopTicks[stop.ordinal()]);
             gate.put("BUDGET_BEFORE_ANY_START",bakeStarvedTicks);gate.put("started",bakeStartedTotal);
-            gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);result.put("bakeGate",gate);}
+            gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);
+            gate.put("offthreadScanFallbacks",offthreadScanFallbacks.get());result.put("bakeGate",gate);}
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
         result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
