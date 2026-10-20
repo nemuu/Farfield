@@ -76,6 +76,17 @@ final class TerrainCache {
     private static final int MAX_EMPTY_RESIDENT_TILES = StreamingWindow.MAX_KNOWN_NODES;
     private static final boolean CACHE_REPLAY = Boolean.getBoolean("farfield.cacheReplay");
     private static final boolean TRACE_FRAME_EVENTS = Boolean.getBoolean("farfield.traceFrameEvents");
+    /** Rebuild live captures from committed cores held in memory instead of reading them back (default off). */
+    static final boolean LIVE_REBUILD = Boolean.getBoolean("farfield.liveRebuild");
+    private static final long LIVE_WINDOW_BYTES=64L*1024*1024,LIVE_DEBOUNCE_NANOS=3_000_000_000L;
+    private final AtomicInteger liveInFlight=new AtomicInteger();
+    private final AtomicLong liveComplete=new AtomicLong(),livePartial=new AtomicLong(),liveFallback=new AtomicLong(),
+            liveDropped=new AtomicLong(),liveDispatched=new AtomicLong(),liveStale=new AtomicLong();
+    private volatile long liveTick;
+    private volatile int liveCameraX,liveCameraY,liveCameraZ,liveNativeDistance;
+    private volatile dev.farfield.lod.selection.ScreenSpaceView liveScreen;
+    private final AtomicLong liveUrgent=new AtomicLong();
+    private record LiveReady(LodNodeKey key,dev.farfield.lod.facts.SourceNeighborhood input,long priority) {}
     private long frameStartTraceCalls,frameStartTraceNanos,tickTraceCalls,tickTraceNanos;
     private volatile FarFieldConfig config;
     private final AtomicLong seedPreviewEpoch=new AtomicLong();
@@ -362,6 +373,9 @@ final class TerrainCache {
         }
         if (!indexQueued && !indexReady && ticks >= nextIndexTick) queueIndex();
         if (mc.player == null) return;
+        liveTick=ticks;liveCameraX=mc.player.getBlockX()>>4;liveCameraY=mc.player.getBlockY()>>4;liveCameraZ=mc.player.getBlockZ()>>4;
+        if(LIVE_REBUILD){liveScreen=renderer.residencyView();liveNativeDistance=mc.options.getEffectiveRenderDistance();}
+        if(LIVE_REBUILD&&session!=null)submit(()->{}); // one owner turn per tick: debounce timeouts and blocked dispatch
         // Discovery holds only keys. Do not serialize it behind the much larger bake payloads.
         int nativeDistance=mc.options.getEffectiveRenderDistance();
         if(nativeDistance!=rebuildNativeDistance){
@@ -1404,6 +1418,11 @@ final class TerrainCache {
             long started=PerformanceMetrics.start();Set<LodNodeKey> changed;
             try{changed=current.facts.saveCores(latest);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.CORE_WRITE,started);}
             var views=current.facts.affectedSourceKeys(changed);
+            var liveFallbacks=new ArrayList<LodNodeKey>();
+            if(LIVE_REBUILD){
+                for(var core:latest)current.liveWindow.put(core.key(),current.facts.revisionOf(core.key()),core.source());
+                acceptLive(current,liveScheduler(current).touched(views,System.nanoTime(),current.facts::revisionOf,this::liveUrgent),liveFallbacks);
+            }
             if(dev.farfield.diagnostics.LiveRebuildProbe.enabled()){
                 var sizes=new ArrayList<long[]>(latest.size());for(var core:latest)sizes.add(new long[]{core.sourceBytes(),core.rawBytes(),core.compressedBytes()});
                 dev.farfield.diagnostics.LiveRebuildProbe.committed(current,current.minY,current.height,sizes,keys,views,System.nanoTime());
@@ -1419,7 +1438,8 @@ final class TerrainCache {
             complete(()->{
                 if(session!=current)return;
                 invalidateNodes(invalidated);addSourceKeys(keys);completedCaptures+=keys.size();
-                for(var key:views){
+                // With live rebuilding the scheduler owns touched views; only its fallbacks use the storage queue.
+                for(var key:LIVE_REBUILD?liveFallbacks:views){
                     if(!keys.contains(key)&&!knownFactKeys.contains(key))continue;
                     rebakeAfter.remove(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
                 }
@@ -1428,6 +1448,72 @@ final class TerrainCache {
         finally{facts.clear();lease.close();current.nativeJobs.decrementAndGet();current.inFlight.decrementAndGet();pumpNativeFacts(current);}
     }
 
+    private dev.farfield.client.facts.LiveRebuildScheduler liveScheduler(Session current){
+        if(current.liveScheduler==null)current.liveScheduler=new dev.farfield.client.facts.LiveRebuildScheduler(current.liveWindow,current.minY,current.height,LIVE_DEBOUNCE_NANOS);
+        return current.liveScheduler;
+    }
+    /** I/O owner. Built neighborhoods wait in a distance-ordered queue; the rest fall back or drop. */
+    private void acceptLive(Session current,List<dev.farfield.client.facts.LiveRebuildScheduler.Decision> decisions,List<LodNodeKey> fallbacks)throws IOException{
+        for(var decision:decisions){
+            var key=decision.key();
+            switch(decision.kind()){
+                case FALLBACK->{fallbacks.add(key);liveFallback.incrementAndGet();}
+                case DROP->liveDropped.incrementAndGet();
+                default->{
+                    long stamp=current.facts.neighborhoodRevisionOf(key);
+                    if(stamp==0){fallbacks.add(key);liveFallback.incrementAndGet();continue;}
+                    (decision.kind()==dev.farfield.client.facts.LiveRebuildScheduler.Kind.COMPLETE?liveComplete:livePartial).incrementAndGet();
+                    long dx=key.x()-liveCameraX,dy=key.y()-liveCameraY,dz=key.z()-liveCameraZ;
+                    boolean urgent=liveUrgent(key);if(urgent)liveUrgent.incrementAndGet();
+                    // On-screen LOD-drawn views first, each tier nearest first.
+                    var ready=new LiveReady(key,dev.farfield.lod.facts.SourceNeighborhood.ofCores(key,stamp,decision.cores()),(urgent?0:1L<<40)+dx*dx+dz*dz+dy*dy);
+                    current.liveReadyLatest.put(key,ready);current.liveReady.add(ready);
+                }
+            }
+        }
+    }
+    /** On screen and outside the vanilla render distance, where only LOD geometry draws it. */
+    private boolean liveUrgent(LodNodeKey key){
+        var screen=liveScreen;if(screen==null)return false;
+        long dx=key.x()-liveCameraX,dz=key.z()-liveCameraZ,near=liveNativeDistance;
+        return dx*dx+dz*dz>near*near&&screen.visible(key);
+    }
+    /** I/O owner: decide timed-out views, then dispatch the nearest ready neighborhoods within bounds. */
+    private void liveTurn(){
+        var current=session;
+        if(!LIVE_REBUILD||current==null||current.cancelled||current.liveScheduler==null)return;
+        var fallbacks=new ArrayList<LodNodeKey>();
+        try{acceptLive(current,current.liveScheduler.expired(System.nanoTime(),256,current.facts::revisionOf),fallbacks);}
+        catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot decide live rebuilds",error);}
+        if(!fallbacks.isEmpty())complete(()->{
+            if(session!=current)return;
+            for(var key:fallbacks)if(knownFactKeys.contains(key)){rebakeAfter.remove(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;}
+        });
+        int limit=TerrainWorkExecutor.workers()*8,dispatched=0;
+        while(dispatched<64&&liveInFlight.get()<limit&&!current.liveReady.isEmpty()){
+            var next=current.liveReady.peek();
+            if(current.liveReadyLatest.get(next.key())!=next){current.liveReady.poll();continue;} // superseded by a newer decision
+            if(TerrainWorkExecutor.remainingCapacity()<1)break;
+            long stamp;
+            try{stamp=current.facts.neighborhoodRevisionOf(next.key());}
+            catch(IOException error){current.liveReady.poll();current.liveReadyLatest.remove(next.key());FarField.LOGGER.warn("Cannot check live rebuild {}",next.key(),error);continue;}
+            // A newer commit changed this neighborhood and has queued the view again.
+            if(stamp!=next.input().revision()){current.liveReady.poll();current.liveReadyLatest.remove(next.key());liveStale.incrementAndGet();continue;}
+            var lease=SnapshotLease.tryAcquire(captureBytes,next.input().estimatedBytes()+4L*1024*1024);
+            if(lease==null)break; // retried on a later owner turn; nothing is lost
+            current.liveReady.poll();current.liveReadyLatest.remove(next.key());
+            var task=new TerrainTask(current,next.key(),next.input().revision(),true,lease);
+            task.request=new RebuildQueue.Request(next.key(),liveTick);task.source=next.input();task.stage="WAITING_SOURCE_ASSEMBLY";
+            task.liveDirect=true;liveInFlight.incrementAndGet();
+            dev.farfield.diagnostics.TargetTimeline.mark(next.key(),dev.farfield.diagnostics.TargetTimeline.Event.REBUILD_ADMITTED);
+            if(!TerrainWorkExecutor.tryExecute(()->assembleSavedTerrain(task))){
+                task.close();current.liveReady.add(next);current.liveReadyLatest.put(next.key(),next);break;
+            }
+            liveDispatched.incrementAndGet();dispatched++;
+        }
+        // Continue only while dispatch progresses; blocked or debouncing work is revisited by the per-tick wake.
+        if(dispatched>0&&!current.liveReady.isEmpty())submit(()->{});
+    }
     private void restoreNativeSources(Session current){
         if(current.nativeRestoreReady||current.nativeRestoring||ticks<current.nativeRestoreAfter)return;
         current.nativeRestoring=true;current.inFlight.incrementAndGet();
@@ -1573,6 +1659,7 @@ final class TerrainCache {
         final Session current;final LodNodeKey key;final long revision;final boolean live;final SnapshotLease lease;
         final long queuedAt=System.nanoTime();
         RebuildQueue.Request request;
+        boolean liveDirect;
         volatile String stage="WAITING_PREPARATION";
         final java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
         volatile dev.farfield.lod.facts.SourceNeighborhood source;volatile WorldSectionFacts facts;volatile dev.farfield.lod.facts.SharedFactBudget.Lease shared;TerrainRebaker.PreparedBake prepared;VoxelTile knownAir;
@@ -1584,7 +1671,9 @@ final class TerrainCache {
         @Override public void close(){
             if(!closed.compareAndSet(false,true))return;
             current.activeRebuilds.complete(key,revision);
-            source=null;if(shared!=null)shared.close();lease.close();current.terrainTasks.remove(this);current.inFlight.decrementAndGet();if(current.cancelled)submitEssential(()->{});
+            source=null;if(shared!=null)shared.close();lease.close();current.terrainTasks.remove(this);current.inFlight.decrementAndGet();
+            if(liveDirect)liveInFlight.decrementAndGet();
+            if(current.cancelled)submitEssential(()->{});
         }
     }
 
@@ -2575,7 +2664,15 @@ final class TerrainCache {
         result.put("rebuildQueued",rebakeKeys.size());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
         result.put("refreshRebuildRequests",refreshRebuilds.requests());result.put("refreshRebuildMerged",refreshRebuilds.merged());
         result.put("seedPreviewNodes",seedPreviewNodes());
-        result.put("rebuildReadingOrBaking",pendingRebakes.size());result.put("loadOverflowBatches",loadOverflowBatches);
+        result.put("rebuildReadingOrBaking",pendingRebakes.size());
+        if(LIVE_REBUILD){
+            result.put("liveComplete",liveComplete.get());result.put("livePartial",livePartial.get());result.put("liveFallback",liveFallback.get());
+            result.put("liveDropped",liveDropped.get());result.put("liveDispatched",liveDispatched.get());result.put("liveStale",liveStale.get());
+            result.put("liveInFlight",liveInFlight.get());result.put("liveUrgent",liveUrgent.get());
+            if(session!=null&&session.liveScheduler!=null){result.put("liveEagerBuilds",session.liveScheduler.eagerBuilds());result.put("liveUnchangedRefreshes",session.liveScheduler.unchangedRefreshes());}
+            if(session!=null){result.put("liveWindowBytes",session.liveWindow.bytes());result.put("liveWindowCores",session.liveWindow.size());result.put("liveWindowEvictions",session.liveWindow.evictions());
+                result.put("livePending",session.liveScheduler==null?0:session.liveScheduler.pending());result.put("liveReady",session.liveReadyLatest.size());}
+        }result.put("loadOverflowBatches",loadOverflowBatches);
         result.put("loadFailedOrAbsent",failedLoads.size());result.put("geometryLoadsPending",pendingJobs.size());
         result.put("derivedRecordsAbsent",missingDerived.size());result.put("geometryLoadErrors",loadRetries.size());
         var stages=new LinkedHashMap<String,Integer>();
@@ -2677,6 +2774,7 @@ final class TerrainCache {
                 dev.farfield.client.cache.IoTurn.drain(readContinuations,1,4_000_000L,failure->FarField.LOGGER.error("Terrain read continuation failed",failure));
                 geometryWriteback.step();
                 checkpointWrites.step();
+                liveTurn();
                 var current=session;if(current!=null)publishStorageChanges(current);
                 if(worker.getQueue().isEmpty()&&essentialIo.isEmpty()&&readContinuations.isEmpty())closeRetiredSessions();
                 // A busy queue supplies the next step; an idle owner needs one continuation.
@@ -3095,6 +3193,11 @@ final class TerrainCache {
         final dev.farfield.diagnostics.SourceTimeline sourceTimeline=new dev.farfield.diagnostics.SourceTimeline(8192);
         long captureBatches,remoteGroups,remoteMerged;
         final AtomicInteger inFlight=new AtomicInteger();
+        // I/O-owner state for live rebuilding (farfield.liveRebuild).
+        final dev.farfield.client.facts.LiveCoreWindow liveWindow=new dev.farfield.client.facts.LiveCoreWindow(LIVE_WINDOW_BYTES);
+        dev.farfield.client.facts.LiveRebuildScheduler liveScheduler;
+        final PriorityQueue<LiveReady> liveReady=new PriorityQueue<>(Comparator.comparingLong(LiveReady::priority));
+        final HashMap<LodNodeKey,LiveReady> liveReadyLatest=new HashMap<>();
         final dev.farfield.client.cache.RemoteAuthority remoteAuthority=new dev.farfield.client.cache.RemoteAuthority();
         final dev.farfield.client.cache.RecoveryProgress recovery=new dev.farfield.client.cache.RecoveryProgress();
         final AtomicInteger activeBakes=new AtomicInteger();

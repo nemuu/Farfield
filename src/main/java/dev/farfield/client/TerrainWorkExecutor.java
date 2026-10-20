@@ -12,8 +12,10 @@ public final class TerrainWorkExecutor {
     // Each pool worker plus the two preload owners can retain a bounded mesher scratch.
     public static final long SCRATCH_RESERVATION=(WORKERS+2L)*2*1024*1024;
     static {if(!MEMORY.tryAcquire(SCRATCH_RESERVATION))throw new ExceptionInInitializerError("Scratch exceeds work budget");}
+    // Live rebuilding (farfield.liveRebuild) scales terrain assembly/bake concurrency with the worker count.
+    private static final int TERRAIN_WORKERS=Boolean.getBoolean("farfield.liveRebuild")?Math.max(2,WORKERS/2):2;
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
-            new int[]{2,PROJECTION_WORKERS,2,2},new int[]{16,32,64,8},250_000_000L);
+            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,2,2},new int[]{16,32,64,8},250_000_000L);
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}
     public static boolean tryExecute(Runnable task){return POOL.tryExecute(TERRAIN,1,task);}

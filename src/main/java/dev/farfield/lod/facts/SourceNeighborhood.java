@@ -20,6 +20,10 @@ public final class SourceNeighborhood {
         for(var fact:legacy.values())size=Math.addExact(size,fact.estimatedBytes());
         bytes=size;
     }
+    /** A neighborhood of committed cores held in memory; equal to what storage returns for the same revisions. */
+    public static SourceNeighborhood ofCores(LodNodeKey key,long revision,Map<LodNodeKey,CoreSectionSource> cores){
+        return new SourceNeighborhood(key,revision,cores,Map.of());
+    }
     public long revision(){return revision;}
     public long estimatedBytes(){return bytes;}
     public boolean needsAssembly(){return !cores.isEmpty();}
