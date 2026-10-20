@@ -238,6 +238,11 @@ final class TerrainCache {
     private static final int REBAKE_BATCH_SIZE=8,REBAKE_PREFETCH_LIMIT=16;
     private final TickWorkBudget clientWorkBudget=new TickWorkBudget(4_000_000L);
     private int bakesStartedThisTick;
+    /** Why the last bake-start pass of a tick stopped; counted once per tick (diagnostic only). */
+    private enum BakeStop { NOT_RUN, EMPTY, TICK_CAP, BUDGET, MEMORY, SLOTS, MODELS }
+    private BakeStop bakeStop=BakeStop.NOT_RUN;
+    private final long[] bakeStopTicks=new long[BakeStop.values().length];
+    private long bakeStarvedTicks,bakePrepareCalls,bakePrepareNanos,bakeStartedTotal;
     private long loadOverflowBatches;
     private boolean captureFirst=true;
     private final ArrayDeque<TerrainTask> readyBakes=new ArrayDeque<>();
@@ -389,6 +394,9 @@ final class TerrainCache {
                 captures.refreshColumn(ChunkPos.getX(key),ChunkPos.getZ(key),ticks,config.refreshSeconds()*20L);
             }
         }
+        bakeStopTicks[bakeStop.ordinal()]++;bakeStartedTotal+=bakesStartedThisTick;
+        if(bakeStop==BakeStop.BUDGET&&bakesStartedThisTick==0)bakeStarvedTicks++;
+        bakeStop=BakeStop.NOT_RUN;
         clientWorkBudget.nextTick();
         bakesStartedThisTick=0;
         restoreNativeSources(session);pumpNativeFacts(session);
@@ -1544,7 +1552,7 @@ final class TerrainCache {
     private void processReadyBakes(){
         while(clientWorkBudget.canStart()&&bakesStartedThisTick<config.sectionsPerTick()){
             if(activeBake==null)activeBake=pollReadyBake();
-            if(activeBake==null)return;
+            if(activeBake==null){bakeStop=BakeStop.EMPTY;return;}
             var task=activeBake;task.stage="PREPARING";
             if(task.current.cancelled||session!=task.current){activeBake=null;retireTask(task);continue;}
             if(!task.current.activeRebuilds.current(task.key,task.revision)){activeBake=null;discardSupersededRebuild(task);continue;}
@@ -1560,26 +1568,29 @@ final class TerrainCache {
                     task.knownAir=null;knownAirRebuilds++;activeBake=null;bakesStartedThisTick++;continue;
                 }
                 if(task.prepared==null){
-                    if(!ensureBakeRoom(task,task.factBytes()+BAKE_WORK_BYTES))return;
+                    if(!ensureBakeRoom(task,task.factBytes()+BAKE_WORK_BYTES)){bakeStop=BakeStop.MEMORY;return;}
+                    long prepareStarted=System.nanoTime();
                     task.prepared=task.current.rebaker.prepare(task.facts);
+                    bakePrepareCalls++;bakePrepareNanos+=System.nanoTime()-prepareStarted;
                     if(task.prepared==null){
-                        if(task.current.rebaker.preparationWaitingForModels()){task.stage="WAITING_MODELS";return;}
+                        if(task.current.rebaker.preparationWaitingForModels()){task.stage="WAITING_MODELS";bakeStop=BakeStop.MODELS;return;}
                         continue;
                     }
                 }
                 long workBytes=task.factBytes()+task.prepared.estimatedWorkBytes();
                 if(workBytes>captureBytes.limit())throw new IllegalStateException("Prepared terrain exceeds snapshot budget");
-                if(!ensureBakeRoom(task,workBytes))return;
+                if(!ensureBakeRoom(task,workBytes)){bakeStop=BakeStop.MEMORY;return;}
                 if(task.prepared.backgroundSafe()){
                     task.stage="WAITING_BAKE";
                     task.current.activeBakes.incrementAndGet();
-                    if(!TerrainWorkExecutor.tryExecute(()->bakeTask(task))){task.current.activeBakes.decrementAndGet();return;}
+                    if(!TerrainWorkExecutor.tryExecute(()->bakeTask(task))){task.current.activeBakes.decrementAndGet();bakeStop=BakeStop.SLOTS;return;}
                     backgroundBakes++;dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);
                 }else{compatibilityBakes++;task.current.activeBakes.incrementAndGet();bakeTask(task);}
                 activeBake=null;bakesStartedThisTick++;
             }catch(Throwable failure){activeBake=null;failTask(task,failure);}
             finally{PerformanceMetrics.end(PerformanceMetrics.Stage.BAKE_PREPARE,started);clientWorkBudget.charge(System.nanoTime()-workStarted);}
         }
+        bakeStop=clientWorkBudget.canStart()?BakeStop.TICK_CAP:BakeStop.BUDGET;
     }
 
     /** Waiting inputs must not consume all memory needed to advance the head task. */
@@ -2607,6 +2618,9 @@ final class TerrainCache {
         result.put("unchangedCaptures",unchangedCaptures);result.put("backgroundBakes",backgroundBakes);result.put("compatibilityBakes",compatibilityBakes);
         result.put("knownAirRebuilds",knownAirRebuilds);
         result.put("earlyUnchangedCaptures",earlyUnchangedCaptures);
+        {var gate=new LinkedHashMap<String,Long>();for(var stop:BakeStop.values())gate.put(stop.name(),bakeStopTicks[stop.ordinal()]);
+            gate.put("BUDGET_BEFORE_ANY_START",bakeStarvedTicks);gate.put("started",bakeStartedTotal);
+            gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);result.put("bakeGate",gate);}
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
         result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
