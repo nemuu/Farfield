@@ -12,6 +12,8 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     private final int[] active=new int[Kind.values().length],waiting=new int[Kind.values().length];
     private final int[] limits,capacities;
     private final Thread[] workers;
+    /** Lowest OS priority lets the render and server threads preempt background builds (farfield.lowWorkerPriority, default off). */
+    private static final int WORKER_PRIORITY=Boolean.getBoolean("farfield.lowWorkerPriority")?Thread.MIN_PRIORITY:Thread.NORM_PRIORITY-1;
     private int activeLimit;
     private boolean closed;
     private long sequence;
@@ -26,7 +28,7 @@ public final class BoundedCpuExecutor implements AutoCloseable {
         activeLimit=threads;
         for(int i=0;i<threads;i++) {
             workers[i]=new Thread(this::work,"FarField build CPU "+i);
-            workers[i].setDaemon(true);workers[i].setPriority(Thread.NORM_PRIORITY-1);workers[i].start();
+            workers[i].setDaemon(true);workers[i].setPriority(WORKER_PRIORITY);workers[i].start();
         }
     }
     public synchronized boolean tryExecute(Kind kind,int priority,Runnable task) {
