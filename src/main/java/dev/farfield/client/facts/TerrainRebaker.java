@@ -368,6 +368,7 @@ public final class TerrainRebaker {
             this.ambientOcclusion=ambientOcclusion;this.scale=scale;
         }
         public boolean backgroundSafe() {return backgroundSafe;}
+        public long potentialQuads() {return potentialQuads;}
         public long generation() {return generation;}
         public long estimatedBytes() {return sections.stream().mapToLong(WorldSectionFacts::estimatedBytes).sum()+modelBytes+nativeModels.length*8L+templates.size()*256L;}
         /** Scheduling charge, not a JVM/native allocator hard limit. */

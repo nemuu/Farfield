@@ -249,6 +249,33 @@ final class TerrainCache {
     /** Bake assembled neighborhoods on the assembling worker when the published resources cover them (default off). */
     private static final boolean DIRECT_BAKE=Boolean.getBoolean("farfield.directBake");
     private final AtomicLong directBakes=new AtomicLong(),directMisses=new AtomicLong(),directMemoryFallbacks=new AtomicLong();
+    /** Diagnostic rows per bake: reserved, fact bytes, estimated work, estimated quads, allocated during bake, tile bytes, direct. */
+    private static final int BAKE_MEMORY_ROWS=16384;
+    private final long[][] bakeMemory=new long[BAKE_MEMORY_ROWS][];private int bakeMemoryCount;
+    private static final com.sun.management.ThreadMXBean THREADS=(com.sun.management.ThreadMXBean)java.lang.management.ManagementFactory.getThreadMXBean();
+    private synchronized void recordBakeMemory(long[] row){if(bakeMemoryCount<BAKE_MEMORY_ROWS)bakeMemory[bakeMemoryCount++]=row;}
+    private synchronized Map<String,Object> bakeMemoryStats(){
+        var result=new LinkedHashMap<String,Object>();result.put("count",bakeMemoryCount);
+        String[] names={"reserved","factBytes","estimatedWork","estimatedQuads","allocated","tileBytes"};
+        for(int column=0;column<names.length;column++){
+            var values=new long[bakeMemoryCount];for(int i=0;i<bakeMemoryCount;i++)values[i]=bakeMemory[i][column];java.util.Arrays.sort(values);
+            var q=new LinkedHashMap<String,Long>();
+            if(values.length>0)for(double p:new double[]{.1,.5,.9,.99,1})q.put("p"+(int)Math.round(p*100),values[Math.min(values.length-1,(int)(values.length*p))]);
+            result.put(names[column],q);
+        }
+        // Per-bake ratios, x100: reservation over retained result, and estimated work over bytes allocated while baking.
+        String[] ratios={"reservedOverRetainedX100","estimatedWorkOverAllocatedX100"};
+        for(int r=0;r<2;r++){
+            var values=new long[bakeMemoryCount];
+            for(int i=0;i<bakeMemoryCount;i++){var row=bakeMemory[i];
+                values[i]=r==0?row[0]*100/Math.max(1,row[1]+row[5]):row[2]*100/Math.max(1,row[4]);}
+            java.util.Arrays.sort(values);var q=new LinkedHashMap<String,Long>();
+            if(values.length>0)for(double p:new double[]{.1,.5,.9,.99,1})q.put("p"+(int)Math.round(p*100),values[Math.min(values.length-1,(int)(values.length*p))]);
+            result.put(ratios[r],q);
+        }
+        long direct=0;for(int i=0;i<bakeMemoryCount;i++)direct+=bakeMemory[i][6];result.put("direct",direct);
+        return result;
+    }
     private final long[] bakeStopTicks=new long[BakeStop.values().length];
     private long bakeStarvedTicks,bakePrepareCalls,bakePrepareNanos,bakeStartedTotal;
     private long loadOverflowBatches;
@@ -1589,7 +1616,7 @@ final class TerrainCache {
                         continue;
                     }
                 }
-                long workBytes=task.factBytes()+task.prepared.estimatedWorkBytes();
+                long workBytes=task.factBytes()+task.prepared.estimatedWorkBytes();task.reservedWork=workBytes;
                 if(workBytes>captureBytes.limit())throw new IllegalStateException("Prepared terrain exceeds snapshot budget");
                 if(!ensureBakeRoom(task,workBytes)){bakeStop=BakeStop.MEMORY;return;}
                 if(task.prepared.backgroundSafe()){
@@ -1627,6 +1654,7 @@ final class TerrainCache {
             if(task.current.cancelled){retireTask(task);return;}
             if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
             dev.farfield.lod.VoxelTile tile;
+            var measured=task.prepared;long allocatedBefore=THREADS.getCurrentThreadAllocatedBytes();
             try{tile=task.prepared.bake();}
             catch(TerrainRebaker.ClientPreparationRequired overflow){
                 // Too many native quads for a worker snapshot: prepare again on the client (compatibility path).
@@ -1636,6 +1664,8 @@ final class TerrainCache {
             }
             task.prepared=null;
             long bytes=task.factBytes()+snapshotBytes(tile);
+            recordBakeMemory(new long[]{task.reservedWork,task.factBytes(),measured.estimatedWorkBytes(),measured.potentialQuads(),
+                    THREADS.getCurrentThreadAllocatedBytes()-allocatedBefore,snapshotBytes(tile),task.directBake?1:0});
             if(!task.lease.resize(bytes))throw new IllegalStateException("Baked terrain exceeds reserved snapshot budget");
             if(task.current.cancelled){retireTask(task);return;}
             if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
@@ -1691,6 +1721,7 @@ final class TerrainCache {
         final long queuedAt=System.nanoTime();
         RebuildQueue.Request request;
         boolean liveDirect;
+        volatile long reservedWork;volatile boolean directBake;
         volatile boolean clientScan;
         volatile String stage="WAITING_PREPARATION";
         final java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
@@ -1828,8 +1859,9 @@ final class TerrainCache {
     private boolean tryDirectBake(TerrainTask task){
         var prepared=task.current.rebaker.prepareOffThread(task.facts);
         if(prepared==null){directMisses.incrementAndGet();return false;}
-        long workBytes=task.factBytes()+prepared.estimatedWorkBytes();
+        long workBytes=task.factBytes()+prepared.estimatedWorkBytes();task.reservedWork=workBytes;
         if(workBytes>captureBytes.limit()||!task.lease.resize(workBytes)){directMemoryFallbacks.incrementAndGet();return false;}
+        task.directBake=true;
         task.prepared=prepared;task.stage="WAITING_BAKE";
         dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.ASSEMBLED);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);
         task.current.activeBakes.incrementAndGet();directBakes.incrementAndGet();
@@ -2655,6 +2687,7 @@ final class TerrainCache {
             gate.put("BUDGET_BEFORE_ANY_START",bakeStarvedTicks);gate.put("started",bakeStartedTotal);
             gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);
             gate.put("offthreadScanFallbacks",offthreadScanFallbacks.get());gate.put("airOutsideCap",airOutsideCap);
+            result.put("bakeMemory",bakeMemoryStats());
             gate.put("directBakes",directBakes.get());gate.put("directMisses",directMisses.get());gate.put("directMemoryFallbacks",directMemoryFallbacks.get());result.put("bakeGate",gate);}
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
