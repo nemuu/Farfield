@@ -67,6 +67,8 @@ public final class TerrainRebaker {
     public static final class ClientPreparationRequired extends RuntimeException {
         ClientPreparationRequired(){super("Native model scan needs the client preparation path",null,false,false);}
     }
+    /** Per potential quad in the bake work estimate; calibrated against measured bake allocation (farfield.calibratedBakeMemory, default off). */
+    private static final long QUAD_WORK_BYTES=Boolean.getBoolean("farfield.calibratedBakeMemory")?128L:768L;
     private static final Class<?> WATER_TINT=FluidTintSources.water().getClass();
     private static final Class<?> CONSTANT_FLUID_TINT=FluidTintSources.constant(0).getClass();
 
@@ -372,7 +374,7 @@ public final class TerrainRebaker {
         public long generation() {return generation;}
         public long estimatedBytes() {return sections.stream().mapToLong(WorldSectionFacts::estimatedBytes).sum()+modelBytes+nativeModels.length*8L+templates.size()*256L;}
         /** Scheduling charge, not a JVM/native allocator hard limit. */
-        public long estimatedWorkBytes() {if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+Math.min(65536,potentialQuads)*768L+nativeModels.length*64L);}
+        public long estimatedWorkBytes() {if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+Math.min(65536,potentialQuads)*QUAD_WORK_BYTES+nativeModels.length*64L);}
         public VoxelTile bake() {
             if(!backgroundSafe)requireClientThread();
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
