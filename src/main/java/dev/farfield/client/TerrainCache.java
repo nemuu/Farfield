@@ -248,6 +248,13 @@ final class TerrainCache {
     private final AtomicLong offthreadScanFallbacks=new AtomicLong();
     /** Bake assembled neighborhoods on the assembling worker when the published resources cover them (default off). */
     private static final boolean DIRECT_BAKE=Boolean.getBoolean("farfield.directBake");
+    /** Known-air results go from the assembling worker straight to commit, outside sectionsPerTick (default off). */
+    private static final boolean DIRECT_AIR=Boolean.getBoolean("farfield.directAir");
+    /** Live on-screen priority uses 3D section distance, matching vanilla's spherical section range (default off). */
+    private static final boolean URGENT_3D=Boolean.getBoolean("farfield.urgent3d");
+    private final AtomicLong directAir=new AtomicLong();
+    /** Client nanoseconds per frame-start step (diagnostic): drain, publish, facts index, bakes, saved rebuilds. */
+    private final long[] frameStepNanos=new long[5];
     private final AtomicLong directBakes=new AtomicLong(),directMisses=new AtomicLong(),directMemoryFallbacks=new AtomicLong();
     /** Diagnostic rows per bake: reserved, fact bytes, estimated work, estimated quads, allocated during bake, tile bytes, direct. */
     private static final int BAKE_MEMORY_ROWS=16384;
@@ -322,6 +329,7 @@ final class TerrainCache {
         finally {long elapsed=System.nanoTime()-started;renderer.chargeClientFrameWork(elapsed);if(TRACE_FRAME_EVENTS){frameStartTraceCalls++;frameStartTraceNanos+=elapsed;}}
     }
 
+    private long frameStep(int index,long started){long now=System.nanoTime();frameStepNanos[index]+=now-started;return now;}
     private void frameStartWork(RenderFrameEvent.Pre event) {
         if(shuttingDown)return;
         if(dormant())return;
@@ -331,15 +339,16 @@ final class TerrainCache {
         if((session==null||session.level!=mc.level)&&!ensureSession(mc))return;
         if(session==null||!currentSession(mc))return;
         if(completions.isEmpty()&&activeBake==null&&readyBakes.isEmpty()&&readyRebuilds.isEmpty()&&dirtyRenderNodes.isEmpty())return;
-        drainCompletions();
-        if(enabled&&!mc.isPaused())publishReadyGeometry(mc);
+        long step=System.nanoTime();
+        drainCompletions();step=frameStep(0,step);
+        if(enabled&&!mc.isPaused())publishReadyGeometry(mc);step=frameStep(1,step);
         // A worker can release its bake reservation between ticks. Continue with
         // this tick's unused allowance instead of leaving the pipeline idle for
         // up to 50 ms. Frame callbacks never mint a new allowance or task quota.
         if(!mc.isPaused()&&!hotLoading&&window!=null&&!session.diagnosticPaused&&renderer.canPrepareClientFrameWork()){
-            pumpFactsIndex();
-            processReadyBakes();
-            if(enabled&&!CACHE_REPLAY)rebakeSavedTerrain();
+            pumpFactsIndex();step=frameStep(2,step);
+            processReadyBakes();step=frameStep(3,step);
+            if(enabled&&!CACHE_REPLAY)rebakeSavedTerrain();frameStep(4,step);
         }
     }
 
@@ -1518,8 +1527,8 @@ final class TerrainCache {
     /** On screen and outside the vanilla render distance, where only LOD geometry draws it. */
     private boolean liveUrgent(LodNodeKey key){
         var screen=liveScreen;if(screen==null)return false;
-        long dx=key.x()-liveCameraX,dz=key.z()-liveCameraZ,near=liveNativeDistance;
-        return dx*dx+dz*dz>near*near&&screen.visible(key);
+        long dx=key.x()-liveCameraX,dy=URGENT_3D?key.y()-liveCameraY:0,dz=key.z()-liveCameraZ,near=liveNativeDistance;
+        return dx*dx+dy*dy+dz*dz>near*near&&screen.visible(key);
     }
     /** I/O owner: decide timed-out views, then dispatch the nearest ready neighborhoods within bounds. */
     private void liveTurn(){
@@ -1878,6 +1887,17 @@ final class TerrainCache {
             if(task.facts.hasKnownAirCore()&&task.lease.resize(task.factBytes()+512L*1024)){
                 task.knownAir=new ChunkCapture.Channel(4096).tile(task.key.x(),task.key.z(),task.key.originBlockY(),16,null);
                 if(!task.lease.resize(task.factBytes()+snapshotBytes(task.knownAir)))throw new IllegalStateException("Empty terrain exceeds reservation");
+            }
+            if(DIRECT_AIR&&task.knownAir!=null){
+                // Empty terrain needs no preparation or bake; only the serial commit remains.
+                var air=task.knownAir;task.knownAir=null;task.stage="WAITING_COMMIT";directAir.incrementAndGet();
+                complete(()->{
+                    if(task.current.cancelled||session!=task.current){retireTask(task);return;}
+                    if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
+                    knownAirRebuilds++;readyRebuilds.addLast(new ReadyRebuild(task,air,System.nanoTime()));
+                    dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.ASSEMBLED);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKED);
+                });
+                return;
             }
             if(DIRECT_BAKE&&task.knownAir==null&&tryDirectBake(task))return;
             task.stage="WAITING_PREPARATION";
@@ -2688,6 +2708,9 @@ final class TerrainCache {
             gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);
             gate.put("offthreadScanFallbacks",offthreadScanFallbacks.get());gate.put("airOutsideCap",airOutsideCap);
             result.put("bakeMemory",bakeMemoryStats());
+            gate.put("directAir",directAir.get());
+            {var steps=new LinkedHashMap<String,Long>();String[] names={"drain","publish","factsIndex","bakes","savedRebuilds"};
+                for(int i=0;i<names.length;i++)steps.put(names[i],frameStepNanos[i]);result.put("frameStepNanos",steps);}
             gate.put("directBakes",directBakes.get());gate.put("directMisses",directMisses.get());gate.put("directMemoryFallbacks",directMemoryFallbacks.get());result.put("bakeGate",gate);}
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
