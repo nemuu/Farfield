@@ -53,6 +53,14 @@ public final class TerrainRebaker {
     private final Biome fallback;
     private final Function<String,Biome> biomeLookup;
     private Preparation preparing;
+    /** One state key's resolution: the parsed state (null if unknown) and the states it adds, with the key each used. */
+    private record KeyResolution(BlockState state,List<BlockState> added,List<String> addedKeys) {}
+    /** Per-state resources a finished preparation resolved. {@code safe} matches the client backgroundSafe checks. */
+    private record StateResources(MaterialResolver.CaptureTemplate template,List<BlockTintSource> tints,Fluid fluidType,FluidModel fluidModel,boolean safe) {}
+    /** Immutable copy-on-write snapshot published by the client thread, read by bake workers (farfield.directBake). */
+    private record Resources(long generation,Function<BlockState,BlockStateModel> models,Map<String,KeyResolution> keys,
+                             Map<BlockState,StateResources> states,Map<String,Biome> biomes) {}
+    private volatile Resources resources;
     /** Scan cells and freeze native models on the bake worker instead of the client thread (default off). */
     public static final boolean OFFTHREAD_SCAN=Boolean.getBoolean("farfield.offthreadPrepare");
     /** The worker scan exceeded the snapshot limit; prepare again on the client to take the compatibility path. */
@@ -98,7 +106,56 @@ public final class TerrainRebaker {
             preparing.modelsPending=true;
             return null;
         }
-        var result=preparing.finish();preparing=null;return result;
+        var result=preparing.finish();
+        if(scale==1)publish(preparing);
+        preparing=null;return result;
+    }
+    /** Client thread: merge a finished preparation's resolutions into the worker-visible snapshot. */
+    private void publish(Preparation done){
+        long generation=MaterialResolver.generation();if(done.generation!=generation)return;
+        var current=resources;if(current!=null&&current.generation!=generation)current=null;
+        boolean grows=current==null;
+        if(!grows)for(var key:done.resolutions.keySet())if(!current.keys.containsKey(key)){grows=true;break;}
+        if(!grows)for(var key:done.resolvedBiomes.keySet())if(!current.biomes.containsKey(key)){grows=true;break;}
+        if(!grows)return;
+        var keys=new HashMap<String,KeyResolution>(current==null?Map.of():current.keys);
+        var states=new IdentityHashMap<BlockState,StateResources>(current==null?Map.of():current.states);
+        var biomes=new HashMap<String,Biome>(current==null?Map.of():current.biomes);
+        keys.putAll(done.resolutions);biomes.putAll(done.resolvedBiomes);
+        for(var entry:done.templates.entrySet()){
+            var state=entry.getKey();var fluid=state.getFluidState().isEmpty()?null:state.getFluidState().getType();
+            states.putIfAbsent(state,new StateResources(entry.getValue(),done.tintSources.getOrDefault(state,List.of()),fluid,
+                    fluid==null?null:done.fluidModels.get(fluid),!done.unsafe.contains(state)));
+        }
+        Function<BlockState,BlockStateModel> models=current!=null?current.models:Minecraft.getInstance().getModelManager().getBlockStateModelSet()::get;
+        resources=new Resources(generation,models,java.util.Collections.unmodifiableMap(keys),java.util.Collections.unmodifiableMap(states),java.util.Collections.unmodifiableMap(biomes));
+    }
+    /**
+     * Any thread: the preparation the client would produce for one section, built from the published snapshot, with the
+     * cell scan deferred to {@link PreparedBake#bake()}. Null when anything is unresolved or not background safe.
+     */
+    public PreparedBake prepareOffThread(WorldSectionFacts facts){
+        var r=resources;if(r==null||r.generation!=MaterialResolver.generation())return null;
+        var resolvedStates=new HashMap<String,BlockState>();resolvedStates.put("minecraft:air",Blocks.AIR.defaultBlockState());
+        var keys=new IdentityHashMap<BlockState,String>();var templates=new IdentityHashMap<BlockState,MaterialResolver.CaptureTemplate>();
+        var tints=new IdentityHashMap<BlockState,List<BlockTintSource>>();var fluidModels=new IdentityHashMap<Fluid,FluidModel>();
+        for(var key:facts.blockStates()){
+            if(resolvedStates.containsKey(key))continue;
+            var resolution=r.keys.get(key);if(resolution==null)return null;
+            resolvedStates.put(key,resolution.state());
+            for(int i=0;i<resolution.added().size();i++){
+                var state=resolution.added().get(i);var res=r.states.get(state);
+                if(res==null||!res.safe())return null;
+                keys.putIfAbsent(state,resolution.addedKeys().get(i));templates.put(state,res.template());tints.put(state,res.tints());
+                if(res.fluidModel()!=null)fluidModels.put(res.fluidType(),res.fluidModel());
+            }
+        }
+        var biomes=new HashMap<String,Biome>();
+        for(var key:facts.biomes()){if(biomes.containsKey(key))continue;var biome=r.biomes.get(key);if(biome==null)return null;biomes.put(key,biome);}
+        var sections=List.of(facts);
+        return new PreparedBake(sections,r.generation,java.util.Collections.unmodifiableMap(resolvedStates),Map.copyOf(biomes),Map.copyOf(keys),
+                Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tints),new BlockStateModel[4096],true,cardinal,blend,fallback,
+                0,estimateQuads(sections,resolvedStates),ambientOcclusion,1,r.models);
     }
     public boolean preparationWaitingForModels() { return preparing!=null && preparing.modelsPending; }
     public void cancelPreparation() { requireClientThread(); preparing=null; }
@@ -138,6 +195,8 @@ public final class TerrainRebaker {
         final Map<BlockState,MaterialResolver.CaptureTemplate> templates=new IdentityHashMap<>();
         final Map<Fluid,FluidModel> fluidModels=new IdentityHashMap<>();
         final Map<BlockState,List<BlockTintSource>> tintSources=new IdentityHashMap<>();
+        final Map<String,KeyResolution> resolutions=new HashMap<>();
+        final java.util.Set<BlockState> unsafe=java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         final FrozenNativeModels snapshots=new FrozenNativeModels();
         final BlockStateModel[] nativeModels;
         final List<BlockState> needed=new ArrayList<>();
@@ -169,8 +228,8 @@ public final class TerrainRebaker {
         }
         void add(BlockState state,String key) {
             if(keys.putIfAbsent(state,key)==null)needed.add(state);
-            if(!state.getBlock().getClass().getName().startsWith("net.minecraft.world.level.block."))backgroundSafe=false;
-            if(!state.getFluidState().isEmpty() && !state.getFluidState().getType().getClass().getName().startsWith("net.minecraft.world.level.material."))backgroundSafe=false;
+            if(!state.getBlock().getClass().getName().startsWith("net.minecraft.world.level.block.")){backgroundSafe=false;unsafe.add(state);}
+            if(!state.getFluidState().isEmpty() && !state.getFluidState().getType().getClass().getName().startsWith("net.minecraft.world.level.material.")){backgroundSafe=false;unsafe.add(state);}
         }
         boolean advance() {
             modelsPending=false;long deadline=System.nanoTime()+2_000_000;int operations=0;
@@ -178,9 +237,12 @@ public final class TerrainRebaker {
                 String key=stateKeys.get(stateCursor++);
                 if(resolvedStates.containsKey(key))continue;
                 var state=state(key);resolvedStates.put(key,state);
-                if(state!=null) {add(state,key);if(!state.getFluidState().isEmpty()) {
-                    var legacy=state.getFluidState().createLegacyBlock();add(legacy,MaterialResolver.key(legacy));
+                var added=new ArrayList<BlockState>(2);var addedKeys=new ArrayList<String>(2);
+                if(state!=null) {add(state,key);added.add(state);addedKeys.add(key);if(!state.getFluidState().isEmpty()) {
+                    var legacy=state.getFluidState().createLegacyBlock();var legacyKey=MaterialResolver.key(legacy);
+                    add(legacy,legacyKey);added.add(legacy);addedKeys.add(legacyKey);
                 }}
+                resolutions.put(key,new KeyResolution(state,List.copyOf(added),List.copyOf(addedKeys)));
             }
             if(stateCursor<stateKeys.size())return false;
             world.resolvePalettes();
@@ -195,12 +257,12 @@ public final class TerrainRebaker {
                 if(!MaterialResolver.prepare(key)) {modelsPending=true;modelCursor++;continue;}
                 var template=MaterialResolver.snapshot(state); templates.put(state,template);
                 tintSources.put(state,template.sources());
-                for(var source:template.sources())if(!standardTint(source))backgroundSafe=false;
-                if(template.fluid()!=null && !standardTint(template.fluid().fluidTintSource()))backgroundSafe=false;
+                for(var source:template.sources())if(!standardTint(source)){backgroundSafe=false;unsafe.add(state);}
+                if(template.fluid()!=null && !standardTint(template.fluid().fluidTintSource())){backgroundSafe=false;unsafe.add(state);}
                 if(!state.getFluidState().isEmpty()) {
                     var fluid=Minecraft.getInstance().getModelManager().getFluidStateModelSet().get(state.getFluidState());
                     fluidModels.put(state.getFluidState().getType(),fluid);
-                    if(fluid.customRenderer()!=null || !standardTint(fluid.fluidTintSource()))backgroundSafe=false;
+                    if(fluid.customRenderer()!=null || !standardTint(fluid.fluidTintSource())){backgroundSafe=false;unsafe.add(state);}
                 }
                 modelCursor++;
             }
@@ -222,23 +284,25 @@ public final class TerrainRebaker {
             return cellCursor==count;
         }
         /** Scheduling estimate for a deferred scan: six faces per model cell, sixteen per fluid cell. */
-        private long estimateQuads(){
-            long quads=0;
-            for(var section:sections){
-                var keys=section.blockStates();var weight=new int[keys.length];
-                for(int i=0;i<keys.length;i++){var state=resolvedStates.get(keys[i]);
-                    if(state==null||state.isAir())continue;
-                    weight[i]=(state.getRenderShape()==RenderShape.MODEL?6:0)+(state.getFluidState().isEmpty()?0:16);}
-                for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){int id=section.blockIdAt(x,y,z);if(id>=0)quads+=weight[id];}
-            }
-            return quads;
-        }
+        private long estimateQuads(){return TerrainRebaker.estimateQuads(sections,resolvedStates);}
         PreparedBake finish() {
             return new PreparedBake(sections,generation,java.util.Collections.unmodifiableMap(new HashMap<>(resolvedStates)),
                     Map.copyOf(resolvedBiomes),Map.copyOf(keys),Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tintSources),
                     nativeModels,backgroundSafe,cardinal,scale>1?0:blend,fallback,snapshots.estimatedBytes(),potentialQuads,ambientOcclusion,scale,
                     backgroundSafe&&scale==1?deferredModels:null);
         }
+    }
+    /** Scheduling estimate for a deferred scan: six faces per model cell, sixteen per fluid cell. */
+    private static long estimateQuads(List<WorldSectionFacts> sections,Map<String,BlockState> resolvedStates){
+        long quads=0;
+        for(var section:sections){
+            var keys=section.blockStates();var weight=new int[keys.length];
+            for(int i=0;i<keys.length;i++){var state=resolvedStates.get(keys[i]);
+                if(state==null||state.isAir())continue;
+                weight[i]=(state.getRenderShape()==RenderShape.MODEL?6:0)+(state.getFluidState().isEmpty()?0:16);}
+            for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){int id=section.blockIdAt(x,y,z);if(id>=0)quads+=weight[id];}
+        }
+        return quads;
     }
     /** Freezes one cell's native model; returns its potential quad count. Shared by client and worker scans. */
     private static long freezeCell(int index,BlockPos.MutableBlockPos pos,BlockAndTintGetter world,Function<BlockState,BlockStateModel> models,

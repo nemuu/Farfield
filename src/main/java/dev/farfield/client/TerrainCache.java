@@ -238,10 +238,17 @@ final class TerrainCache {
     private static final int REBAKE_BATCH_SIZE=8,REBAKE_PREFETCH_LIMIT=16;
     private final TickWorkBudget clientWorkBudget=new TickWorkBudget(4_000_000L);
     private int bakesStartedThisTick;
+    /** Known-air rebuilds skip baking; with this switch they stop using sectionsPerTick slots (default off). */
+    private static final boolean AIR_OUTSIDE_TICK_CAP=Boolean.getBoolean("farfield.airOutsideTickCap");
+    private static final int AIR_PER_TICK=256;
+    private int airStartedThisTick;private long airOutsideCap;
     /** Why the last bake-start pass of a tick stopped; counted once per tick (diagnostic only). */
     private enum BakeStop { NOT_RUN, EMPTY, TICK_CAP, BUDGET, MEMORY, SLOTS, MODELS }
     private BakeStop bakeStop=BakeStop.NOT_RUN;
     private final AtomicLong offthreadScanFallbacks=new AtomicLong();
+    /** Bake assembled neighborhoods on the assembling worker when the published resources cover them (default off). */
+    private static final boolean DIRECT_BAKE=Boolean.getBoolean("farfield.directBake");
+    private final AtomicLong directBakes=new AtomicLong(),directMisses=new AtomicLong(),directMemoryFallbacks=new AtomicLong();
     private final long[] bakeStopTicks=new long[BakeStop.values().length];
     private long bakeStarvedTicks,bakePrepareCalls,bakePrepareNanos,bakeStartedTotal;
     private long loadOverflowBatches;
@@ -399,7 +406,7 @@ final class TerrainCache {
         if(bakeStop==BakeStop.BUDGET&&bakesStartedThisTick==0)bakeStarvedTicks++;
         bakeStop=BakeStop.NOT_RUN;
         clientWorkBudget.nextTick();
-        bakesStartedThisTick=0;
+        bakesStartedThisTick=0;airStartedThisTick=0;
         restoreNativeSources(session);pumpNativeFacts(session);
         if(!mc.isPaused()){
             // Rotate only when work is allowed: tick parity can lock to an overrun's recovery period.
@@ -1566,7 +1573,11 @@ final class TerrainCache {
                 if(task.knownAir!=null){
                     dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKED);
                     task.stage="WAITING_COMMIT";readyRebuilds.addLast(new ReadyRebuild(task,task.knownAir,System.nanoTime()));
-                    task.knownAir=null;knownAirRebuilds++;activeBake=null;bakesStartedThisTick++;continue;
+                    task.knownAir=null;knownAirRebuilds++;activeBake=null;
+                    // Still bounded per tick: each one becomes a commit and an upload.
+                    if(AIR_OUTSIDE_TICK_CAP&&airStartedThisTick<AIR_PER_TICK){airStartedThisTick++;airOutsideCap++;}
+                    else bakesStartedThisTick++;
+                    continue;
                 }
                 if(task.prepared==null){
                     if(!ensureBakeRoom(task,task.factBytes()+BAKE_WORK_BYTES)){bakeStop=BakeStop.MEMORY;return;}
@@ -1813,6 +1824,17 @@ final class TerrainCache {
     }
 
     /** Pure assembly runs on the shared CPU service; only already-materialized legacy facts take the I/O fast path. */
+    /** TERRAIN worker: prepare from published resources and bake here. False leaves the task to the client path. */
+    private boolean tryDirectBake(TerrainTask task){
+        var prepared=task.current.rebaker.prepareOffThread(task.facts);
+        if(prepared==null){directMisses.incrementAndGet();return false;}
+        long workBytes=task.factBytes()+prepared.estimatedWorkBytes();
+        if(workBytes>captureBytes.limit()||!task.lease.resize(workBytes)){directMemoryFallbacks.incrementAndGet();return false;}
+        task.prepared=prepared;task.stage="WAITING_BAKE";
+        dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.ASSEMBLED);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);
+        task.current.activeBakes.incrementAndGet();directBakes.incrementAndGet();
+        bakeTask(task);return true;
+    }
     private void assembleSavedTerrain(TerrainTask task){
         long started=PerformanceMetrics.start();
         try{
@@ -1825,6 +1847,7 @@ final class TerrainCache {
                 task.knownAir=new ChunkCapture.Channel(4096).tile(task.key.x(),task.key.z(),task.key.originBlockY(),16,null);
                 if(!task.lease.resize(task.factBytes()+snapshotBytes(task.knownAir)))throw new IllegalStateException("Empty terrain exceeds reservation");
             }
+            if(DIRECT_BAKE&&task.knownAir==null&&tryDirectBake(task))return;
             task.stage="WAITING_PREPARATION";
             complete(()->{
                 if(task.current.cancelled||session!=task.current){retireTask(task);return;}
@@ -2631,7 +2654,8 @@ final class TerrainCache {
         {var gate=new LinkedHashMap<String,Long>();for(var stop:BakeStop.values())gate.put(stop.name(),bakeStopTicks[stop.ordinal()]);
             gate.put("BUDGET_BEFORE_ANY_START",bakeStarvedTicks);gate.put("started",bakeStartedTotal);
             gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);
-            gate.put("offthreadScanFallbacks",offthreadScanFallbacks.get());result.put("bakeGate",gate);}
+            gate.put("offthreadScanFallbacks",offthreadScanFallbacks.get());gate.put("airOutsideCap",airOutsideCap);
+            gate.put("directBakes",directBakes.get());gate.put("directMisses",directMisses.get());gate.put("directMemoryFallbacks",directMemoryFallbacks.get());result.put("bakeGate",gate);}
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
         result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
