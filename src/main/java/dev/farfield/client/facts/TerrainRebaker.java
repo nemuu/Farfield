@@ -68,6 +68,12 @@ public final class TerrainRebaker {
      * edge of known terrain: unlit it draws as a black wall until the neighbor arrives and the face is culled.
      */
     private static final boolean LIT_FRONTIER=Boolean.getBoolean("farfield.litFrontier");
+    /**
+     * Skip the 13 light lookups of an opaque, dark cell whose six known neighbours are opaque and dark too (default
+     * off): no light reaches it, so its light and face lights are 0 either way. Most cells under the surface qualify.
+     */
+    private static final boolean ENCLOSED_DARK=Boolean.getBoolean("farfield.enclosedDark");
+    private static final net.minecraft.core.Direction[] NEIGHBOURS=net.minecraft.core.Direction.values();
     /** The worker scan exceeded the snapshot limit; prepare again on the client to take the compatibility path. */
     public static final class ClientPreparationRequired extends RuntimeException {
         ClientPreparationRequired(){super("Native model scan needs the client preparation path",null,false,false);}
@@ -484,7 +490,7 @@ public final class TerrainRebaker {
                 details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1,
                         new ModelBlockRenderer(ambientOcclusion,false,colors),new FluidRenderer(new FluidStateModelSet(fluidModels,fallbackFluid)),access);
             } else details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1);
-            var pos=new BlockPos.MutableBlockPos();
+            var pos=new BlockPos.MutableBlockPos();var neighbour=new BlockPos.MutableBlockPos();
             for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
                 pos.set(originX+x,minY+y,originZ+z);String key=world.sourceState(pos);
                 if(key==null)throw new IllegalArgumentException("Unknown source inside section core at "+pos);
@@ -493,12 +499,13 @@ public final class TerrainRebaker {
                 boolean visible=state==null || entityProxy || state.getRenderShape()!=RenderShape.INVISIBLE;
                 boolean hasFluid=state!=null && !state.getFluidState().isEmpty();
                 if(!visible && !hasFluid)continue;
-                int index=x+z*16+y*256,light=ChunkCapture.captureLight(world,pos);
+                boolean dark=ENCLOSED_DARK&&backgroundSafe&&state!=null&&!entityProxy&&!hasFluid&&enclosed(world,state,pos,neighbour);
+                int index=x+z*16+y*256,light=dark?0:ChunkCapture.captureLight(world,pos);
                 if(state==null)solid.setMissing(index,key,light);
                 else {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
-                    else if(visible)set(solid,index,state,world,pos,light);
-                    if(hasFluid)set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light);
+                    else if(visible)set(solid,index,state,world,pos,light,dark);
+                    if(hasFluid)set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false);
                     if(details!=null){long detailStarted=System.nanoTime();details.captureCell(x,y,z,index);detailNanos+=System.nanoTime()-detailStarted;}
                 }
             }
@@ -510,11 +517,21 @@ public final class TerrainRebaker {
             return tile;
         }
         private static long bakeStage(int index,long started){long now=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(index,now-started);return now;}
-        private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light) {
+        private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light,boolean dark) {
             if(!backgroundSafe) {channel.set(index,state,world,pos,light);return;}
             var map=state.getMapColor(world,pos);var template=templates.get(state);
+            // setPrepared already stores the uniform face light of a dark cell (0).
             channel.setPrepared(index,map==MapColor.NONE?0x858585:map.col,template.capture(state,world,pos),light);
-            channel.setFaceLights(index,ChunkCapture.captureFaceLights(world,pos,state));
+            if(!dark)channel.setFaceLights(index,ChunkCapture.captureFaceLights(world,pos,state));
+        }
+        /** Opaque and dark, inside six known opaque, dark neighbours: unknown or open neighbours keep the full lookup. */
+        private static boolean enclosed(FactsWorld world,BlockState state,BlockPos pos,BlockPos.MutableBlockPos neighbour) {
+            if(state.getLightDampening()<15||state.getLightEmission()>0)return false;
+            for(var direction:NEIGHBOURS){
+                var next=world.resolvedState(neighbour.setWithOffset(pos,direction));
+                if(next==null||next.getLightDampening()<15||next.getLightEmission()>0)return false;
+            }
+            return true;
         }
     }
     private static final class FactsWorld implements BlockAndTintGetter {
