@@ -19,6 +19,11 @@ final class CoarseStream implements AutoCloseable {
     private static final int PREVIEW_MIN_RADIUS=FAST?0:64;
     /** Fast mode estimates a missing fine node through its ancestor at this level: one sample set covers 16 or 64 fine nodes. */
     private static final int PREVIEW_MIN_LEVEL=FAST?Math.clamp(Integer.getInteger("farfield.server.previewLevel",3),1,CoarseColumn.MAX_LEVEL):1;
+    /**
+     * Fast mode first estimates the ancestor at this coarser level (0: off), so an area is covered within a few
+     * estimates and then refined at PREVIEW_MIN_LEVEL; the client keeps the coarse estimate until its subtree is ready.
+     */
+    private static final int PREVIEW_COARSE_LEVEL=FAST?Math.clamp(Integer.getInteger("farfield.server.previewCoarseLevel",5),0,CoarseColumn.MAX_LEVEL):0;
     /** Ancestor estimates requested for missing demanded nodes; demanded on their own behalf. */
     private final Set<CoarseOrder.Key> previewTargets=new HashSet<>();
     private final ServerPlayer player;private final UUID nonce;private final int radius;
@@ -124,6 +129,12 @@ final class CoarseStream implements AutoCloseable {
                 // Fast mode also estimates partially saved nodes; the client keeps such an estimate until real terrain covers it.
                 if((FAST||result.knownChildren()==0)&&key.outside(x,z,PREVIEW_MIN_RADIUS)&&previewEnabled()){
                     var target=key;while(target.level()<PREVIEW_MIN_LEVEL)target=target.parent();
+                    if(PREVIEW_COARSE_LEVEL>target.level()){
+                        var coarse=target;while(coarse.level()<PREVIEW_COARSE_LEVEL)coarse=coarse.parent();
+                        if(!previewSent.contains(coarse)&&!pending.containsKey(coarse)&&!inTransfer(coarse)&&previewTargets.size()<CoarseOrder.MAX_NODES){
+                            previewTargets.add(coarse);startPreview(coarse);
+                        }
+                    }
                     if(target!=key){if(previewTargets.size()>=CoarseOrder.MAX_NODES)return;previewTargets.add(target);}
                     if(!previewSent.contains(target)&&!pending.containsKey(target)&&!inTransfer(target))startPreview(target);
                 }

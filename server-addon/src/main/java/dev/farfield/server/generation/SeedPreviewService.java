@@ -32,6 +32,14 @@ public final class SeedPreviewService implements AutoCloseable {
         // priority generation and the client's bake workers starved it whenever native supply ran at full concurrency.
         t.setPriority(FAST?Thread.NORM_PRIORITY:Thread.MIN_PRIORITY);return t;});
     private volatile boolean closed;private long bytes,completed,failed,cancelled,hits;private final java.util.concurrent.atomic.AtomicLong sampled=new java.util.concurrent.atomic.AtomicLong();
+    /**
+     * Fast mode runs jobs to completion in priority order instead of interleaving their steps: coarser nodes first
+     * (one estimate covers more of the screen), then the oldest request. Each executor task runs one step of the best job.
+     */
+    private final PriorityQueue<Job> runnable=new PriorityQueue<>(Comparator.comparingInt((Job job)->-job.key.node.level()).thenComparingLong(job->job.order));
+    private long submitted;
+    private void enqueue(Job job){synchronized(runnable){runnable.add(job);}worker.execute(this::stepBest);}
+    private void stepBest(){Job job;synchronized(runnable){job=runnable.poll();}if(job!=null)step(job);}
     public SeedPreviewService(MinecraftServer server,GenerationService generation){this.server=server;this.generation=generation;worker.setRemoveOnCancelPolicy(true);worker.setKeepAliveTime(1,TimeUnit.SECONDS);worker.allowCoreThreadTimeOut(true);}
     public int availability(ServerLevel level){
         if(!generation.settings().allowSeedPreview())return SERVER_DISABLED;
@@ -45,14 +53,15 @@ public final class SeedPreviewService implements AutoCloseable {
         var key=new Key(level,node);var old=cache.get(key);if(old!=null){hits++;return SharedRequests.Subscription.completed(old);}
         if(requests.containsKey(key))return requests.subscribe(key);
         if(jobs.size()>=JOBS)return SharedRequests.Subscription.failed(new RejectedExecutionException("Preview slots full"));
-        var sub=requests.subscribe(key);var job=new Job(key);jobs.put(key,job);worker.execute(()->step(job));return sub;
+        var sub=requests.subscribe(key);var job=new Job(key);job.order=submitted++;jobs.put(key,job);
+        if(FAST)enqueue(job);else worker.execute(()->step(job));return sub;
     }
     private void abandon(Key key){owner();var job=jobs.remove(key);if(job!=null){job.cancelled=true;cancelled++;}}
     private final class Job {
         final Key key;final SeedPreviewBuild build;final NoiseBasedChunkGenerator generator;
         final net.minecraft.world.level.levelgen.RandomState random;
         final LevelHeightAccessor extent;final boolean overworld;
-        net.minecraft.world.level.biome.BiomeResolver biomes;volatile boolean cancelled;
+        net.minecraft.world.level.biome.BiomeResolver biomes;volatile boolean cancelled;long order;
         final Map<net.minecraft.world.level.block.state.BlockState,String> states=new IdentityHashMap<>();
         Job(Key key){this.key=key;var level=key.level;generator=(NoiseBasedChunkGenerator)level.getChunkSource().getGenerator();random=level.getChunkSource().randomState();
             extent=LevelHeightAccessor.create(level.getMinY(),level.getHeight());overworld=level.dimension().equals(net.minecraft.world.level.Level.OVERWORLD);
@@ -79,7 +88,7 @@ public final class SeedPreviewService implements AutoCloseable {
         try{
             int before=job.build.sampledColumns();boolean done=job.build.step(job::sample,STEP_COLUMNS,STEP_NANOS);sampled.addAndGet(job.build.sampledColumns()-before);
             if(closed||job.cancelled)return;
-            if(!done){if(FAST)worker.execute(()->step(job));else worker.schedule(()->step(job),2,TimeUnit.MILLISECONDS);return;}
+            if(!done){if(FAST)enqueue(job);else worker.schedule(()->step(job),2,TimeUnit.MILLISECONDS);return;}
             var encoded=CoarseCodec.encode(job.build.result());if(encoded.wireBytes()>2*1024*1024)throw new IOException("Preview transfer too large");
             var value=new VersionedColumn(generation.revisionClock().next(),encoded);
             completions.add(()->finish(job,value,null));
@@ -95,5 +104,5 @@ public final class SeedPreviewService implements AutoCloseable {
     public void tick(){owner();for(int i=0;i<16;i++){var completion=completions.poll();if(completion==null)break;completion.run();}}
     public Map<String,Object> status(){return Map.of("pending",jobs.size(),"completed",completed,"failed",failed,"cancelled",cancelled,"cacheHits",hits,"cacheBytes",bytes,"sampledColumns",sampled.get(),"workers",WORKERS);}
     private void owner(){if(!server.isSameThread())throw new IllegalStateException("Preview owner is server thread");}
-    @Override public void close(){owner();closed=true;jobs.values().forEach(j->j.cancelled=true);jobs.clear();requests.cancelAll();worker.shutdownNow();completions.clear();cache.clear();bytes=0;}
+    @Override public void close(){owner();closed=true;jobs.values().forEach(j->j.cancelled=true);jobs.clear();requests.cancelAll();worker.shutdownNow();synchronized(runnable){runnable.clear();}completions.clear();cache.clear();bytes=0;}
 }
