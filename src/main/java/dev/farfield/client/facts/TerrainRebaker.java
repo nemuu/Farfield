@@ -69,6 +69,9 @@ public final class TerrainRebaker {
     }
     /** Per potential quad in the bake work estimate; calibrated against measured bake allocation (farfield.calibratedBakeMemory, default off). */
     private static final long QUAD_WORK_BYTES=Boolean.getBoolean("farfield.calibratedBakeMemory")?128L:768L;
+    /** Diagnostic nanoseconds per bake stage: setup, model scan, cell capture, native detail, tile assembly; and bake count. */
+    private static final java.util.concurrent.atomic.AtomicLongArray BAKE_STAGE_NANOS=new java.util.concurrent.atomic.AtomicLongArray(6);
+    public static long[] bakeStageNanos(){var out=new long[6];for(int i=0;i<6;i++)out[i]=BAKE_STAGE_NANOS.get(i);return out;}
     private static final Class<?> WATER_TINT=FluidTintSources.water().getClass();
     private static final Class<?> CONSTANT_FLUID_TINT=FluidTintSources.constant(0).getClass();
 
@@ -375,22 +378,28 @@ public final class TerrainRebaker {
         public long estimatedBytes() {return sections.stream().mapToLong(WorldSectionFacts::estimatedBytes).sum()+modelBytes+nativeModels.length*8L+templates.size()*256L;}
         /** Scheduling charge, not a JVM/native allocator hard limit. */
         public long estimatedWorkBytes() {if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+Math.min(65536,potentialQuads)*QUAD_WORK_BYTES+nativeModels.length*64L);}
-        public VoxelTile bake() {
+        public VoxelTile bake() {return bake(true);}
+        /** The same cells, materials and light without native model detail: every block is its full-cell proxy. */
+        public VoxelTile bakePreview() {return bake(false);}
+        private VoxelTile bake(boolean detail) {
             if(!backgroundSafe)requireClientThread();
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
+            long stage=System.nanoTime(),detailNanos=0;
             var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback,scale);
-            world.resolvePalettes();
+            world.resolvePalettes();world.extrapolateUnknownLight=!detail;
             var first=sections.getFirst();int minY=first.key().originBlockY(),height=sections.size()*16;
             int originX=first.key().x()*16,originZ=first.key().z()*16;
-            if(deferredModels!=null){
+            stage=bakeStage(0,stage);
+            if(detail&&deferredModels!=null){
                 var snapshots=new FrozenNativeModels();var scan=new BlockPos.MutableBlockPos();
                 try {for(int index=0;index<nativeModels.length;index++)freezeCell(index,scan,world,deferredModels,snapshots,nativeModels,originX,minY,originZ);}
                 catch(FrozenNativeModels.CapacityException limit) {throw new ClientPreparationRequired();}
                 if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during model scan");
             }
+            stage=bakeStage(1,stage);
             var solid=new ChunkCapture.Channel(height*256);var fluid=new ChunkCapture.Channel(height*256);
             NativeDetailCapture details;
-            if(scale>1)details=null;
+            if(scale>1||!detail)details=null;
             else if(backgroundSafe) {
                 var access=new NativeDetailCapture.ModelAccess() {
                     @Override public String key(BlockState state) {return keys.get(state);}
@@ -420,14 +429,17 @@ public final class TerrainRebaker {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
                     else if(visible)set(solid,index,state,world,pos,light);
                     if(hasFluid)set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light);
-                    if(details!=null)details.captureCell(x,y,z,index);
+                    if(details!=null){long detailStarted=System.nanoTime();details.captureCell(x,y,z,index);detailNanos+=System.nanoTime()-detailStarted;}
                 }
             }
+            long cells=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(2,cells-stage-detailNanos);BAKE_STAGE_NANOS.addAndGet(3,detailNanos);stage=cells;
             var tile=solid.tile(first.key().x(),first.key().z(),minY,height,details);
             if(fluid.any())tile=tile.withFluid(fluid.tile(first.key().x(),first.key().z(),minY,height,null));
+            bakeStage(4,stage);BAKE_STAGE_NANOS.incrementAndGet(5);
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during bake");
             return tile;
         }
+        private static long bakeStage(int index,long started){long now=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(index,now-started);return now;}
         private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light) {
             if(!backgroundSafe) {channel.set(index,state,world,pos,light);return;}
             var map=state.getMapColor(world,pos);var template=templates.get(state);
@@ -451,6 +463,8 @@ public final class TerrainRebaker {
             this.sections=sections;first=sections.getFirst();this.states=states;this.biomes=biomes;
             this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;this.scale=scale;
         }
+        /** Previews only: an uncaptured neighbor cell takes the light of the nearest core cell instead of darkness. */
+        private boolean extrapolateUnknownLight;
         /** Only called after every palette key has been resolved on the resource owner. */
         private void resolvePalettes() {
             if(palettes!=null)return;
@@ -494,6 +508,7 @@ public final class TerrainRebaker {
             var facts = section(pos);
             if (!contains(facts, pos)) return 0;
             int x = pos.getX() - facts.key().x() * 16, y = pos.getY() - facts.key().originBlockY(), z = pos.getZ() - facts.key().z() * 16;
+            if (extrapolateUnknownLight && !known(pos)) { x = Math.clamp(x, 0, 15); y = Math.clamp(y, 0, 15); z = Math.clamp(z, 0, 15); }
             return Math.max(0, layer == LightLayer.SKY ? facts.skyLightAt(x, y, z) : facts.blockLightAt(x, y, z));
         }
         @Override public int getRawBrightness(BlockPos pos, int darkening) {

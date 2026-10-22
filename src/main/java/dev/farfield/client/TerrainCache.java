@@ -252,6 +252,22 @@ final class TerrainCache {
     private static final boolean DIRECT_BAKE=Boolean.getBoolean("farfield.directBake");
     /** Known-air results go from the assembling worker straight to commit, outside sectionsPerTick (default off). */
     private static final boolean DIRECT_AIR=Boolean.getBoolean("farfield.directAir");
+    /**
+     * Two-stage live rebuilding (default off): each newly captured section first gets a cheap preview without native
+     * model detail, built from whatever neighbors are captured, meshed and shown from memory only (never stored,
+     * cached or checkpointed); the full bake replaces it. Needs liveRebuild and directBake.
+     */
+    private static final boolean FAST_PREVIEW=Boolean.getBoolean("farfield.fastPreview");
+    /** Diagnostic: preview every captured section instead of only urgent ones. */
+    private static final boolean PREVIEW_ALL=Boolean.getBoolean("farfield.previewAll");
+    private static final int PREVIEW_ATTEMPTS=20,PREVIEW_RETRY_TICKS=4,PREVIEW_WARMUP_LIMIT=32;
+    private final AtomicInteger previewInFlight=new AtomicInteger();
+    private final AtomicLong previewDispatched=new AtomicLong(),previewBuilt=new AtomicLong(),previewMisses=new AtomicLong(),
+            previewAir=new AtomicLong(),previewSuperseded=new AtomicLong(),previewInstalled=new AtomicLong(),previewWarmed=new AtomicLong();
+    /** Client thread: resident tiles that are previews, and whether putResident is installing one. */
+    private final HashSet<LodNodeKey> previewResident=new HashSet<>();
+    private boolean installingPreview;
+    private record PreviewRequest(LodNodeKey key,long priority,int attempt,long notBefore) {}
     /** Live on-screen priority uses 3D section distance, matching vanilla's spherical section range (default off). */
     private static final boolean URGENT_3D=Boolean.getBoolean("farfield.urgent3d");
     private final AtomicLong directAir=new AtomicLong();
@@ -451,7 +467,7 @@ final class TerrainCache {
             boolean liveFirst=captureFirst;
             if(clientWorkBudget.canStart())captureFirst=!captureFirst;
             if(liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
-            if(!hotLoading)processReadyBakes();
+            if(!hotLoading){warmPreviewResources();processReadyBakes();}
             if(!hotLoading&&enabled&&!CACHE_REPLAY)rebakeSavedTerrain();
             if(!liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
         }
@@ -1475,6 +1491,9 @@ final class TerrainCache {
             var liveFallbacks=new ArrayList<LodNodeKey>();
             if(LIVE_REBUILD){
                 for(var core:latest)current.liveWindow.put(core.key(),current.facts.revisionOf(core.key()),core.source());
+                // Only on-screen LOD-drawn sections get a preview; the rest go straight to their full bake.
+                if(FAST_PREVIEW)for(var key:changed)if(key.level()==0&&(PREVIEW_ALL||liveUrgent(key))&&current.previewRequested.add(key))
+                    current.previewReady.add(new PreviewRequest(key,livePriority(key),0,0));
                 acceptLive(current,liveScheduler(current).touched(views,System.nanoTime(),current.facts::revisionOf,this::liveUrgent),liveFallbacks);
             }
             if(dev.farfield.diagnostics.LiveRebuildProbe.enabled()){
@@ -1533,6 +1552,105 @@ final class TerrainCache {
         long dx=key.x()-liveCameraX,dy=URGENT_3D?key.y()-liveCameraY:0,dz=key.z()-liveCameraZ,near=liveNativeDistance;
         return dx*dx+dy*dy+dz*dz>near*near&&screen.visible(key);
     }
+    /** On-screen LOD-drawn views first, each tier nearest first. */
+    private long livePriority(LodNodeKey key){
+        long dx=key.x()-liveCameraX,dy=key.y()-liveCameraY,dz=key.z()-liveCameraZ;
+        return (liveUrgent(key)?0:1L<<40)+dx*dx+dz*dz+dy*dy;
+    }
+    /** I/O owner: dispatch queued previews ahead of full rebuilds. Returns how many were dispatched. */
+    private int dispatchPreviews(Session current){
+        int limit=TerrainWorkExecutor.workers()*4,dispatched=0,scanned=0;var waiting=new ArrayList<PreviewRequest>();
+        try{
+        while(dispatched<128&&scanned++<1024&&previewInFlight.get()<limit&&!current.previewReady.isEmpty()){
+            var next=current.previewReady.peek();var key=next.key();
+            if(next.notBefore()>liveTick){waiting.add(current.previewReady.poll());continue;}
+            if(current.detailed.contains(key)){current.previewReady.poll();previewSuperseded.incrementAndGet();continue;}
+            var center=current.liveWindow.get(key);
+            if(center==null){current.previewReady.poll();continue;} // evicted: the full rebuild path owns it
+            if(!center.core().hasBlocks()){current.previewReady.poll();previewAir.incrementAndGet();continue;} // nothing to draw
+            if(TerrainWorkExecutor.remainingCapacity()<1)break;
+            var cores=new HashMap<LodNodeKey,dev.farfield.lod.facts.CoreSectionSource>();
+            for(int dy=-1;dy<=1;dy++)for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++){
+                var at=new LodNodeKey(0,key.x()+dx,key.y()+dy,key.z()+dz);var entry=current.liveWindow.get(at);
+                if(entry!=null)cores.put(at,entry.core());
+            }
+            // A preview is never committed, so its stamp only needs to be non-zero.
+            var input=dev.farfield.lod.facts.SourceNeighborhood.ofCores(key,1,cores);
+            var lease=SnapshotLease.tryAcquire(captureBytes,input.estimatedBytes()+4L*1024*1024);
+            if(lease==null)break;
+            current.previewReady.poll();previewInFlight.incrementAndGet();
+            if(!TerrainWorkExecutor.tryExecute(()->buildPreview(current,next,input,lease))){
+                previewInFlight.decrementAndGet();lease.close();current.previewReady.add(next);break;
+            }
+            previewDispatched.incrementAndGet();dispatched++;
+        }
+        }finally{current.previewReady.addAll(waiting);}
+        return dispatched;
+    }
+    /** Client thread: resolve the states and materials a missed preview needs, publishing them for bake workers. */
+    private void warmPreviewResources(){
+        var current=session;
+        if(!FAST_PREVIEW||current==null||current.cancelled||activeBake!=null)return;
+        while(clientWorkBudget.canStart()){
+            var facts=current.previewWarmup.peek();if(facts==null)return;
+            long started=System.nanoTime();TerrainRebaker.PreparedBake prepared;
+            try{prepared=current.rebaker.prepare(facts,true);}
+            catch(RuntimeException failure){prepared=null;current.previewWarmup.poll();current.previewWarmupSize.decrementAndGet();continue;}
+            finally{clientWorkBudget.charge(System.nanoTime()-started);}
+            if(prepared!=null){current.previewWarmup.poll();current.previewWarmupSize.decrementAndGet();previewWarmed.incrementAndGet();}
+            else if(current.rebaker.preparationWaitingForModels())return; // projections finish asynchronously
+        }
+    }
+    /** TERRAIN worker: assemble, prepare from published resources and bake without native detail. */
+    private void buildPreview(Session current,PreviewRequest request,dev.farfield.lod.facts.SourceNeighborhood input,SnapshotLease lease){
+        try{
+            if(current.cancelled)return;
+            var facts=input.assemble();
+            if(facts.hasKnownAirCore()){previewAir.incrementAndGet();return;} // known air is already cheap on the full path
+            var prepared=current.rebaker.prepareOffThread(facts);
+            if(prepared==null){
+                previewMisses.incrementAndGet();
+                // The client has not yet resolved these states: let it publish them, then try again a few ticks later.
+                if(current.previewWarmupSize.get()<PREVIEW_WARMUP_LIMIT){current.previewWarmupSize.incrementAndGet();current.previewWarmup.add(facts);}
+                if(request.attempt()+1<PREVIEW_ATTEMPTS)submit(()->{if(!current.cancelled&&!current.detailed.contains(request.key()))
+                    current.previewReady.add(new PreviewRequest(request.key(),request.priority(),request.attempt()+1,liveTick+PREVIEW_RETRY_TICKS));});
+                return;
+            }
+            var tile=prepared.bakePreview();previewBuilt.incrementAndGet();
+            submit(()->commitPreview(current,request.key(),tile));
+        }catch(RuntimeException failure){FarField.LOGGER.debug("Live preview failed for {}",request.key(),failure);}
+        finally{lease.close();previewInFlight.decrementAndGet();}
+    }
+    /** I/O owner: mesh a preview unless the full result already committed; never stored or cached. */
+    private void commitPreview(Session current,LodNodeKey key,VoxelTile tile){
+        if(session!=current||current.cancelled||current.detailed.contains(key)||!wanted(current,key)){previewSuperseded.incrementAndGet();return;}
+        long version=current.sequence.incrementAndGet();
+        var lease=SnapshotLease.tryAcquire(meshBytes,Math.addExact(snapshotBytes(tile)*2,64L*1024));
+        if(lease==null)return;
+        long sourceStamp;
+        try{sourceStamp=current.facts.database().nodeStamp(key);}catch(IOException error){lease.close();return;}
+        long submitted=System.nanoTime();current.versions.put(key,version);
+        var sourceAccepted=current.sourceTimeline.receipt(key,sourceStamp);
+        boolean accepted=TerrainWorkExecutor.tryExecuteMesh(0,()->{
+            RenderTile result=null;
+            try{
+                if(lease.resize(buildReservation(tile)))result=build(current,key,tile,version,submitted,sourceAccepted);
+            }catch(CancellationException stale){}
+            catch(RuntimeException failure){FarField.LOGGER.debug("Live preview mesh failed for {}",key,failure);}
+            RenderTile ready=result;
+            complete(()->{
+                try{
+                    // A full result meshed after this preview owns the version and wins.
+                    if(ready!=null&&session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)
+                            &&(!resident.containsKey(key)||previewResident.contains(key))){
+                        installingPreview=true;
+                        try{putResident(key,ready);}finally{installingPreview=false;}
+                    }
+                }finally{current.versions.remove(key,version);lease.close();}
+            });
+        });
+        if(!accepted){current.versions.remove(key,version);lease.close();}
+    }
     /** I/O owner: decide timed-out views, then dispatch the nearest ready neighborhoods within bounds. */
     private void liveTurn(){
         var current=session;
@@ -1544,6 +1662,8 @@ final class TerrainCache {
             if(session!=current)return;
             for(var key:fallbacks)if(knownFactKeys.contains(key)){rebakeAfter.remove(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;}
         });
+        int previews=FAST_PREVIEW?dispatchPreviews(current):0;
+        if(previews>0&&!current.previewReady.isEmpty())submit(()->{});
         int limit=TerrainWorkExecutor.workers()*8,dispatched=0;
         while(dispatched<64&&liveInFlight.get()<limit&&!current.liveReady.isEmpty()){
             var next=current.liveReady.peek();
@@ -1971,6 +2091,7 @@ final class TerrainCache {
                 accepted.put(key,value.tile());
             }
             if(accepted.isEmpty())return;
+            if(FAST_PREVIEW)current.detailed.addAll(accepted.keySet());
             var changed=current.storage.updateBricks(accepted.values());
             var invalidated=current.storage.drainInvalidations();invalidateVersions(current,invalidated);recordStorageStats(current);
             var changedKeys=Set.copyOf(changed.keySet());var acceptedKeys=Set.copyOf(accepted.keySet());dev.farfield.diagnostics.TargetTimeline.markAll(acceptedKeys,dev.farfield.diagnostics.TargetTimeline.Event.COMMITTED);
@@ -2422,7 +2543,8 @@ final class TerrainCache {
         refreshingResidents.remove(key);
         var previous = resident.put(key, tile);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.CPU_RESIDENT);
         residentPayloads.replace(previous,tile,previous==null?0:meshBytes(previous),cost);
-        checkpointIndex.put(tile);
+        if(installingPreview){checkpointIndex.remove(key);previewResident.add(key);previewInstalled.incrementAndGet();}
+        else{checkpointIndex.put(tile);previewResident.remove(key);}
         completedNodeLoads++;
         residentBudget.put(key,cost,empty,tile.lodCode());
         preloadService.resident(key,tile.lodCode(),cost);
@@ -2711,6 +2833,8 @@ final class TerrainCache {
             gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);
             gate.put("offthreadScanFallbacks",offthreadScanFallbacks.get());gate.put("airOutsideCap",airOutsideCap);
             result.put("bakeMemory",bakeMemoryStats());
+            {var stages=TerrainRebaker.bakeStageNanos();var named=new LinkedHashMap<String,Long>();String[] names={"setup","modelScan","cells","nativeDetail","tile","bakes"};
+                for(int i=0;i<names.length;i++)named.put(names[i],stages[i]);result.put("bakeStageNanos",named);}
             gate.put("directAir",directAir.get());
             {var steps=new LinkedHashMap<String,Long>();String[] names={"drain","publish","factsIndex","bakes","savedRebuilds"};
                 for(int i=0;i<names.length;i++)steps.put(names[i],frameStepNanos[i]);result.put("frameStepNanos",steps);}
@@ -2777,6 +2901,9 @@ final class TerrainCache {
             result.put("liveComplete",liveComplete.get());result.put("livePartial",livePartial.get());result.put("liveFallback",liveFallback.get());
             result.put("liveDropped",liveDropped.get());result.put("liveDispatched",liveDispatched.get());result.put("liveStale",liveStale.get());
             result.put("liveInFlight",liveInFlight.get());result.put("liveUrgent",liveUrgent.get());
+            if(FAST_PREVIEW){result.put("previewDispatched",previewDispatched.get());result.put("previewBuilt",previewBuilt.get());result.put("previewMisses",previewMisses.get());
+                result.put("previewAir",previewAir.get());result.put("previewSuperseded",previewSuperseded.get());result.put("previewInstalled",previewInstalled.get());
+                result.put("previewResident",previewResident.size());result.put("previewInFlight",previewInFlight.get());result.put("previewWarmed",previewWarmed.get());}
             if(session!=null&&session.liveScheduler!=null){result.put("liveEagerBuilds",session.liveScheduler.eagerBuilds());result.put("liveUnchangedRefreshes",session.liveScheduler.unchangedRefreshes());
                 result.put("liveCooldownDeferred",session.liveScheduler.cooldownDeferred());}
             if(session!=null){result.put("liveWindowBytes",session.liveWindow.bytes());result.put("liveWindowCores",session.liveWindow.size());result.put("liveWindowEvictions",session.liveWindow.evictions());
@@ -3307,6 +3434,11 @@ final class TerrainCache {
         dev.farfield.client.facts.LiveRebuildScheduler liveScheduler;
         final PriorityQueue<LiveReady> liveReady=new PriorityQueue<>(Comparator.comparingLong(LiveReady::priority));
         final HashMap<LodNodeKey,LiveReady> liveReadyLatest=new HashMap<>();
+        // I/O owner state for fast previews (farfield.fastPreview).
+        final PriorityQueue<PreviewRequest> previewReady=new PriorityQueue<>(Comparator.comparingLong(PreviewRequest::priority));
+        final HashSet<LodNodeKey> previewRequested=new HashSet<>(),detailed=new HashSet<>();
+        final java.util.concurrent.ConcurrentLinkedQueue<WorldSectionFacts> previewWarmup=new java.util.concurrent.ConcurrentLinkedQueue<>();
+        final AtomicInteger previewWarmupSize=new AtomicInteger();
         final dev.farfield.client.cache.RemoteAuthority remoteAuthority=new dev.farfield.client.cache.RemoteAuthority();
         final dev.farfield.client.cache.RecoveryProgress recovery=new dev.farfield.client.cache.RecoveryProgress();
         final AtomicInteger activeBakes=new AtomicInteger();

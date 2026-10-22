@@ -51,6 +51,15 @@ public class CoreSectionSource {
     public String blockState(int x,int y,int z){return blocks.state(x,y,z);}
     public int light(int x,int y,int z,boolean skylight){return (skylight?skyLight:blockLight).value(x,y,z);}
     public String noiseBiome(int x,int y,int z){return biomes[x+z*4+y*16];}
+    /** At least one non-air block in the core. */
+    public boolean hasBlocks(){
+        String last=null;
+        for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){
+            String state=blocks.state(x,y,z);if(state==last)continue;last=state;
+            if(state!=null&&!state.equals("minecraft:air")&&!state.equals("minecraft:cave_air")&&!state.equals("minecraft:void_air"))return true;
+        }
+        return false;
+    }
     public LodNodeKey key(){return key;}
     public boolean dimensionMatches(int minY,int height,boolean sky){return this.minY==minY&&this.height==height&&this.sky==sky;}
     public long estimatedBytes(){return bytes;}
