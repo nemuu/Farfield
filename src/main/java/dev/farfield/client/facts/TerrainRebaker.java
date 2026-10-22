@@ -63,6 +63,11 @@ public final class TerrainRebaker {
     private volatile Resources resources;
     /** Scan cells and freeze native models on the bake worker instead of the client thread (default off). */
     public static final boolean OFFTHREAD_SCAN=Boolean.getBoolean("farfield.offthreadPrepare");
+    /**
+     * Light faces toward uncaptured neighbors with open sky instead of darkness (default off). Such a face is the cut
+     * edge of known terrain: unlit it draws as a black wall until the neighbor arrives and the face is culled.
+     */
+    private static final boolean LIT_FRONTIER=Boolean.getBoolean("farfield.litFrontier");
     /** The worker scan exceeded the snapshot limit; prepare again on the client to take the compatibility path. */
     public static final class ClientPreparationRequired extends RuntimeException {
         ClientPreparationRequired(){super("Native model scan needs the client preparation path",null,false,false);}
@@ -571,8 +576,10 @@ public final class TerrainRebaker {
         @Override public int getBrightness(LightLayer layer, BlockPos pos) {
             if (outsideHeight(pos)) return layer == LightLayer.SKY && first.hasSky() && pos.getY() >= first.dimensionMinY() ? 15 : 0;
             var facts = section(pos);
-            if (!contains(facts, pos)) return 0;
             int x = pos.getX() - facts.key().x() * 16, y = pos.getY() - facts.key().originBlockY(), z = pos.getZ() - facts.key().z() * 16;
+            if (LIT_FRONTIER && (x & ~15 | y & ~15 | z & ~15) != 0 && (!contains(facts, pos) || !known(pos)))
+                return layer == LightLayer.SKY && first.hasSky() ? 15 : 0;
+            if (!contains(facts, pos)) return 0;
             if (extrapolateUnknownLight && !known(pos)) { x = Math.clamp(x, 0, 15); y = Math.clamp(y, 0, 15); z = Math.clamp(z, 0, 15); }
             return Math.max(0, layer == LightLayer.SKY ? facts.skyLightAt(x, y, z) : facts.blockLightAt(x, y, z));
         }
