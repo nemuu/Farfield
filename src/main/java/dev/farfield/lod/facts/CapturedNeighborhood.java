@@ -97,7 +97,11 @@ public class CapturedNeighborhood {
         return new FactsAssembler.Source() {
             private final int[][] blockRemaps=new int[27][];
             private final int[] biomeRemap=new int[zoom==null?1:noiseBiomes.length];
-            { Arrays.fill(biomeRemap,-2); }
+            // Per quart cell: 1 when its 8 corner biomes are equal (any selected corner maps to the same biome), 2 when not.
+            private final byte[] uniformCorners=zoom==null?null:new byte[zoom.cells()];
+            // Per section, the last packed value and its palette index: neighboring samples repeat blocks.
+            private final int[] lastRaw=new int[27],lastIndex=new int[27];
+            { Arrays.fill(biomeRemap,-2); Arrays.fill(lastRaw,-1); }
             private int section(int x, int y, int z) {
                 return ((x - originX + 16) >> 4) + ((z - originZ + 16) >> 4) * 3 + ((y - originY + 16) >> 4) * 9;
             }
@@ -110,12 +114,26 @@ public class CapturedNeighborhood {
                 int section=section(x,y,z);var source=blocks[section];if(source==null)return -1;
                 int[] mapping=blockRemaps[section];
                 if(mapping==null){mapping=new int[source.palette.length];Arrays.fill(mapping,-1);blockRemaps[section]=mapping;}
-                int id=source.index(x&15,y&15,z&15),mapped=mapping[id];
+                int raw=source.raw(x&15,y&15,z&15),id;
+                if(raw==lastRaw[section])id=lastIndex[section];
+                else{id=source.paletteIndex(raw);lastRaw[section]=raw;lastIndex[section]=id;}
+                int mapped=mapping[id];
                 if(mapped<0)mapping[id]=mapped=palette.id(source.palette[id]);
                 return mapped;
             }
             @Override public int biomeId(int x,int y,int z,FactsAssembler.Palette palette) {
-                int index=zoom==null?0:zoom.index(x,y,z),mapped=biomeRemap[index];
+                int index;
+                if(zoom==null)index=0;
+                else{
+                    int base=zoom.baseIndex(x,y,z);
+                    if(base<0)index=zoom.index(x,y,z);
+                    else{
+                        byte uniform=uniformCorners[base];
+                        if(uniform==0)uniformCorners[base]=uniform=zoom.cornersEqual(base,noiseBiomes)?(byte)1:(byte)2;
+                        index=uniform==1?base:zoom.index(x,y,z);
+                    }
+                }
+                int mapped=biomeRemap[index];
                 if(mapped==-2)biomeRemap[index]=mapped=palette.id(noiseBiomes[index]);
                 return mapped;
             }
@@ -148,8 +166,14 @@ public class CapturedNeighborhood {
             return palette[index(x,y,z)];
         }
         public int index(int x,int y,int z) {
-            int id = packedId(bits, storage, x + z * 16 + y * 256);
-            if (globalIds != null) id = Arrays.binarySearch(globalIds, id);
+            return paletteIndex(raw(x,y,z));
+        }
+        /** The packed value stored for a cell, before any global-ID lookup. */
+        public int raw(int x,int y,int z) {
+            return packedId(bits, storage, x + z * 16 + y * 256);
+        }
+        public int paletteIndex(int raw) {
+            int id = globalIds != null ? Arrays.binarySearch(globalIds, raw) : raw;
             if (id < 0 || id >= palette.length) throw new IllegalArgumentException("Missing copied block palette entry");
             return id;
         }

@@ -39,6 +39,23 @@ public class BiomeZoomSampler {
         return selected;
     }
 
+    /** Offset-table index of the (0,0,0) corner for this sample, or -1 when any of its 8 corners is out of bounds. */
+    public int baseIndex(int x, int y, int z) {
+        int nx = ((x - 2) >> 2) - minX, ny = ((y - 2) >> 2) - minY, nz = ((z - 2) >> 2) - minZ;
+        if (nx < 0 || nx + 1 >= extent || ny < 0 || ny + 1 >= extent || nz < 0 || nz + 1 >= extent) return -1;
+        return nx + nz * extent + ny * extent * extent;
+    }
+    /** Whether all 8 corners from {@code base} hold equal values: then every corner {@link #index} can pick is equivalent. */
+    public boolean cornersEqual(int base, Object[] values) {
+        Object first = values[base];
+        for (int corner = 1; corner < 8; corner++) {
+            int index = base + (corner >> 2 & 1) + (corner & 1) * extent + (corner >> 1 & 1) * extent * extent;
+            if (!java.util.Objects.equals(first, values[index])) return false;
+        }
+        return true;
+    }
+    public int cells() { return extent * extent * extent; }
+
     private static long next(long value, long salt) { return value * (value * 6364136223846793005L + 1442695040888963407L) + salt; }
     private static double fiddle(long value) { return (Math.floorMod(value >> 24, 1024) / 1024.0 - 0.5) * 0.9; }
 }

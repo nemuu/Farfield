@@ -61,6 +61,8 @@ public final class NativeDetailCapture {
     private final Predicate<BlockPos> known;
     // This capture reads one stable snapshot. Allocate only the Y planes touched by its detail cells.
     private final byte[][] knownLayers;
+    /** Per cell row (y relative to the tile): 1 when the whole lighting-halo band is known, 2 when not, 0 unchecked. */
+    private final byte[] haloRows;
     private final BlockPos.MutableBlockPos knownPosition = new BlockPos.MutableBlockPos();
     private final int[] quadValidation = new int[8];
     private final int cellSize;
@@ -95,6 +97,7 @@ public final class NativeDetailCapture {
         this.cellSize = cellSize;
         this.world = world; this.known = known; this.originX = chunkX * 16; this.originZ = chunkZ * 16; this.minY = minY;
         knownLayers = new byte[world.getHeight()][];
+        haloRows = new byte[world.getHeight() + 1];
         // AO preference is part of the derived-cache resource identity.
         // Retain boundary faces: the neighboring displayed coarse proxy may differ from its source blocks.
         this.blocks = java.util.Objects.requireNonNull(blocks);
@@ -114,7 +117,8 @@ public final class NativeDetailCapture {
                     || state.getRenderShape() == RenderShape.MODEL)) selected = true;
         }
         if (!selected) return;
-        for (int dy = -LIGHTING_HALO; dy < cellSize + LIGHTING_HALO; dy++)
+        // A fully known halo band proves every cell halo in that row; otherwise check this cell exactly.
+        if (!haloRowKnown(y)) for (int dy = -LIGHTING_HALO; dy < cellSize + LIGHTING_HALO; dy++)
             for (int dz = -LIGHTING_HALO; dz < cellSize + LIGHTING_HALO; dz++)
                 for (int dx = -LIGHTING_HALO; dx < cellSize + LIGHTING_HALO; dx++) {
             if (!known(x + dx, y + dy, z + dz)) {
@@ -240,6 +244,19 @@ public final class NativeDetailCapture {
         @Override public int materialFlags() { return source.materialFlags(); }
     }
 
+    private boolean haloRowKnown(int y) {
+        if (y < 0 || y >= haloRows.length) return false;
+        if (haloRows[y] == 0) {
+            boolean complete = true;
+            for (int dy = -LIGHTING_HALO; complete && dy <= LIGHTING_HALO; dy++)
+                for (int dz = -LIGHTING_HALO; complete && dz < 16 + LIGHTING_HALO; dz++)
+                    for (int dx = -LIGHTING_HALO; dx < 16 + LIGHTING_HALO; dx++)
+                        if (!known(dx, y + dy, dz)) { complete = false; break; }
+            haloRows[y] = (byte) (complete ? 1 : 2);
+        }
+        return haloRows[y] == 1;
+    }
+
     private boolean known(int x, int y, int z) {
         int worldY = minY + y, layerY = worldY - world.getMinY();
         // Dimension padding has always been accepted without querying the source predicate.
@@ -305,7 +322,7 @@ public final class NativeDetailCapture {
             block = Math.max(block, LightCoordsUtil.block(light[i])); sky = Math.max(sky, LightCoordsUtil.sky(light[i]));
             cornerLights[i] = LightCoordsUtil.block(light[i]) | LightCoordsUtil.sky(light[i]) << 4;
         }
-        String key = DetailMaterialKey.encode(source, sprite.contents().name().toString(), layer, local);
+        String key = DetailMaterialKey.encode(source, DetailMaterialKey.spriteName(sprite.contents().name()), layer, local);
         result.add(new Surface(positions, key, block | sky << 4, face(positions), layer,
                 a / 4 << 24 | r / 4 << 16 | g / 4 << 8 | b / 4, new CornerLighting(colors, cornerLights)));
     }
