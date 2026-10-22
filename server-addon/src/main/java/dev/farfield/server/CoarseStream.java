@@ -24,6 +24,8 @@ final class CoarseStream implements AutoCloseable {
      * client splits a node only once each child has arrived, so a skipped level kept the top-level estimate on screen.
      */
     private static final boolean PREVIEW_CHAIN=FAST&&Boolean.getBoolean("farfield.server.previewChain");
+    /** The square, in chunks around the player, that native columns cover; as in ServerStreams. */
+    private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
     /**
      * Fast mode first estimates the ancestor at this coarser level (0: off), so an area is covered within a few
      * estimates and then refined at PREVIEW_MIN_LEVEL; the client keeps the coarse estimate until its subtree is ready.
@@ -160,8 +162,11 @@ final class CoarseStream implements AutoCloseable {
                 if((FAST||result.knownChildren()==0)&&key.outside(x,z,PREVIEW_MIN_RADIUS)&&previewEnabled()){
                     var target=key;while(target.level()<PREVIEW_MIN_LEVEL)target=target.parent();
                     if(PREVIEW_CHAIN){
+                        // An ancestor reaching into the native square stays incomplete as real terrain: vanilla owns its
+                        // centre, so the client would keep that coarse estimate on screen next to the player.
                         for(var coarse=target;coarse.level()<CoarseColumn.MAX_LEVEL;){
                             coarse=coarse.parent();
+                            if(nearest(coarse)<=NATIVE_LIMIT)break;
                             if(!previewSent.contains(coarse)&&!busy(coarse)&&!inTransfer(coarse)&&previewTargets.size()<CoarseOrder.MAX_NODES){
                                 previewTargets.add(coarse);startPreview(coarse);
                             }
@@ -180,11 +185,15 @@ final class CoarseStream implements AutoCloseable {
             }
         });
     }
-    private boolean estimated(CoarseOrder.Key key){
-        if(!GenerationService.FAST_TERRAIN||key.level()>FAST_COARSE_LEVEL||key.level()<FAST_COARSE_MIN_LEVEL)return false;
+    /** Chebyshev chunk distance from the player to the nearest column of the node. */
+    private long nearest(CoarseOrder.Key key){
         long span=1L<<key.level(),minX=key.x()*span,minZ=key.z()*span;
         long dx=Math.max(0,Math.max(minX-x,x-(minX+span-1))),dz=Math.max(0,Math.max(minZ-z,z-(minZ+span-1)));
-        long near=Math.max(dx,dz);
+        return Math.max(dx,dz);
+    }
+    private boolean estimated(CoarseOrder.Key key){
+        if(!GenerationService.FAST_TERRAIN||key.level()>FAST_COARSE_LEVEL||key.level()<FAST_COARSE_MIN_LEVEL)return false;
+        long near=nearest(key);
         return near>GenerationService.FAST_NATIVE_RADIUS+1&&near<=FAST_COARSE_RADIUS;
     }
     private boolean previewEnabled(){return demand!=null&&demand.preview()&&player.connection.hasChannel(Packets.PreviewOffer.TYPE)&&previews.availability(player.level())==SeedPreviewService.READY;}
