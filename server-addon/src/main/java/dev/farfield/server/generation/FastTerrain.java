@@ -125,7 +125,7 @@ final class FastTerrain {
         }
     }
     /** vanilla's global fluid picker, which the generator keeps private. */
-    private static Aquifer.FluidPicker fluids(NoiseGeneratorSettings settings){
+    static Aquifer.FluidPicker fluids(NoiseGeneratorSettings settings){
         var lava=new Aquifer.FluidStatus(-54,Blocks.LAVA.defaultBlockState());var sea=new Aquifer.FluidStatus(settings.seaLevel(),settings.defaultFluid());
         int lavaBelow=Math.min(-54,settings.seaLevel());
         return (x,y,z)->y<lavaBelow?lava:sea;
@@ -161,8 +161,8 @@ final class FastTerrain {
 
     // ---- look-alike trees: the biome's species at roughly its density, in random spots inside the chunk ----
     private enum Shape{ROUND,CONE,TALL,FLAT,WIDE}
-    private record Kind(Block log,Block leaves,Shape shape,int minHeight,int maxHeight,double perChunk){}
-    private static Kind kind(String biome){
+    record Kind(Block log,Block leaves,Shape shape,int minHeight,int maxHeight,double perChunk){}
+    static Kind kind(String biome){
         if(biome.contains("dark_forest"))return new Kind(Blocks.DARK_OAK_LOG,Blocks.DARK_OAK_LEAVES,Shape.WIDE,6,8,14);
         if(biome.contains("birch"))return new Kind(Blocks.BIRCH_LOG,Blocks.BIRCH_LEAVES,Shape.ROUND,5,7,9);
         if(biome.contains("old_growth_spruce")||biome.contains("old_growth_pine"))return new Kind(Blocks.SPRUCE_LOG,Blocks.SPRUCE_LEAVES,Shape.CONE,12,20,7);

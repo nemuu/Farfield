@@ -79,6 +79,8 @@ public final class TerrainRebaker {
      * filled directly (default off): every cell would capture the same material with light 0.
      */
     private static final boolean UNIFORM_SOLID=Boolean.getBoolean("farfield.uniformSolid");
+    /** A fluid cell on the tile's top row marks the same fluid above it, so the mesher keeps no surface there (default off). */
+    private static final boolean FLUID_SEAMS=Boolean.getBoolean("farfield.fluidSeams");
     public static final java.util.concurrent.atomic.AtomicLong UNIFORM_SOLID_BAKES=new java.util.concurrent.atomic.AtomicLong();
     /** The worker scan exceeded the snapshot limit; prepare again on the client to take the compatibility path. */
     public static final class ClientPreparationRequired extends RuntimeException {
@@ -516,7 +518,13 @@ public final class TerrainRebaker {
                 else {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
                     else if(visible)set(solid,index,state,world,pos,light,dark);
-                    if(hasFluid){if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false);}
+                    if(hasFluid){
+                        if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false);
+                        if(FLUID_SEAMS&&y==height-1){
+                            var above=world.resolvedState(neighbour.set(pos.getX(),pos.getY()+1,pos.getZ()));
+                            if(above!=null&&above.getFluidState().getType().isSame(state.getFluidState().getType()))fluid.continues(index,3);
+                        }
+                    }
                     if(details!=null){long detailStarted=System.nanoTime();details.captureCell(x,y,z,index);detailNanos+=System.nanoTime()-detailStarted;}
                 }
             }

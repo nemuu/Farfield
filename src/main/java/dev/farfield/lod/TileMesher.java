@@ -283,10 +283,20 @@ public final class TileMesher {
         return tile.materialIdAt(first) == 0 ? tile.colorAt(first) == tile.colorAt(other) : tile.tintAt(first) == tile.tintAt(other);
     }
 
+    /**
+     * farfield.fluidSeams: a fluid body continues across the sides and the floor of its tile, so those translucent
+     * faces would stack inside it; its top edge is a surface unless the bake marked the same fluid above.
+     */
+    private static final boolean FLUID_SEAMS = Boolean.getBoolean("farfield.fluidSeams");
+    private static boolean boundaryExposed(VoxelTile tile, VoxelTile detailOwner, int index, int face) {
+        return tile == detailOwner || !FLUID_SEAMS || face == 3 && (tile.occlusionAt(index) & 8) == 0;
+    }
+
     private static boolean exposedMaterial(VoxelTile tile, VoxelTile detailOwner, int x, int y, int z, int index, int face) {
         int[] step = NEIGHBORS[face];
         int nx = x + step[0], ny = y + step[1], nz = z + step[2];
-        if (nx < 0 || nx >= tile.width() || ny < 0 || ny >= tile.height() || nz < 0 || nz >= tile.depth()) return true;
+        if (nx < 0 || nx >= tile.width() || ny < 0 || ny >= tile.height() || nz < 0 || nz >= tile.depth())
+            return boundaryExposed(tile, detailOwner, index, face);
         int other = nx + nz * tile.width() + ny * tile.width() * tile.depth();
         // Sparse details do not prove full coverage of a coarse neighbor face.
         if (detailOwner.isDetailedCell(other)) return true;
@@ -425,7 +435,8 @@ public final class TileMesher {
         int nx = x + neighbor[0];
         int ny = y + neighbor[1];
         int nz = z + neighbor[2];
-        if (nx < 0 || nx >= tile.width() || ny < 0 || ny >= tile.height() || nz < 0 || nz >= tile.depth()) return true;
+        if (nx < 0 || nx >= tile.width() || ny < 0 || ny >= tile.height() || nz < 0 || nz >= tile.depth())
+            return boundaryExposed(tile, detailOwner, x + z * tile.width() + y * tile.width() * tile.depth(), direction);
         int other = nx + nz * tile.width() + ny * tile.width() * tile.depth();
         if (detailOwner.isDetailedCell(other)) return true;
         if (solidOccludesFluid(tile, detailOwner, other, direction ^ 1)) return false;

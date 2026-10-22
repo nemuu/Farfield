@@ -131,6 +131,8 @@ public final class ChunkCapture {
             put(index, mapColor, material, light);
         }
         public void setFaceLights(int index, long value) { faceLights[index] = value; }
+        /** Fluid channel only: the same fluid continues across this outward tile face, which is then no surface. */
+        public void continues(int index, int face) { occlusion[index] |= (byte) (1 << face); }
         public void setMissing(int index, String key, int light) {
             put(index, 0xff00ff, new MaterialResolver.CaptureMaterial(key, 0xffffffff, (byte) 0), light);
         }
