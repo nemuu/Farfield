@@ -1775,7 +1775,7 @@ final class TerrainCache {
             if(!task.current.activeRebuilds.current(task.key,task.revision)){activeBake=null;discardSupersededRebuild(task);continue;}
             if((!window.includes(task.key)||hasNativePending(task.key)
                     ||pendingColumns.contains(ChunkPos.pack(task.key.x(),task.key.z())))){
-                activeBake=null;retryRebake(task.current,task.key,task.request);task.close();continue;
+                activeBake=null;releaseRebuild(task,true);task.close();continue;
             }
             long started=PerformanceMetrics.start(),workStarted=System.nanoTime();
             try{
@@ -1822,8 +1822,7 @@ final class TerrainCache {
         if(active.current.activeBakes.get()!=0)return false;
         while(!readyBakes.isEmpty()){
             var waiting=readyBakes.removeLast();
-            waiting.close();pendingRebakes.remove(waiting.key);
-            rebakeKeys.retry(waiting.request);rebakeAfter.put(waiting.key,ticks+5);
+            waiting.close();releaseRebuild(waiting,true);rebakeAfter.put(waiting.key,ticks+5);
             if(active.lease.resize(bytes))return true;
         }
         return false; // Running conversions/commits settle without waiting for this client.
@@ -1872,7 +1871,15 @@ final class TerrainCache {
     }
     private void discardSupersededRebuild(TerrainTask task){
         task.current.supersededRebuilds.incrementAndGet();task.prepared=null;task.close();
-        complete(()->{if(session==task.current){pendingRebakes.remove(task.key);rebakeKeys.retry(task.request);}});
+        complete(()->{if(session==task.current)releaseRebuild(task,true);});
+    }
+    /**
+     * Client thread: release a closed rebuild. Only saved-source tasks hold a pendingRebakes slot; a live task shares
+     * the key with them, so it must never free (and requeue as admitted) a saved-source rebuild still in flight.
+     */
+    private void releaseRebuild(TerrainTask task,boolean retry){
+        if(task.live){if(retry)retryRebake(task.current,task.key);return;}
+        if(retry)retryRebake(task.current,task.key,task.request);else pendingRebakes.remove(task.key);
     }
     private record ReadyRebuild(TerrainTask task,VoxelTile tile,long readyAt){}
     private void flushReadyRebuilds(){
@@ -1895,7 +1902,7 @@ final class TerrainCache {
 
     private void failTask(TerrainTask task,Throwable failure){
         FarField.LOGGER.warn("Terrain rebuild failed for {}",task.key,failure);task.close();
-        complete(()->{if(session==task.current)retryRebake(task.current,task.key,task.request);});
+        complete(()->{if(session==task.current)releaseRebuild(task,true);});
     }
     private void retireTask(TerrainTask task){task.prepared=null;task.close();}
 
@@ -2135,13 +2142,13 @@ final class TerrainCache {
         try{
             for(var value:batch){
                 var key=value.key();
-                if(!wanted(current,key)){value.task().close();complete(()->{if(session==current)pendingRebakes.remove(key);});continue;}
+                if(!wanted(current,key)){value.task().close();complete(()->{if(session==current)releaseRebuild(value.task(),false);});continue;}
                 // The same serial owner checks a small revision record immediately before committing.
                 // No second read/decompression of the facts payload is needed.
                 long latest=current.facts.neighborhoodRevisionOf(key);
                 if(latest!=value.revision()||latest==0||diskUsage.overBudget()){
                     value.task().close();
-                    complete(()->{if(session==current){pendingRebakes.remove(key);if(latest!=0)rebakeKeys.retry(value.request());}});continue;
+                    complete(()->{if(session==current)releaseRebuild(value.task(),latest!=0);});continue;
                 }
                 accepted.put(key,value.tile());
             }
@@ -2153,15 +2160,16 @@ final class TerrainCache {
             complete(()->{if(session==current){invalidateNodes(invalidated);addDiskKeys(changedKeys);rebakedSections+=acceptedKeys.size();}});
             // The commit is done: release the tasks before meshing, whose callback may run at once and readmit these keys.
             batch.forEach(value->value.task().close());
+            var savedSourceKeys=new HashSet<LodNodeKey>();for(var value:batch)if(!value.task().live&&acceptedKeys.contains(value.key()))savedSourceKeys.add(value.key());
             mesh(current,changed,(built,error)->{
-                if(session!=current)return;pendingRebakes.removeAll(acceptedKeys);
+                if(session!=current)return;pendingRebakes.removeAll(savedSourceKeys);
                 if(error!=null)FarField.LOGGER.warn("Cannot mesh rebuilt terrain batch",error);
                 failedLoads.removeAll(built.keySet());
             });
         }catch(IOException|RuntimeException failure){
             FarField.LOGGER.warn("Cannot save rebuilt terrain batch",failure);
             batch.forEach(value->value.task().close());
-            complete(()->batch.forEach(value->retryRebake(current,value.key(),value.request())));
+            complete(()->batch.forEach(value->{if(session==current)releaseRebuild(value.task(),true);}));
         }
     }
     private void retryRebake(Session current,LodNodeKey key){
