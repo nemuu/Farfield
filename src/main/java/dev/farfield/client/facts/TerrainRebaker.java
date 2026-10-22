@@ -483,7 +483,8 @@ public final class TerrainRebaker {
                 var uniform=uniformSolid(world,originX,minY,originZ);
                 if(uniform!=null){bakeStage(2,stage);BAKE_STAGE_NANOS.incrementAndGet(5);UNIFORM_SOLID_BAKES.incrementAndGet();return uniform;}
             }
-            var solid=new ChunkCapture.Channel(height*256);var fluid=new ChunkCapture.Channel(height*256);
+            // The fluid channel is created on its first fluid cell: most sections hold none.
+            var solid=new ChunkCapture.Channel(height*256);ChunkCapture.Channel fluid=null;
             NativeDetailCapture details;
             if(scale>1||!detail)details=null;
             else if(backgroundSafe) {
@@ -515,13 +516,13 @@ public final class TerrainRebaker {
                 else {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
                     else if(visible)set(solid,index,state,world,pos,light,dark);
-                    if(hasFluid)set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false);
+                    if(hasFluid){if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false);}
                     if(details!=null){long detailStarted=System.nanoTime();details.captureCell(x,y,z,index);detailNanos+=System.nanoTime()-detailStarted;}
                 }
             }
             long cells=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(2,cells-stage-detailNanos);BAKE_STAGE_NANOS.addAndGet(3,detailNanos);stage=cells;
             var tile=solid.tile(first.key().x(),first.key().z(),minY,height,details);
-            if(fluid.any())tile=tile.withFluid(fluid.tile(first.key().x(),first.key().z(),minY,height,null));
+            if(fluid!=null&&fluid.any())tile=tile.withFluid(fluid.tile(first.key().x(),first.key().z(),minY,height,null));
             bakeStage(4,stage);BAKE_STAGE_NANOS.incrementAndGet(5);
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during bake");
             return tile;

@@ -111,12 +111,19 @@ public final class TileStorage {
     /** RocksDB values contain one Zstd frame around the compact payload; no nested gzip container. */
     public static byte[] encodeZstd(VoxelTile tile) throws IOException {
         Objects.requireNonNull(tile, "tile");
-        var bytes = new ByteArrayOutputStream(1024);
-        try (var out = new DataOutputStream(new BufferedOutputStream(
-                new com.github.luben.zstd.ZstdOutputStream(bytes, 1), BUFFER_BYTES))) {
-            TilePayloadCodec.write(out, tile);
-        }
-        return bytes.toByteArray();
+        // A reusable plain buffer and one single-shot frame: the stream encoder allocated its window buffers per record.
+        var plain = ENCODE_BUFFER.get(); plain.reset();
+        var out = new DataOutputStream(plain); TilePayloadCodec.write(out, tile); out.flush();
+        byte[] frame = new byte[Math.toIntExact(com.github.luben.zstd.Zstd.compressBound(plain.size()))];
+        long size = com.github.luben.zstd.Zstd.compressByteArray(frame, 0, frame.length, plain.array(), 0, plain.size(), 1);
+        if (plain.array().length > 1 << 20) ENCODE_BUFFER.remove();
+        if (com.github.luben.zstd.Zstd.isError(size)) throw new IOException("Zstd compression failed: " + com.github.luben.zstd.Zstd.getErrorName(size));
+        return java.util.Arrays.copyOf(frame, (int) size);
+    }
+    private static final ThreadLocal<PlainBuffer> ENCODE_BUFFER = ThreadLocal.withInitial(() -> new PlainBuffer(64 * 1024));
+    private static final class PlainBuffer extends ByteArrayOutputStream {
+        PlainBuffer(int size) { super(size); }
+        byte[] array() { return buf; }
     }
     public static VoxelTile decodeZstd(byte[] compressed, int chunkX, int chunkZ) throws IOException {
         Objects.requireNonNull(compressed, "compressed");

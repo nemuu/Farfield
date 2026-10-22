@@ -9,12 +9,26 @@ import java.util.function.ToDoubleFunction;
 public final class RebuildQueue extends AbstractSet<LodNodeKey> {
     /** Coordinate work keeps its first admission age across failed/superseded attempts. */
     public record Request(LodNodeKey key,long since) {}
-    private record Entry(LodNodeKey key,long since,long sequence,double priority) {}
+    /** Priority changes only while the entry is out of the ranked set; age order never depends on it. */
+    private static final class Entry {
+        final LodNodeKey key;final long since,sequence;double priority;
+        Entry(LodNodeKey key,long since,long sequence,double priority){this.key=key;this.since=since;this.sequence=sequence;this.priority=priority;}
+        LodNodeKey key(){return key;}
+        long since(){return since;}
+        double priority(){return priority;}
+    }
+    private static final Comparator<Entry> AGE=(a,b)->{
+        int order=Long.compare(a.since,b.since);return order!=0?order:Long.compare(a.sequence,b.sequence);
+    };
+    private static final Comparator<Entry> RANK=(a,b)->{
+        int order=Double.compare(a.priority,b.priority);if(order!=0)return order;
+        order=Integer.compare(a.key.x()>>1,b.key.x()>>1);if(order!=0)return order;
+        order=Integer.compare(a.key.y()>>1,b.key.y()>>1);if(order!=0)return order;
+        order=Integer.compare(a.key.z()>>1,b.key.z()>>1);return order!=0?order:Long.compare(a.sequence,b.sequence);
+    };
     private final Map<LodNodeKey,Entry> entries=new LinkedHashMap<>();
-    private final NavigableSet<Entry> aged=new TreeSet<>(Comparator.comparingLong(Entry::since).thenComparingLong(Entry::sequence));
-    private final NavigableSet<Entry> ordered=new TreeSet<>(Comparator.comparingDouble(Entry::priority)
-            .thenComparingInt(e->e.key().x()>>1).thenComparingInt(e->e.key().y()>>1)
-            .thenComparingInt(e->e.key().z()>>1).thenComparingLong(Entry::sequence));
+    private final NavigableSet<Entry> aged=new TreeSet<>(AGE);
+    private final NavigableSet<Entry> ordered=new TreeSet<>(RANK);
     private ToDoubleFunction<LodNodeKey> priority=key->0;
     private long tick,sequence;
     public void tick(long value){tick=value;}
@@ -47,7 +61,7 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
         var previous=entries.get(key);
         if(previous!=null&&previous.since()<=since)return false;
         if(previous!=null){ordered.remove(previous);aged.remove(previous);}
-        var entry=new Entry(key,Math.min(tick,since),previous==null?sequence++:previous.sequence(),priority.applyAsDouble(key));
+        var entry=new Entry(key,Math.min(tick,since),previous==null?sequence++:previous.sequence,priority.applyAsDouble(key));
         entries.put(key,entry);ordered.add(entry);aged.add(entry);return previous==null;
     }
     @Override public boolean remove(Object key){var entry=entries.remove(key);if(entry==null)return false;ordered.remove(entry);aged.remove(entry);return true;}
@@ -61,10 +75,38 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
             public void remove(){iterator.remove();ordered.remove(current);aged.remove(current);}
         };
     }
+    /** The client thread re-ranks the whole queue: entries whose rank moved are reinserted,
+     * and a broad change is one sort with a linear rebuild of the ranked set. */
     public void prioritize(ToDoubleFunction<LodNodeKey> next){
-        priority=Objects.requireNonNull(next);ordered.clear();aged.clear();
-        entries.replaceAll((key,value)->new Entry(key,value.since(),value.sequence(),next.applyAsDouble(key)));
-        ordered.addAll(entries.values());aged.addAll(entries.values());
+        priority=Objects.requireNonNull(next);
+        var ranked=new Entry[entries.size()];var values=new double[ranked.length];int count=0,changed=0;
+        for(var entry:entries.values()){
+            double value=next.applyAsDouble(entry.key);
+            if(Double.compare(value,entry.priority)!=0)changed++;
+            values[count]=value;ranked[count++]=entry;
+        }
+        if(changed<=count/8){
+            for(int i=0;i<count;i++)if(Double.compare(values[i],ranked[i].priority)!=0){
+                ordered.remove(ranked[i]);ranked[i].priority=values[i];ordered.add(ranked[i]);
+            }
+            return;
+        }
+        ordered.clear();
+        for(int i=0;i<count;i++)ranked[i].priority=values[i];
+        Arrays.sort(ranked,RANK);ordered.addAll(new Sorted(Arrays.asList(ranked)));
+    }
+    /** TreeSet builds from a SortedSet with its own comparator in linear time; only size and iteration are read. */
+    private static final class Sorted extends AbstractSet<Entry> implements SortedSet<Entry> {
+        private final List<Entry> entries;
+        Sorted(List<Entry> entries){this.entries=entries;}
+        @Override public Comparator<? super Entry> comparator(){return RANK;}
+        @Override public Iterator<Entry> iterator(){return entries.iterator();}
+        @Override public int size(){return entries.size();}
+        @Override public Entry first(){return entries.getFirst();}
+        @Override public Entry last(){return entries.getLast();}
+        @Override public SortedSet<Entry> subSet(Entry from,Entry to){throw new UnsupportedOperationException();}
+        @Override public SortedSet<Entry> headSet(Entry to){throw new UnsupportedOperationException();}
+        @Override public SortedSet<Entry> tailSet(Entry from){throw new UnsupportedOperationException();}
     }
     public List<LodNodeKey> take(int limit,Predicate<LodNodeKey> eligible){
         return takeRequests(limit,eligible).stream().map(Request::key).toList();

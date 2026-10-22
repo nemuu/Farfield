@@ -233,7 +233,7 @@ final class TerrainCache {
     private ClientLevel openingLevel;
     private String openingResourceSignature;
     private final dev.farfield.lod.selection.RebuildQueue rebakeKeys=new dev.farfield.lod.selection.RebuildQueue();
-    private long rebuildPriorityView=-1,nextRebuildPriorityTick;
+    private long rebuildPriorityView=-1,nextRebuildPriorityTick,lastRebuildPriorityTick=Long.MIN_VALUE/2;
     private final Map<LodNodeKey,Double> rebuildGroupPriorities=new HashMap<>();
     private Set<LodNodeKey> rebuildDemandGroups=Set.of();
     private SodiumBridge.ReadinessSnapshot rebuildNativeReadiness;
@@ -2107,8 +2107,9 @@ final class TerrainCache {
 
     private void refreshRebuildPriorities(){
         long viewEpoch=renderer.residencyViewEpoch();
-        if(viewEpoch==rebuildPriorityView&&ticks<nextRebuildPriorityTick)return;
-        rebuildPriorityView=viewEpoch;nextRebuildPriorityTick=ticks+20;rebuildGroupPriorities.clear();
+        // A turning camera changes the view every frame; follow it at most four times a second.
+        if(ticks<nextRebuildPriorityTick&&(viewEpoch==rebuildPriorityView||ticks<lastRebuildPriorityTick+5))return;
+        rebuildPriorityView=viewEpoch;lastRebuildPriorityTick=ticks;nextRebuildPriorityTick=ticks+20;rebuildGroupPriorities.clear();
         rebuildDemandGroups=dev.farfield.client.cache.ColumnRecovery.rebuildGroups(renderer.refinementSourceGaps());
         rebuildNativeReadiness=SodiumBridge.readinessSnapshot(Minecraft.getInstance().level);
         rebakeKeys.prioritize(this::rebuildPriority);
