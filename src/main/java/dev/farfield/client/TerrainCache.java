@@ -79,6 +79,8 @@ final class TerrainCache {
     /** Rebuild live captures from committed cores held in memory instead of reading them back (default off). */
     static final boolean LIVE_REBUILD = Boolean.getBoolean("farfield.liveRebuild");
     private static final long LIVE_WINDOW_BYTES=64L*1024*1024,LIVE_DEBOUNCE_NANOS=3_000_000_000L;
+    /** Coalesce rebuilds of a recently built view for one debounce period (farfield.liveCooldown, default off). */
+    private static final boolean LIVE_COOLDOWN=Boolean.getBoolean("farfield.liveCooldown");
     private final AtomicInteger liveInFlight=new AtomicInteger();
     private final AtomicLong liveComplete=new AtomicLong(),livePartial=new AtomicLong(),liveFallback=new AtomicLong(),
             liveDropped=new AtomicLong(),liveDispatched=new AtomicLong(),liveStale=new AtomicLong();
@@ -1501,7 +1503,8 @@ final class TerrainCache {
     }
 
     private dev.farfield.client.facts.LiveRebuildScheduler liveScheduler(Session current){
-        if(current.liveScheduler==null)current.liveScheduler=new dev.farfield.client.facts.LiveRebuildScheduler(current.liveWindow,current.minY,current.height,LIVE_DEBOUNCE_NANOS);
+        if(current.liveScheduler==null)current.liveScheduler=new dev.farfield.client.facts.LiveRebuildScheduler(current.liveWindow,current.minY,current.height,
+                LIVE_DEBOUNCE_NANOS,LIVE_COOLDOWN?LIVE_DEBOUNCE_NANOS:0);
         return current.liveScheduler;
     }
     /** I/O owner. Built neighborhoods wait in a distance-ordered queue; the rest fall back or drop. */
@@ -2774,7 +2777,8 @@ final class TerrainCache {
             result.put("liveComplete",liveComplete.get());result.put("livePartial",livePartial.get());result.put("liveFallback",liveFallback.get());
             result.put("liveDropped",liveDropped.get());result.put("liveDispatched",liveDispatched.get());result.put("liveStale",liveStale.get());
             result.put("liveInFlight",liveInFlight.get());result.put("liveUrgent",liveUrgent.get());
-            if(session!=null&&session.liveScheduler!=null){result.put("liveEagerBuilds",session.liveScheduler.eagerBuilds());result.put("liveUnchangedRefreshes",session.liveScheduler.unchangedRefreshes());}
+            if(session!=null&&session.liveScheduler!=null){result.put("liveEagerBuilds",session.liveScheduler.eagerBuilds());result.put("liveUnchangedRefreshes",session.liveScheduler.unchangedRefreshes());
+                result.put("liveCooldownDeferred",session.liveScheduler.cooldownDeferred());}
             if(session!=null){result.put("liveWindowBytes",session.liveWindow.bytes());result.put("liveWindowCores",session.liveWindow.size());result.put("liveWindowEvictions",session.liveWindow.evictions());
                 result.put("livePending",session.liveScheduler==null?0:session.liveScheduler.pending());result.put("liveReady",session.liveReadyLatest.size());}
         }result.put("loadOverflowBatches",loadOverflowBatches);

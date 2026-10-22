@@ -13,25 +13,35 @@ import java.util.function.Predicate;
  * would return; anything held only in storage (older, evicted, legacy or remote data) falls back to the
  * storage path. An eager view (on screen and drawn by LOD) is built from a partial neighborhood at its first
  * touch with its center present, stays pending, and is rebuilt once complete or, if more neighbors arrived,
- * at its timeout. Owned by the serial I/O owner.
+ * at its timeout. With a cooldown, a view rebuilt less than the cooldown ago is not rebuilt on every later
+ * neighbor commit: changes are coalesced and the view is rebuilt once when its cooldown ends, from the newest
+ * cores. Owned by the serial I/O owner.
  */
 public final class LiveRebuildScheduler {
     public enum Kind { COMPLETE, PARTIAL, FALLBACK, DROP }
     public record Decision(LodNodeKey key,Kind kind,Map<LodNodeKey,CoreSectionSource> cores) {}
     @FunctionalInterface public interface StoredRevision { long of(LodNodeKey key)throws IOException; }
-    private record Pending(LodNodeKey key,long since) {}
+    private record Pending(LodNodeKey key,long deadline) {}
     private final LiveCoreWindow window;
     private final int minSection,maxSection;
-    private final long timeoutNanos;
+    private final long timeoutNanos,cooldownNanos;
+    /** Pending views and the time each must be decided by. */
     private final HashMap<LodNodeKey,Long> pending=new HashMap<>();
-    private final ArrayDeque<Pending> order=new ArrayDeque<>();
+    private final PriorityQueue<Pending> order=new PriorityQueue<>(Comparator.comparingLong(Pending::deadline));
+    /** When each recently built view was last decided, and the same in decision order for pruning. */
+    private final HashMap<LodNodeKey,Long> lastBuilt=new HashMap<>();
+    private final ArrayDeque<Pending> builtOrder=new ArrayDeque<>();
+    private long cooldownDeferred;
     /** Eagerly built views still pending a refresh, with how many cores their eager build had. */
     private final HashMap<LodNodeKey,Integer> eager=new HashMap<>();
     private long eagerBuilds,unchangedRefreshes;
 
-    public LiveRebuildScheduler(LiveCoreWindow window,int minY,int height,long timeoutNanos){
+    public LiveRebuildScheduler(LiveCoreWindow window,int minY,int height,long timeoutNanos){this(window,minY,height,timeoutNanos,0);}
+    /** {@code cooldownNanos} 0 rebuilds a complete neighborhood on every commit that touches it. */
+    public LiveRebuildScheduler(LiveCoreWindow window,int minY,int height,long timeoutNanos,long cooldownNanos){
         if(timeoutNanos<1)throw new IllegalArgumentException("Positive debounce timeout required");
-        this.window=Objects.requireNonNull(window);this.timeoutNanos=timeoutNanos;
+        if(cooldownNanos<0)throw new IllegalArgumentException("Negative rebuild cooldown");
+        this.window=Objects.requireNonNull(window);this.timeoutNanos=timeoutNanos;this.cooldownNanos=cooldownNanos;
         minSection=Math.floorDiv(minY,16);maxSection=Math.floorDiv(minY+height,16);
     }
 
@@ -44,33 +54,53 @@ public final class LiveRebuildScheduler {
         var decided=new ArrayList<Decision>();
         for(var view:views){
             if(view.level()!=0||!inside(view.y()))continue;
-            if(!pending.containsKey(view)){pending.put(view,now);order.addLast(new Pending(view,now));}
-            if(completeInWindow(view)){pending.remove(view);eager.remove(view);decided.add(decide(view,stored));continue;}
+            if(!pending.containsKey(view))schedule(view,now+timeoutNanos);
+            if(completeInWindow(view)){
+                var last=lastBuilt.get(view);
+                // An eager build's first complete refresh is never delayed.
+                if(last!=null&&!eager.containsKey(view)&&now-last<cooldownNanos){
+                    if(pending.get(view)!=last+cooldownNanos){schedule(view,last+cooldownNanos);cooldownDeferred++;}
+                    continue;
+                }
+                pending.remove(view);eager.remove(view);decided.add(built(decide(view,stored),now));continue;
+            }
             if(eager.containsKey(view)||!window.contains(view)||!urgent.test(view))continue;
-            var decision=decide(view,stored);decided.add(decision);
+            var decision=built(decide(view,stored),now);decided.add(decision);
             if(decision.kind()==Kind.PARTIAL){eager.put(view,decision.cores().size());eagerBuilds++;}
             else pending.remove(view);
         }
         return decided;
     }
-    /** Views whose first touch is older than the timeout, oldest first, at most {@code limit}. */
+    /** Views whose deadline (debounce timeout or cooldown end) has passed, earliest first, at most {@code limit}. */
     public List<Decision> expired(long now,int limit,StoredRevision stored)throws IOException{
         var decided=new ArrayList<Decision>();
         while(decided.size()<limit&&!order.isEmpty()){
-            var head=order.peekFirst();var since=pending.get(head.key());
-            if(since==null||since!=head.since()){order.pollFirst();continue;} // decided earlier, or touched again later
-            if(now-since<timeoutNanos)break;
-            order.pollFirst();pending.remove(head.key());
+            var head=order.peek();var deadline=pending.get(head.key());
+            if(deadline==null||deadline!=head.deadline()){order.poll();continue;} // decided earlier, or rescheduled
+            if(now<deadline)break;
+            order.poll();pending.remove(head.key());
             var built=eager.remove(head.key());
             if(built!=null&&built==presentInWindow(head.key())){unchangedRefreshes++;continue;} // the eager build is still current
-            decided.add(decide(head.key(),stored));
+            decided.add(built(decide(head.key(),stored),now));
+        }
+        while(!builtOrder.isEmpty()&&now-builtOrder.peekFirst().deadline()>=cooldownNanos){
+            var old=builtOrder.pollFirst();if(Long.valueOf(old.deadline()).equals(lastBuilt.get(old.key())))lastBuilt.remove(old.key());
         }
         return decided;
+    }
+    private void schedule(LodNodeKey view,long deadline){pending.put(view,deadline);order.add(new Pending(view,deadline));}
+    /** Remembers when a view was last built, for the cooldown. */
+    private Decision built(Decision decision,long now){
+        if(cooldownNanos>0&&(decision.kind()==Kind.COMPLETE||decision.kind()==Kind.PARTIAL)){
+            lastBuilt.put(decision.key(),now);builtOrder.addLast(new Pending(decision.key(),now));
+        }
+        return decision;
     }
     public int pending(){return pending.size();}
     public long eagerBuilds(){return eagerBuilds;}
     public long unchangedRefreshes(){return unchangedRefreshes;}
-    public void clear(){pending.clear();order.clear();eager.clear();}
+    public long cooldownDeferred(){return cooldownDeferred;}
+    public void clear(){pending.clear();order.clear();eager.clear();lastBuilt.clear();builtOrder.clear();}
 
     private boolean inside(int y){return y>=minSection&&y<maxSection;}
     private boolean completeInWindow(LodNodeKey view){
