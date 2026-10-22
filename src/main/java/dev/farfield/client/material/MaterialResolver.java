@@ -282,6 +282,10 @@ public final class MaterialResolver {
         public CaptureTemplate { tintIndices=tintIndices.clone(); sources=List.copyOf(sources); }
         @Override public int[] tintIndices() { return tintIndices.clone(); }
         private BlockTintSource source(int index) { return index<0 || index>=sources.size()?null:sources.get(index); }
+        /** No tint callback can read the position: one capture serves every cell of this state. */
+        public boolean positionIndependent() {
+            return (fluid==null||fluid.fluidTintSource()==null)&&source(tintIndex)==null&&!(tintIndices.length>1&&tintIndices.length<=TintMaterialKey.MAX_TINTS);
+        }
         public CaptureMaterial capture(BlockState state,BlockAndTintGetter world,BlockPos pos) {
             int tint=-1;
             if(fluid!=null && fluid.fluidTintSource()!=null)tint=fluid.fluidTintSource().colorInWorld(state.getFluidState(),state,world,pos);

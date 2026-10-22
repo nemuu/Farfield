@@ -48,6 +48,14 @@ public final class ClientReceiver {
     }
     private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Remote cache maintenance failed",error));
     private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",Boolean.getBoolean("farfield.server.fastPreview")?40:8,cacheWrites,()->false);
+    /**
+     * Fast supply: section assembly (fact pages, content hashes) runs on these threads, while the one I/O worker keeps
+     * cache reads, decoding and writes. A work's slices still run one at a time; its sources are confined to them.
+     */
+    private final ThreadPoolExecutor assembler=AssemblyBudget.THREADS==0?null:new ThreadPoolExecutor(AssemblyBudget.THREADS,AssemblyBudget.THREADS,
+            30,java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.LinkedBlockingQueue<>(),r->{var t=new Thread(r,"FarField-remote-assembly");t.setDaemon(true);
+                // Same priority as the bake workers: at normal priority three of them doubled the frames over 33 ms.
+                t.setPriority(Boolean.getBoolean("farfield.lowWorkerPriority")?Thread.MIN_PRIORITY:Thread.NORM_PRIORITY-1);return t;});
     private final TransferBudget.Pool receivePool=new TransferBudget.Pool(TransferBudget.PLAYER_BYTES);
     private final ConcurrentLinkedQueue<Runnable> completions=new ConcurrentLinkedQueue<>();
     private State state;
@@ -258,13 +266,21 @@ public final class ClientReceiver {
                 boolean frontier=queue==s.frontier;
                 var resume=s.resumes.get(key);var ticket=prepareTicket(s,resume==null&&!urgent?4:AssemblyBudget.BATCH_SECTIONS);
                 int[] recovery=s.recoverySections.get(key);
-                submit(s,()->{
-                    var prepared=prepare(s,key,urgent,priority,applied,appliedProof,epoch,resume,ticket,recovery);
-                    complete(s,()->acceptPrepared(s,track,key,editsPriority,applied,appliedProof,epoch,prepared,ticket),()->{if(ticket!=null)ticket.lease.close();});
-                },()->{
+                Runnable failed=()->{
                     finishTicket(s,ticket,null);track.assembling=false;track.processingKey=null;s.retry.put(key,tick+200);
                     (urgent?s.edits:frontier?s.frontier:s.pending).add(key);
-                },()->{if(ticket!=null)ticket.lease.close();});return true;
+                };
+                Runnable discarded=()->{if(ticket!=null)ticket.lease.close();};
+                submit(s,()->{
+                    // With an assembly pool the I/O worker only reads and decodes; the first slice moves to the pool.
+                    var prepared=prepare(s,key,urgent,priority,applied,appliedProof,epoch,resume,assembler==null?ticket:null,recovery);
+                    if(assembler!=null&&ticket!=null&&prepared.work()!=null)submitCpu(s,()->{
+                        var first=assembleRange(s,prepared.work(),prepared.work().cursor,ticket.reserved(),ticket.lease());
+                        var assembled=new Prepared(prepared.work(),prepared.proof(),prepared.unchanged(),prepared.repaired(),prepared.resumed(),first,prepared.missing());
+                        complete(s,()->acceptPrepared(s,track,key,editsPriority,applied,appliedProof,epoch,assembled,ticket),discarded);
+                    },failed,discarded);
+                    else complete(s,()->acceptPrepared(s,track,key,editsPriority,applied,appliedProof,epoch,prepared,ticket),discarded);
+                },failed,discarded);return true;
             }
         }
         return false;
@@ -519,7 +535,7 @@ public final class ClientReceiver {
         int reserved=s.budget.claim(remaining);long admittedTick=tick;
         // A batch stays small. Frames consume the same adaptive tick quota, never replenish it.
         assemblyAllowance=s.budget.remaining();
-        submit(s,()->{
+        submitCpu(s,()->{
             var ready=assembleRange(s,work,from,reserved,lease);
             complete(s,()->{
                 track.assembling=false;s.budget.sample(reserved,ready.facts.sections().size(),ready.nanos,tick==admittedTick);assemblyAllowance=s.budget.remaining();
@@ -607,6 +623,14 @@ public final class ClientReceiver {
             catch(Exception error){complete(s,()->{errors++;FarFieldServer.LOGGER.warn("FarField remote transfer/assembly failed",error);failure.run();},discarded);}
             finally{if(held!=null)held.close();}});}
         catch(RejectedExecutionException full){if(held!=null)held.close();failure.run();}
+    }
+    /** CPU-only work: the assembly pool when there is one, else the I/O worker. */
+    private void submitCpu(State s,IoAction work,Runnable failure,Runnable discarded){
+        if(assembler==null){submit(s,work,failure,discarded);return;}
+        try{assembler.execute(()->{try{if(s.closed){discarded.run();return;}work.run();}
+            catch(Exception error){complete(s,()->{errors++;FarFieldServer.LOGGER.warn("FarField remote assembly failed",error);failure.run();},discarded);}});}
+        // Callers may be the I/O worker: owner state changes only on the client thread.
+        catch(RejectedExecutionException full){complete(s,failure,discarded);}
     }
     private interface IoAction{void run()throws Exception;}
     /**

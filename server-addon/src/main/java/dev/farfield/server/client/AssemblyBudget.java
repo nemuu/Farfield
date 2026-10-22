@@ -6,8 +6,10 @@ final class AssemblyBudget {
     // The shared tick allowance and the assembler's 8 ms slice remain unchanged.
     /** Fast supply (farfield.server.fastPreview) lets the serial assembler use a whole core: native supply outruns 16 sections per tick. */
     private static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
-    static final int MAX_SECTIONS=FAST?48:16,BATCH_SECTIONS=FAST?16:8;
-    static final long BATCH_NANOS=FAST?16_000_000L:8_000_000L,TICK_NANOS=FAST?50_000_000L:20_000_000L;
+    /** Fast supply assembles on this many threads (farfield.server.assemblyThreads); the tick allowance scales with them. */
+    static final int THREADS=FAST?Math.clamp(Integer.getInteger("farfield.server.assemblyThreads",Math.max(2,Runtime.getRuntime().availableProcessors()/4)),0,8):0;
+    static final int MAX_SECTIONS=FAST?48*Math.max(1,THREADS):16,BATCH_SECTIONS=FAST?16:8;
+    static final long BATCH_NANOS=FAST?16_000_000L:8_000_000L,TICK_NANOS=FAST?50_000_000L*Math.max(1,THREADS):20_000_000L;
     private double nanosPerSection=5_000_000;
     private int spent,remaining=4;
     private long measuredSections,measuredNanos;

@@ -74,6 +74,12 @@ public final class TerrainRebaker {
      */
     private static final boolean ENCLOSED_DARK=Boolean.getBoolean("farfield.enclosedDark");
     private static final net.minecraft.core.Direction[] NEIGHBOURS=net.minecraft.core.Direction.values();
+    /**
+     * A section of one opaque, dark state with position-independent material, inside opaque and dark neighbours, is
+     * filled directly (default off): every cell would capture the same material with light 0.
+     */
+    private static final boolean UNIFORM_SOLID=Boolean.getBoolean("farfield.uniformSolid");
+    public static final java.util.concurrent.atomic.AtomicLong UNIFORM_SOLID_BAKES=new java.util.concurrent.atomic.AtomicLong();
     /** The worker scan exceeded the snapshot limit; prepare again on the client to take the compatibility path. */
     public static final class ClientPreparationRequired extends RuntimeException {
         ClientPreparationRequired(){super("Native model scan needs the client preparation path",null,false,false);}
@@ -473,6 +479,10 @@ public final class TerrainRebaker {
                 if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during model scan");
             }
             stage=bakeStage(1,stage);
+            if(UNIFORM_SOLID&&backgroundSafe&&scale==1&&sections.size()==1&&(!detail||deferredModels==null)){
+                var uniform=uniformSolid(world,originX,minY,originZ);
+                if(uniform!=null){bakeStage(2,stage);BAKE_STAGE_NANOS.incrementAndGet(5);UNIFORM_SOLID_BAKES.incrementAndGet();return uniform;}
+            }
             var solid=new ChunkCapture.Channel(height*256);var fluid=new ChunkCapture.Channel(height*256);
             NativeDetailCapture details;
             if(scale>1||!detail)details=null;
@@ -524,6 +534,31 @@ public final class TerrainRebaker {
             channel.setPrepared(index,map==MapColor.NONE?0x858585:map.col,template.capture(state,world,pos),light);
             if(!dark)channel.setFaceLights(index,ChunkCapture.captureFaceLights(world,pos,state));
         }
+        /** The whole core one state and every face neighbour outside it opaque and dark; null when any cell differs. */
+        private VoxelTile uniformSolid(FactsWorld world,int originX,int minY,int originZ){
+            var pos=new BlockPos.MutableBlockPos();BlockState only=null;
+            for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){
+                var state=world.resolvedState(pos.set(originX+x,minY+y,originZ+z));
+                if(state==null||only!=null&&state!=only)return null;
+                if(only==null){
+                    only=state;
+                    if(state.isAir()||state.getLightDampening()<15||state.getLightEmission()>0||!state.getFluidState().isEmpty()
+                            ||state.hasBlockEntity()||state.getRenderShape()==RenderShape.INVISIBLE)return null;
+                }
+            }
+            for(int a=0;a<16;a++)for(int b=0;b<16;b++)
+                if(!dark(world,pos.set(originX-1,minY+a,originZ+b))||!dark(world,pos.set(originX+16,minY+a,originZ+b))
+                        ||!dark(world,pos.set(originX+a,minY-1,originZ+b))||!dark(world,pos.set(originX+a,minY+16,originZ+b))
+                        ||!dark(world,pos.set(originX+a,minY+b,originZ-1))||!dark(world,pos.set(originX+a,minY+b,originZ+16)))return null;
+            var template=templates.get(only);if(template==null||!template.positionIndependent())return null;
+            pos.set(originX,minY,originZ);var map=only.getMapColor(world,pos);var material=template.capture(only,world,pos);
+            var solid=new ChunkCapture.Channel(4096);int color=map==MapColor.NONE?0x858585:map.col;
+            for(int index=0;index<4096;index++)solid.setPrepared(index,color,material,0);
+            var first=sections.getFirst();
+            if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during bake");
+            return solid.tile(first.key().x(),first.key().z(),minY,16,null);
+        }
+        private static boolean dark(FactsWorld world,BlockPos pos){var state=world.resolvedState(pos);return state!=null&&state.getLightDampening()>=15&&state.getLightEmission()==0;}
         /** Opaque and dark, inside six known opaque, dark neighbours: unknown or open neighbours keep the full lookup. */
         private static boolean enclosed(FactsWorld world,BlockState state,BlockPos pos,BlockPos.MutableBlockPos neighbour) {
             if(state.getLightDampening()<15||state.getLightEmission()>0)return false;
