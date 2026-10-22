@@ -11,8 +11,15 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 
-/** Optional, disposable estimates. One lazy worker; eight shared jobs; 16 MiB result cache. */
+/**
+ * Optional, disposable estimates. By default one lazy worker, eight shared jobs and a 16 MiB result cache;
+ * farfield.server.fastPreview uses a third of the cores, 32 jobs, a 64 MiB cache and no pause between steps.
+ */
 public final class SeedPreviewService implements AutoCloseable {
+    private static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
+    private static final int WORKERS=Math.clamp(Integer.getInteger("farfield.server.previewWorkers",FAST?Math.max(2,Runtime.getRuntime().availableProcessors()/3):1),1,16),JOBS=FAST?32:8,
+            STEP_COLUMNS=FAST?16:4,CACHE_ENTRIES=FAST?4096:256;
+    private static final long STEP_NANOS=FAST?8_000_000L:4_000_000L,CACHE_BYTES=(FAST?64L:16L)*1024*1024;
     public static final int READY=0,SERVER_DISABLED=1,UNSUPPORTED=2,RADIUS_TOO_SMALL=3;
     private record Key(ServerLevel level,CoarseOrder.Key node){}
     private final MinecraftServer server;private final GenerationService generation;
@@ -20,8 +27,8 @@ public final class SeedPreviewService implements AutoCloseable {
     private final SharedRequests<Key,VersionedColumn> requests=new SharedRequests<>(this::abandon);
     private final LinkedHashMap<Key,VersionedColumn> cache=new LinkedHashMap<>(16,.75f,true);
     private final ConcurrentLinkedQueue<Runnable> completions=new ConcurrentLinkedQueue<>();
-    private final ScheduledThreadPoolExecutor worker=new ScheduledThreadPoolExecutor(1,r->{var t=new Thread(r,"FarField-seed-preview");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;});
-    private volatile boolean closed;private long bytes,completed,failed,cancelled,hits;private volatile long sampled;
+    private final ScheduledThreadPoolExecutor worker=new ScheduledThreadPoolExecutor(WORKERS,r->{var t=new Thread(r,"FarField-seed-preview");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;});
+    private volatile boolean closed;private long bytes,completed,failed,cancelled,hits;private final java.util.concurrent.atomic.AtomicLong sampled=new java.util.concurrent.atomic.AtomicLong();
     public SeedPreviewService(MinecraftServer server,GenerationService generation){this.server=server;this.generation=generation;worker.setRemoveOnCancelPolicy(true);worker.setKeepAliveTime(1,TimeUnit.SECONDS);worker.allowCoreThreadTimeOut(true);}
     public int availability(ServerLevel level){
         if(!generation.settings().allowSeedPreview())return SERVER_DISABLED;
@@ -34,7 +41,7 @@ public final class SeedPreviewService implements AutoCloseable {
         owner();if(closed||availability(level)!=READY)return SharedRequests.Subscription.failed(new IOException("Seed preview unavailable"));
         var key=new Key(level,node);var old=cache.get(key);if(old!=null){hits++;return SharedRequests.Subscription.completed(old);}
         if(requests.containsKey(key))return requests.subscribe(key);
-        if(jobs.size()>=8)return SharedRequests.Subscription.failed(new RejectedExecutionException("Preview slots full"));
+        if(jobs.size()>=JOBS)return SharedRequests.Subscription.failed(new RejectedExecutionException("Preview slots full"));
         var sub=requests.subscribe(key);var job=new Job(key);jobs.put(key,job);worker.execute(()->step(job));return sub;
     }
     private void abandon(Key key){owner();var job=jobs.remove(key);if(job!=null){job.cancelled=true;cancelled++;}}
@@ -67,9 +74,9 @@ public final class SeedPreviewService implements AutoCloseable {
     private void step(Job job){
         if(closed||job.cancelled)return;
         try{
-            int before=job.build.sampledColumns();boolean done=job.build.step(job::sample,4,4_000_000);sampled+=job.build.sampledColumns()-before;
+            int before=job.build.sampledColumns();boolean done=job.build.step(job::sample,STEP_COLUMNS,STEP_NANOS);sampled.addAndGet(job.build.sampledColumns()-before);
             if(closed||job.cancelled)return;
-            if(!done){worker.schedule(()->step(job),2,TimeUnit.MILLISECONDS);return;}
+            if(!done){if(FAST)worker.execute(()->step(job));else worker.schedule(()->step(job),2,TimeUnit.MILLISECONDS);return;}
             var encoded=CoarseCodec.encode(job.build.result());if(encoded.wireBytes()>2*1024*1024)throw new IOException("Preview transfer too large");
             var value=new VersionedColumn(generation.revisionClock().next(),encoded);
             completions.add(()->finish(job,value,null));
@@ -77,13 +84,13 @@ public final class SeedPreviewService implements AutoCloseable {
     }
     private void finish(Job job,VersionedColumn value,Throwable error){
         if(closed||jobs.get(job.key)!=job)return;jobs.remove(job.key);
-        if(error==null){completed++;cache.put(job.key,value);bytes+=cost(value);while(bytes>16L*1024*1024||cache.size()>256){var first=cache.entrySet().iterator();var old=first.next();bytes-=cost(old.getValue());first.remove();}}
+        if(error==null){completed++;cache.put(job.key,value);bytes+=cost(value);while(bytes>CACHE_BYTES||cache.size()>CACHE_ENTRIES){var first=cache.entrySet().iterator();var old=first.next();bytes-=cost(old.getValue());first.remove();}}
         else{failed++;dev.farfield.server.FarFieldServer.LOGGER.warn("Seed preview failed at {}",job.key.node,error);}
         requests.finish(job.key,value,error);
     }
     private static long cost(VersionedColumn c){return 512L+c.data().wireBytes();}
     public void tick(){owner();for(int i=0;i<16;i++){var completion=completions.poll();if(completion==null)break;completion.run();}}
-    public Map<String,Object> status(){return Map.of("pending",jobs.size(),"completed",completed,"failed",failed,"cancelled",cancelled,"cacheHits",hits,"cacheBytes",bytes,"sampledColumns",sampled);}
+    public Map<String,Object> status(){return Map.of("pending",jobs.size(),"completed",completed,"failed",failed,"cancelled",cancelled,"cacheHits",hits,"cacheBytes",bytes,"sampledColumns",sampled.get(),"workers",WORKERS);}
     private void owner(){if(!server.isSameThread())throw new IllegalStateException("Preview owner is server thread");}
     @Override public void close(){owner();closed=true;jobs.values().forEach(j->j.cancelled=true);jobs.clear();requests.cancelAll();worker.shutdownNow();completions.clear();cache.clear();bytes=0;}
 }

@@ -52,7 +52,9 @@ public final class ServerStreams {
         if(old==null&&sessions.size()>=generation.settings().maxClients())return;
         var session=new Session(player,Math.clamp(radius,2,generation.settings().radius()),tick,generation.settings().perPlayerBytes(),v2,wirePool);
         if(player.connection.hasChannel(Packets.CoarseOffer.TYPE)&&player.connection.hasChannel(Packets.CoarseFragment.TYPE))
-            session.coarse=new CoarseStream(player,session.nonce,session.radius,coarse,preview,session.budget,global,session.window,session.v2);
+            // Fast mode gives coarse transfers their own slots instead of sharing the native column window.
+            session.coarse=new CoarseStream(player,session.nonce,session.radius,coarse,preview,session.budget,global,
+                    CoarseStream.FAST?new TransferBudget(wirePool,8,TransferBudget.PLAYER_BYTES):session.window,session.v2);
         sessions.put(player.getUUID(),session);retire(old);sendWorld(session);
     }
     private void sendWorld(Session s){
@@ -200,7 +202,7 @@ public final class ServerStreams {
             pending.subscription.future().whenComplete((column,error)->{
                 if(sessions.get(s.player.getUUID())!=s||s.pending.get(pending.key)!=pending)return;
                 if(error==null){
-                    boolean reserved=s.coarse!=null&&s.coarse.waitingForSlot()&&(s.window.count()>=(s.v2?3:2)
+                    boolean reserved=!CoarseStream.FAST&&s.coarse!=null&&s.coarse.waitingForSlot()&&(s.window.count()>=(s.v2?3:2)
                             ||s.window.bytes()+column.data().wireBytes()+s.coarse.waitingBytes()>TransferBudget.PLAYER_BYTES);
                     pending.lease=reserved?null:s.window.acquire(column.data().wireBytes());
                     if(pending.lease==null){if(pending.detail)detailByteDeferrals++;s.pending.remove(pending.key);s.retry.put(pending.key,tick+2);if(pending.refresh)s.refresh.add(pending.key);return;}

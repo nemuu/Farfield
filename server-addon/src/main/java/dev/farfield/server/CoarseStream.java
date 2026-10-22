@@ -7,12 +7,24 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.neoforged.neoforge.network.PacketDistributor;
 
-/** Two bounded saved-source slots and one transfer, sharing the native stream's byte budgets. */
+/**
+ * Bounded saved-source slots and transfers, sharing the native stream's byte budgets. By default two slots and one
+ * transfer; farfield.server.fastPreview widens both, keeps admitting while transfers run and previews every node
+ * that has no saved terrain.
+ */
 final class CoarseStream implements AutoCloseable {
+    static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
+    private static final int MAX_TRANSFERS=FAST?8:1,MAX_PENDING=FAST?8:2,STARTS_PER_TICK=FAST?4:2,READY_CAPACITY=FAST?16:CoarseReadyQueue.CAPACITY;
+    /** Without fastPreview, estimates fill only beyond the radius where real terrain is generated automatically. */
+    private static final int PREVIEW_MIN_RADIUS=FAST?0:64;
+    /** Fast mode estimates a missing fine node through its ancestor at this level: one sample set covers 16 or 64 fine nodes. */
+    private static final int PREVIEW_MIN_LEVEL=FAST?Math.clamp(Integer.getInteger("farfield.server.previewLevel",3),1,CoarseColumn.MAX_LEVEL):1;
+    /** Ancestor estimates requested for missing demanded nodes; demanded on their own behalf. */
+    private final Set<CoarseOrder.Key> previewTargets=new HashSet<>();
     private final ServerPlayer player;private final UUID nonce;private final int radius;
     private final CoarseService service;private final SeedPreviewService previews;private final ByteBudget budget,global;
     private final TransferBudget window;private final boolean v2;
-    private final CoarseReadyQueue ready=new CoarseReadyQueue();
+    private final CoarseReadyQueue ready=new CoarseReadyQueue(READY_CAPACITY);
     private final Set<CoarseOrder.Key> sent=new HashSet<>(),previewSent=new HashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> refresh=new LinkedHashSet<>();
     private record Retry(long due,boolean unknown){static final Retry NONE=new Retry(0,false);}
@@ -21,7 +33,8 @@ final class CoarseStream implements AutoCloseable {
     private final LinkedHashSet<CoarseOrder.Key> coverage=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> partial=new LinkedHashSet<>();
     private int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1;private long tick,ids,bytes,acks,unknown,errors,admissions,retries;
-    private final Map<CoarseOrder.Key,Pending> pending=new LinkedHashMap<>();private Transfer transfer;private boolean closed;
+    private final Map<CoarseOrder.Key,Pending> pending=new LinkedHashMap<>();
+    private final LinkedHashMap<Long,Transfer> transfers=new LinkedHashMap<>();private boolean closed;
     private SourceDemand demand;private boolean demandChanged;private long lastDemandTick=-100;
     CoarseStream(ServerPlayer player,UUID nonce,int radius,CoarseService service,SeedPreviewService previews,ByteBudget budget,ByteBudget global,TransferBudget window,boolean v2){
         this.player=player;this.nonce=nonce;this.radius=radius;this.service=service;this.previews=previews;this.budget=budget;this.global=global;
@@ -37,21 +50,27 @@ final class CoarseStream implements AutoCloseable {
             if(sent.contains(key)||order.contains(key)||coverage.contains(key))refresh.add(key);
         }
         cancelPending(k->k.contains(cx,cz));
-        if(transfer!=null&&transfer.key.contains(cx,cz))transfer.invalidated=true;
+        for(var t:transfers.values())if(t.key.contains(cx,cz))t.invalidated=true;
     }
-    void invalidateAll(){sent.clear();previewSent.clear();refresh.clear();retry.clear();ready.clear();cancelPending(k->true);if(transfer!=null)transfer.invalidated=true;}
+    void invalidateAll(){sent.clear();previewSent.clear();previewTargets.clear();refresh.clear();retry.clear();ready.clear();cancelPending(k->true);for(var t:transfers.values())t.invalidated=true;}
     void demand(SourceDemand next){
         if(!next.equals(demand)){
             if(demand==null||demand.preview()!=next.preview()){
                 previewSent.clear();retry.entrySet().removeIf(e->e.getValue().unknown);
                 if(!next.preview()){
                     cancelPending(k->pending.get(k).preview!=null);
-                    if(transfer!=null&&transfer.preview){if(v2)send(new Packets.Retire(nonce,transfer.id,true));transfer.lease.close();transfer=null;}
+                    retireTransfers(t->t.preview);
                 }
             }
             // Retain the latest stable zoom even when client/server tick rates differ.
             // Rate-limit rebuilding, never drop the final demand packet.
             demand=next;demandChanged=true;}
+    }
+    private void retireTransfers(java.util.function.Predicate<Transfer> retire){
+        for(var it=transfers.values().iterator();it.hasNext();){
+            var t=it.next();if(!retire.test(t))continue;
+            if(v2)send(new Packets.Retire(nonce,t.id,true));t.lease.close();it.remove();
+        }
     }
     void tick(long tick,boolean paused){
         this.tick=tick;if(closed)return;
@@ -63,6 +82,7 @@ final class CoarseStream implements AutoCloseable {
             order.clear();order.addAll(CoarseOrder.around(x,z,radius,near,player.getYRot(),demand));
             coverage.clear();coverage.addAll(CoarseOrder.coverage(x,z,radius,near,player.getYRot()));
             cancelPending(k->!demanded(k));
+            previewTargets.removeIf(k->k.outside(x,z,radius));
             partial.removeIf(k->k.outside(x,z,radius)||!demanded(k));previewSent.removeIf(k->k.outside(x,z,radius));
             // Zoom/rotation must not retain every historical resolution inside a huge radius.
             sent.removeIf(k->!retained(k));previewSent.removeIf(k->!retained(k));
@@ -70,12 +90,10 @@ final class CoarseStream implements AutoCloseable {
             ready.removeIf(k->k.outside(x,z,radius)||!demanded(k));
         }
         cancelPending(k->k.outside(x,z,radius));
-        if(transfer!=null&&(transfer.key.outside(x,z,radius)||transfer.preview&&!demanded(transfer.key)||tick-transfer.started>1200)){
-            if(v2)send(new Packets.Retire(nonce,transfer.id,true));transfer.lease.close();transfer=null;
-        }
+        retireTransfers(t->t.key.outside(x,z,radius)||t.preview&&!demanded(t.key)||tick-t.started>1200);
         if(paused)return;
-        if(transfer!=null&&transfer.requested){
-            var t=transfer;
+        for(var t:transfers.values()){
+            if(!t.requested)continue;
             for(int i=0;i<2&&t.offset<t.column.data().wireBytes();i++){
                 int n=Math.min(ColumnCodec.FRAGMENT_BYTES,t.column.data().wireBytes()-t.offset);long now=System.nanoTime();
                 if(!budget.available(n+128,now)||!global.available(n+128,now))break;
@@ -83,10 +101,11 @@ final class CoarseStream implements AutoCloseable {
                 t.offset+=n;t.started=tick;bytes+=n;budget.take(n+128);global.take(n+128);
             }
         }
-        if(transfer!=null)return;
+        // The single-transfer protocol admits nothing while a transfer runs; fast mode keeps sources flowing.
+        if(!FAST&&!transfers.isEmpty())return;
         // A slow root must not block a second, ready subtree. Synchronous cache hits
         // still consume this tick's admission limit, rather than draining an entire cut.
-        for(int i=0;i<2&&pending.size()<2&&transfer==null;i++){
+        for(int i=0;i<STARTS_PER_TICK&&pending.size()<MAX_PENDING&&(FAST||transfers.isEmpty());i++){
             var key=next();if(key==null)break;start(key);
         }
     }
@@ -100,7 +119,12 @@ final class CoarseStream implements AutoCloseable {
                 unknown++;retry.put(key,new Retry(this.tick+1200,true));send(new Packets.CoarseUnknown(nonce,key.level(),key.x(),key.z(),result.knownChildren()));
                 if(key.level()>1)for(int i=0;i<4;i++)if((result.knownChildren()&(1<<i))!=0&&partial.size()<CoarseOrder.MAX_NODES)
                     partial.add(new CoarseOrder.Key(key.level()-1,key.x()*2+(i&1),key.z()*2+(i>>1)));
-                if(result.knownChildren()==0&&key.outside(x,z,64)&&previewEnabled()&&!previewSent.contains(key))startPreview(key);
+                // Fast mode also estimates partially saved nodes; the client keeps such an estimate until real terrain covers it.
+                if((FAST||result.knownChildren()==0)&&key.outside(x,z,PREVIEW_MIN_RADIUS)&&previewEnabled()){
+                    var target=key;while(target.level()<PREVIEW_MIN_LEVEL)target=target.parent();
+                    if(target!=key){if(previewTargets.size()>=CoarseOrder.MAX_NODES)return;previewTargets.add(target);}
+                    if(!previewSent.contains(target)&&!pending.containsKey(target)&&!inTransfer(target))startPreview(target);
+                }
             }else{
                 offer(key,result.column(),false);
             }
@@ -117,11 +141,11 @@ final class CoarseStream implements AutoCloseable {
     }
     private void offer(CoarseOrder.Key key,VersionedColumn column,boolean preview){
         // The completed source is already cached. Do not retain an unbudgeted second
-        // payload or overwrite the active transfer; retry from cache after its receipt.
-        if(transfer!=null){ready.offer(key,column.data().wireBytes());retry.put(key,new Retry(this.tick+2,preview));return;}
+        // payload or exceed the transfer slots; retry from cache after a receipt.
+        if(transfers.size()>=MAX_TRANSFERS){ready.offer(key,column.data().wireBytes());retry.put(key,new Retry(this.tick+2,preview));return;}
         var lease=window.acquire(column.data().wireBytes());
         if(lease==null){ready.offer(key,column.data().wireBytes());retry.put(key,new Retry(this.tick+2,preview));return;}
-        if(!preview)retry.remove(key);transfer=new Transfer(++ids,key,column,this.tick,lease,preview);
+        if(!preview)retry.remove(key);var transfer=new Transfer(++ids,key,column,this.tick,lease,preview);transfers.put(transfer.id,transfer);
         var packet=new Packets.CoarseOffer(nonce,transfer.id,key.level(),key.x(),key.z(),column.revision(),column.data().hash(),column.data().rawBytes(),column.data().wireBytes());
         send(preview?new Packets.PreviewOffer(packet):packet);
         if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField coarse offer preview={} nonce={} level={} x={} z={} revision={} bytes={}",preview,nonce,key.level(),key.x(),key.z(),column.revision(),column.data().wireBytes());
@@ -139,33 +163,37 @@ final class CoarseStream implements AutoCloseable {
             default -> List.of(refresh,coverage,partial,order);
         };
         for(var queue:queues){
-            var key=CoarseOrder.next(queue,k->!pending.containsKey(k)&&!k.outside(x,z,radius)&&(!sent.contains(k)||refresh.contains(k))&&retry.getOrDefault(k,Retry.NONE).due<=tick);
+            var key=CoarseOrder.next(queue,k->!pending.containsKey(k)&&!inTransfer(k)&&!k.outside(x,z,radius)&&(!sent.contains(k)||refresh.contains(k))&&retry.getOrDefault(k,Retry.NONE).due<=tick);
             if(key!=null){admissions++;return key;}
         }
         return null;
     }
+    private boolean inTransfer(CoarseOrder.Key key){for(var t:transfers.values())if(t.key.equals(key))return true;return false;}
     private boolean demanded(CoarseOrder.Key key){
+        if(previewTargets.contains(key))return true;
         for(var next=key;;next=next.parent()){if(order.contains(next)||coverage.contains(next))return true;if(next.level()==CoarseColumn.MAX_LEVEL)return false;}
     }
-    private boolean retained(CoarseOrder.Key key){return order.contains(key)||coverage.contains(key)||partial.contains(key);}
+    private boolean retained(CoarseOrder.Key key){return order.contains(key)||coverage.contains(key)||partial.contains(key)||previewTargets.contains(key);}
     private void cancelPending(java.util.function.Predicate<CoarseOrder.Key> predicate){
         var cancelled=new ArrayList<Pending>();
         for(var it=pending.entrySet().iterator();it.hasNext();){var entry=it.next();if(predicate.test(entry.getKey())){cancelled.add(entry.getValue());it.remove();}}
         cancelled.forEach(Pending::close);
     }
     void receipt(Packets.CoarseReceipt receipt){
-        var t=transfer;if(closed||!nonce.equals(receipt.nonce())||t==null||t.id!=receipt.transfer())return;
+        if(closed||!nonce.equals(receipt.nonce()))return;
+        var t=transfers.get(receipt.transfer());if(t==null)return;
         if(receipt.result()==0){t.requested=true;t.started=tick;return;}
         if(receipt.result()==1){
             if(t.requested&&t.offset!=t.column.data().wireBytes())return;
             if(t.preview){if(!t.invalidated)previewSent.add(t.key);retry.put(t.key,new Retry(t.invalidated?tick:tick+1200,true));}
             else{sent.add(t.key);acks++;if(t.invalidated)refresh.add(t.key);else refresh.remove(t.key);}
         }else retry.put(t.key,new Retry(tick+100,false));
-        t.lease.close();transfer=null;
+        t.lease.close();transfers.remove(t.id);
     }
     private void send(CustomPacketPayload value){PacketDistributor.sendToPlayer(player,value);}
     Map<String,Object> status(){
-        var result=new LinkedHashMap<String,Object>(Map.of("previewSent",previewSent.size(),"sent",sent.size(),"bytes",bytes,"acks",acks,"unknown",unknown,"errors",errors,"pending",pending.size(),"transfer",transfer!=null,"retries",retries));
+        var result=new LinkedHashMap<String,Object>(Map.of("previewSent",previewSent.size(),"sent",sent.size(),"bytes",bytes,"acks",acks,"unknown",unknown,"errors",errors,"pending",pending.size(),"transfer",!transfers.isEmpty(),"retries",retries));
+        result.put("transfers",transfers.size());
         result.put("coverageDemand",coverage.size());result.put("detailDemand",order.size());
         var levels=new TreeMap<Integer,Integer>();int covered=0;
         for(var key:sent){levels.merge(key.level(),1,Integer::sum);if(coverage.contains(key))covered++;}
@@ -175,10 +203,10 @@ final class CoarseStream implements AutoCloseable {
     int waitingBytes(){return ready.waitingBytes();}
     int sentNodes(){return sent.size();}
     int pendingSources(){return pending.size();}
-    int activeTransfers(){return transfer==null?0:1;}
+    int activeTransfers(){return transfers.size();}
     long unknownProbes(){return unknown;}
     int unknownNodes(){int count=0;for(var entry:retry.values())if(entry.unknown)count++;return count;}
-    public void close(){closed=true;ready.clear();cancelPending(k->true);if(transfer!=null)transfer.lease.close();transfer=null;}
+    public void close(){closed=true;ready.clear();cancelPending(k->true);for(var t:transfers.values())t.lease.close();transfers.clear();}
     private static final class Pending {final CoarseOrder.Key key;SharedRequests.Subscription<CoarseBuild.Result> subscription;SharedRequests.Subscription<VersionedColumn> preview;Pending(CoarseOrder.Key key){this.key=key;}void close(){if(subscription!=null)subscription.close();if(preview!=null)preview.close();}}
     private static final class Transfer {
         final long id;final CoarseOrder.Key key;final VersionedColumn column;final TransferBudget.Lease lease;long started;int offset;boolean requested,invalidated;final boolean preview;
