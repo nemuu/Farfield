@@ -132,7 +132,7 @@ public final class ClientReceiver {
                 catch(ReflectiveOperationException error){throw new IllegalStateException("Partial column recovery API failed",error);}
                 if(missing==null)break;
                 it.remove();
-                if(missing.length>0&&!s.edits.contains(key)&&!Objects.equals(s.processingKey,key)){
+                if(missing.length>0&&!s.edits.contains(key)&&!processing(s,key)){
                     s.recoverySections.put(key,missing);s.refresh.remove(key);s.refreshWindow.remove(key);
                     if(missing.length==s.world.height()/16){s.pending.remove(key);s.frontier.add(key);}
                     else if(!s.frontier.contains(key))s.pending.add(key);
@@ -167,7 +167,7 @@ public final class ClientReceiver {
                 if(!missing.isEmpty()){s.detailRequestsSent+=missing.size();ClientPacketDistributor.sendToServer(new Packets.DetailSources(s.world.nonce(),missing.stream().mapToLong(Long::longValue).toArray()));}
             }
             for(var entry:s.detailSections.entrySet()){
-                long key=entry.getKey();if(Objects.equals(s.processingKey,key)||s.frontier.contains(key)||s.pending.contains(key)||s.edits.contains(key)||s.refresh.contains(key))continue;
+                long key=entry.getKey();if(processing(s,key)||s.frontier.contains(key)||s.pending.contains(key)||s.edits.contains(key)||s.refresh.contains(key))continue;
                 int x=ChunkPos.getX(key),z=ChunkPos.getZ(key);boolean ready=true;
                 for(int dz=-1;dz<=1&&ready;dz++)for(int dx=-1;dx<=1;dx++)if(!s.cachedNative.contains(ChunkPos.pack(x+dx,z+dz))){ready=false;break;}
                 if(!ready)continue;
@@ -210,12 +210,19 @@ public final class ClientReceiver {
             s.refreshWindow.removeIf(k->outside(s,k));
             for(var in:List.copyOf(s.incoming.values()))if(outside(s,ChunkPos.pack(in.offer.x(),in.offer.z())))reject(s,in);
         }
-        if(s.work!=null){var work=s.work;for(var batch:work.window.batches()){
-            if(s.offers>=AssemblyWindow.CAPACITY)break;
-            if(!batch.offered&&!batch.done&&tick>=batch.retryAt)commit(s,work,batch);
-            if(s.work!=work)break;
+        for(var track:s.tracks)if(track.work!=null){var work=track.work;for(var batch:work.window.batches()){
+            if(track.offers>=AssemblyWindow.CAPACITY)break;
+            if(!batch.offered&&!batch.done&&tick>=batch.retryAt)commit(s,track,work,batch);
+            if(track.work!=work)break;
         }}
-        if(!s.assembling&&s.work==null&&s.ready==null){
+        // Each idle track admits one column; the first that finds nothing to start ends the pass.
+        for(var track:s.tracks)if(!track.assembling&&track.work==null&&track.ready==null&&!admit(mc,s,track))break;
+        for(var track:s.tracks)if(track.work!=null&&!track.assembling&&track.work.window.room()&&track.work.window.prepared()<track.work.order.length&&assemblyAllowance>0
+                &&!(track.work.preview&&!track.work.urgent&&track.work.cursor<4&&track.work.window.prepared()>=4))assemble(s,track);
+    }
+    /** Owner thread: start the best admissible column on an idle track; false when nothing can start now. */
+    private boolean admit(Minecraft mc,State s,Track track){
+        {
             // Three actual edit admissions, then one initial/continued column. Lighting stays behind terrain.
             var queues=new ArrayList<LinkedHashSet<Long>>(4);if(s.urgentAdmissions<3)queues.add(s.edits);
             for(var lane:ColumnAdmission.order(s.ordinaryAdmissions))queues.add(switch(lane){
@@ -223,7 +230,7 @@ public final class ClientReceiver {
             });
             if(s.urgentAdmissions>=3)queues.add(s.edits);
             var projection=s.lastDemand==null?null:s.lastDemand.project(1);
-            search: for(var queue:queues)for(long key:ColumnAdmission.candidates(queue,s.laneAdmissions.getOrDefault(queue,0L),k->{
+            for(var queue:queues)for(long key:ColumnAdmission.candidates(queue,s.laneAdmissions.getOrDefault(queue,0L),k->{
                 long dx=(long)ChunkPos.getX(k)-s.x,dz=(long)ChunkPos.getZ(k)-s.z;double distance=Math.hypot(dx,dz);
                 if(projection==null||queue==s.edits||Boolean.getBoolean("farfield.disableColumnPriority"))return 0;
                 double detail=projection.columnFactor(ChunkPos.getX(k),ChunkPos.getZ(k),s.x,s.z,distance);
@@ -231,6 +238,7 @@ public final class ClientReceiver {
                 return (1+distance)*completion/detail;
             },s.detailSections.keySet())){
                 if(outside(s,key)){queue.remove(key);continue;}
+                if(processing(s,key)){ColumnAdmission.rotate(queue,key);continue;}
                 if(s.retry.getOrDefault(key,0L)>tick){ColumnAdmission.rotate(queue,key);continue;}
                 if(queue==s.refresh&&!s.refreshWindow.ready(key,tick)){ColumnAdmission.rotate(queue,key);continue;}
                 int x=ChunkPos.getX(key),z=ChunkPos.getZ(key);
@@ -246,21 +254,20 @@ public final class ClientReceiver {
                 Set<Integer> priority=Set.copyOf(combined);
                 long applied=s.applied.getOrDefault(key,0L);
                 var appliedProof=s.reuse.completed(key);
-                s.assembling=true;s.processingKey=key;
+                track.assembling=true;track.processingKey=key;
                 boolean frontier=queue==s.frontier;
                 var resume=s.resumes.get(key);var ticket=prepareTicket(s,resume==null&&!urgent?4:AssemblyBudget.BATCH_SECTIONS);
                 int[] recovery=s.recoverySections.get(key);
                 submit(s,()->{
                     var prepared=prepare(s,key,urgent,priority,applied,appliedProof,epoch,resume,ticket,recovery);
-                    complete(s,()->acceptPrepared(s,key,editsPriority,applied,appliedProof,epoch,prepared,ticket),()->{if(ticket!=null)ticket.lease.close();});
+                    complete(s,()->acceptPrepared(s,track,key,editsPriority,applied,appliedProof,epoch,prepared,ticket),()->{if(ticket!=null)ticket.lease.close();});
                 },()->{
-                    finishTicket(s,ticket,null);s.assembling=false;s.processingKey=null;s.retry.put(key,tick+200);
+                    finishTicket(s,ticket,null);track.assembling=false;track.processingKey=null;s.retry.put(key,tick+200);
                     (urgent?s.edits:frontier?s.frontier:s.pending).add(key);
-                },()->{if(ticket!=null)ticket.lease.close();});break search;
+                },()->{if(ticket!=null)ticket.lease.close();});return true;
             }
         }
-        if(s.work!=null&&!s.assembling&&s.work.window.room()&&s.work.window.prepared()<s.work.order.length&&assemblyAllowance>0
-                &&!(s.work.preview&&!s.work.urgent&&s.work.cursor<4&&s.work.window.prepared()>=4))assemble(s);
+        return false;
     }
     public void world(Packets.World world){
         world(world,1,false);
@@ -453,8 +460,8 @@ public final class ClientReceiver {
         var first=ticket==null?null:assembleRange(s,work,work.cursor,ticket.reserved,ticket.lease);
         return new Prepared(work,proof,false,false,continuing&&resume.version!=version,first);
     }
-    private void acceptPrepared(State s,long key,Set<Integer> priority,long applied,AssemblyReuse.Proof appliedProof,long epoch,Prepared prepared,AssemblyTicket ticket){
-        s.assembling=false;finishTicket(s,ticket,prepared.first);
+    private void acceptPrepared(State s,Track track,long key,Set<Integer> priority,long applied,AssemblyReuse.Proof appliedProof,long epoch,Prepared prepared,AssemblyTicket ticket){
+        track.assembling=false;finishTicket(s,ticket,prepared.first);
         boolean retained=false;
         try{
             if(prepared.repaired)cacheRepairs++;
@@ -465,25 +472,25 @@ public final class ClientReceiver {
                     s.pending.add(key);s.retry.put(key,tick+200);
                 }
             }
-            if(prepared.proof==null){s.processingKey=null;return;}
+            if(prepared.proof==null){track.processingKey=null;return;}
             s.priorities.remove(key,priority);s.resumes.remove(key);
-            if(!currentEpoch(s,key,epoch)){invalidateWork(s,key);return;}
-            if(outside(s,key)){s.processingKey=null;return;}
+            if(!currentEpoch(s,key,epoch)){invalidateWork(s,track,key);return;}
+            if(outside(s,key)){track.processingKey=null;return;}
             if(prepared.work==null){
-                s.processingKey=null;
+                track.processingKey=null;
                 if(prepared.unchanged){s.applied.put(key,prepared.proof.version());s.reuse.completed(key,prepared.proof.withExact(appliedProof.exact()));if(prepared.proof.version()>applied)s.unchangedHalos++;}
                 return;
             }
             if(prepared.resumed)s.resumedUnchangedHalos++;
-            s.reuse.started(key);s.work=prepared.work;
+            s.reuse.started(key);track.work=prepared.work;
             if(prepared.first!=null){
-                s.work.window.add(prepared.first.facts,prepared.first.end,ticket.lease);s.ready=s.work.window.head();retained=true;s.fusedPrepareBatches++;
+                track.work.window.add(prepared.first.facts,prepared.first.end,ticket.lease);track.ready=track.work.window.head();retained=true;s.fusedPrepareBatches++;
             }
         }finally{if(ticket!=null&&!retained)ticket.lease.close();}
     }
-    private void invalidateWork(State s,long key){
-        if(s.work!=null)s.work.window.close();
-        s.reuse.started(key);s.applied.remove(key);s.resumes.remove(key);s.work=null;s.ready=null;s.processingKey=null;
+    private void invalidateWork(State s,Track track,long key){
+        if(track.work!=null)track.work.window.close();
+        s.reuse.started(key);s.applied.remove(key);s.resumes.remove(key);track.work=null;track.ready=null;track.processingKey=null;
         if(!outside(s,key)){s.pending.add(key);s.retry.put(key,tick+5);}
     }
     private ReadyAssembly assembleRange(State s,Work work,int from,int reserved,dev.farfield.lod.selection.SnapshotLease lease){
@@ -502,12 +509,12 @@ public final class ClientReceiver {
         if(!lease.resize(ready.estimatedBytes()))throw new IllegalStateException("Assembled facts exceed reservation");
         return new ReadyAssembly(ready,end,System.nanoTime()-started);
     }
-    private void assemble(State s){
-        var work=s.work;
-        if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,work.key);return;}
+    private void assemble(State s,Track track){
+        var work=track.work;
+        if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,track,work.key);return;}
         var lease=dev.farfield.lod.selection.SnapshotLease.tryAcquire(s.assemblyBytes,RemoteFactsBatch.MAX_BYTES+1024*1024);
         if(lease==null)return;
-        s.assembling=true;int from=work.window.prepared(),remaining=work.order.length-from;
+        track.assembling=true;int from=work.window.prepared(),remaining=work.order.length-from;
         if(work.preview&&!work.urgent&&from<4)remaining=Math.min(remaining,4-from);
         int reserved=s.budget.claim(remaining);long admittedTick=tick;
         // A batch stays small. Frames consume the same adaptive tick quota, never replenish it.
@@ -515,27 +522,27 @@ public final class ClientReceiver {
         submit(s,()->{
             var ready=assembleRange(s,work,from,reserved,lease);
             complete(s,()->{
-                s.assembling=false;s.budget.sample(reserved,ready.facts.sections().size(),ready.nanos,tick==admittedTick);assemblyAllowance=s.budget.remaining();
-                if(s.work==work){work.window.add(ready.facts,ready.end,lease);s.ready=work.window.head();}else lease.close();
+                track.assembling=false;s.budget.sample(reserved,ready.facts.sections().size(),ready.nanos,tick==admittedTick);assemblyAllowance=s.budget.remaining();
+                if(track.work==work){work.window.add(ready.facts,ready.end,lease);track.ready=work.window.head();}else lease.close();
             },lease::close);
-        },()->{lease.close();s.assembling=false;invalidateWork(s,work.key);s.retry.put(work.key,tick+200);},lease::close);
+        },()->{lease.close();track.assembling=false;invalidateWork(s,track,work.key);s.retry.put(work.key,tick+200);},lease::close);
     }
-    private void commit(State s,Work work,AssemblyWindow.Batch entry){
+    private void commit(State s,Track track,Work work,AssemblyWindow.Batch entry){
         var batch=entry.facts;
-        if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,work.key);return;}
-        entry.offered=true;s.offers++;s.offering=true;
+        if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,track,work.key);return;}
+        entry.offered=true;track.offers++;track.offering=true;
         CompletableFuture<RemoteCommitResult> future;
         try{future=offer(s,work,batch);}catch(RuntimeException error){future=CompletableFuture.failedFuture(error);}
         future.whenComplete((result,error)->{long completed=dev.farfield.diagnostics.PerformanceMetrics.start();complete(s,()->{
             if(CALLBACK_STAGE!=null)dev.farfield.diagnostics.PerformanceMetrics.end(CALLBACK_STAGE,completed);
-            entry.offered=false;s.offering=--s.offers>0;
-            if(s.work!=work){entry.release();return;}
+            entry.offered=false;track.offering=--track.offers>0;
+            if(track.work!=work){entry.release();return;}
             if(error!=null){errors++;entry.retryAt=tick+100;FarFieldServer.LOGGER.warn("Remote facts commit failed",error);return;}
             switch(result.status()){
                 case COMMITTED -> {
                     committedSections+=batch.sections().size();s.finishedSections+=batch.sections().size();
-                    work.window.confirmed(entry);work.cursor=work.window.confirmed();s.ready=work.window.head();
-                    if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,work.key);return;}
+                    work.window.confirmed(entry);work.cursor=work.window.confirmed();track.ready=work.window.head();
+                    if(!currentEpoch(s,work.key,work.proof.epoch())){invalidateWork(s,track,work.key);return;}
                     // DUPLICATE can preserve a newer native observation, and STALE can preserve a
                     // newer remote revision. Neither proves our incoming content was actually stored.
                     if(batch.sections().stream().anyMatch(section->result.sections().get(section.facts().key())!=RemoteCommitResult.SectionStatus.STORED))
@@ -548,15 +555,15 @@ public final class ClientReceiver {
                         // Filling holes did not compare the preserved sections to this raw payload.
                         if(work.missingOnly){s.recoveryColumns++;s.reuse.started(work.key);s.recoverySections.remove(work.key);}
                         else s.reuse.completed(work.key,work.proof);
-                        s.finishedColumns++;s.work=null;s.processingKey=null;
+                        s.finishedColumns++;track.work=null;track.processingKey=null;
                     }
-                    else if(work.window.empty()&&!s.assembling&&!work.urgent&&s.resumes.size()<4096&&(s.editReadiness.any(tick,s.edits,s.retry,s.editEligible)||work.preview&&work.cursor>=4&&(!s.frontier.isEmpty()||!s.pending.isEmpty()||!s.refresh.isEmpty()))){
+                    else if(work.window.empty()&&!track.assembling&&!work.urgent&&s.resumes.size()<4096&&(s.editReadiness.any(tick,s.edits,s.retry,s.editEligible)||work.preview&&work.cursor>=4&&(!s.frontier.isEmpty()||!s.pending.isEmpty()||!s.refresh.isEmpty()))){
                         // Surface-first coverage retains only a cursor. Ordinary turns finish the lower
                         // sections; returning to a changed halo starts over at the new revision.
-                        s.resumes.put(work.key,new Resume(work.key,work.version,work.proof,work.order,work.cursor,work.missingOnly));s.pending.add(work.key);s.work=null;s.processingKey=null;
+                        s.resumes.put(work.key,new Resume(work.key,work.version,work.proof,work.order,work.cursor,work.missingOnly));s.pending.add(work.key);track.work=null;track.processingKey=null;
                     }
                 }
-                case LOCAL_PRIORITY -> {localDeferrals++;invalidateWork(s,work.key);s.retry.put(work.key,tick+100);}
+                case LOCAL_PRIORITY -> {localDeferrals++;invalidateWork(s,track,work.key);s.retry.put(work.key,tick+100);}
                 case STALE_SESSION -> close();
                 case RETRY -> entry.retryAt=tick+1;
                 default -> entry.retryAt=tick+20;
@@ -572,7 +579,7 @@ public final class ClientReceiver {
     /** Called by the visible monitor's one-second reply, never by a permanent sampling loop. */
     public dev.farfield.monitor.Pregeneration.Reception reception(dev.farfield.monitor.Pregeneration.Supply supply){
         var s=state;if(s==null||supply==null||!s.world.nonce().equals(supply.nonce()))return null;
-        var detail=AssemblyProgress.snapshot(s.frontier,s.pending,s.refresh,s.edits,s.resumes.keySet(),s.applied.keySet(),s.processingKey,s.work!=null&&s.work.cursor>0,s.finishedColumns,s.finishedSections);
+        var detail=AssemblyProgress.snapshot(s.frontier,s.pending,s.refresh,s.edits,s.resumes.keySet(),s.applied.keySet(),busy(s).processingKey,busy(s).work!=null&&busy(s).work.cursor>0,s.finishedColumns,s.finishedSections);
         return new dev.farfield.monitor.Pregeneration.Reception(s.received,s.validatedCache,detail.total(),s.applied.size(),s.coarse==null?0:s.coarse.appliedNodes(),receivePool.used(),detail,
                 new dev.farfield.monitor.Pregeneration.Recovery(Math.min(64,s.world.radius()),s.detailSections.size(),s.sourceRepairs.size(),s.detailRequestsSent,s.sourceRepairs.repaired(),s.sourceRepairs.overflow()));
     }
@@ -584,7 +591,7 @@ public final class ClientReceiver {
     }
     private static boolean outside(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),true);}
     private static boolean outsideCenter(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),false);}
-    private void close(){dev.farfield.client.monitor.SeedPreviewStatus.publish(dev.farfield.client.monitor.SeedPreviewStatus.State.UNAVAILABLE);var old=state;state=null;if(old!=null){old.closed=true;old.pages.close();if(old.work!=null)old.work.window.close();for(var in:List.copyOf(old.incoming.values()))reject(old,in);old.earlyOffers.clear();if(old.coarse!=null)old.coarse.close();FarFieldRemoteAccess.close(old.token);}diagnostics="inactive";}
+    private void close(){dev.farfield.client.monitor.SeedPreviewStatus.publish(dev.farfield.client.monitor.SeedPreviewStatus.State.UNAVAILABLE);var old=state;state=null;if(old!=null){old.closed=true;old.pages.close();for(var track:old.tracks)if(track.work!=null)track.work.window.close();for(var in:List.copyOf(old.incoming.values()))reject(old,in);old.earlyOffers.clear();if(old.coarse!=null)old.coarse.close();FarFieldRemoteAccess.close(old.token);}diagnostics="inactive";}
     private void complete(State s,Runnable r){complete(s,r,()->{});}
     private void complete(State s,Runnable r,Runnable discarded){completions.add(()->{var mc=Minecraft.getInstance();if(state==s&&!s.closed&&s.level==mc.level&&s.connection==mc.getConnection())r.run();else discarded.run();});}
     private void submit(State s,IoAction work,Runnable failure){
@@ -602,6 +609,18 @@ public final class ClientReceiver {
         catch(RejectedExecutionException full){if(held!=null)held.close();failure.run();}
     }
     private interface IoAction{void run()throws Exception;}
+    /**
+     * One column in progress with its own prepare, assembly and commit turns. Fast supply runs several at once
+     * (farfield.server.receiverTracks, default 4): one serial column left the decode worker and commit queue idle
+     * between round trips while thousands of received columns waited.
+     */
+    private static final class Track {
+        static final int COUNT=Math.clamp(Integer.getInteger("farfield.server.receiverTracks",Boolean.getBoolean("farfield.server.fastPreview")?4:1),1,16);
+        Work work;RemoteFactsBatch ready;boolean assembling,offering;Long processingKey;int offers;
+        static Track[] create(){var tracks=new Track[COUNT];for(int i=0;i<COUNT;i++)tracks[i]=new Track();return tracks;}
+    }
+    private static boolean processing(State s,long key){for(var track:s.tracks)if(Objects.equals(track.processingKey,key))return true;return false;}
+    private static Track busy(State s){for(var track:s.tracks)if(track.processingKey!=null)return track;return s.tracks[0];}
     private static final class State {
         final ClientLevel level;final net.minecraft.client.multiplayer.ClientPacketListener connection;final Packets.World world;final RemoteSession token;
         final LinkedHashSet<Long> pending=new LinkedHashSet<>(),frontier=new LinkedHashSet<>(),refresh=new LinkedHashSet<>(),edits=new LinkedHashSet<>();final Map<Long,Long> retry=new HashMap<>(),applied=new HashMap<>();
@@ -618,17 +637,16 @@ public final class ClientReceiver {
         long received,validatedCache,finishedColumns,finishedSections,unchangedHalos,resumedUnchangedHalos,fusedPrepareBatches;
         long recoveryColumns,recoverySectionsDone;
         long lastDemandTick=-100;dev.farfield.server.SourceDemand lastDemand;
-        Long processingKey;
+        final Track[] tracks=Track.create();
         final DecodedColumns decoded=new DecodedColumns(32L*1024*1024,512);
         final RemotePageCache pages=new RemotePageCache(dev.farfield.client.TerrainWorkExecutor.memoryBudget());
         final AssemblyBudget budget=new AssemblyBudget();
         final dev.farfield.lod.selection.SnapshotBudget assemblyBytes=new dev.farfield.lod.selection.SnapshotBudget(40L*1024*1024,dev.farfield.client.TerrainWorkExecutor.memoryBudget());
-        int offers;
         final dev.farfield.lod.selection.RefreshWindow<Long> refreshWindow=new dev.farfield.lod.selection.RefreshWindow<>(32768,2,10);
         final EditReadiness editReadiness=new EditReadiness();
         final java.util.function.LongPredicate editEligible;
         final Map<Long,Incoming> incoming=new LinkedHashMap<>();final List<Packets.Offer> earlyOffers=new ArrayList<>();final TransferBudget window;final int slots;
-        volatile boolean closed;ColumnFiles files;ColumnReadCache reads;CoarseReceiver coarse;int x,z;Work work;RemoteFactsBatch ready;boolean assembling,offering;long newestOffer;
+        volatile boolean closed;ColumnFiles files;ColumnReadCache reads;CoarseReceiver coarse;int x,z;long newestOffer;
         State(ClientLevel level,Packets.World world,RemoteSession token,int slots,boolean v2,TransferBudget.Pool pool){this.level=level;this.connection=Minecraft.getInstance().getConnection();this.world=world;this.token=token;this.slots=slots;window=new TransferBudget(pool,v2?slots:2,TransferBudget.PLAYER_BYTES);editEligible=key->!outside(this,key)&&!level.getChunkSource().hasChunk(ChunkPos.getX(key),ChunkPos.getZ(key));var p=Minecraft.getInstance().player;if(p!=null){x=p.chunkPosition().x();z=p.chunkPosition().z();}}
     }
     private static final class Incoming {final Packets.Offer offer;final TransferBudget.Lease lease;byte[] bytes;int offset;volatile boolean cancelled;boolean refresh,terrainChanged,cacheHit,newCoverage;Set<Integer> changedSections=Set.of();Incoming(Packets.Offer offer,TransferBudget.Lease lease){this.offer=offer;this.lease=lease;}}
