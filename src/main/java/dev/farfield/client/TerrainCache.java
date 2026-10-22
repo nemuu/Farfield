@@ -385,7 +385,7 @@ final class TerrainCache {
         if(!mc.isPaused()&&!hotLoading&&window!=null&&!session.diagnosticPaused&&renderer.canPrepareClientFrameWork()){
             pumpFactsIndex();step=frameStep(2,step);
             processReadyBakes();step=frameStep(3,step);
-            if(enabled&&!CACHE_REPLAY)rebakeSavedTerrain();frameStep(4,step);
+            if(enabled&&!CACHE_REPLAY)rebakeSavedTerrain(true);frameStep(4,step);
         }
     }
 
@@ -487,7 +487,7 @@ final class TerrainCache {
             if(clientWorkBudget.canStart())captureFirst=!captureFirst;
             if(liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
             if(!hotLoading){warmResourceKeys();warmPreviewResources();processReadyBakes();}
-            if(!hotLoading&&enabled&&!CACHE_REPLAY)rebakeSavedTerrain();
+            if(!hotLoading&&enabled&&!CACHE_REPLAY)rebakeSavedTerrain(false);
             if(!liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
         }
         if(ticks%20==0&&!maintenanceQueued)queueMaintenance();
@@ -1998,7 +1998,12 @@ final class TerrainCache {
     }
 
     /** Reads persisted source data on the I/O owner; shared preparation consumes the client budget. */
-    private void rebakeSavedTerrain(){
+    /**
+     * Frame callbacks only top up free slots from the head of the queue; the tick's pass walks the whole queue.
+     * Thousands of deferred keys at the head made every frame retest them (a sixth of the render thread).
+     */
+    private static final int FRAME_REBAKE_SCAN=64;
+    private void rebakeSavedTerrain(boolean frame){
         var current=session;
         if(current==null||diskUsage.overBudget()
                 ||readyBakes.size()>=REBAKE_PREFETCH_LIMIT/2||pendingRebakes.size()>=REBAKE_PREFETCH_LIMIT
@@ -2006,7 +2011,8 @@ final class TerrainCache {
         refreshRebuildPriorities();
         int available=Math.min(REBAKE_BATCH_SIZE,REBAKE_PREFETCH_LIMIT-pendingRebakes.size());
         var selected=rebakeKeys.takeRequests(available,key->window.includes(key)&&ticks>=rebakeAfter.getOrDefault(key,0L)
-                &&!pendingRebakes.contains(key)&&!hasNativePending(key)&&!pendingColumns.contains(ChunkPos.pack(key.x(),key.z())));
+                &&!pendingRebakes.contains(key)&&!hasNativePending(key)&&!pendingColumns.contains(ChunkPos.pack(key.x(),key.z())),
+                frame?FRAME_REBAKE_SCAN:Integer.MAX_VALUE);
         var forced=new HashSet<LodNodeKey>();for(var request:selected)if(detailForced.remove(request.key()))forced.add(request.key());
         for(var request:selected){var key=request.key();rebakeAfter.remove(key);refreshRebuilds.remove(key);pendingRebakes.add(key);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.REBUILD_ADMITTED);}
         if(selected.isEmpty())return;

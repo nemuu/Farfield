@@ -69,17 +69,19 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
     public List<LodNodeKey> take(int limit,Predicate<LodNodeKey> eligible){
         return takeRequests(limit,eligible).stream().map(Request::key).toList();
     }
-    public List<Request> takeRequests(int limit,Predicate<LodNodeKey> eligible){
+    public List<Request> takeRequests(int limit,Predicate<LodNodeKey> eligible){return takeRequests(limit,eligible,Integer.MAX_VALUE);}
+    /** Tests at most scanLimit queued keys: a caller polling every frame must not walk a long ineligible prefix each time. */
+    public List<Request> takeRequests(int limit,Predicate<LodNodeKey> eligible,int scanLimit){
         if(limit<1)return List.of();
-        var result=new ArrayList<Request>(limit);
+        var result=new ArrayList<Request>(limit);LodNodeKey agedKey=null;int scanned=0;
         // Reserve one slot only after ten seconds. Invisible source discovery still converges.
         for(var entry:aged){
-            if(tick-entry.since()<200)break;
-            if(eligible.test(entry.key())){result.add(new Request(entry.key(),entry.since()));break;}
+            if(tick-entry.since()<200||scanned++>=scanLimit)break;
+            if(eligible.test(entry.key())){result.add(new Request(entry.key(),entry.since()));agedKey=entry.key();break;}
         }
         for(var entry:ordered){
-            if(result.size()==limit)break;
-            if(result.stream().noneMatch(r->r.key().equals(entry.key()))&&eligible.test(entry.key()))result.add(new Request(entry.key(),entry.since()));
+            if(result.size()==limit||scanned++>=scanLimit)break;
+            if(!entry.key().equals(agedKey)&&eligible.test(entry.key()))result.add(new Request(entry.key(),entry.since()));
         }
         result.forEach(r->remove(r.key()));return List.copyOf(result);
     }
