@@ -260,6 +260,9 @@ final class TerrainCache {
     private static final boolean FAST_PREVIEW=Boolean.getBoolean("farfield.fastPreview");
     /** Diagnostic: preview every captured section instead of only urgent ones. */
     private static final boolean PREVIEW_ALL=Boolean.getBoolean("farfield.previewAll");
+    /** Resolve the block states and biomes of each committed core for bake workers right away (default off). */
+    private static final boolean RESOURCE_WARMUP=Boolean.getBoolean("farfield.resourceWarmup");
+    private final AtomicLong warmResolved=new AtomicLong(),warmCalls=new AtomicLong();
     private static final int PREVIEW_ATTEMPTS=20,PREVIEW_RETRY_TICKS=4,PREVIEW_WARMUP_LIMIT=32;
     private final AtomicInteger previewInFlight=new AtomicInteger();
     private final AtomicLong previewDispatched=new AtomicLong(),previewBuilt=new AtomicLong(),previewMisses=new AtomicLong(),
@@ -467,7 +470,7 @@ final class TerrainCache {
             boolean liveFirst=captureFirst;
             if(clientWorkBudget.canStart())captureFirst=!captureFirst;
             if(liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
-            if(!hotLoading){warmPreviewResources();processReadyBakes();}
+            if(!hotLoading){warmResourceKeys();warmPreviewResources();processReadyBakes();}
             if(!hotLoading&&enabled&&!CACHE_REPLAY)rebakeSavedTerrain();
             if(!liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
         }
@@ -1491,6 +1494,7 @@ final class TerrainCache {
             var liveFallbacks=new ArrayList<LodNodeKey>();
             if(LIVE_REBUILD){
                 for(var core:latest)current.liveWindow.put(core.key(),current.facts.revisionOf(core.key()),core.source());
+                if(RESOURCE_WARMUP)for(var core:latest)current.rebaker.collectMissing(core.source(),current.warmStates,current.warmBiomes);
                 // Only on-screen LOD-drawn sections get a preview; the rest go straight to their full bake.
                 if(FAST_PREVIEW)for(var key:changed)if(key.level()==0&&(PREVIEW_ALL||liveUrgent(key))&&current.previewRequested.add(key))
                     current.previewReady.add(new PreviewRequest(key,livePriority(key),0,0));
@@ -1586,6 +1590,25 @@ final class TerrainCache {
         }
         }finally{current.previewReady.addAll(waiting);}
         return dispatched;
+    }
+    /** Client thread: resolve queued state and biome keys of committed cores within the tick budget. */
+    private void warmResourceKeys(){
+        var current=session;
+        if(!RESOURCE_WARMUP||current==null||current.cancelled)return;
+        while(clientWorkBudget.canStart()&&!(current.warmStates.isEmpty()&&current.warmBiomes.isEmpty())){
+            var states=new ArrayList<String>(16);for(var it=current.warmStates.iterator();it.hasNext()&&states.size()<16;)states.add(it.next());
+            var biomes=new ArrayList<String>(16);for(var it=current.warmBiomes.iterator();it.hasNext()&&biomes.size()<16;)biomes.add(it.next());
+            long started=System.nanoTime();
+            try{
+                var waiting=current.rebaker.warmKeys(states,biomes);warmCalls.incrementAndGet();
+                states.removeAll(waiting);current.warmStates.removeAll(states);current.warmBiomes.removeAll(biomes);
+                warmResolved.addAndGet(states.size()+biomes.size());
+                if(!waiting.isEmpty()&&states.isEmpty()&&biomes.isEmpty())return; // only projections remain: try next tick
+            }catch(RuntimeException failure){
+                current.warmStates.removeAll(states);current.warmBiomes.removeAll(biomes);
+                FarField.LOGGER.debug("Cannot warm terrain resources",failure);
+            }finally{clientWorkBudget.charge(System.nanoTime()-started);}
+        }
     }
     /** Client thread: resolve the states and materials a missed preview needs, publishing them for bake workers. */
     private void warmPreviewResources(){
@@ -2904,6 +2927,8 @@ final class TerrainCache {
             if(FAST_PREVIEW){result.put("previewDispatched",previewDispatched.get());result.put("previewBuilt",previewBuilt.get());result.put("previewMisses",previewMisses.get());
                 result.put("previewAir",previewAir.get());result.put("previewSuperseded",previewSuperseded.get());result.put("previewInstalled",previewInstalled.get());
                 result.put("previewResident",previewResident.size());result.put("previewInFlight",previewInFlight.get());result.put("previewWarmed",previewWarmed.get());}
+            if(RESOURCE_WARMUP){result.put("warmResolved",warmResolved.get());result.put("warmCalls",warmCalls.get());
+                if(session!=null){result.put("warmStatesPending",session.warmStates.size());result.put("warmBiomesPending",session.warmBiomes.size());}}
             if(session!=null&&session.liveScheduler!=null){result.put("liveEagerBuilds",session.liveScheduler.eagerBuilds());result.put("liveUnchangedRefreshes",session.liveScheduler.unchangedRefreshes());
                 result.put("liveCooldownDeferred",session.liveScheduler.cooldownDeferred());}
             if(session!=null){result.put("liveWindowBytes",session.liveWindow.bytes());result.put("liveWindowCores",session.liveWindow.size());result.put("liveWindowEvictions",session.liveWindow.evictions());
@@ -3439,6 +3464,8 @@ final class TerrainCache {
         final HashSet<LodNodeKey> previewRequested=new HashSet<>(),detailed=new HashSet<>();
         final java.util.concurrent.ConcurrentLinkedQueue<WorldSectionFacts> previewWarmup=new java.util.concurrent.ConcurrentLinkedQueue<>();
         final AtomicInteger previewWarmupSize=new AtomicInteger();
+        // I/O owner adds, client thread resolves (farfield.resourceWarmup).
+        final java.util.Set<String> warmStates=ConcurrentHashMap.newKeySet(),warmBiomes=ConcurrentHashMap.newKeySet();
         final dev.farfield.client.cache.RemoteAuthority remoteAuthority=new dev.farfield.client.cache.RemoteAuthority();
         final dev.farfield.client.cache.RecoveryProgress recovery=new dev.farfield.client.cache.RecoveryProgress();
         final AtomicInteger activeBakes=new AtomicInteger();

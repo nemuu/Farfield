@@ -117,23 +117,76 @@ public final class TerrainRebaker {
     }
     /** Client thread: merge a finished preparation's resolutions into the worker-visible snapshot. */
     private void publish(Preparation done){
-        long generation=MaterialResolver.generation();if(done.generation!=generation)return;
+        publish(done.generation,done.resolutions,done.resolvedBiomes,done.templates,done.tintSources,done.fluidModels,done.unsafe);
+    }
+    private void publish(long resolvedGeneration,Map<String,KeyResolution> resolutions,Map<String,Biome> resolvedBiomes,
+                         Map<BlockState,MaterialResolver.CaptureTemplate> resolvedTemplates,Map<BlockState,List<BlockTintSource>> tintSources,
+                         Map<Fluid,FluidModel> fluidModels,java.util.Set<BlockState> unsafe){
+        long generation=MaterialResolver.generation();if(resolvedGeneration!=generation)return;
         var current=resources;if(current!=null&&current.generation!=generation)current=null;
         boolean grows=current==null;
-        if(!grows)for(var key:done.resolutions.keySet())if(!current.keys.containsKey(key)){grows=true;break;}
-        if(!grows)for(var key:done.resolvedBiomes.keySet())if(!current.biomes.containsKey(key)){grows=true;break;}
+        if(!grows)for(var key:resolutions.keySet())if(!current.keys.containsKey(key)){grows=true;break;}
+        if(!grows)for(var key:resolvedBiomes.keySet())if(!current.biomes.containsKey(key)){grows=true;break;}
         if(!grows)return;
         var keys=new HashMap<String,KeyResolution>(current==null?Map.of():current.keys);
         var states=new IdentityHashMap<BlockState,StateResources>(current==null?Map.of():current.states);
         var biomes=new HashMap<String,Biome>(current==null?Map.of():current.biomes);
-        keys.putAll(done.resolutions);biomes.putAll(done.resolvedBiomes);
-        for(var entry:done.templates.entrySet()){
+        keys.putAll(resolutions);biomes.putAll(resolvedBiomes);
+        for(var entry:resolvedTemplates.entrySet()){
             var state=entry.getKey();var fluid=state.getFluidState().isEmpty()?null:state.getFluidState().getType();
-            states.putIfAbsent(state,new StateResources(entry.getValue(),done.tintSources.getOrDefault(state,List.of()),fluid,
-                    fluid==null?null:done.fluidModels.get(fluid),!done.unsafe.contains(state)));
+            states.putIfAbsent(state,new StateResources(entry.getValue(),tintSources.getOrDefault(state,List.of()),fluid,
+                    fluid==null?null:fluidModels.get(fluid),!unsafe.contains(state)));
         }
         Function<BlockState,BlockStateModel> models=current!=null?current.models:Minecraft.getInstance().getModelManager().getBlockStateModelSet()::get;
         resources=new Resources(generation,models,java.util.Collections.unmodifiableMap(keys),java.util.Collections.unmodifiableMap(states),java.util.Collections.unmodifiableMap(biomes));
+    }
+    /** Any thread: adds this core's block-state and biome keys that the published snapshot does not resolve yet. */
+    public void collectMissing(dev.farfield.lod.facts.CoreSectionSource core,java.util.Set<String> states,java.util.Set<String> biomes){
+        var r=resources;boolean stale=r==null||r.generation!=MaterialResolver.generation();
+        for(String key:core.blockPalette())if(!key.equals("minecraft:air")&&(stale||!r.keys.containsKey(key)))states.add(key);
+        for(String key:core.noiseBiomes())if(key!=null&&(stale||!r.biomes.containsKey(key)))biomes.add(key);
+        // Assembled facts always carry this placeholder biome.
+        if(stale||!r.biomes.containsKey("minecraft:plains"))biomes.add("minecraft:plains");
+    }
+    /**
+     * Client thread: resolve keys exactly as a preparation does and publish them for bake workers. A state key is published
+     * only once every state it adds has its material template; the keys still waiting for a model projection are returned.
+     */
+    public java.util.Set<String> warmKeys(java.util.Collection<String> stateKeys,java.util.Collection<String> biomeKeys){
+        requireClientThread();MaterialResolver.pump();
+        long generation=MaterialResolver.generation();
+        var resolutions=new HashMap<String,KeyResolution>();var resolvedBiomes=new HashMap<String,Biome>();
+        var templates=new IdentityHashMap<BlockState,MaterialResolver.CaptureTemplate>();var tints=new IdentityHashMap<BlockState,List<BlockTintSource>>();
+        var fluidModels=new IdentityHashMap<Fluid,FluidModel>();var unsafe=java.util.Collections.newSetFromMap(new IdentityHashMap<BlockState,Boolean>());
+        var waiting=new java.util.HashSet<String>();
+        for(String key:stateKeys){
+            if(key.equals("minecraft:air"))continue; // a preparation never resolves the pre-seeded air key
+            var state=state(key);var added=new ArrayList<BlockState>(2);var addedKeys=new ArrayList<String>(2);
+            if(state!=null){added.add(state);addedKeys.add(key);if(!state.getFluidState().isEmpty()){
+                var legacy=state.getFluidState().createLegacyBlock();added.add(legacy);addedKeys.add(MaterialResolver.key(legacy));
+            }}
+            boolean ready=true;
+            for(var resolved:added){
+                if(!resolved.getBlock().getClass().getName().startsWith("net.minecraft.world.level.block."))unsafe.add(resolved);
+                if(!resolved.getFluidState().isEmpty()&&!resolved.getFluidState().getType().getClass().getName().startsWith("net.minecraft.world.level.material."))unsafe.add(resolved);
+                if(templates.containsKey(resolved))continue;
+                try{
+                    if(!MaterialResolver.prepare(MaterialResolver.key(resolved))){ready=false;continue;}
+                    var template=MaterialResolver.snapshot(resolved);templates.put(resolved,template);tints.put(resolved,template.sources());
+                    for(var source:template.sources())if(!standardTint(source))unsafe.add(resolved);
+                    if(template.fluid()!=null&&!standardTint(template.fluid().fluidTintSource()))unsafe.add(resolved);
+                    if(!resolved.getFluidState().isEmpty()){
+                        var fluid=Minecraft.getInstance().getModelManager().getFluidStateModelSet().get(resolved.getFluidState());
+                        fluidModels.put(resolved.getFluidState().getType(),fluid);
+                        if(fluid.customRenderer()!=null||!standardTint(fluid.fluidTintSource()))unsafe.add(resolved);
+                    }
+                }catch(MaterialResolver.PendingModelException pending){ready=false;}
+            }
+            if(ready)resolutions.put(key,new KeyResolution(state,List.copyOf(added),List.copyOf(addedKeys)));else waiting.add(key);
+        }
+        for(String key:biomeKeys)resolvedBiomes.computeIfAbsent(key,this::biome);
+        publish(generation,resolutions,resolvedBiomes,templates,tints,fluidModels,unsafe);
+        return waiting;
     }
     /**
      * Any thread: the preparation the client would produce for one section, built from the published snapshot, with the

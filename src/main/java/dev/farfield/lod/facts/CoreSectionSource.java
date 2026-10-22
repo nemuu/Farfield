@@ -51,6 +51,8 @@ public class CoreSectionSource {
     public String blockState(int x,int y,int z){return blocks.state(x,y,z);}
     public int light(int x,int y,int z,boolean skylight){return (skylight?skyLight:blockLight).value(x,y,z);}
     public String noiseBiome(int x,int y,int z){return biomes[x+z*4+y*16];}
+    public String[] blockPalette(){return blocks.palette();}
+    public String[] noiseBiomes(){return biomes.clone();}
     /** At least one non-air block in the core. */
     public boolean hasBlocks(){
         String last=null;
