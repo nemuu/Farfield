@@ -40,6 +40,13 @@ public final class RocksDerivedStorage implements AutoCloseable {
             if(!keys.isEmpty())batch.commit(false);
         }
     }
+    /** A real record at this node or an ancestor: real terrain covers the whole node. */
+    boolean realCovers(LodNodeKey key)throws IOException{
+        for(var node=key;;node=node.parent()){
+            if(contains(node))return true;
+            if(node.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)return false;
+        }
+    }
     /** Facts stamps persist after eviction. Coarse claims additionally protect their descendants. */
     boolean realClaimed(LodNodeKey key)throws IOException{
         if(nodeStamp(key)>0||db().get(WorldDatabase.Family.META,claimKey(key,true))!=null)return true;

@@ -140,6 +140,12 @@ public final class TerrainRebaker {
         Function<BlockState,BlockStateModel> models=current!=null?current.models:Minecraft.getInstance().getModelManager().getBlockStateModelSet()::get;
         resources=new Resources(generation,models,java.util.Collections.unmodifiableMap(keys),java.util.Collections.unmodifiableMap(states),java.util.Collections.unmodifiableMap(biomes));
     }
+    /** Any thread: adds the block-state and biome keys of assembled facts that the published snapshot does not resolve yet. */
+    public void collectMissing(WorldSectionFacts facts,java.util.Set<String> states,java.util.Set<String> biomes){
+        var r=resources;boolean stale=r==null||r.generation!=MaterialResolver.generation();
+        for(String key:facts.blockStates())if(!key.equals("minecraft:air")&&(stale||!r.keys.containsKey(key)))states.add(key);
+        for(String key:facts.biomes())if(key!=null&&(stale||!r.biomes.containsKey(key)))biomes.add(key);
+    }
     /** Any thread: adds this core's block-state and biome keys that the published snapshot does not resolve yet. */
     public void collectMissing(dev.farfield.lod.facts.CoreSectionSource core,java.util.Set<String> states,java.util.Set<String> biomes){
         var r=resources;boolean stale=r==null||r.generation!=MaterialResolver.generation();
@@ -192,7 +198,13 @@ public final class TerrainRebaker {
      * Any thread: the preparation the client would produce for one section, built from the published snapshot, with the
      * cell scan deferred to {@link PreparedBake#bake()}. Null when anything is unresolved or not background safe.
      */
-    public PreparedBake prepareOffThread(WorldSectionFacts facts){
+    public PreparedBake prepareOffThread(WorldSectionFacts facts){return prepareOffThread(facts,1);}
+    /**
+     * As {@link #prepareOffThread(WorldSectionFacts)} for a representative coarse bake at {@code scale}: like the client
+     * preparation, no native models, no biome blend and no cell scan.
+     */
+    public PreparedBake prepareOffThread(WorldSectionFacts facts,int scale){
+        if(scale<1||scale>128||Integer.bitCount(scale)!=1)throw new IllegalArgumentException("Invalid bake scale");
         var r=resources;if(r==null||r.generation!=MaterialResolver.generation())return null;
         var resolvedStates=new HashMap<String,BlockState>();resolvedStates.put("minecraft:air",Blocks.AIR.defaultBlockState());
         var keys=new IdentityHashMap<BlockState,String>();var templates=new IdentityHashMap<BlockState,MaterialResolver.CaptureTemplate>();
@@ -210,10 +222,10 @@ public final class TerrainRebaker {
         }
         var biomes=new HashMap<String,Biome>();
         for(var key:facts.biomes()){if(biomes.containsKey(key))continue;var biome=r.biomes.get(key);if(biome==null)return null;biomes.put(key,biome);}
-        var sections=List.of(facts);
+        var sections=List.of(facts);boolean coarse=scale>1;
         return new PreparedBake(sections,r.generation,java.util.Collections.unmodifiableMap(resolvedStates),Map.copyOf(biomes),Map.copyOf(keys),
-                Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tints),new BlockStateModel[4096],true,cardinal,blend,fallback,
-                0,estimateQuads(sections,resolvedStates),ambientOcclusion,1,r.models);
+                Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tints),new BlockStateModel[coarse?0:4096],true,cardinal,coarse?0:blend,fallback,
+                0,coarse?0:estimateQuads(sections,resolvedStates),ambientOcclusion,scale,coarse?null:r.models);
     }
     public boolean preparationWaitingForModels() { return preparing!=null && preparing.modelsPending; }
     public void cancelPreparation() { requireClientThread(); preparing=null; }

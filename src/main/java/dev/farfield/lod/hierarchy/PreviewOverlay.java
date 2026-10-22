@@ -7,6 +7,12 @@ import java.util.*;
 
 /** Disposable derived namespace. Preview cells never enter real records, facts or parent reduction. */
 final class PreviewOverlay implements AutoCloseable {
+    /**
+     * farfield.previewKeepAncestors (default off): an estimate stays until real terrain covers its whole node, so a
+     * partially generated area keeps its estimate instead of opening a hole; the renderer only splits a node once
+     * every child region is ready.
+     */
+    static final boolean KEEP_ANCESTORS=Boolean.getBoolean("farfield.previewKeepAncestors");
     private static final int MAX_NODES=32768;
     private static final long MAX_BYTES=2L*1024*1024*1024;
     private final RocksDerivedStorage records;
@@ -26,7 +32,7 @@ final class PreviewOverlay implements AutoCloseable {
         for(var entry:batch.tiles().entrySet()){
             var key=entry.getKey();var old=records.remoteReceipt(key);var status=RemoteCommitResult.SectionStatus.STORED;
             long cost=512+dev.farfield.lod.VoxelMemory.estimatedBytes(entry.getValue()),delta=cost-costs.getOrDefault(key,0L);
-            if(real.realClaimed(key)||projected+delta>limit||!keys.contains(key)&&keys.size()+updates.size()>=MAX_NODES)status=RemoteCommitResult.SectionStatus.STALE;
+            if((KEEP_ANCESTORS?real.realCovers(key):real.realClaimed(key))||projected+delta>limit||!keys.contains(key)&&keys.size()+updates.size()>=MAX_NODES)status=RemoteCommitResult.SectionStatus.STALE;
             else if(keys.contains(key)&&old!=null&&old.source().equals(source)&&old.revision()>=batch.revision()){
                 if(old.revision()==batch.revision()&&!old.hash().equals(batch.sourceHash()))throw new IOException("Preview revision changed contents");
                 status=old.revision()==batch.revision()?RemoteCommitResult.SectionStatus.DUPLICATE:RemoteCommitResult.SectionStatus.STALE;
@@ -43,6 +49,7 @@ final class PreviewOverlay implements AutoCloseable {
     Set<LodNodeKey> forgetOverlapping(Collection<LodNodeKey> real){
         var removed=new HashSet<LodNodeKey>();
         for(var key:real){var below=descendants.get(key);if(below!=null)removed.addAll(below);
+            if(KEEP_ANCESTORS){if(keys.contains(key))removed.add(key);continue;} // coarser estimates stay until covered
             for(var parent=key;;parent=parent.parent()){if(keys.contains(parent))removed.add(parent);if(parent.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;}}
         for(var key:removed){keys.remove(key);for(var parent=key;;parent=parent.parent()){
             var below=descendants.get(parent);if(below!=null){below.remove(key);if(below.isEmpty())descendants.remove(parent);}if(parent.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;}}

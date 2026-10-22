@@ -8,7 +8,8 @@ import static dev.farfield.client.BoundedCpuExecutor.Kind.*;
 public final class TerrainWorkExecutor {
     private static final int PROJECTION_WORKERS=Math.clamp(Runtime.getRuntime().availableProcessors()/2,2,8);
     private static final int WORKERS=Math.clamp(Integer.getInteger("farfield.buildWorkers",Runtime.getRuntime().availableProcessors()-2),2,PROJECTION_WORKERS+4);
-    private static final SnapshotBudget MEMORY=new SnapshotBudget(224L*1024*1024);
+    /** Shared work memory; farfield.workMemoryMiB raises it (default 224). */
+    private static final SnapshotBudget MEMORY=new SnapshotBudget(Math.clamp(Long.getLong("farfield.workMemoryMiB",224L),224L,4096L)*1024*1024);
     // Each pool worker plus the two preload owners can retain a bounded mesher scratch.
     public static final long SCRATCH_RESERVATION=(WORKERS+2L)*2*1024*1024;
     static {if(!MEMORY.tryAcquire(SCRATCH_RESERVATION))throw new ExceptionInInitializerError("Scratch exceeds work budget");}
