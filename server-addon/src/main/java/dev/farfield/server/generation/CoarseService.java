@@ -44,12 +44,14 @@ public final class CoarseService implements AutoCloseable {
         cacheRoot=server.getWorldPath(LevelResource.ROOT).resolve("farfield-server/hierarchy-v1/"+identity.world()+"/"+identity.epoch());
         cacheQuota=Math.max(64L*1024*1024,generation.settings().cacheBytes()/4);
     }
-    public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node){
+    public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node){return subscribe(level,node,false);}
+    /** estimate: columns with no complete saved chunk are estimated by fast terrain, so the node completes. */
+    public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node,boolean estimate){
         requireOwner();var key=new Key(level,node);
         if(closed)return SharedRequests.Subscription.failed(new CancellationException());
         if(requests.containsKey(key))return requests.subscribe(key);
         if(jobs.size()>=32)return SharedRequests.Subscription.failed(new RejectedExecutionException("Far hierarchy queue full"));
-        var subscription=requests.subscribe(key);var job=new Job(key);jobs.put(key,job);
+        var subscription=requests.subscribe(key);var job=new Job(key,estimate);jobs.put(key,job);
         try{worker.execute(()->step(job));}catch(RejectedExecutionException busy){jobs.remove(key);requests.finish(key,null,busy);}
         return subscription;
     }
@@ -92,6 +94,12 @@ public final class CoarseService implements AutoCloseable {
                     result=new CoarseBuild.Result(true,15,new VersionedColumn(generation.revisionClock().next(),result.column().data()));
                 finish(job,result,null);
             }else worker.execute(()->step(job));
+        }catch(CoarseBuild.NotReadyException waiting){
+            // Resume when the estimate lands instead of holding the single hierarchy worker.
+            waiting.pending.whenComplete((value,failure)->{
+                if(closed||job.cancelled)return;
+                try{worker.execute(()->step(job));}catch(RejectedExecutionException busy){finish(job,null,busy);}
+            });
         }catch(Throwable error){finish(job,null,error);}
     }
     private void finish(Job job,CoarseBuild.Result value,Throwable error){
@@ -103,8 +111,8 @@ public final class CoarseService implements AutoCloseable {
         });
     }
     private final class Job {
-        final Key key;final SavedSource source;volatile boolean cancelled;CoarseBuild build;
-        Job(Key key){this.key=key;source=new SavedSource(this);}
+        final Key key;final boolean estimate;final SavedSource source;volatile boolean cancelled;CoarseBuild build;
+        Job(Key key,boolean estimate){this.key=key;this.estimate=estimate;source=new SavedSource(this);}
     }
     private final class SavedSource implements CoarseBuild.Source {
         final Job job;final ServerLevel level;final String dimension;final Path regions;final int minY,height;final boolean sky;
@@ -143,6 +151,8 @@ public final class CoarseService implements AutoCloseable {
         public String stamp(CoarseBuild.Node key)throws IOException{
             check();int span=1<<key.level(),x=key.x()*span,z=key.z()*span;
             var stamp=new StringBuilder().append(epoch.get()).append(':').append(minY).append(':').append(height).append(':').append(sky);
+            // Estimated leaves are not saved terrain: their reductions never satisfy a saved-only request.
+            if(job.estimate)stamp.append(":estimate");
             for(int rz=z>>5;rz<=((z+span-1)>>5);rz++)for(int rx=x>>5;rx<=((x+span-1)>>5);rx++){
                 Path path=regions.resolve("r."+rx+"."+rz+".mca");var region=new Region(level,rx,rz);var versions=columnChanges.get(region);
                 stamp.append('|').append(rx).append(',').append(rz).append(':');
@@ -154,6 +164,7 @@ public final class CoarseService implements AutoCloseable {
         }
         public boolean anySaved(CoarseBuild.Node key)throws IOException{
             check();int span=1<<key.level(),x=key.x()*span,z=key.z()*span;
+            if(job.estimate){prefetch(key);return true;}
             for(int rz=z>>5;rz<=((z+span-1)>>5);rz++)for(int rx=x>>5;rx<=((x+span-1)>>5);rx++){
                 Path path=regions.resolve("r."+rx+"."+rz+".mca");
                 if(presence.any(path,Math.max(x,rx*32)-rx*32,Math.min(x+span,rx*32+32)-rx*32,
@@ -166,8 +177,9 @@ public final class CoarseService implements AutoCloseable {
             try{
                 var dirtyKey=new Column(level,x,z);Long changed=dirty.get(dirtyKey);
                 if(changed!=null)throw new CoarseBuild.RetryException("Source changed after coarse preflight");
+                if(job.estimate&&!savedColumn(x,z))return estimated(x,z);
                 var tag=chunks.read(new ChunkPos(x,z)).get(10,TimeUnit.SECONDS);check();
-                if(tag.isEmpty()||!tag.get().getStringOr("Status","").equals("minecraft:full")||!tag.get().getBooleanOr("isLightOn",false))return null;
+                if(tag.isEmpty()||!tag.get().getStringOr("Status","").equals("minecraft:full")||!tag.get().getBooleanOr("isLightOn",false))return job.estimate?estimated(x,z):null;
                 var value=SavedColumnDecoder.decode(tag.get(),minY,height,sky);
                 if(value.x!=x||value.z!=z)throw new IOException("Saved column coordinate mismatch");return value;
             }catch(InterruptedException e){Thread.currentThread().interrupt();throw new InterruptedIOException();}
@@ -192,6 +204,27 @@ public final class CoarseService implements AutoCloseable {
             if(!writing.step())return false;writing=null;writeKey=null;return true;
         }
         public long revision()throws IOException{return generation.revisionClock().next();}
+        /** Hierarchy worker only: estimates requested for this job's columns. */
+        private final Map<Long,CompletableFuture<NativeColumn>> estimates=new HashMap<>();
+        private boolean savedColumn(int x,int z)throws IOException{
+            int rx=x>>5,rz=z>>5;Path path=regions.resolve("r."+rx+"."+rz+".mca");
+            return presence.any(path,x-rx*32,x-rx*32+1,z-rz*32,z-rz*32+1,epoch.get(),changes.getOrDefault(new Region(level,rx,rz),0L));
+        }
+        /** Every unsaved column of the node goes to the fast-terrain workers at once; reads then collect them. */
+        private void prefetch(CoarseBuild.Node key)throws IOException{
+            int span=1<<key.level();
+            for(int dz=0;dz<span;dz++)for(int dx=0;dx<span;dx++){
+                int x=key.x()*span+dx,z=key.z()*span+dz;long column=ChunkPos.pack(x,z);
+                if(!estimates.containsKey(column)&&!savedColumn(x,z))estimates.put(column,generation.estimate(level,x,z,1+key.level(),()->closed||job.cancelled));
+            }
+        }
+        private NativeColumn estimated(int x,int z)throws IOException{
+            long column=ChunkPos.pack(x,z);
+            var future=estimates.computeIfAbsent(column,k->generation.estimate(level,x,z,1,()->closed||job.cancelled));
+            if(!future.isDone())throw new CoarseBuild.NotReadyException(future);
+            try{return future.join();}
+            catch(CompletionException|CancellationException failed){estimates.remove(column);throw new IOException("Fast terrain estimate failed",failed);}
+        }
     }
     public Map<String,Object> status(){var result=new LinkedHashMap<String,Object>(Map.of("pending",jobs.size(),"completed",completed,"failed",failed,"missing",missing,
         "cancelled",cancelled,"nativeReads",reads,"reductions",reductions,"cacheHits",hits,"cacheBytes",cache==null?0:cache.stats().get("nativeCacheBytes"),"lastError",lastError));result.put("retries",retries);result.put("fingerprintedColumns",content.payloadReads());result.put("fingerprintedRegions",content.size());return result;}

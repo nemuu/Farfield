@@ -45,14 +45,24 @@ public final class GenerationService implements AutoCloseable {
      * generator in a temporary chunk (see FastTerrain) instead of generating, lighting and saving a real one.
      * Manual pregeneration still generates real chunks.
      */
-    private static final boolean FAST_TERRAIN=Boolean.getBoolean("farfield.server.fastTerrain");
+    public static final boolean FAST_TERRAIN=Boolean.getBoolean("farfield.server.fastTerrain");
+    /** With fast terrain, native columns go only this far (farfield.server.fastNativeRadius); coarse nodes cover the rest. */
+    public static final int FAST_NATIVE_RADIUS=Math.clamp(Integer.getInteger("farfield.server.fastNativeRadius",32),8,64);
+    private static final java.util.concurrent.atomic.AtomicLong FAST_SEQUENCE=new java.util.concurrent.atomic.AtomicLong();
+    /** Native columns (priority 0) run before coarse estimates; equal priorities run oldest first. */
+    private record FastTask(int priority,long sequence,Runnable work) implements Runnable,Comparable<FastTask>{
+        FastTask(int priority,Runnable work){this(priority,FAST_SEQUENCE.getAndIncrement(),work);}
+        @Override public void run(){work.run();}
+        @Override public int compareTo(FastTask other){return priority!=other.priority?Integer.compare(priority,other.priority):Long.compare(sequence,other.sequence);}
+    }
+    private final java.util.concurrent.atomic.AtomicLong estimates=new java.util.concurrent.atomic.AtomicLong();
     /** Look-alike trees within this many chunks of the nearest player; bare terrain farther out. */
     private static final int FAST_TREE_CHUNKS=Integer.getInteger("farfield.server.fastTreeChunks",512);
     private final ThreadPoolExecutor fastWorkers=FAST_TERRAIN?fastExecutor():null;
     private long fastColumns,fastFailures,fastNanos;
     private static ThreadPoolExecutor fastExecutor(){
         int workers=Math.clamp(Integer.getInteger("farfield.server.fastTerrainWorkers",Math.max(2,Runtime.getRuntime().availableProcessors()/3)),1,32);
-        return new ThreadPoolExecutor(workers,workers,30,TimeUnit.SECONDS,new LinkedBlockingQueue<>(),r->{var t=new Thread(r,"FarField-fast-terrain");t.setDaemon(true);return t;});
+        return new ThreadPoolExecutor(workers,workers,30,TimeUnit.SECONDS,new PriorityBlockingQueue<>(),r->{var t=new Thread(r,"FarField-fast-terrain");t.setDaemon(true);return t;});
     }
     private final MinecraftServer server;
     private final java.nio.file.Path worldRoot;
@@ -247,7 +257,7 @@ public final class GenerationService implements AutoCloseable {
     private void fast(Job job){
         var key=job.key;job.fast=true;job.saving=true;job.loadedAt=job.saveStartedAt=System.nanoTime();
         boolean trees=nearestPlayerChunks(key)<=FAST_TREE_CHUNKS;
-        try{fastWorkers.execute(()->{
+        try{fastWorkers.execute(new FastTask(0,()->{
             VersionedColumn value=null;Throwable failure=null;long started=System.nanoTime();
             try{
                 if(job.cancelled||closed)throw new CancellationException();
@@ -256,7 +266,17 @@ public final class GenerationService implements AutoCloseable {
             }catch(Throwable error){failure=error;}
             var result=value;var error=failure;long nanos=System.nanoTime()-started;
             complete(job,()->{fastNanos+=nanos;if(error==null)fastColumns++;else fastFailures++;job.result=result;finish(job,error);});
-        });}catch(RejectedExecutionException busy){job.fast=false;job.saving=false;load(job);}
+        }));}catch(RejectedExecutionException busy){job.fast=false;job.saving=false;load(job);}
+    }
+    /** Any thread: a fast-terrain estimate of one column, queued behind native columns; skipped once cancelled. */
+    public CompletableFuture<NativeColumn> estimate(ServerLevel level,int x,int z,int priority,java.util.function.BooleanSupplier cancelled){
+        var future=new CompletableFuture<NativeColumn>();
+        if(fastWorkers==null||!FastTerrain.supported(level)){future.completeExceptionally(new IOException("Fast terrain unavailable"));return future;}
+        try{fastWorkers.execute(new FastTask(priority,()->{
+            if(closed||cancelled.getAsBoolean()){future.completeExceptionally(new CancellationException());return;}
+            try{future.complete(FastTerrain.generate(level,x,z,true));estimates.incrementAndGet();}catch(Throwable error){future.completeExceptionally(error);}
+        }));}catch(RejectedExecutionException busy){future.completeExceptionally(busy);}
+        return future;
     }
     private static long nearestPlayerChunks(Key key){
         long best=Long.MAX_VALUE;
@@ -423,7 +443,7 @@ public final class GenerationService implements AutoCloseable {
         result.put("manualTotal",manual.total()); result.put("manualCompleted",manual.completed());
         result.put("manualFailed",manual.failed()); result.put("manualCancelled",manual.cancelled());
         result.put("manualRemaining",manual.remaining());
-        if(FAST_TERRAIN){result.put("fastColumns",fastColumns);result.put("fastFailures",fastFailures);result.put("fastMeanMicros",fastColumns==0?0:fastNanos/fastColumns/1000);result.put("fastBandFallbacks",FastTerrain.BAND_FALLBACKS.get());}
+        if(FAST_TERRAIN){result.put("fastColumns",fastColumns);result.put("fastFailures",fastFailures);result.put("fastMeanMicros",fastColumns==0?0:fastNanos/fastColumns/1000);result.put("fastBandFallbacks",FastTerrain.BAND_FALLBACKS.get());result.put("coarseEstimates",estimates.get());}
         result.put("manualCheckpointPending",manualCheckpointPending);result.put("manualCheckpointError",manualCheckpointError);
         result.put("manualRecoveryBlocked",manualRecoveryBlocked);result.put("manualRecentFailures",manual.snapshot().queue().failures().size());
         result.put("manualTask",taskDescription());

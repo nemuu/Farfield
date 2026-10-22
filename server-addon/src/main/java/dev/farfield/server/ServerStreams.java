@@ -18,6 +18,11 @@ public final class ServerStreams {
      * Fast mode (farfield.server.fastPreview) widens the native pipeline: each generation job waits several server
      * ticks (ticket, lighting, save), so throughput is concurrency over latency, not CPU.
      */
+    /**
+     * With fast terrain, native columns go only this far (farfield.server.fastNativeRadius, default 32): farther away
+     * the client draws coarse nodes, so full-resolution columns there only queue up behind the near ones.
+     */
+    private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
     private static final int NATIVE_SLOTS=CoarseStream.FAST?TransferBudget.MAX_SLOTS:TransferBudget.SLOTS,FRAGMENTS_PER_TICK=CoarseStream.FAST?16:4;
     private final MinecraftServer server;
     private final GenerationService generation;
@@ -143,7 +148,7 @@ public final class ServerStreams {
         int nativeRadius=Math.max(2,Math.min(server.getPlayerList().getViewDistance(),s.player.requestedViewDistance()));
         if(s.x!=px||s.z!=pz||s.direction!=direction||s.nativeRadius!=nativeRadius){
             s.x=px;s.z=pz;s.direction=direction;s.nativeRadius=nativeRadius;
-            s.order=ColumnOrder.around(px,pz,Math.min(64,s.radius)+1,nativeRadius,s.player.getYRot());
+            s.order=ColumnOrder.around(px,pz,Math.min(NATIVE_LIMIT,s.radius)+1,nativeRadius,s.player.getYRot());
             s.sent.keySet().removeIf(k->outside(s,k));s.retry.keySet().removeIf(k->outside(s,k));s.refresh.removeIf(k->outside(s,k));s.known.removeIf(k->outside(s,k));
         }
         // The callback only publishes into its own slot. It can complete inline on a verified cache hit.
@@ -229,7 +234,7 @@ public final class ServerStreams {
     private boolean eligible(Session s,long key){return !s.pending.containsKey(key)&&!transferring(s,key)
             &&s.retry.getOrDefault(key,0L)<=tick&&!deferred.containsKey(new Change(s.level,ChunkPos.getX(key),ChunkPos.getZ(key)));}
     private static boolean transferring(Session s,long key){for(var t:s.active.values())if(t.key==key)return true;return false;}
-    private static boolean outside(Session s,long key){return Math.abs((long)ChunkPos.getX(key)-s.x)>Math.min(64,s.radius)+1||Math.abs((long)ChunkPos.getZ(key)-s.z)>Math.min(64,s.radius)+1;}
+    private static boolean outside(Session s,long key){return Math.abs((long)ChunkPos.getX(key)-s.x)>Math.min(NATIVE_LIMIT,s.radius)+1||Math.abs((long)ChunkPos.getZ(key)-s.z)>Math.min(NATIVE_LIMIT,s.radius)+1;}
     private static void send(Session s,net.minecraft.network.protocol.common.custom.CustomPacketPayload payload){PacketDistributor.sendToPlayer(s.player,payload);}
     public Map<String,Object> status(){
         long[] samples=Arrays.stream(server.getTickTimesNanos()).filter(n->n>0).sorted().toArray();

@@ -7,6 +7,13 @@ import java.util.*;
 /** A resumable depth-first reduction. Stack entries hold keys/stamps, never a whole source subtree. */
 public final class CoarseBuild {
     public static final class RetryException extends IOException{public RetryException(String reason){super(reason);}}
+    /** A leaf source is still being produced elsewhere; retry the same step once it completes. */
+    public static final class NotReadyException extends IOException{
+        public final java.util.concurrent.CompletableFuture<?> pending;
+        public NotReadyException(java.util.concurrent.CompletableFuture<?> pending){super("Source not ready");this.pending=pending;}
+        /** A routine wait, not a failure: no stack trace to capture. */
+        @Override public synchronized Throwable fillInStackTrace(){return this;}
+    }
     public record Node(int level,int x,int z){
         public Node{if(level<0||level>7)throw new IllegalArgumentException("Invalid level");}
         public Node child(int slot){if(level==0||slot<0||slot>3)throw new IllegalArgumentException();return new Node(level-1,x*2+(slot&1),z*2+(slot>>1));}
@@ -47,12 +54,14 @@ public final class CoarseBuild {
                 if(!source.stamp(f.key).equals(f.stamp))throw new RetryException("Source changed during coarse reduction");
                 if(source.save(f.key,f.stamp,f.saving))finish(f,new Result(true,15,f.saving));
             }else if(!f.checked){
-                f.stamp=source.stamp(f.key);f.checked=true;
+                // The frame is checked only once its leaf is read: a NotReadyException leaves it to be retried.
+                f.stamp=source.stamp(f.key);
                 VersionedColumn cached=source.cached(f.key,f.stamp);
-                if(cached!=null)finish(f,new Result(true,15,cached));
-                else if(!source.anySaved(f.key))finish(f,new Result(false,0,null));
-                else if(f.key.level==0){
-                    var nativeColumn=source.read(f.key.x,f.key.z);nativeReads++;
+                if(cached!=null){f.checked=true;finish(f,new Result(true,15,cached));}
+                else if(!source.anySaved(f.key)){f.checked=true;finish(f,new Result(false,0,null));}
+                else if(f.key.level!=0)f.checked=true;
+                else{
+                    var nativeColumn=source.read(f.key.x,f.key.z);f.checked=true;nativeReads++;
                     if(nativeColumn==null)finish(f,new Result(false,0,null));
                     else{
                         if(nativeColumn.bytes()>12L*1024*1024)throw new IOException("Saved source exceeds coarse working budget");
