@@ -270,6 +270,11 @@ final class TerrainCache {
      * with detail when the camera comes within range.
      */
     private static final int DETAIL_RADIUS=Math.max(0,Integer.getInteger("farfield.detailRadiusChunks",0));
+    /**
+     * farfield.nativeDetail=false: no leaf captures native model detail (no model scan, no per-cell model quads).
+     * Every LOD node is beyond vanilla's render distance, where full-cell voxels are what the distance needs.
+     */
+    private static final boolean NATIVE_DETAIL=Boolean.parseBoolean(System.getProperty("farfield.nativeDetail","true"));
     private final AtomicLong detailSkipped=new AtomicLong(),detailUpgrades=new AtomicLong();
     /** Client thread: resident leaves without detail, and those already queued for a detail rebake this session. */
     private final HashSet<LodNodeKey> proxyLeaves=new HashSet<>(),detailRequested=new HashSet<>(),detailForced=new HashSet<>();
@@ -1570,6 +1575,7 @@ final class TerrainCache {
     }
     /** Whether a leaf bakes with native model detail, by its horizontal chunk distance from the camera. */
     private boolean detailWanted(LodNodeKey key){
+        if(!NATIVE_DETAIL)return false;
         if(DETAIL_RADIUS<=0||key.level()!=0)return true;
         long dx=key.x()-liveCameraX,dz=key.z()-liveCameraZ;
         return dx*dx+dz*dz<=(long)DETAIL_RADIUS*DETAIL_RADIUS;
@@ -2903,7 +2909,7 @@ final class TerrainCache {
             gate.put("prepareCalls",bakePrepareCalls);gate.put("prepareNanos",bakePrepareNanos);
             gate.put("offthreadScanFallbacks",offthreadScanFallbacks.get());gate.put("airOutsideCap",airOutsideCap);
             result.put("bakeMemory",bakeMemoryStats());
-            if(DETAIL_RADIUS>0){result.put("detailSkipped",detailSkipped.get());result.put("detailUpgrades",detailUpgrades.get());result.put("proxyLeaves",proxyLeaves.size());}
+            if(DETAIL_RADIUS>0||!NATIVE_DETAIL){result.put("detailSkipped",detailSkipped.get());result.put("detailUpgrades",detailUpgrades.get());result.put("proxyLeaves",proxyLeaves.size());}
             {var stages=TerrainRebaker.bakeStageNanos();var named=new LinkedHashMap<String,Long>();String[] names={"setup","modelScan","cells","nativeDetail","tile","bakes"};
                 for(int i=0;i<names.length;i++)named.put(names[i],stages[i]);result.put("bakeStageNanos",named);}
             gate.put("directAir",directAir.get());
