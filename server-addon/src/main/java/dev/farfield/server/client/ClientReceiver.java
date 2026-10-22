@@ -47,7 +47,7 @@ public final class ClientReceiver {
         catch(NoSuchMethodException olderApi){return null;}
     }
     private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Remote cache maintenance failed",error));
-    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",8,cacheWrites,()->false);
+    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",Boolean.getBoolean("farfield.server.fastPreview")?40:8,cacheWrites,()->false);
     private final TransferBudget.Pool receivePool=new TransferBudget.Pool(TransferBudget.PLAYER_BYTES);
     private final ConcurrentLinkedQueue<Runnable> completions=new ConcurrentLinkedQueue<>();
     private State state;

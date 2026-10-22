@@ -19,7 +19,7 @@ public record ServerSettings(boolean enabled, int radius, int concurrent, int pe
                     + "enabled=true\nradius=16\nconcurrent=2\nperPlayerKiB=1024\nglobalKiB=8192\ncacheMiB=1024\nmaxClients=16\nallowSeedPreview=true\n");
         }
         return new ServerSettings(Boolean.parseBoolean(p.getProperty("enabled", "true")),
-                number(p,"radius",16,2,2048),number(p,"concurrent",2,1,4),
+                number(p,"radius",16,2,2048),number(p,"concurrent",2,1,32),
                 number(p,"perPlayerKiB",1024,64,8192)*1024,number(p,"globalKiB",8192,64,65536)*1024,
                 number(p,"cacheMiB",1024,64,16384)*1024L*1024,number(p,"maxClients",16,1,64),Boolean.parseBoolean(p.getProperty("allowSeedPreview","true")));
     }

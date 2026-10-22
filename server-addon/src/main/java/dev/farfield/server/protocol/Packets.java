@@ -49,7 +49,7 @@ public final class Packets {
     public record WorldV2(World world,int slots,int bytes)implements CustomPacketPayload{
         public static final Type<WorldV2> TYPE=Packets.type("world_v2");
         public static final StreamCodec<FriendlyByteBuf,WorldV2> CODEC=StreamCodec.ofMember((p,b)->{World.CODEC.encode(b,p.world);b.writeVarInt(p.slots);b.writeVarInt(p.bytes);},b->new WorldV2(World.CODEC.decode(b),b.readVarInt(),b.readVarInt()));
-        public WorldV2{if(slots<1||slots>TransferBudget.SLOTS||bytes<ColumnCodec.MAX_BYTES||bytes>TransferBudget.PLAYER_BYTES)throw new IllegalArgumentException("Invalid window");}
+        public WorldV2{if(slots<1||slots>TransferBudget.MAX_SLOTS||bytes<ColumnCodec.MAX_BYTES||bytes>TransferBudget.PLAYER_BYTES)throw new IllegalArgumentException("Invalid window");}
         public Type<WorldV2> type(){return TYPE;}
     }
     public record Retire(UUID nonce,long transfer,boolean coarse)implements CustomPacketPayload{

@@ -24,7 +24,9 @@ import net.neoforged.neoforge.client.network.ClientPacketDistributor;
  */
 final class CoarseReceiver implements AutoCloseable {
     private static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
-    private static final int MAX_INCOMING=8,BATCH_TILES=4;
+    /** Fast mode commits whole columns, at most two at once: coarse commits share the remote I/O lane with native facts. */
+    private static final int MAX_INCOMING=8,BATCH_TILES=FAST?16:4,MAX_COMMITS=FAST?2:Integer.MAX_VALUE;
+    private int commitsInFlight;
     private final Packets.World world;private final RemoteSession session;
     private final TransferBudget window;
     private final ColumnWriteback writes=new ColumnWriteback(e->FarFieldServer.LOGGER.warn("Coarse cache write failed",e));
@@ -160,6 +162,7 @@ final class CoarseReceiver implements AutoCloseable {
         }
         if(in.tiles==null)return;
         if(in.committed==in.tiles.size()){finish(in);return;}
+        if(commitsInFlight>=MAX_COMMITS)return;
         var batch=new LinkedHashMap<LodNodeKey,VoxelTile>();
         for(int i=in.committed;i<in.tiles.size()&&batch.size()<BATCH_TILES;i++)batch.put(in.tiles.get(i).getKey(),in.tiles.get(i).getValue());
         int size=batch.size();in.busy=true;
@@ -190,7 +193,9 @@ final class CoarseReceiver implements AutoCloseable {
         }catch(Exception error){errors++;FarFieldServer.LOGGER.warn("Cannot bake representative terrain",error);reject(in);}
     }
     private void commit(Incoming in,RemoteCoarseBatch batch,Runnable committed){
+        commitsInFlight++;
         (in.preview?FarFieldRemoteAccess.offerPreview(session,batch):FarFieldRemoteAccess.offerCoarse(session,batch)).whenComplete((result,error)->complete(()->{
+            commitsInFlight--;
             if(!open(in))return;in.busy=false;
             if(error!=null){errors++;FarFieldServer.LOGGER.warn("Coarse import failed",error);reject(in);return;}
             switch(result.status()){

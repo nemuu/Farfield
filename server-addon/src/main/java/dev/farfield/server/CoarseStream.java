@@ -46,7 +46,9 @@ final class CoarseStream implements AutoCloseable {
         // entire 2048-radius demand for every arriving column stalls the shared
         // integrated server and competes with client reconstruction.
         for(var key:CoarseOrder.containing(cx,cz)){
-            previewSent.remove(key);retry.remove(key);
+            // Fast mode keeps an incomplete node's backoff while it generates: native supply delivers that terrain,
+            // and rebuilding the node per arriving column re-read its saved columns on the IOWorker that generation needs.
+            previewSent.remove(key);if(!FAST||!retry.getOrDefault(key,Retry.NONE).unknown)retry.remove(key);
             if(sent.contains(key)||order.contains(key)||coverage.contains(key))refresh.add(key);
         }
         cancelPending(k->k.contains(cx,cz));

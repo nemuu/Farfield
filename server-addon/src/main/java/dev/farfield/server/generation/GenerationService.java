@@ -38,7 +38,8 @@ public final class GenerationService implements AutoCloseable {
     private long verifiedBytes;
     private final ConcurrentLinkedQueue<Runnable> completions = new ConcurrentLinkedQueue<>();
     private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Native cache maintenance failed",error));
-    private final ThreadPoolExecutor io = new ColumnIoExecutor("FarField-server-cache",4,cacheWrites,()->GenerationService.this.closed);
+    // Fast mode runs up to 32 generation jobs; each may queue a cache read and a snapshot encode here.
+    private final ThreadPoolExecutor io = new ColumnIoExecutor("FarField-server-cache",Boolean.getBoolean("farfield.server.fastPreview")?72:4,cacheWrites,()->GenerationService.this.closed);
     private final MinecraftServer server;
     private final java.nio.file.Path worldRoot;
     private final ServerSourceStore store;
@@ -63,7 +64,9 @@ public final class GenerationService implements AutoCloseable {
         worldRoot=root;
         diskPaused=java.nio.file.Files.getFileStore(root).getUsableSpace()<256L*1024*1024;
         settings=ServerSettings.load(FMLPaths.CONFIGDIR.get());
-        queue=new GenerationQueue<>(512,settings.concurrent());
+        // A job mostly waits on server ticks (ticket, lighting, save); fast mode runs more of them at once.
+        queue=new GenerationQueue<>(512,Boolean.getBoolean("farfield.server.fastPreview")
+                ?Math.max(settings.concurrent(),Math.clamp(Integer.getInteger("farfield.server.generationConcurrency",8),1,32)):settings.concurrent());
         identity = SourceIdentity.open(FMLPaths.CONFIGDIR.get(), root);
         store = new ServerSourceStore(root, identity, UUID.randomUUID().toString());
         columns=new ColumnFiles(root.resolve("farfield-server/columns/"+identity.world()+"/"+identity.epoch()),settings.cacheBytes());

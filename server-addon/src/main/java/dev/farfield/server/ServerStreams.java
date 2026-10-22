@@ -14,6 +14,11 @@ import net.neoforged.neoforge.network.PacketDistributor;
 
 /** Owner-thread scheduling with negotiated, jointly bounded native/coarse transfers. */
 public final class ServerStreams {
+    /**
+     * Fast mode (farfield.server.fastPreview) widens the native pipeline: each generation job waits several server
+     * ticks (ticket, lighting, save), so throughput is concurrency over latency, not CPU.
+     */
+    private static final int NATIVE_SLOTS=CoarseStream.FAST?TransferBudget.MAX_SLOTS:TransferBudget.SLOTS,FRAGMENTS_PER_TICK=CoarseStream.FAST?16:4;
     private final MinecraftServer server;
     private final GenerationService generation;
     private final dev.farfield.server.generation.CoarseService coarse;
@@ -61,7 +66,7 @@ public final class ServerStreams {
         var identity=generation.identity();
         var world=new Packets.World(s.nonce,identity.server(),identity.world(),identity.epoch(),s.level.dimension().identifier().toString(),
                 BiomeManager.obfuscateSeed(s.level.getSeed()),s.level.getMinY(),s.level.getHeight(),s.level.dimensionType().hasSkyLight(),s.radius);
-        send(s,s.v2?new Packets.WorldV2(world,TransferBudget.SLOTS,TransferBudget.PLAYER_BYTES):world);
+        send(s,s.v2?new Packets.WorldV2(world,NATIVE_SLOTS,TransferBudget.PLAYER_BYTES):world);
         if(s.player.connection.hasChannel(Packets.PreviewInfo.TYPE))send(s,new Packets.PreviewInfo(s.nonce,s.radius<=64?dev.farfield.server.generation.SeedPreviewService.RADIUS_TOO_SMALL:preview.availability(s.level)));
         FarFieldServer.LOGGER.info("FarField stream opened player={} dimension={} radius={} nonce={}",s.player.getUUID(),s.level.dimension().identifier(),s.radius,s.nonce);
     }
@@ -158,7 +163,7 @@ public final class ServerStreams {
             if(tick-t.started>1200||outside(s,t.key)){
                 s.retry.put(t.key,tick+100);if(s.sent.containsKey(t.key))s.refresh.add(t.key);s.active.remove(t.id);t.lease.close();
                 if(s.v2)send(s,new Packets.Retire(s.nonce,t.id,false));
-            }else if(t.requested)for(int fragment=0;fragment<(s.v2?1:4)&&fragments<4&&t.offset<t.column.data().wireBytes();fragment++){
+            }else if(t.requested)for(int fragment=0;fragment<(s.v2?1:4)&&fragments<FRAGMENTS_PER_TICK&&t.offset<t.column.data().wireBytes();fragment++){
                 int length=Math.min(ColumnCodec.FRAGMENT_BYTES,t.column.data().wireBytes()-t.offset);long now=System.nanoTime();
                 if(!s.budget.available(length+128,now)||!global.available(length+128,now))break;
                 byte[] part=Arrays.copyOfRange(t.column.data().compressed(),t.offset,t.offset+length);
@@ -166,7 +171,7 @@ public final class ServerStreams {
             }
         }
         s.sendCursor++;
-        if(s.active.size()<(s.v2?TransferBudget.SLOTS:1))for(var it=s.pending.values().iterator();it.hasNext();){
+        if(s.active.size()<(s.v2?NATIVE_SLOTS:1))for(var it=s.pending.values().iterator();it.hasNext();){
             var p=it.next();if(!p.done||p.error!=null||p.invalidated)continue;
             it.remove();var column=p.column;
             if(!p.detail&&s.sent.getOrDefault(p.key,0L)==column.revision()){s.refresh.remove(p.key);p.lease.close();unchangedRefreshes++;continue;}
@@ -175,16 +180,16 @@ public final class ServerStreams {
             send(s,new Packets.Offer(s.nonce,transfer.id,ChunkPos.getX(p.key),ChunkPos.getZ(p.key),column.revision(),column.data().hash(),column.data().rawBytes(),column.data().wireBytes()));
             if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField stream offer nonce={} x={} z={} revision={} requestTicks={} readyTicks={}",
                     s.nonce,ChunkPos.getX(p.key),ChunkPos.getZ(p.key),column.revision(),tick-p.started,tick-p.ready);
-            if(s.active.size()>=(s.v2?TransferBudget.SLOTS:1))break;
+            if(s.active.size()>=(s.v2?NATIVE_SLOTS:1))break;
         }
         fillRequests(s);
     }
     private void fillRequests(Session s){
         if(s.sent.size()>=s.order.size()&&s.refresh.isEmpty()&&s.detailSources.size()==0)return;
-        int limit=s.v2?(s.coarse!=null&&s.coarse.waitingForSlot()?3:4):2;
+        int limit=CoarseStream.FAST&&s.v2?NATIVE_SLOTS:s.v2?(s.coarse!=null&&s.coarse.waitingForSlot()?3:4):2,sources=CoarseStream.FAST&&s.v2?NATIVE_SLOTS:s.v2?4:2;
         // An inline verified hit may fail byte admission and remove its pending slot immediately.
         // Bound attempts as well as retained slots so a large blocked column cannot spin this tick.
-        for(int attempts=0;attempts<(s.v2?4:2)&&s.pending.size()<(s.v2?4:2)&&s.window.count()<limit;attempts++){
+        for(int attempts=0;attempts<sources&&s.pending.size()<sources&&s.window.count()<limit;attempts++){
             // Missing coverage gets two turns, updates one, and old-cache validation one.
             int turn=(int)(s.admissions%4),preferred=s.hintsEnabled?(turn<2?0:turn==2?1:2):(turn==3?0:1);
             // One of four starts can finish a visible group's missing source halo.
@@ -260,7 +265,7 @@ public final class ServerStreams {
         final LinkedHashMap<Long,Pending> pending=new LinkedHashMap<>();
         final LinkedHashMap<Long,Transfer> active=new LinkedHashMap<>();final TransferBudget window;final boolean v2;
         int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1,sendCursor;List<Long> order=List.of();CoarseStream coarse;
-        Session(ServerPlayer p,int radius,long tick,int rate,boolean v2,TransferBudget.Pool pool){player=p;level=p.level();this.radius=radius;started=tick;budget=new ByteBudget(rate,System.nanoTime());this.v2=v2;window=new TransferBudget(pool,v2?4:3,TransferBudget.PLAYER_BYTES);}
+        Session(ServerPlayer p,int radius,long tick,int rate,boolean v2,TransferBudget.Pool pool){player=p;level=p.level();this.radius=radius;started=tick;budget=new ByteBudget(rate,System.nanoTime());this.v2=v2;window=new TransferBudget(pool,v2?NATIVE_SLOTS:3,TransferBudget.PLAYER_BYTES);}
     }
     private static final class Pending {
         final long key,started;final boolean refresh;VersionedColumn column;Throwable error;boolean done,invalidated,detail;long ready;

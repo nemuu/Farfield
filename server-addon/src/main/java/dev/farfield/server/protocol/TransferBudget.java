@@ -2,7 +2,8 @@ package dev.farfield.server.protocol;
 
 /** Byte and slot ownership survives cancellation until the last I/O holder releases its lease. */
 public final class TransferBudget {
-    public static final int SLOTS=4,PLAYER_BYTES=8*1024*1024,GLOBAL_BYTES=64*1024*1024;
+    /** SLOTS is the default native window; a fast-supply server may advertise up to MAX_SLOTS. */
+    public static final int SLOTS=4,MAX_SLOTS=16,PLAYER_BYTES=8*1024*1024,GLOBAL_BYTES=64*1024*1024;
     public static final class Pool {
         private final long limit;private long used,peak;
         public Pool(long limit){if(limit<1)throw new IllegalArgumentException();this.limit=limit;}

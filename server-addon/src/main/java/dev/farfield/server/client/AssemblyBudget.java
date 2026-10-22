@@ -4,8 +4,10 @@ package dev.farfield.server.client;
 final class AssemblyBudget {
     // Full-height continuations may coalesce cheap sections into fewer WAL round trips.
     // The shared tick allowance and the assembler's 8 ms slice remain unchanged.
-    static final int MAX_SECTIONS=16,BATCH_SECTIONS=8;
-    static final long BATCH_NANOS=8_000_000L,TICK_NANOS=20_000_000L;
+    /** Fast supply (farfield.server.fastPreview) lets the serial assembler use a whole core: native supply outruns 16 sections per tick. */
+    private static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
+    static final int MAX_SECTIONS=FAST?48:16,BATCH_SECTIONS=FAST?16:8;
+    static final long BATCH_NANOS=FAST?16_000_000L:8_000_000L,TICK_NANOS=FAST?50_000_000L:20_000_000L;
     private double nanosPerSection=5_000_000;
     private int spent,remaining=4;
     private long measuredSections,measuredNanos;
