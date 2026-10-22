@@ -40,6 +40,20 @@ public final class GenerationService implements AutoCloseable {
     private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Native cache maintenance failed",error));
     // Fast mode runs up to 32 generation jobs; each may queue a cache read and a snapshot encode here.
     private final ThreadPoolExecutor io = new ColumnIoExecutor("FarField-server-cache",Boolean.getBoolean("farfield.server.fastPreview")?72:4,cacheWrites,()->GenerationService.this.closed);
+    /**
+     * farfield.server.fastTerrain (default off): a column with no complete saved chunk is estimated from the world's
+     * generator in a temporary chunk (see FastTerrain) instead of generating, lighting and saving a real one.
+     * Manual pregeneration still generates real chunks.
+     */
+    private static final boolean FAST_TERRAIN=Boolean.getBoolean("farfield.server.fastTerrain");
+    /** Look-alike trees within this many chunks of the nearest player; bare terrain farther out. */
+    private static final int FAST_TREE_CHUNKS=Integer.getInteger("farfield.server.fastTreeChunks",512);
+    private final ThreadPoolExecutor fastWorkers=FAST_TERRAIN?fastExecutor():null;
+    private long fastColumns,fastFailures,fastNanos;
+    private static ThreadPoolExecutor fastExecutor(){
+        int workers=Math.clamp(Integer.getInteger("farfield.server.fastTerrainWorkers",Math.max(2,Runtime.getRuntime().availableProcessors()/3)),1,32);
+        return new ThreadPoolExecutor(workers,workers,30,TimeUnit.SECONDS,new LinkedBlockingQueue<>(),r->{var t=new Thread(r,"FarField-fast-terrain");t.setDaemon(true);return t;});
+    }
     private final MinecraftServer server;
     private final java.nio.file.Path worldRoot;
     private final ServerSourceStore store;
@@ -214,7 +228,12 @@ public final class GenerationService implements AutoCloseable {
             // Recheck live ownership and every mutation seen while I/O was pending.
             if(error!=null||saved.isEmpty()||job.changed||key.level.getChunkSource().getChunkNow(key.x,key.z)!=null
                     ||!SavedColumnDecoder.currentSaved(saved.get(),key.x,key.z,version)){
-                savedReadFallbacks++;load(job);return;
+                savedReadFallbacks++;
+                // Only a column that has never been completed is estimated; an outdated or unlit save is real terrain.
+                boolean absent=error==null&&(saved.isEmpty()||!saved.get().getStringOr("Status","").equals("minecraft:full"));
+                if(FAST_TERRAIN&&absent&&job.task==null&&!job.changed&&key.level.getChunkSource().getChunkNow(key.x,key.z)==null
+                        &&FastTerrain.supported(key.level))fast(job);else load(job);
+                return;
             }
             job.saving=true;job.fromSaved=true;job.loadedAt=job.saveStartedAt=System.nanoTime();
             String dimension=key.level.dimension().identifier().toString();
@@ -223,6 +242,26 @@ public final class GenerationService implements AutoCloseable {
                     .whenComplete((result,failure)->complete(job,()->{job.result=result;finish(job,failure);}));
         }));
         }catch(RuntimeException failure){finish(job,failure);}
+    }
+    /** Owner thread: hand the column to a fast-terrain worker; its completion returns here like a saved read. */
+    private void fast(Job job){
+        var key=job.key;job.fast=true;job.saving=true;job.loadedAt=job.saveStartedAt=System.nanoTime();
+        boolean trees=nearestPlayerChunks(key)<=FAST_TREE_CHUNKS;
+        try{fastWorkers.execute(()->{
+            VersionedColumn value=null;Throwable failure=null;long started=System.nanoTime();
+            try{
+                if(job.cancelled||closed)throw new CancellationException();
+                var column=FastTerrain.generate(key.level,key.x,key.z,trees);job.persistedAt=System.nanoTime();
+                value=new VersionedColumn(clock.next(),ColumnCodec.encode(column));
+            }catch(Throwable error){failure=error;}
+            var result=value;var error=failure;long nanos=System.nanoTime()-started;
+            complete(job,()->{fastNanos+=nanos;if(error==null)fastColumns++;else fastFailures++;job.result=result;finish(job,error);});
+        });}catch(RejectedExecutionException busy){job.fast=false;job.saving=false;load(job);}
+    }
+    private static long nearestPlayerChunks(Key key){
+        long best=Long.MAX_VALUE;
+        for(var player:key.level.players()){var pos=player.chunkPosition();best=Math.min(best,Math.max(Math.abs((long)pos.x()-key.x),Math.abs((long)pos.z()-key.z)));}
+        return best;
     }
     private void load(Job job){
         var key=job.key;
@@ -280,9 +319,10 @@ public final class GenerationService implements AutoCloseable {
             if(error==null&&job.changed){queue.offer(List.of(job.key));return;}
             manual.finish(job.task,job.key.level,job.key.x,job.key.z,error==null);
             if (error == null) {
-                if(!job.reused)saved++;
+                if(!job.reused&&!job.fast)saved++;
                 if(job.fromSaved)savedReadHits++;
-                verifiedSources.put(job.key,job.result,requests.containsKey(job.key));
+                // An estimate is never a verified source: a later request checks for real terrain first.
+                if(!job.fast)verifiedSources.put(job.key,job.result,requests.containsKey(job.key));
                 var old=verified.put(job.key,job.result);if(old!=null)verifiedBytes-=old.data().wireBytes();
                 verifiedBytes+=job.result.data().wireBytes();
                 while(verified.size()>256||verifiedBytes>32L*1024*1024){var entry=verified.pollFirstEntry();verifiedBytes-=entry.getValue().data().wireBytes();}
@@ -290,7 +330,7 @@ public final class GenerationService implements AutoCloseable {
                         job.key.level.dimension().identifier(),job.key.x,job.key.z,job.result.revision(),
                         (job.loadedAt-job.startedAt)/1000,(job.saveStartedAt-job.loadedAt)/1000,(job.persistedAt-job.saveStartedAt)/1000,(System.nanoTime()-job.persistedAt)/1000);
                 requests.finish(job.key,job.result,null);
-                if(!job.reused&&!job.fromSaved)FarFieldServer.saved(job.key.level,job.key.x,job.key.z);
+                if(!job.reused&&!job.fromSaved&&!job.fast)FarFieldServer.saved(job.key.level,job.key.x,job.key.z);
             } else { failed++;requests.finish(job.key,null,error);FarFieldServer.LOGGER.warn("FarField generation failed at {}", job.key, error); }
         }
     }
@@ -383,6 +423,7 @@ public final class GenerationService implements AutoCloseable {
         result.put("manualTotal",manual.total()); result.put("manualCompleted",manual.completed());
         result.put("manualFailed",manual.failed()); result.put("manualCancelled",manual.cancelled());
         result.put("manualRemaining",manual.remaining());
+        if(FAST_TERRAIN){result.put("fastColumns",fastColumns);result.put("fastFailures",fastFailures);result.put("fastMeanMicros",fastColumns==0?0:fastNanos/fastColumns/1000);result.put("fastBandFallbacks",FastTerrain.BAND_FALLBACKS.get());}
         result.put("manualCheckpointPending",manualCheckpointPending);result.put("manualCheckpointError",manualCheckpointError);
         result.put("manualRecoveryBlocked",manualRecoveryBlocked);result.put("manualRecentFailures",manual.snapshot().queue().failures().size());
         result.put("manualTask",taskDescription());
@@ -394,7 +435,7 @@ public final class GenerationService implements AutoCloseable {
     @Override public void close() {
         requireOwner(); if (closed) return;
         if(!manualRecoveryBlocked)try{checkpointManual(true);}catch(IllegalArgumentException failure){FarFieldServer.LOGGER.error("Preserving previous manual checkpoint on shutdown",failure);}
-        closed = true; cancelLive(); io.shutdown();
+        closed = true; cancelLive(); io.shutdown();if(fastWorkers!=null)fastWorkers.shutdownNow();
         FarFieldServer.LOGGER.info("FarField server stopped: {}", status());
     }
     private void requireOwner() { if (!server.isSameThread()) throw new IllegalStateException("Server thread required"); }
@@ -402,7 +443,7 @@ public final class GenerationService implements AutoCloseable {
     private static final class Job {
         final Key key; final long started;
         final long startedAt=System.nanoTime();long loadedAt,saveStartedAt;volatile long persistedAt;
-        boolean loaded, saving, ticket, changed,reused,readingSaved,fromSaved;
+        boolean loaded, saving, ticket, changed,reused,readingSaved,fromSaved,fast;
         UUID task;
         VersionedColumn result;
         volatile boolean cancelled;
