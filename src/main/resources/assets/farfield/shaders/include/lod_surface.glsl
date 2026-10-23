@@ -184,6 +184,24 @@ bool nativeTerrainCovers() {
     return neighbour == chunk || columnIsReady(neighbour, cameraInteger, cameraFraction, radius);
 }
 
+// farfield.estimateUnderlay: bits 64..127 mark sections drawn by an estimate's ready descendants beneath it.
+// Only tiles of at most 8 chunks carry them. A face on a section boundary belongs to the cell behind it, so an
+// estimate's ground over a section real terrain owns is clipped, while its walls next to uncovered sections stay.
+bool underlayCovers() {
+    if (maskInfo.x == 0u || maskInfo.y > 8u) return false;
+    uint face = materialInfo.y;
+    vec3 inward = face == 0u ? vec3(0.01, 0.0, 0.0) : face == 1u ? vec3(-0.01, 0.0, 0.0)
+                : face == 2u ? vec3(0.0, 0.01, 0.0) : face == 3u ? vec3(0.0, -0.01, 0.0)
+                : face == 4u ? vec3(0.0, 0.0, 0.01) : vec3(0.0, 0.0, -0.01);
+    vec3 owner = lodLocalPosition + inward;
+    int span = int(maskInfo.y);
+    ivec2 chunk = clamp(ivec2(floor(owner.xz / 16.0)), ivec2(0), ivec2(span - 1));
+    int section = int(floor(owner.y / 16.0)) + 1;
+    if (section < 0 || section >= 64) return false;
+    uvec4 bits = texelFetch(SectionReadiness, int(maskInfo.x) + chunk.y * span + chunk.x);
+    return ((section < 32 ? bits.z : bits.w) & (1u << uint(section & 31))) != 0u;
+}
+
 void main() {
     // Large parent quads may cross the boundary with all corners outside it.
     // Evaluate position per fragment, never interpolate vertex distances for clipping.
@@ -205,7 +223,7 @@ void main() {
 #else
     if (layer == 2u) discard;
 #endif
-    if (nativeTerrainCovers()) {
+    if (nativeTerrainCovers() || underlayCovers()) {
         discard;
     }
 #ifdef LOD_DEPTH_ONLY

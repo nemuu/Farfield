@@ -95,7 +95,7 @@ final class VulkanVisibility implements AutoCloseable {
     private Frame currentFrame;
     private List<Candidate> cachedCandidates=List.of();
     private Set<LodNodeKey> cachedKnown=Set.of();
-    private SceneSet<LodNodeKey> cachedTerminalEmpty=SceneSet.empty();
+    private SceneSet<LodNodeKey> cachedTerminalEmpty=SceneSet.empty(),cachedUnderlay=SceneSet.empty();
     private long cachedInputRevision=-1,cachedResidentRevision=-1;
     private GpuHierarchy.Persistent topology;
     private long tableVersion,topologyUploads,tableRebuilds,dispatches,frames,twoStageFrames,indirectCountDraws;
@@ -166,7 +166,7 @@ final class VulkanVisibility implements AutoCloseable {
         FarField.LOGGER.info("FarField persistent GPU tree attached to native queue {}: indirectCount={}, screenPixels={}",
                 device.graphicsQueue().queueFamilyIndex(),indirectCount,screenPixels);
     }
-    Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,int batches,
+    Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
                    SceneMap<LodNodeKey,List<Integer>> owners,
                    long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
@@ -174,7 +174,7 @@ final class VulkanVisibility implements AutoCloseable {
         if(!preparationFailure.isEmpty() && failedReady.equals(ready) && failedKnown.equals(known)
                 && (failedNodeStructure || failedCandidates.equals(candidates))) return null;
         try {
-            Frame frame=prepareInternal(candidates,ready,known,terminalEmpty,batches,owners,inputRevision,residentRevision,
+            Frame frame=prepareInternal(candidates,ready,known,terminalEmpty,underlay,batches,owners,inputRevision,residentRevision,
                     cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks);
             if(frame!=null) preparationFailure="";
             return frame;
@@ -203,7 +203,7 @@ final class VulkanVisibility implements AutoCloseable {
         tableRebuilds++;
         tableVersion++;
     }
-    private Frame prepareInternal(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,int batches,
+    private Frame prepareInternal(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
                    SceneMap<LodNodeKey,List<Integer>> owners,
                    long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
@@ -221,11 +221,12 @@ final class VulkanVisibility implements AutoCloseable {
         // survives unrelated cut revisions, so those large tables need no scan.
         boolean knownChanged=firstTopology || cachedKnown!=known;
         boolean partsChanged=firstTopology || cachedCandidates!=candidates;
-        boolean emptyChanged=firstTopology || cachedTerminalEmpty!=terminalEmpty;
+        boolean emptyChanged=firstTopology || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
         if(readyChanged || knownChanged || partsChanged || emptyChanged) {
             if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; }
             var changes=topology.update(SceneSet.copyOf(ready),SceneSet.copyOf(known),owners);
             topology.terminalEmpty(terminalEmpty,changes);cachedTerminalEmpty=terminalEmpty;
+            topology.underlay(underlay,changes);cachedUnderlay=underlay;
             BitSet changedCandidates=new BitSet();
             if(partsChanged) {
                 if(candidates instanceof SceneList<Candidate> scene)scene.changesFrom(cachedCandidates,changedCandidates::set);

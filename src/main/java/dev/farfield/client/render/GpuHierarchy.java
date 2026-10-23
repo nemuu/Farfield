@@ -6,7 +6,7 @@ import java.util.*;
 /** Camera-independent topology and stable-slot incremental node/part tables. */
 final class GpuHierarchy {
     static final int ROOT_LEVEL = dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL;
-    static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4, TERMINAL_EMPTY = 8;
+    static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4, TERMINAL_EMPTY = 8, UNDERLAY = 16;
     record Node(LodNodeKey key, List<Integer> children, int firstPart, int partCount,
                 int flags, int childrenReady, long historyVersion) {
         Node(LodNodeKey key,List<Integer> children,int firstPart,int partCount,int flags,int childrenReady){
@@ -39,7 +39,7 @@ final class GpuHierarchy {
             final LodNodeKey key;
             final int id;
             int references, coverage, firstPart, capacity, errorCode;
-            boolean terminalEmpty;
+            boolean terminalEmpty, underlay;
             List<Integer> parts = List.of();
             Node record;
             Entry(LodNodeKey key, int id) { this.key=key; this.id=id; }
@@ -56,7 +56,7 @@ final class GpuHierarchy {
         private final dev.farfield.lod.selection.SubtreeCoverage coverageProof=new dev.farfield.lod.selection.SubtreeCoverage(ROOT_LEVEL);
         private Set<LodNodeKey> partOwners=Set.of();
         private SceneMap<LodNodeKey,List<Integer>> sceneOwners=SceneMap.empty();
-        private SceneSet<LodNodeKey> terminalEmpty=SceneSet.empty();
+        private SceneSet<LodNodeKey> terminalEmpty=SceneSet.empty(), underlayKeys=SceneSet.empty();
         private long historySequence;
         private long nextHistoryVersion(){
             if(historySequence==0xffffffffffffL)throw new IllegalStateException("GPU history lifetime exhausted");
@@ -135,6 +135,8 @@ final class GpuHierarchy {
                 if(entry==null && refs.get(key)>0) {
                     int id=freeIds.isEmpty()?slots.size():freeIds.pollFirst();
                     entry=new Entry(key,id); entries.put(key,entry);
+                    // A slot recreated between two frames must not lose a flag whose set never changed.
+                    entry.underlay=underlayKeys.contains(key);
                     if(id==slots.size()) slots.add(entry); else slots.set(id,entry);
                     if(key.level()==ROOT_LEVEL) { rootPositions.put(id,roots.size()); changes.roots.set(roots.size()); roots.add(id); }
                 }
@@ -178,7 +180,7 @@ final class GpuHierarchy {
                     }
                 } else for(int i=0;i<8;i++) children.add(-1);
                 int flags=(resident.contains(key)?READY:0)|(disk.contains(key)?ON_DISK:0)|(entry.coverage>0?HAS_READY_DESCENDANT:0)
-                        |(entry.terminalEmpty?TERMINAL_EMPTY:0)|(entry.errorCode<<8);
+                        |(entry.terminalEmpty?TERMINAL_EMPTY:0)|(entry.underlay?UNDERLAY:0)|(entry.errorCode<<8);
                 // Invalidate a completed cut when coverage is lost, even if this
                 // node is offscreen throughout the eviction and later refill.
                 // Adding finer coverage or moving unrelated part slots is safe.
@@ -207,6 +209,17 @@ final class GpuHierarchy {
                 changes.nodes().set(e.id);
             });
             terminalEmpty=next;
+        }
+        /** Estimates drawn together with their ready descendants while their subtree is incomplete. */
+        void underlay(SceneSet<LodNodeKey> next,Changes changes){
+            next.changesFrom(underlayKeys,(key,present)->{
+                Entry e=entries.get(key);if(e==null)return;
+                e.underlay=present;var n=e.record;
+                e.record=new Node(n.key(),n.children(),n.firstPart(),n.partCount(),
+                        (n.flags()&~UNDERLAY)|(present?UNDERLAY:0),n.childrenReady(),n.historyVersion());
+                changes.nodes().set(e.id);
+            });
+            underlayKeys=next;
         }
         private static void symmetricDifference(Set<LodNodeKey> previous,Set<LodNodeKey> next,Set<LodNodeKey> result) {
             for(var key:previous) if(!next.contains(key)) result.add(key);

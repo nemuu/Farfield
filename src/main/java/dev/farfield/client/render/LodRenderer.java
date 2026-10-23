@@ -266,6 +266,7 @@ public final class LodRenderer implements AutoCloseable {
     private SceneSet<LodNodeKey> activeCut = SceneSet.empty(), adoptedCut = SceneSet.empty();
     private SceneSet<LodNodeKey> gpuReadyKeys = SceneSet.empty();
     private SceneSet<LodNodeKey> gpuTerminalEmptyKeys = SceneSet.empty();
+    private SceneSet<LodNodeKey> gpuUnderlayKeys = SceneSet.empty();
     private final Map<LodNodeKey,Integer> activeAncestorReferences = new HashMap<>();
     private final Map<LodNodeKey,Integer> residentRootReferences = new HashMap<>();
     private boolean allReadinessDirty;
@@ -1169,6 +1170,13 @@ public final class LodRenderer implements AutoCloseable {
             stableInstances = stableInstances.with(gpuPartCount-1,
                     gpuPartCount-1 < stableInstances.size() ? stableInstances.get(gpuPartCount-1) : null);
         }
+        // An underlay estimate's mask follows its descendants' GPU readiness.
+        if (RefinementService.ESTIMATE_UNDERLAY) for (LodNodeKey key : dirtyGeometry)
+            for (var ancestor = key; ancestor.level() < RefinementService.UNDERLAY_MAX_LEVEL; ) {
+                ancestor = ancestor.parent();
+                int index = gpuUnderlayKeys.contains(ancestor) ? gpuNodeIndices.getOrDefault(ancestor,-1) : -1;
+                if (index >= 0) dirtyFrameNodes.add(index);
+            }
         gpuCoveredChunks = readinessIndex.coveredColumns();
         gpuLayoutPatches++; gpuPatchedNodes += dirtyGeometry.size(); gpuInstanceRevision++;
         dirtyGeometry.clear(); gpuOrderRevision = geometryRevision;
@@ -1215,6 +1223,7 @@ public final class LodRenderer implements AutoCloseable {
                 if (masks == null) { masks=readinessForTile(rawPages,tile); rawTileReadinessMasks.put(tile,masks); tileReadinessMisses++; }
                 else tileReadinessHits++;
             } else nearMaskNodes.remove(index);
+            masks = underlayMasks(tile,masks);
             int area = masks.length/4;
             if (area != 0 && previous != null && previous.maskBase()!=0 && nodeMaskCapacity.getOrDefault(index,0)==area)
                 base = previous.maskBase();
@@ -1534,11 +1543,12 @@ public final class LodRenderer implements AutoCloseable {
                             tileReadinessMasks.put(tile, sectionMasks);
                             tileReadinessMisses++;
                         } else tileReadinessHits++;
-                        if (sectionMasks.length > 0) {
-                            maskBase = maskTexels;
-                            maskTexels += area;
-                        }
                     }
+                    sectionMasks = underlayMasks(tile, sectionMasks);
+                    if (sectionMasks.length > 0 && maskTexels + area <= MAX_MASK_TEXELS) {
+                        maskBase = maskTexels;
+                        maskTexels += area;
+                    } else sectionMasks = new int[0];
                     texturedQuads += resident.texturedQuads();
                     detailQuads += resident.detailQuads();
                     cutoutQuads += resident.cutoutQuads();
@@ -1643,7 +1653,7 @@ public final class LodRenderer implements AutoCloseable {
                 texturedQuads, detailQuads, cutoutQuads, translucentQuads,
                 useGpuCulling?batches:List.copyOf(batches), layout, frameNodes, view, new Matrix4f(camera.projectionMatrix), frameCut,
                 camera.pos.x, camera.pos.y, camera.pos.z,
-                useGpuCulling ? gpuVisibility.prepare(gpuCandidates, preparedNodes, snapshot.knownDiskKeys(), gpuTerminalEmptyKeys, batches.size(), stableSlots.owners(),
+                useGpuCulling ? gpuVisibility.prepare(gpuCandidates, preparedNodes, snapshot.knownDiskKeys(), gpuTerminalEmptyKeys, gpuUnderlayKeys, batches.size(), stableSlots.owners(),
                         snapshot.revision(), residentRevision, camera.pos.x, camera.pos.y, camera.pos.z,
                         !Minecraft.getInstance().gameRenderer.useImprovedTransparency(),staticSceneEpoch,
                         Minecraft.getInstance().gameRenderer.mainRenderTarget().width,
@@ -2837,6 +2847,33 @@ public final class LodRenderer implements AutoCloseable {
         return anyReady ? masks : new int[0];
     }
 
+    /**
+     * farfield.estimateUnderlay: bits 64..127 of a column's mask mark sections where a GPU-ready descendant of this
+     * estimate draws (the traversal visits them beneath it), so the estimate is clipped there. Readiness of an
+     * estimate tile never reaches those bits: its span is at most UNDERLAY_MAX_LEVEL's 8 sections plus one.
+     */
+    private int[] underlayMasks(RenderTile tile, int[] readiness) {
+        LodNodeKey key = tile.key();
+        if (!gpuUnderlayKeys.contains(key)) return readiness;
+        int span = key.spanChunks(), firstSectionY = Math.floorDiv(tile.minY(), 16) - 1;
+        int[] masks = null;
+        for (int level = key.level() - 1; level >= 0; level--) {
+            int scale = 1 << (key.level() - level), size = 1 << level;
+            for (int dy = 0; dy < scale; dy++) for (int dz = 0; dz < scale; dz++) for (int dx = 0; dx < scale; dx++) {
+                var below = new LodNodeKey(level, key.x() * scale + dx, key.y() * scale + dy, key.z() * scale + dz);
+                if (!gpuReadyKeys.contains(below)) continue;
+                if (masks == null) masks = readiness.length > 0 ? readiness.clone() : new int[span * span * 4];
+                int chunkX = below.originChunkX() - key.originChunkX(), chunkZ = below.originChunkZ() - key.originChunkZ();
+                int section = below.originSectionY() - firstSectionY;
+                for (int z = 0; z < size; z++) for (int x = 0; x < size; x++) for (int y = 0; y < size; y++) {
+                    int bit = section + y;
+                    if (bit >= 0 && bit < 64) masks[((chunkZ + z) * span + chunkX + x) * 4 + 2 + (bit >> 5)] |= 1 << (bit & 31);
+                }
+            }
+        }
+        return masks == null ? readiness : masks;
+    }
+
     private static LodNodeKey rootOf(LodNodeKey key) {
         return LodNodeKey.fromSection(dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL,
                 key.originChunkX(), key.originSectionY(), key.originChunkZ());
@@ -3038,6 +3075,8 @@ public final class LodRenderer implements AutoCloseable {
         if(residents.put(key,mesh)==null)residentRootReferences.merge(rootOf(key),1,Integer::sum);
         residentIndex.put(key,mesh);residentKeys=residentKeys.with(key);
         gpuTerminalEmptyKeys=mesh.tile().terminalEmpty()?gpuTerminalEmptyKeys.with(key):gpuTerminalEmptyKeys.without(key);
+        var stamp=mesh.tile().cacheStamp();
+        gpuUnderlayKeys=RefinementService.underlay(key,stamp!=null&&stamp.derived()>=1L<<62)?gpuUnderlayKeys.with(key):gpuUnderlayKeys.without(key);
         // A resource reload can consume a cut before its new GPU residency arrives.
         // Restore that selected key even when the worker coalesces away the empty-ready state.
         if(adoptedCut.contains(key))setActive(key,true);
@@ -3056,7 +3095,7 @@ public final class LodRenderer implements AutoCloseable {
             geometryRetirement.changed();
             updateUploadReady(key,false);
             residentIndex.remove(key);residentKeys=residentKeys.without(key);gpuReadyKeys=gpuReadyKeys.without(key);
-            gpuTerminalEmptyKeys=gpuTerminalEmptyKeys.without(key);
+            gpuTerminalEmptyKeys=gpuTerminalEmptyKeys.without(key);gpuUnderlayKeys=gpuUnderlayKeys.without(key);
             var root=rootOf(key);int count=residentRootReferences.get(root)-1;
             if(count==0)residentRootReferences.remove(root);else residentRootReferences.put(root,count);
             tileReadinessMasks.remove(old.tile());rawTileReadinessMasks.remove(old.tile());
@@ -3153,7 +3192,7 @@ public final class LodRenderer implements AutoCloseable {
         geometryPageBytes = GEOMETRY_MODE.pageBytes;
         geometryPlans.setPageBytes(geometryPageBytes);
         residents.clear();
-        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuTerminalEmptyKeys=SceneSet.empty();cpuReadyCoverage.clear();
+        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuTerminalEmptyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();cpuReadyCoverage.clear();
         refinementService.clear();refinementSubmittedCosts.clear();refinementSubmittedCodes.clear();refinementCosts.clear();geometryTargets=geometryDemandTargets=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
         refinementSourceRequests=refinementSourceGaps=Set.of();
         directlyDrawnGeometry=Set.of();

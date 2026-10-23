@@ -188,6 +188,9 @@ void main() {
     if(p.options.y!=0u) { emit(id,node,blend); return; }
     bool ready=(node.data.z&1u)!=0u;
     bool complete=(node.data.w&255u)==255u;
+    // An underlay estimate is drawn clipped (per-section fragment mask) together with its ready descendants until
+    // its subtree is complete and fine enough to replace it outright; it never fades, its descendants already show.
+    bool underlay=(node.data.z&16u)!=0u;
     History h=history(id);
     float progress=uintBitsToFloat(h.state.x);
     // Proven zero-loss empty space is complete at every view scale. Refining it
@@ -205,7 +208,7 @@ void main() {
         bool fine=ready && complete && progress>=1.0;
         h.state.x=floatBitsToUint(fine?1.0:0.0);h.state.y=fine?1u:0u;h.state.z=p.options.z;
         h.tracking.x=p.options.w;h.tracking.y=0u;histories[id]=h;
-        if(ready && !fine)selectNode(id,node,blend);
+        if(ready && !fine){selectNode(id,node,blend);if(underlay)visitChildren(node,level,blend,true);}
         else visitChildren(node,level,blend,true);
         return;
     }
@@ -233,7 +236,7 @@ void main() {
     if(!complete)progress=0.0; // Incomplete/evicted children require immediate complete parent coverage.
     else if(!settling) {
         float target=split?1.0:0.0;
-        float step=p.handoff.z<=0.0?1.0:float(min(p.options.z-h.state.z,50u))/p.handoff.z;
+        float step=p.handoff.z<=0.0||underlay?1.0:float(min(p.options.z-h.state.z,50u))/p.handoff.z;
         progress=target>progress?min(target,progress+step):max(target,progress-step);
     }
     h.state.x=floatBitsToUint(progress);h.state.y=split?1u:0u;h.state.z=p.options.z;
@@ -249,5 +252,5 @@ void main() {
         visitChildren(node,level,ACTIVE|FINE|alpha,true);
     } else if(progress>=1.0 && complete) {
         diagnostic(6u);visitChildren(node,level,0u,freeze||settling);
-    } else selectNode(id,node,0u);
+    } else {selectNode(id,node,0u);if(underlay)visitChildren(node,level,0u,freeze||settling);}
 }

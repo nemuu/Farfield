@@ -75,6 +75,15 @@ public final class RefinementPlanner {
     public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,
                      Predicate<LodNodeKey> refine,GroupPriority work,Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable,
                      Predicate<LodNodeKey> estimate) {
+        return plan(fillBudget,budget,retained,priority,refine,work,requestable,replaceable,estimate,key->false);
+    }
+    /**
+     * underlay: estimates whose real descendants are admitted beneath them while their subtree is incomplete. The
+     * renderer masks such an estimate wherever those descendants draw, so real terrain need not wait for every octant.
+     */
+    public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,
+                     Predicate<LodNodeKey> refine,GroupPriority work,Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable,
+                     Predicate<LodNodeKey> estimate,Predicate<LodNodeKey> underlay) {
         Comparator<Node> order=Comparator.comparingDouble((Node n)->n.rank)
                 .thenComparing(Comparator.comparingInt((Node n)->n.key.level()).reversed())
                 .thenComparingInt(n->n.key.x()).thenComparingInt(n->n.key.y()).thenComparingInt(n->n.key.z());
@@ -115,6 +124,18 @@ public final class RefinementPlanner {
         // Growth reserve applies to optional refinements. Required coverage may use
         // the full budget, otherwise a smaller child group can displace an untouched base node.
         for(Node n:base)if(n.bytes<=budget-bytes){selected.add(n.key);bytes+=n.bytes;pending.add(n);}else {deferred++;budgetGroups++;}
+        // The coarsest real nodes below a missing intermediate are the ones the GPU draws beneath the estimate.
+        var below=new ArrayDeque<Node>();
+        for(Node n:base)if(selected.contains(n.key)&&underlay.test(n.key)){
+            for(Node child:n.children)if(child!=null)below.push(child);
+            while(!below.isEmpty()){
+                Node child=below.pop();
+                if(child.bytes<0){for(Node next:child.children)if(next!=null)below.push(next);continue;}
+                if(estimate.test(child.key)||selected.contains(child.key))continue;
+                if(child.bytes>fillBudget-bytes){deferred++;budgetGroups++;continue;}
+                selected.add(child.key);bytes+=child.bytes;rank(child,priority,work);pending.add(child);
+            }
+        }
         while(coverageBytes<=budget&&!pending.isEmpty()) {
             Node parent=pending.remove();if(parent.key.level()==0||!refine.test(parent.key))continue;
             long cost=0;boolean ready=true,existing=true,fits=true;
@@ -125,7 +146,7 @@ public final class RefinementPlanner {
                     if(!requestable.test(key))unavailable++;
                     continue;}
                 existing&=child.ready||retained.contains(child.key)||replaceable.test(child.key);
-                if(child.bytes>budget-cost)fits=false;else cost+=child.bytes;}
+                if(child.bytes>budget-cost)fits=false;else if(!selected.contains(child.key))cost+=child.bytes;}
             if(!ready){sourceGroups++;missingChildren+=missing;unavailableChildren+=unavailable;}
             boolean replace=ready&&!protectedRoots.contains(parent)&&replaceable.test(parent.key);
             long extra=cost-(replace?parent.bytes:0);
@@ -140,7 +161,7 @@ public final class RefinementPlanner {
             // Base coverage survives edits and pressure. Intermediate backups can
             // leave only after a complete current GPU subtree already exists.
             bytes+=extra;if(replace)selected.remove(parent.key);else fallbackBytes+=parent.bytes;complete++;
-            for(Node child:parent.children){rank(child,priority,work);selected.add(child.key);pending.add(child);}
+            for(Node child:parent.children){rank(child,priority,work);if(selected.add(child.key))pending.add(child);}
         }
         return new Plan(Set.copyOf(selected),bytes,complete,deferred,Collections.unmodifiableSet(requests),coverageBytes,Collections.unmodifiableSet(gaps),
                 new Status(sourceGroups,budgetGroups,missingChildren,unavailableChildren,fallbackBytes,bytes-fallbackBytes));
