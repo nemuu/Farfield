@@ -158,6 +158,42 @@ public final class RocksDerivedStorage implements AutoCloseable {
             RegionPyramid.validate(key, tile);return Optional.of(tile);
         }catch(IOException|IllegalArgumentException invalid){throw new CorruptRecordException("Invalid derived payload for "+key,invalid);}
     }
+    /**
+     * farfield.parallelDerivedEncode (default off): a transaction's payloads are encoded on helper threads while the
+     * owner encodes one itself. Encoding ran serially on the storage owner, about a quarter of that saturated thread.
+     */
+    private static final boolean PARALLEL_ENCODE=Boolean.getBoolean("farfield.parallelDerivedEncode");
+    private static final java.util.concurrent.ExecutorService ENCODERS=PARALLEL_ENCODE?java.util.concurrent.Executors.newFixedThreadPool(
+            Math.clamp(Runtime.getRuntime().availableProcessors()/4,2,4),r->{var t=new Thread(r,"FarField derived encode");t.setDaemon(true);return t;}):null;
+    private static Map<LodNodeKey,byte[]> encode(Map<LodNodeKey,VoxelTile> updates)throws IOException{
+        var payloads=new HashMap<LodNodeKey,byte[]>(updates.size()*2);
+        if(!PARALLEL_ENCODE||updates.size()<2){for(var entry:updates.entrySet())payloads.put(entry.getKey(),encodeOne(entry.getKey(),entry.getValue()));return payloads;}
+        var futures=new LinkedHashMap<LodNodeKey,java.util.concurrent.Future<byte[]>>();Map.Entry<LodNodeKey,VoxelTile> own=null;
+        for(var entry:updates.entrySet()){
+            if(own==null){own=entry;continue;}
+            futures.put(entry.getKey(),ENCODERS.submit(()->encodeOne(entry.getKey(),entry.getValue())));
+        }
+        try{
+            payloads.put(own.getKey(),encodeOne(own.getKey(),own.getValue()));
+            for(var future:futures.entrySet())payloads.put(future.getKey(),future.getValue().get());
+        }catch(java.util.concurrent.ExecutionException failure){
+            futures.values().forEach(f->f.cancel(false));
+            if(failure.getCause() instanceof IOException io)throw io;
+            if(failure.getCause() instanceof RuntimeException runtime)throw runtime;
+            throw new IOException("Derived encode failed",failure.getCause());
+        }catch(InterruptedException interrupted){
+            futures.values().forEach(f->f.cancel(false));Thread.currentThread().interrupt();throw new java.io.InterruptedIOException("Derived encode interrupted");
+        }
+        return payloads;
+    }
+    private static byte[] encodeOne(LodNodeKey key,VoxelTile tile)throws IOException{
+        RegionPyramid.validate(key,tile);
+        long started=dev.farfield.diagnostics.PerformanceMetrics.start();byte[] payload;
+        try{payload=TileStorage.encodeZstd(tile);}
+        finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.DERIVED_ENCODE,started);}
+        if (payload.length > MAX_PAYLOAD) throw new IOException("Derived payload exceeds its byte limit");
+        return payload;
+    }
     /** Encode the whole transaction before committing. No leaf/ancestor subset becomes visible. */
     public void commit(Map<LodNodeKey,VoxelTile> updates, Set<LodNodeKey> deletions) throws IOException {
         commit(updates,deletions,null);
@@ -165,13 +201,10 @@ public final class RocksDerivedStorage implements AutoCloseable {
     void commit(Map<LodNodeKey,VoxelTile> updates,Set<LodNodeKey> deletions,RemoteReceipt remote)throws IOException{
         if (updates.isEmpty() && deletions.isEmpty()) return;
         long nextRevision=Math.addExact(revision(),1);
+        var payloads=encode(updates);
         try (var batch = db().newBatch()) {
             for (var entry : updates.entrySet()) {
-                RegionPyramid.validate(entry.getKey(), entry.getValue());
-                long started=dev.farfield.diagnostics.PerformanceMetrics.start();byte[] payload;
-                try{payload=TileStorage.encodeZstd(entry.getValue());}
-                finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.DERIVED_ENCODE,started);}
-                if (payload.length > MAX_PAYLOAD) throw new IOException("Derived payload exceeds its byte limit");
+                byte[] payload=payloads.get(entry.getKey());
                 long stamp=nodeStamp(entry.getKey());
                 byte[] record = ByteBuffer.allocate(HEADER + payload.length).putInt(MAGIC)
                         .putLong(stamp).putInt(payload.length).put(payload).array();
