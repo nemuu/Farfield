@@ -209,6 +209,8 @@ public final class WorldSectionFacts {
     public int blockLightAt(int x,int y,int z){return light(index(x,y,z),false);}
     public int skyLightAt(int x,int y,int z){return light(index(x,y,z),true);}
     /** The immutable snapshot is cheap to publish; storage computes its identity on first use. */
+    /** Storage only: the stored hash of a (key, revision) whose decoded content was already verified against it. */
+    void assumeContentHash(String hash){if(contentHash==null)contentHash=hash;}
     public String contentHash(){
         String value=contentHash;
         if(value==null)synchronized(this){

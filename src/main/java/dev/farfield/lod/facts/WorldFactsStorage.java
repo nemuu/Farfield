@@ -37,6 +37,15 @@ public final class WorldFactsStorage implements AutoCloseable {
     private record SourceMeta(long revision,String hash,boolean core) {}
     private record StoredSource(long revision,CoreSectionSource core,WorldSectionFacts facts) {}
     private final LinkedHashMap<LodNodeKey,StoredSource> coreCache=new LinkedHashMap<>(128,.75f,true);
+    /**
+     * farfield.factsHashMemo (default off): a paged record is immutable for its revision and its pages are verified by
+     * their own hashes, so a (key, revision) that already matched its stored content hash is not re-serialized and
+     * re-hashed on every neighbourhood read. That SHA-256 pass was a sixth of the storage owner's time.
+     */
+    private static final boolean HASH_MEMO=Boolean.getBoolean("farfield.factsHashMemo");
+    private final LinkedHashMap<LodNodeKey,Long> verifiedRevisions=new LinkedHashMap<>(1024,.75f,true){
+        @Override protected boolean removeEldestEntry(Map.Entry<LodNodeKey,Long> eldest){return size()>65536;}
+    };
     private long coreCacheBytes,coresWritten,coresReused,coreReadHits;
     private long coreSections,coreCompleteColumns;
 
@@ -140,8 +149,11 @@ public final class WorldFactsStorage implements AutoCloseable {
         try(var input=new DataInputStream(new ByteArrayInputStream(body))){
             var facts=version==1?WorldSectionFacts.readMapped(input,this::mapping):WorldSectionFacts.readPageManifest(input,this::mapping,this::readPage);
             if(input.read()!=-1)throw new IOException("Trailing facts data");
-            if(!key.equals(facts.key())||facts.dimensionMinY()!=minY||facts.dimensionHeight()!=height||!facts.contentHash().equals(meta.hash))
+            boolean verified=HASH_MEMO&&Objects.equals(verifiedRevisions.get(key),meta.revision);
+            if(verified)facts.assumeContentHash(meta.hash);
+            if(!key.equals(facts.key())||facts.dimensionMinY()!=minY||facts.dimensionHeight()!=height||!verified&&!facts.contentHash().equals(meta.hash))
                 throw new IOException("Facts identity/content mismatch");
+            if(HASH_MEMO)verifiedRevisions.put(key,meta.revision);
             return new StoredSource(meta.revision,null,facts);
         }catch(IllegalArgumentException invalid){throw new IOException("Invalid facts data",invalid);}
     }
@@ -358,7 +370,7 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
 
     private void reject(LodNodeKey key){
-        rejectedKeys.remove(key);rejectedKeys.add(key);
+        verifiedRevisions.remove(key);rejectedKeys.remove(key);rejectedKeys.add(key);
         if(rejectedKeys.size()>4096)rejectedKeys.removeFirst();
     }
     private SourceMeta metadata(LodNodeKey key)throws IOException {
@@ -417,7 +429,7 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
     public Map<String,Long> storageStats(){var stats=new LinkedHashMap<String,Long>(Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes,"factPagesWritten",pagesWritten,"factPagesReused",pagesReused,"factPageReadHits",pageReadHits,"factPageCacheBytes",pageCacheBytes));stats.put("coresWritten",coresWritten);stats.put("coresReused",coresReused);stats.put("coreReadHits",coreReadHits);stats.put("coreCacheBytes",coreCacheBytes);stats.put("coreStoredSections",coreSections);stats.put("coreCompleteColumns",coreCompleteColumns);return stats;}
     public void flush()throws IOException{ensureOpen();database.flush();}
-    @Override public void close()throws IOException{if(closed)return;for(var scan:List.copyOf(scans))scan.close();closed=true;pageCache.clear();pageCacheBytes=0;coreCache.clear();coreCacheBytes=0;database.close();}
+    @Override public void close()throws IOException{if(closed)return;for(var scan:List.copyOf(scans))scan.close();closed=true;pageCache.clear();pageCacheBytes=0;coreCache.clear();coreCacheBytes=0;verifiedRevisions.clear();database.close();}
     private void validateKey(LodNodeKey key){Objects.requireNonNull(key);if(key.level()!=0||key.originBlockY()<minY||(long)key.originBlockY()+16>(long)minY+height)throw new IllegalArgumentException("Facts key outside dimension");}
     private void ensureOpen(){if(closed)throw new IllegalStateException("Facts storage is closed");}
     private static byte[] ascii(String value){return value.getBytes(StandardCharsets.US_ASCII);}
