@@ -24,6 +24,13 @@ final class CoarseStream implements AutoCloseable {
      * client splits a node only once each child has arrived, so a skipped level kept the top-level estimate on screen.
      */
     private static final boolean PREVIEW_CHAIN=FAST&&Boolean.getBoolean("farfield.server.previewChain");
+    /**
+     * farfield.server.previewViewFirst (default off): admissions prefer nodes inside the camera's view cone in every
+     * lane; one admission in four keeps the plain order, so the surroundings still fill for a turning player. Coverage
+     * was omnidirectional and took half the admissions: most of the first minute of estimates went to level-7 nodes
+     * outside the view while the visible area waited at 128-block cells.
+     */
+    private static final boolean VIEW_FIRST=FAST&&Boolean.getBoolean("farfield.server.previewViewFirst");
     /** The square, in chunks around the player, that native columns cover; as in ServerStreams. */
     private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
     /**
@@ -56,6 +63,9 @@ final class CoarseStream implements AutoCloseable {
     private final LinkedHashSet<CoarseOrder.Key> order=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> coverage=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> partial=new LinkedHashSet<>();
+    /** View-first subsets of order and coverage in their own ranking, rebuilt with them. */
+    private final LinkedHashSet<CoarseOrder.Key> orderFacing=new LinkedHashSet<>(),coverageFacing=new LinkedHashSet<>();
+    private SourceDemand.Projection view;
     private int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1;private long tick,ids,bytes,acks,unknown,errors,admissions,retries;
     private final Map<CoarseOrder.Key,Pending> pending=new LinkedHashMap<>();
     /** Seed estimates for nodes whose fast-terrain build is pending under the same key. */
@@ -112,6 +122,8 @@ final class CoarseStream implements AutoCloseable {
             x=pos.x();z=pos.z();direction=heading;nativeRadius=near;demandChanged=false;lastDemandTick=tick;
             order.clear();order.addAll(CoarseOrder.around(x,z,radius,near,player.getYRot(),demand));
             coverage.clear();coverage.addAll(CoarseOrder.coverage(x,z,radius,near,player.getYRot()));
+            orderFacing.clear();coverageFacing.clear();view=VIEW_FIRST&&demand!=null?demand.project(1):null;
+            if(view!=null){for(var k:order)if(view.facing(k,x,z))orderFacing.add(k);for(var k:coverage)if(view.facing(k,x,z))coverageFacing.add(k);}
             cancelPending(k->!demanded(k));
             previewTargets.removeIf(k->k.outside(x,z,radius));
             partial.removeIf(k->k.outside(x,z,radius)||!demanded(k));previewSent.removeIf(k->k.outside(x,z,radius));
@@ -230,11 +242,19 @@ final class CoarseStream implements AutoCloseable {
             case 2 -> List.of(partial,coverage,refresh,order);
             default -> List.of(refresh,coverage,partial,order);
         };
+        if(view!=null&&(admissions&3)!=3)for(var queue:queues){
+            var facing=queue==order?orderFacing:queue==coverage?coverageFacing:queue;
+            var key=CoarseOrder.next(facing,k->admissible(k)&&(facing!=queue||view.facing(k,x,z)));
+            if(key!=null){admissions++;return key;}
+        }
         for(var queue:queues){
-            var key=CoarseOrder.next(queue,k->!busy(k)&&!inTransfer(k)&&!k.outside(x,z,radius)&&(!sent.contains(k)||refresh.contains(k))&&retry.getOrDefault(k,Retry.NONE).due<=tick);
+            var key=CoarseOrder.next(queue,this::admissible);
             if(key!=null){admissions++;return key;}
         }
         return null;
+    }
+    private boolean admissible(CoarseOrder.Key k){
+        return !busy(k)&&!inTransfer(k)&&!k.outside(x,z,radius)&&(!sent.contains(k)||refresh.contains(k))&&retry.getOrDefault(k,Retry.NONE).due<=tick;
     }
     private boolean inTransfer(CoarseOrder.Key key){for(var t:transfers.values())if(t.key.equals(key))return true;return false;}
     private boolean demanded(CoarseOrder.Key key){

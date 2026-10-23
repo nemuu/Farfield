@@ -20,6 +20,13 @@ public record SourceDemand(int visibleRadius,float focalPixels,float aspect,int 
         public double factor(CoarseOrder.Key key,int x,int z,double distance){
             return factor(key.minX()+key.span()*.5-x,key.minZ()+key.span()*.5-z,key.span(),distance);
         }
+        /** Whether the node's footprint reaches into the horizontal view cone around the player at chunk (x, z). */
+        public boolean facing(CoarseOrder.Key key,int x,int z){
+            double dx=key.minX()+key.span()*.5-x,dz=key.minZ()+key.span()*.5-z,length=Math.hypot(dx,dz);
+            if(length<=key.span()*.7072)return true;
+            double dot=(fx*dx+fz*dz)/length,half=halfAngle+Math.atan2(key.span()*.7072,length);
+            return dot>=Math.cos(Math.min(Math.PI,half));
+        }
         public double columnFactor(int columnX,int columnZ,int x,int z,double distance){
             return factor(columnX+.5-x,columnZ+.5-z,1,distance);
         }
