@@ -26,19 +26,31 @@ public final class WorldDatabase implements AutoCloseable {
     private final List<ColumnFamilyHandle> handles=new ArrayList<>();
     private final Set<Batch> batches=Collections.newSetFromMap(new IdentityHashMap<>());
     private boolean closed;
-    private IOException writeFailure;
-    private long commits,syncCommits,readCount,mappingVersion;
+    private volatile IOException writeFailure;
+    private long commits,syncCommits,readCount,mappingVersion,overlayHits;
     private int schemaVersion;
     private final boolean memoryDiagnostics=Boolean.getBoolean("farfield.memoryDiagnostics");
     private long memorySampleNanos=Long.MIN_VALUE;
     private Map<String,Long> nativeMemory=Map.of();
     private final MetadataReadCache metadataReads=new MetadataReadCache(4L*1024*1024);
+    /**
+     * farfield.writeBehind (default off): a commit becomes visible in an in-memory overlay at once and a single writer
+     * thread applies the batches to RocksDB in commit order.
+     */
+    static final boolean WRITE_BEHIND=Boolean.getBoolean("farfield.writeBehind");
+    private static final long WRITE_BEHIND_BYTES=Math.max(16L,Long.getLong("farfield.writeBehindMiB",256L))*1024*1024;
+    /** Newest value not yet written to RocksDB; a null value marks a deletion. */
+    private record Pending(byte[] value,long sequence) {}
+    /** One map per family in RocksDB's default order, unsigned bytes. */
+    private final List<java.util.concurrent.ConcurrentSkipListMap<byte[],Pending>> overlay;
+    private final Writer writer;
     public long mappingVersion(){return mappingVersion;}
 
-    public WorldDatabase(Path generationRoot)throws IOException {this(generationRoot,NAMESPACE,true);}
+    public WorldDatabase(Path generationRoot)throws IOException {this(generationRoot,WRITE_BEHIND);}
+    public WorldDatabase(Path generationRoot,boolean writeBehind)throws IOException {this(generationRoot,NAMESPACE,true,writeBehind);}
     /** Only for explicit exports into an empty destination; never opens the active v2 database. */
-    public static WorldDatabase legacyExport(Path generationRoot)throws IOException{return new WorldDatabase(generationRoot,"world-db-v1",false);}
-    private WorldDatabase(Path generationRoot,String namespace,boolean upgrade)throws IOException {
+    public static WorldDatabase legacyExport(Path generationRoot)throws IOException{return new WorldDatabase(generationRoot,"world-db-v1",false,false);}
+    private WorldDatabase(Path generationRoot,String namespace,boolean upgrade,boolean writeBehind)throws IOException {
         directory=prepare(generationRoot,namespace,upgrade);
         safeDirectories(directory);
         try(var entries=Files.newDirectoryStream(directory)){
@@ -81,6 +93,11 @@ public final class WorldDatabase implements AutoCloseable {
             familyOptions.forEach(ColumnFamilyOptions::close);reads.close();options.close();filter.close();cache.close();
             throw failure instanceof IOException io?io:new IOException("Cannot open world database",failure);
         }
+        if(writeBehind){
+            var maps=new ArrayList<java.util.concurrent.ConcurrentSkipListMap<byte[],Pending>>();
+            for(int i=0;i<Family.values().length;i++)maps.add(new java.util.concurrent.ConcurrentSkipListMap<>(Arrays::compareUnsigned));
+            overlay=List.copyOf(maps);writer=new Writer();
+        }else{overlay=null;writer=null;}
     }
 
     private static Path prepare(Path generationRoot,String namespace,boolean upgrade)throws IOException{
@@ -88,7 +105,7 @@ public final class WorldDatabase implements AutoCloseable {
         if(upgrade&&!Files.exists(target,LinkOption.NOFOLLOW_LINKS)&&Files.exists(root.resolve("world-db-v1"),LinkOption.NOFOLLOW_LINKS)){
             Path staged=root.resolve("w2t-"+UUID.randomUUID().toString().substring(0,8));
             // A RocksDB checkpoint preserves the old database and atomically captures all column families.
-            try(var legacy=new WorldDatabase(root,"world-db-v1",false);var checkpoint=Checkpoint.create(legacy.db)){
+            try(var legacy=new WorldDatabase(root,"world-db-v1",false,false);var checkpoint=Checkpoint.create(legacy.db)){
                 checkpoint.createCheckpoint(staged.toString());
                 Files.writeString(root.resolve("facts-v2-migration.protected"),"Legacy checkpoint retained. Export/verify v2 before rollback or cleanup.\n",StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
                 Files.move(staged,target,StandardCopyOption.ATOMIC_MOVE);
@@ -105,7 +122,7 @@ public final class WorldDatabase implements AutoCloseable {
         ensureOpen();if(coreRecordsEnabled())return;
         if(schemaVersion!=2)throw new IOException("Core sources require the current database namespace");
         if(scanKeys(Family.FACTS,new byte[0],null,1).keys().isEmpty()){
-            try(var batch=newBatch()){batch.put(Family.META,SCHEMA,ByteBuffer.allocate(4).putInt(3).array()).commit(true);}
+            try(var batch=newBatch()){batch.put(Family.META,SCHEMA,ByteBuffer.allocate(4).putInt(3).array()).commitDurable();}
             schemaVersion=3;return; // A new database has no previous source contents to preserve.
         }
         Path backup=directory.resolveSibling("world-db-v2-before-core");
@@ -116,17 +133,19 @@ public final class WorldDatabase implements AutoCloseable {
                 throw new IOException("Invalid pre-core checkpoint; original preserved");
         }else{
             Path staged=directory.resolveSibling("core-checkpoint-"+UUID.randomUUID());
+            drain();
             try(var checkpoint=Checkpoint.create(db)){
                 checkpoint.createCheckpoint(staged.toString());Files.move(staged,backup,StandardCopyOption.ATOMIC_MOVE);
             }catch(RocksDBException error){throw new IOException("Cannot preserve pre-core checkpoint",error);}
         }
         Files.writeString(marker,"Pre-core source checkpoint retained at world-db-v2-before-core. Older clients cannot read schema 3.\n",
                 StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING);
-        try(var batch=newBatch()){batch.put(Family.META,SCHEMA,ByteBuffer.allocate(4).putInt(3).array()).commit(true);}
+        try(var batch=newBatch()){batch.put(Family.META,SCHEMA,ByteBuffer.allocate(4).putInt(3).array()).commitDurable();}
         schemaVersion=3;
     }
     public byte[] get(Family family,byte[] key)throws IOException{
         ensureOpen();Objects.requireNonNull(key);
+        if(overlay!=null){var pending=overlay.get(family.ordinal()).get(key);if(pending!=null){overlayHits++;return pending.value()==null?null:pending.value().clone();}}
         boolean cache=family==Family.META&&key.length<=256&&!Boolean.getBoolean("farfield.disableMetadataCache");
         if(cache){var value=metadataReads.get(key);if(value!=null)return value.data();}
         try{readCount++;var value=db.get(handle(family),reads,key);if(cache)metadataReads.put(key,value);return value;}
@@ -135,6 +154,8 @@ public final class WorldDatabase implements AutoCloseable {
     public Batch newBatch(){ensureOpen();var batch=new Batch();batches.add(batch);return batch;}
     public final class Batch implements AutoCloseable {
         private final WriteBatch nativeBatch=new WriteBatch();private boolean done,mappingsChanged,clearMetadata;
+        /** Write-behind only: the same changes in order, for the overlay. */
+        private final List<Op> ops=writer==null?null:new ArrayList<>();
         private final List<byte[]> changedMetadata=new ArrayList<>();
         private void metadataChange(Family family,byte[] key){
             if(family!=Family.META||clearMetadata)return;
@@ -143,16 +164,22 @@ public final class WorldDatabase implements AutoCloseable {
         }
         private Batch(){}
         public Batch put(Family family,byte[] key,byte[] value)throws IOException{
-            check();if(family==Family.MAPPINGS)mappingsChanged=true;try{nativeBatch.put(handle(family),Objects.requireNonNull(key),Objects.requireNonNull(value));metadataChange(family,key);return this;}
+            check();if(family==Family.MAPPINGS)mappingsChanged=true;try{nativeBatch.put(handle(family),Objects.requireNonNull(key),Objects.requireNonNull(value));metadataChange(family,key);
+                if(ops!=null)ops.add(new Op(family.ordinal(),key.clone(),value.clone()));return this;}
             catch(RocksDBException failure){throw new IOException("Cannot stage "+family,failure);}
         }
         public Batch delete(Family family,byte[] key)throws IOException{
-            check();if(family==Family.MAPPINGS)mappingsChanged=true;try{nativeBatch.delete(handle(family),Objects.requireNonNull(key));metadataChange(family,key);return this;}
+            check();if(family==Family.MAPPINGS)mappingsChanged=true;try{nativeBatch.delete(handle(family),Objects.requireNonNull(key));metadataChange(family,key);
+                if(ops!=null)ops.add(new Op(family.ordinal(),key.clone(),null));return this;}
             catch(RocksDBException failure){throw new IOException("Cannot stage deletion",failure);}
         }
-        /** sync covers the shared WAL, including earlier asynchronous derived writes. */
+        /**
+         * sync covers the shared WAL, including earlier asynchronous derived writes. Under write-behind the batch is
+         * visible at once and the writer applies it in commit order, syncing the WAL after it when sync is set.
+         */
         public void commit(boolean sync)throws IOException{
             check();
+            if(writer!=null){commitBehind(sync);return;}
             long started=PerformanceMetrics.start();
             boolean profile=PerformanceMetrics.enabled()&&(commits&15)==0;
             PerfContext perf=null;PerfLevel previous=null;
@@ -180,6 +207,23 @@ public final class WorldDatabase implements AutoCloseable {
                 close();
             }
         }
+        /** Returns once this batch and every earlier one are written and the WAL is synced. */
+        public void commitDurable()throws IOException{commit(true);if(writer!=null)writer.drain();}
+        private void commitBehind(boolean sync)throws IOException{
+            long started=PerformanceMetrics.start();
+            try{
+                long sequence=writer.nextSequence(),bytes=0;var applied=new ArrayList<Applied>(ops.size());
+                for(var op:ops){
+                    var entry=new Pending(op.value(),sequence);overlay.get(op.family()).put(op.key(),entry);applied.add(new Applied(op.family(),op.key(),entry));
+                    // The overlay's heap copy plus the native batch copy.
+                    bytes+=2L*(op.key().length+(op.value()==null?0:op.value().length))+96;
+                }
+                if(clearMetadata)metadataReads.clear();else changedMetadata.forEach(metadataReads::invalidate);
+                if(mappingsChanged)mappingVersion++;commits++;if(sync)syncCommits++;
+                done=true;batches.remove(this);
+                writer.enqueue(new Queued(nativeBatch,sequence,sync,applied,bytes));
+            }finally{PerformanceMetrics.end(PerformanceMetrics.Stage.DATABASE_WRITE,started);}
+        }
         private void check()throws IOException{
             ensureOpen();if(done)throw new IllegalStateException("Database batch is closed");
             if(writeFailure!=null)throw new IOException("World database writes are suspended until reopen",writeFailure);
@@ -190,6 +234,7 @@ public final class WorldDatabase implements AutoCloseable {
     public KeyPage scanKeys(Family family,byte[] prefix,byte[] afterExclusive,int limit)throws IOException{
         ensureOpen();Objects.requireNonNull(prefix);if(limit<1||limit>4096)throw new IllegalArgumentException("Invalid scan budget");
         if(afterExclusive!=null&&!startsWith(afterExclusive,prefix))throw new IllegalArgumentException("Scan cursor outside prefix");
+        if(writer!=null)return writer.scan(family,prefix,afterExclusive,limit);
         var keys=new ArrayList<byte[]>(limit);
         try(var iterator=db.newIterator(handle(family),reads)){
             iterator.seek(afterExclusive==null?prefix:afterExclusive);
@@ -218,6 +263,7 @@ public final class WorldDatabase implements AutoCloseable {
     public Map<String,Long> storageStats(){
         var result=new LinkedHashMap<String,Long>();
         result.put("databaseCommits",commits);result.put("databaseSyncCommits",syncCommits);result.put("databaseReads",readCount);
+        if(writer!=null)writer.stats(result);
         result.put("metadataCacheHits",metadataReads.hits());result.put("metadataCacheBytes",metadataReads.bytes());
         if(memoryDiagnostics&&!closed){
             long now=System.nanoTime();
@@ -238,19 +284,140 @@ public final class WorldDatabase implements AutoCloseable {
         try{long value=0;for(var handle:handles){value+=db.getLongProperty(handle,name);if(!sumFamilies)break;}return value;}
         catch(RocksDBException|RuntimeException unavailable){return -1;}
     }
+    /** Under write-behind, a request for a WAL sync after the batches committed so far; it does not wait. */
     public void flush()throws IOException{
-        ensureOpen();try{db.flushWal(true);}catch(RocksDBException failure){
+        ensureOpen();if(writer!=null){if(writeFailure!=null)throw writeFailure;writer.requestSync();return;}
+        try{db.flushWal(true);}catch(RocksDBException failure){
             writeFailure=new IOException("Cannot sync world database WAL; reopen required before further writes",failure);throw writeFailure;
         }
     }
+    /** Waits until every committed batch is written and the WAL is synced. */
+    public void drain()throws IOException{ensureOpen();if(writer!=null)writer.drain();}
+    private boolean abandoned;
+    /** Tests only: stop the writer where it is, as a crash would, then close without draining. */
+    void abandonForTest()throws IOException{abandoned=true;if(writer!=null)writer.abandon();close();}
     @Override public void close()throws IOException{
         if(closed)return;IOException failure=null;
-        try{flush();}catch(IOException error){failure=error;}
+        if(writer!=null&&!abandoned)try{writer.stop();}catch(IOException error){failure=error;}
+        if(writer==null)try{flush();}catch(IOException error){failure=error;}
         for(var batch:List.copyOf(batches))batch.close();closed=true;metadataReads.clear();
         handles.forEach(ColumnFamilyHandle::close);
         try{db.closeE();}catch(RocksDBException error){if(failure==null)failure=new IOException("Cannot close world database",error);else failure.addSuppressed(error);}
         finally{reads.close();familyOptions.forEach(ColumnFamilyOptions::close);options.close();filter.close();cache.close();}
         if(failure!=null)throw failure;
+    }
+    private record Op(int family,byte[] key,byte[] value) {}
+    private record Applied(int family,byte[] key,Pending entry) {}
+    private record Queued(WriteBatch batch,long sequence,boolean sync,List<Applied> applied,long bytes) {}
+    /**
+     * The single writer. Batches reach RocksDB in commit order; an overlay entry is removed only after its batch is
+     * written and only if no later commit replaced it. Scans hold the read side of removals, so a key cannot vanish
+     * between the native iterator's snapshot and the overlay walk.
+     */
+    private final class Writer {
+        private final ArrayDeque<Queued> queue=new ArrayDeque<>();
+        private final java.util.concurrent.locks.ReentrantReadWriteLock removals=new java.util.concurrent.locks.ReentrantReadWriteLock();
+        private final Thread thread;
+        private long sequence,bytes,peakBytes,written,writtenBatches,syncs,busyNanos,stallNanos,stalls;
+        private boolean inFlight,syncRequested,stopping;
+        Writer(){thread=new Thread(this::run,"FarField db writer");thread.setDaemon(true);thread.start();}
+        synchronized long nextSequence(){return ++sequence;}
+        synchronized void enqueue(Queued queued)throws IOException{
+            long waitStarted=0;
+            while(writeFailure==null&&bytes+queued.bytes()>WRITE_BEHIND_BYTES&&(inFlight||!queue.isEmpty())){
+                if(waitStarted==0){waitStarted=System.nanoTime();stalls++;}
+                try{wait();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();break;}
+            }
+            if(waitStarted!=0)stallNanos+=System.nanoTime()-waitStarted;
+            if(writeFailure!=null){queued.batch().close();throw new IOException("World database writes are suspended until reopen",writeFailure);}
+            queue.addLast(queued);bytes+=queued.bytes();peakBytes=Math.max(peakBytes,bytes);notifyAll();
+        }
+        synchronized void requestSync(){syncRequested=true;notifyAll();}
+        void abandon(){
+            synchronized(this){stopping=true;for(var queued:queue)queued.batch().close();queue.clear();syncRequested=false;notifyAll();}
+            try{thread.join(10_000);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+        }
+        synchronized void drain()throws IOException{
+            syncRequested=true;notifyAll();
+            while(writeFailure==null&&(inFlight||!queue.isEmpty()||syncRequested)){
+                try{wait();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new java.io.InterruptedIOException("World database drain interrupted");}
+            }
+            if(writeFailure!=null)throw writeFailure;
+        }
+        void stop()throws IOException{
+            try{drain();}finally{
+                synchronized(this){stopping=true;notifyAll();}
+                try{thread.join(10_000);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+                // A failed writer leaves its queued native batches behind.
+                synchronized(this){for(var queued:queue)queued.batch().close();queue.clear();}
+            }
+        }
+        private void run(){
+            for(;;){
+                List<Queued> group;boolean sync;
+                synchronized(this){
+                    while(queue.isEmpty()&&!syncRequested&&!stopping)try{wait();}catch(InterruptedException interrupted){return;}
+                    if(queue.isEmpty()&&!syncRequested)return;
+                    group=new ArrayList<>(Math.min(queue.size(),64));
+                    while(!queue.isEmpty()&&group.size()<64)group.add(queue.pollFirst());
+                    sync=syncRequested;for(var queued:group)sync|=queued.sync();
+                    syncRequested=false;inFlight=true;
+                }
+                long started=System.nanoTime();
+                try(var writes=new WriteOptions().setDisableWAL(false).setSync(false)){
+                    for(var queued:group)db.write(writes,queued.batch());
+                    if(sync)db.flushWal(true);
+                }catch(RocksDBException|RuntimeException failure){
+                    synchronized(this){
+                        writeFailure=new IOException("Cannot commit world database batch; reopen required before further writes",failure);
+                        for(var queued:group)queued.batch().close();inFlight=false;notifyAll();
+                    }
+                    return;
+                }
+                removals.writeLock().lock();
+                try{for(var queued:group)for(var applied:queued.applied())overlay.get(applied.family()).remove(applied.key(),applied.entry());}
+                finally{removals.writeLock().unlock();}
+                long freed=0;for(var queued:group){queued.batch().close();freed+=queued.bytes();}
+                synchronized(this){
+                    bytes-=freed;if(!group.isEmpty()){written=group.getLast().sequence();writtenBatches+=group.size();}if(sync)syncs++;
+                    busyNanos+=System.nanoTime()-started;inFlight=false;notifyAll();
+                }
+            }
+        }
+        KeyPage scan(Family family,byte[] prefix,byte[] afterExclusive,int limit)throws IOException{
+            removals.readLock().lock();
+            try(var iterator=db.newIterator(handle(family),reads)){
+                var map=overlay.get(family.ordinal());
+                var pending=(afterExclusive==null?map.tailMap(prefix,true):map.tailMap(afterExclusive,false)).entrySet().iterator();
+                Map.Entry<byte[],Pending> next=advance(pending,prefix);
+                iterator.seek(afterExclusive==null?prefix:afterExclusive);
+                if(afterExclusive!=null&&iterator.isValid()&&Arrays.equals(iterator.key(),afterExclusive))iterator.next();
+                byte[] stored=iterator.isValid()&&startsWith(iterator.key(),prefix)?iterator.key():null;
+                var keys=new ArrayList<byte[]>(limit);
+                while(keys.size()<limit&&(next!=null||stored!=null)){
+                    int order=next==null?1:stored==null?-1:Arrays.compareUnsigned(next.getKey(),stored);
+                    if(order<=0){
+                        // An overlay entry, a deletion included, supersedes the stored key it equals.
+                        if(next.getValue().value()!=null)keys.add(next.getKey().clone());
+                        next=advance(pending,prefix);
+                    }else keys.add(stored);
+                    if(order>=0){iterator.next();stored=iterator.isValid()&&startsWith(iterator.key(),prefix)?iterator.key():null;}
+                }
+                iterator.status();
+                boolean complete=next==null&&stored==null;
+                return new KeyPage(List.copyOf(keys),complete||keys.isEmpty()?null:keys.getLast().clone(),complete||keys.isEmpty());
+            }catch(RocksDBException failure){throw new IOException("Cannot scan "+family,failure);}
+            finally{removals.readLock().unlock();}
+        }
+        private static Map.Entry<byte[],Pending> advance(Iterator<Map.Entry<byte[],Pending>> pending,byte[] prefix){
+            if(!pending.hasNext())return null;var entry=pending.next();return startsWith(entry.getKey(),prefix)?entry:null;
+        }
+        synchronized void stats(Map<String,Long> result){
+            result.put("writeBehindBytes",bytes);result.put("writeBehindPeakBytes",peakBytes);result.put("writeBehindQueued",(long)queue.size());
+            result.put("writeBehindLagBatches",sequence-written);result.put("writeBehindWrittenBatches",writtenBatches);result.put("writeBehindSyncs",syncs);
+            result.put("writeBehindBusyNanos",busyNanos);result.put("writeBehindStalls",stalls);result.put("writeBehindStallNanos",stallNanos);
+            result.put("writeBehindOverlayHits",overlayHits);
+        }
     }
     private ColumnFamilyHandle handle(Family family){return handles.get(Objects.requireNonNull(family).ordinal());}
     private void ensureOpen(){if(closed)throw new IllegalStateException("World database is closed");}

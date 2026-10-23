@@ -57,7 +57,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         try{
             byte[] dimension=database.get(Family.META,DIMENSION);
             byte[] expected=ByteBuffer.allocate(8).putInt(minY).putInt(height).array();
-            if(dimension==null){try(var batch=database.newBatch()){batch.put(Family.META,DIMENSION,expected).commit(true);}}
+            if(dimension==null){try(var batch=database.newBatch()){batch.put(Family.META,DIMENSION,expected).commitDurable();}}
             else if(!Arrays.equals(dimension,expected))throw new IOException("World facts dimension mismatch");
             epoch=WorldDatabase.decodeCounter(database.get(Family.META,EPOCH),"facts epoch");
             coreSections=WorldDatabase.decodeCounter(database.get(Family.META,CORE_SECTIONS),"core sections");
