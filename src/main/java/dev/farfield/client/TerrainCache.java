@@ -796,9 +796,12 @@ final class TerrainCache {
                 ||!batch.resource().equals(ResourceCacheIdentity.current())||!batch.resource().equals(session.resourceSignature)){result.complete(retry);return result;}
         for(var key:batch.tiles().keySet()){
             if(session.storage.exterior(key))throw new IllegalArgumentException("Remote coarse node outside dimension");
+            int inside=0;
             for(long column:loaded)if(Math.floorDiv(ChunkPos.getX(column),1<<key.level())==key.x()&&Math.floorDiv(ChunkPos.getZ(column),1<<key.level())==key.z()){
-                result.complete(local);return result;
+                if(!EDGE_COARSE){result.complete(local);return result;}
+                inside++;
             }
+            if(inside>=1<<2*key.level()){result.complete(local);return result;}
         }
         long bytes=batch.estimatedBytes()*3+2L*1024*1024;
         if(!captureBytes.tryAcquire(bytes)){result.complete(retry);return result;}
@@ -813,7 +816,7 @@ final class TerrainCache {
                 current.storage.flush();
                 var changed=new HashSet<LodNodeKey>();statuses.forEach((key,status)->{if(status==dev.farfield.api.remote.RemoteCommitResult.SectionStatus.STORED)changed.add(key);});
                 var removed=current.storage.drainInvalidations();changed.addAll(removed.keys());
-                var invalidated=new HierarchyStorage.Invalidations(changed,removed.discarded());invalidateVersions(current,invalidated);recordStorageStats(current);
+                var invalidated=new HierarchyStorage.Invalidations(changed,removed.discarded(),removed.previews());invalidateVersions(current,invalidated);recordStorageStats(current);
                 int previewCount=current.storage.previewNodes();
                 var accepted=new HashSet<LodNodeKey>();statuses.forEach((key,status)->{if(status!=dev.farfield.api.remote.RemoteCommitResult.SectionStatus.STALE)accepted.add(key);});
                 complete(()->{if(session==current){current.seedPreviewNodes=previewCount;invalidateNodes(invalidated);addDiskKeys(accepted);}});
@@ -2002,6 +2005,12 @@ final class TerrainCache {
      * Frame callbacks only top up free slots from the head of the queue; the tick's pass walks the whole queue.
      * Thousands of deferred keys at the head made every frame retest them (a sixth of the render thread).
      */
+    /**
+     * farfield.edgeCoarse (default off): a remote coarse or preview node only partly inside the vanilla-loaded area is
+     * still the fallback for its unloaded part. Refusing it left that part blank until every leaf was rebuilt, while
+     * importRemote already keeps any locally reconstructed node and the readiness mask hides Sodium's sections.
+     */
+    private static final boolean EDGE_COARSE=Boolean.getBoolean("farfield.edgeCoarse");
     private static final int FRAME_REBAKE_SCAN=64;
     private void rebakeSavedTerrain(boolean frame){
         var current=session;
@@ -2384,7 +2393,7 @@ final class TerrainCache {
                 current.loadStages.put(key,"VOXEL_READ");
                 var tile=current.storage.load(key);
                 if(!wanted(current,key)){current.staleJobs.incrementAndGet();continue;}
-                if(tile.isEmpty())missing.add(key);
+                if(tile.isEmpty()){missing.add(key);if(TRACE_DISK_KEYS&&key.level()>=3)FarField.LOGGER.info("FarField load missing {} preview={}",key,current.storage.previewKeys().contains(key));}
                 else {validateBrickDimension(key,current);
                     if(current.speculative.containsKey(key)){var speculative=SnapshotLease.tryAcquire(prefetchBytes,snapshotBytes(tile.get())*2+65536);if(speculative==null)continue;speculativeLeases.add(speculative);}
                     loaded.put(key,tile.get());}
@@ -2554,8 +2563,14 @@ final class TerrainCache {
         current.ioStats=Map.copyOf(stats);
     }
     private void diskChanged() { diskIndex = null; diskRevision++; }
+    /** farfield.traceDiskKeys: log coarse (level 3+) membership changes with their caller. Diagnostics only. */
+    private static final boolean TRACE_DISK_KEYS=Boolean.getBoolean("farfield.traceDiskKeys");
+    private static void traceDiskKey(String change,LodNodeKey key){
+        if(TRACE_DISK_KEYS&&key.level()>=3)FarField.LOGGER.info("FarField diskKey {} {} via {}",change,key,new Throwable().getStackTrace()[2]);
+    }
     private boolean removeDiskKey(LodNodeKey key) {
         if (!diskKeys.remove(key)) return false;
+        traceDiskKey("removed",key);
         preloadService.disk(key,false);
         dirtyDiskAdded.remove(key);dirtyDiskRemoved.add(key);
         if (diskPriority != null) diskPriority.remove(key);
@@ -2566,7 +2581,7 @@ final class TerrainCache {
         if(window==null)return;boolean changed=false;
         if(session!=null)keys=session.storage.withExteriorChildren(keys);
         renderer.streamingSourceAvailable(keys,true);
-        for(var key:keys)if(window.includes(key)&&diskKeys.add(key)){dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.DISK_KNOWN);
+        for(var key:keys)if(window.includes(key)&&diskKeys.add(key)){dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.DISK_KNOWN);traceDiskKey("added",key);
             diskBounds.add(key);
             preloadService.disk(key,true);
             failedLoads.remove(key);
@@ -2678,7 +2693,12 @@ final class TerrainCache {
                 refreshingResidents.add(key);
                 preloadService.refresh(key);
             }
-            diskMembershipChanged |= removeDiskKey(key); failedLoads.remove(key);
+            // A held estimate stays loadable while the real terrain below it is rebuilt.
+            if(!changes.previews().contains(key)){
+                if(TRACE_DISK_KEYS&&key.level()>=3&&diskKeys.contains(key))FarField.LOGGER.info("FarField invalidated {} discarded={}",key,changes.discarded().contains(key));
+                diskMembershipChanged |= removeDiskKey(key);
+            }
+            failedLoads.remove(key);
             // Every drain path (scan, capture, import and load) must preserve the recovery request.
             if(session!=null&&!CACHE_REPLAY&&!session.diagnosticPaused&&key.level()==0
                     &&key.originBlockY()>=session.minY&&(long)key.originBlockY()+16<=(long)session.minY+session.height)

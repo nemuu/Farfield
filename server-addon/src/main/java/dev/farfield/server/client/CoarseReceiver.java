@@ -198,6 +198,9 @@ final class CoarseReceiver implements AutoCloseable {
             commitsInFlight--;
             if(!open(in))return;in.busy=false;
             if(error!=null){errors++;FarFieldServer.LOGGER.warn("Coarse import failed",error);reject(in);return;}
+            if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField coarse commit preview={} level={} x={} z={} status={} sections={} stale={}",
+                    in.preview,in.offer.level(),in.offer.x(),in.offer.z(),result.status(),result.sections().size(),
+                    result.sections().values().stream().filter(s->s==dev.farfield.api.remote.RemoteCommitResult.SectionStatus.STALE).count());
             switch(result.status()){
                 case COMMITTED,LOCAL_PRIORITY -> committed.run();
                 case STALE_SESSION,UNAVAILABLE -> reject(in);

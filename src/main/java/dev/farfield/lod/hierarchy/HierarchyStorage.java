@@ -282,22 +282,35 @@ public final class HierarchyStorage implements AutoCloseable {
     private void addAncestors(LodNodeKey child,Set<LodNodeKey> target){
         for(var key=child;key.level()<maxLevel;){key=key.parent();target.add(key);}
     }
-    /** Disk-invalid nodes, with destructive failures distinguished from ordinary refreshes. */
-    public record Invalidations(Set<LodNodeKey> keys,Set<LodNodeKey> discarded) {
+    /**
+     * Disk-invalid nodes, with destructive failures distinguished from ordinary refreshes. Previews are invalidated
+     * nodes whose estimate the overlay still holds: they change content but remain loadable.
+     */
+    public record Invalidations(Set<LodNodeKey> keys,Set<LodNodeKey> discarded,Set<LodNodeKey> previews) {
         public Invalidations {
-            keys=Set.copyOf(keys);discarded=Set.copyOf(discarded);
-            if(!keys.containsAll(discarded))throw new IllegalArgumentException("Discarded nodes must be invalidated");
+            keys=Set.copyOf(keys);discarded=Set.copyOf(discarded);previews=Set.copyOf(previews);
+            if(!keys.containsAll(discarded)||!keys.containsAll(previews))throw new IllegalArgumentException("Discarded and held nodes must be invalidated");
         }
+        public Invalidations(Set<LodNodeKey> keys,Set<LodNodeKey> discarded){this(keys,discarded,Set.of());}
         public boolean isEmpty(){return keys.isEmpty();}
         public Invalidations withDiscarded(Set<LodNodeKey> failures){
             if(failures.isEmpty())return this;
             var all=new HashSet<>(keys);all.addAll(failures);
             var hard=new HashSet<>(discarded);hard.addAll(failures);
-            return new Invalidations(all,hard);
+            var held=new HashSet<>(previews);held.removeAll(failures);
+            return new Invalidations(all,hard,held);
         }
     }
+    /**
+     * farfield.heldPreviews (default off): with previewKeepAncestors an estimate outlives the real changes below it,
+     * so its key is reported as held. Without this the client forgot the key on the first real fact inside the node
+     * and drew nothing there until every leaf had been rebuilt.
+     */
+    private static final boolean HELD_PREVIEWS=Boolean.getBoolean("farfield.heldPreviews");
     public Invalidations drainInvalidations(){
-        var changes=new Invalidations(invalidatedKeys,discardedKeys);
+        var held=new HashSet<LodNodeKey>();
+        if(HELD_PREVIEWS&&previews!=null)for(var key:invalidatedKeys)if(!discardedKeys.contains(key)&&previews.holds(key))held.add(key);
+        var changes=new Invalidations(invalidatedKeys,discardedKeys,held);
         invalidatedKeys.clear();discardedKeys.clear();return changes;
     }
     public Set<LodNodeKey> drainRepairedKeys(){var result=Set.copyOf(repairedKeys);repairedKeys.clear();return result;}

@@ -143,6 +143,9 @@ public final class RocksDerivedStorage implements AutoCloseable {
     public Optional<VoxelTile> load(LodNodeKey key) throws IOException {
         return load(key,false);
     }
+    /** Records that do not derive from facts (seed estimates): a written record stays current when facts below change. */
+    Optional<VoxelTile> loadUnstamped(LodNodeKey key)throws IOException{return load(key,true);}
+    boolean containsUnstamped(LodNodeKey key)throws IOException{reads++;return db().get(WorldDatabase.Family.META,stampKey(key))!=null;}
     /** Only a previously validated, same-session remote fallback may outlive local fact stamps. */
     Optional<VoxelTile> loadRetainedCoverage(LodNodeKey key)throws IOException{
         return key.level()>0&&remoteReceipt(key)!=null?load(key,true):Optional.empty();

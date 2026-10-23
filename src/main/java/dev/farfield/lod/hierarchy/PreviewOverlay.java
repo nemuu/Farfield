@@ -13,6 +13,7 @@ final class PreviewOverlay implements AutoCloseable {
      * every child region is ready.
      */
     static final boolean KEEP_ANCESTORS=Boolean.getBoolean("farfield.previewKeepAncestors");
+    private static final boolean TRACE=Boolean.getBoolean("farfield.traceDiskKeys");
     private static final int MAX_NODES=32768;
     private static final long MAX_BYTES=2L*1024*1024*1024;
     private final RocksDerivedStorage records;
@@ -22,8 +23,15 @@ final class PreviewOverlay implements AutoCloseable {
     PreviewOverlay(RocksDerivedStorage owner)throws IOException{this(owner,MAX_BYTES);}
     PreviewOverlay(RocksDerivedStorage owner,long limit)throws IOException{this.limit=limit;records=owner.previewStore();records.clearResource();}
     Set<LodNodeKey> keys(){return Set.copyOf(keys);}
-    boolean contains(LodNodeKey key)throws IOException{return keys.contains(key)&&records.contains(key);}
-    Optional<VoxelTile> load(LodNodeKey key)throws IOException{return keys.contains(key)?records.load(key):Optional.empty();}
+    /** Ancestors are kept only under KEEP_ANCESTORS; otherwise real terrain below already removed them. */
+    boolean holds(LodNodeKey key){return KEEP_ANCESTORS&&keys.contains(key);}
+    /**
+     * farfield.heldPreviews: a kept estimate is read without the facts stamp. Stamped like real derived records, it went
+     * stale on the first native column or capture inside its node, so it loaded as missing and the area stayed blank.
+     */
+    private static final boolean UNSTAMPED=KEEP_ANCESTORS&&Boolean.getBoolean("farfield.heldPreviews");
+    boolean contains(LodNodeKey key)throws IOException{return keys.contains(key)&&(UNSTAMPED?records.containsUnstamped(key):records.contains(key));}
+    Optional<VoxelTile> load(LodNodeKey key)throws IOException{return keys.contains(key)?UNSTAMPED?records.loadUnstamped(key):records.load(key):Optional.empty();}
     long version(LodNodeKey key)throws IOException{return Math.addExact(1L<<62,records.contentVersion(key));}
     int size(){return keys.size();}
     long bytes(){return bytes;}
@@ -32,7 +40,11 @@ final class PreviewOverlay implements AutoCloseable {
         for(var entry:batch.tiles().entrySet()){
             var key=entry.getKey();var old=records.remoteReceipt(key);var status=RemoteCommitResult.SectionStatus.STORED;
             long cost=512+dev.farfield.lod.VoxelMemory.estimatedBytes(entry.getValue()),delta=cost-costs.getOrDefault(key,0L);
-            if((KEEP_ANCESTORS?real.realCovers(key):real.realClaimed(key))||projected+delta>limit||!keys.contains(key)&&keys.size()+updates.size()>=MAX_NODES)status=RemoteCommitResult.SectionStatus.STALE;
+            if((KEEP_ANCESTORS?real.realCovers(key):real.realClaimed(key))||projected+delta>limit||!keys.contains(key)&&keys.size()+updates.size()>=MAX_NODES){
+                status=RemoteCommitResult.SectionStatus.STALE;
+                if(TRACE&&key.level()>=3)dev.farfield.FarField.LOGGER.info("FarField preview refused {} covered={} bytes={} nodes={}",key,
+                        KEEP_ANCESTORS?real.realCovers(key):real.realClaimed(key),projected+delta>limit,keys.size()+updates.size()>=MAX_NODES);
+            }
             else if(keys.contains(key)&&old!=null&&old.source().equals(source)&&old.revision()>=batch.revision()){
                 if(old.revision()==batch.revision()&&!old.hash().equals(batch.sourceHash()))throw new IOException("Preview revision changed contents");
                 status=old.revision()==batch.revision()?RemoteCommitResult.SectionStatus.DUPLICATE:RemoteCommitResult.SectionStatus.STALE;
@@ -51,6 +63,7 @@ final class PreviewOverlay implements AutoCloseable {
         for(var key:real){var below=descendants.get(key);if(below!=null)removed.addAll(below);
             if(KEEP_ANCESTORS){if(keys.contains(key))removed.add(key);continue;} // coarser estimates stay until covered
             for(var parent=key;;parent=parent.parent()){if(keys.contains(parent))removed.add(parent);if(parent.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;}}
+        if(TRACE)for(var key:removed)if(key.level()>=3)dev.farfield.FarField.LOGGER.info("FarField preview forgotten {}",key);
         for(var key:removed){keys.remove(key);for(var parent=key;;parent=parent.parent()){
             var below=descendants.get(parent);if(below!=null){below.remove(key);if(below.isEmpty())descendants.remove(parent);}if(parent.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;}}
         return removed;
