@@ -811,7 +811,7 @@ final class TerrainCache {
         if(!submitRemote(()->{
             try{
                 if(current.cancelled||remoteCommitEpoch.get()!=epoch||preview&&seedPreviewEpoch.get()!=previewEpoch){result.complete(stale);return;}
-                if(!authority.valid()){result.complete(local);return;}
+                if(!authority.valid()){result.complete(EDGE_COARSE?retry:local);return;}
                 var statuses=preview?current.storage.importPreview(token.identity().sourceKey(),batch):current.storage.importRemote(token.identity().sourceKey(),batch);
                 current.storage.flush();
                 var changed=new HashSet<LodNodeKey>();statuses.forEach((key,status)->{if(status==dev.farfield.api.remote.RemoteCommitResult.SectionStatus.STORED)changed.add(key);});
@@ -2009,6 +2009,9 @@ final class TerrainCache {
      * farfield.edgeCoarse (default off): a remote coarse or preview node only partly inside the vanilla-loaded area is
      * still the fallback for its unloaded part. Refusing it left that part blank until every leaf was rebuilt, while
      * importRemote already keeps any locally reconstructed node and the readiness mask hides Sodium's sections.
+     * Such a node also overlaps columns still being captured, so a capture while it waits for the I/O owner voids its
+     * authority. That answers RETRY, not LOCAL_PRIORITY: the receiver acknowledges LOCAL_PRIORITY as delivered, and
+     * near the player no coarser ancestor exists to cover the lost node.
      */
     private static final boolean EDGE_COARSE=Boolean.getBoolean("farfield.edgeCoarse");
     private static final int FRAME_REBAKE_SCAN=64;
