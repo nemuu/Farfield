@@ -63,9 +63,18 @@ public final class RefinementPlanner {
                      Predicate<LodNodeKey> refine,GroupPriority work,Predicate<LodNodeKey> requestable) {
         return plan(fillBudget,budget,retained,priority,refine,work,requestable,key->false);
     }
-    /** Replacement credit requires a current complete GPU subtree, and never removes base coverage. */
     public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,
                      Predicate<LodNodeKey> refine,GroupPriority work,Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable) {
+        return plan(fillBudget,budget,retained,priority,refine,work,requestable,replaceable,key->false);
+    }
+    /**
+     * Replacement credit requires a current complete GPU subtree, and never removes base coverage. An estimate is base
+     * coverage until its subtree can replace it, even when some finer nodes below it are already drawn: deferring it
+     * kept only those few and left the rest of its area blank until every sibling existed.
+     */
+    public Plan plan(long fillBudget,long budget,Set<LodNodeKey> retained,ToDoubleFunction<LodNodeKey> priority,
+                     Predicate<LodNodeKey> refine,GroupPriority work,Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable,
+                     Predicate<LodNodeKey> estimate) {
         Comparator<Node> order=Comparator.comparingDouble((Node n)->n.rank)
                 .thenComparing(Comparator.comparingInt((Node n)->n.key.level()).reversed())
                 .thenComparingInt(n->n.key.x()).thenComparingInt(n->n.key.y()).thenComparingInt(n->n.key.z());
@@ -80,7 +89,7 @@ public final class RefinementPlanner {
             while(n.parent!=null){n=n.parent;if(!heldAncestors.add(n))break;}
         }
         var base=new ArrayList<Node>();var delayed=new ArrayList<Node>();
-        for(Node root:roots)coarse(root,base,delayed,retained,heldAncestors,refine,replaceable);
+        for(Node root:roots)coarse(root,base,delayed,retained,heldAncestors,refine,replaceable,estimate);
         long heldCoverageBytes=0;for(Node n:base)heldCoverageBytes=Math.addExact(heldCoverageBytes,n.bytes);
         // Actual pressure is allowed to coarsen; retaining detail must never
         // turn a budget reduction into loss of required coverage.
@@ -150,12 +159,13 @@ public final class RefinementPlanner {
         if(n.bytes>=0){out.add(n);return;}for(Node child:n.children)if(child!=null)coarse(child,out);
     }
     private static void coarse(Node n,List<Node> out,List<Node> delayed,Set<LodNodeKey> retained,
-                               Set<Node> heldAncestors,Predicate<LodNodeKey> refine,Predicate<LodNodeKey> readySubtree){
+                               Set<Node> heldAncestors,Predicate<LodNodeKey> refine,Predicate<LodNodeKey> readySubtree,Predicate<LodNodeKey> estimate){
         if(n.bytes>=0){
-            if(retained.contains(n.key)||(!heldAncestors.contains(n)&&n.readyDescendants==0)||!refine.test(n.key)||readySubtree.test(n.key)){out.add(n);return;}
+            if(retained.contains(n.key)||(!heldAncestors.contains(n)&&n.readyDescendants==0)||!refine.test(n.key)||readySubtree.test(n.key)
+                    ||estimate.test(n.key)){out.add(n);return;}
             delayed.add(n);
         }
-        for(Node child:n.children)if(child!=null)coarse(child,out,delayed,retained,heldAncestors,refine,readySubtree);
+        for(Node child:n.children)if(child!=null)coarse(child,out,delayed,retained,heldAncestors,refine,readySubtree,estimate);
     }
     private void requestMissing(Node parent,Set<LodNodeKey> requests,Set<LodNodeKey> gaps,Predicate<LodNodeKey> requestable){
         boolean room=requests.size()<=1024-8,gapRoom=gaps.size()<=1024-8;

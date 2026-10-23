@@ -37,6 +37,10 @@ final class RefinementService implements AutoCloseable {
 
     synchronized void update(LodNodeKey key,long bytes){update(key,bytes,0);}
     synchronized void update(LodNodeKey key,long bytes,int code){if(!closed){changes.put(key,bytes);errorChanges.put(key,code);}}
+    /** farfield.estimateBase (default off): seed estimates stay base coverage until their subtree can replace them. */
+    static final boolean ESTIMATE_BASE=Boolean.getBoolean("farfield.estimateBase");
+    private final Set<LodNodeKey> estimates=java.util.concurrent.ConcurrentHashMap.newKeySet();
+    void estimate(LodNodeKey key,boolean estimate){if(estimate)estimates.add(key);else estimates.remove(key);}
     synchronized void sourceAvailable(Collection<LodNodeKey> keys,boolean available){
         if(!closed)for(var key:keys)availabilityChanges.put(key,available);
     }
@@ -113,7 +117,8 @@ final class RefinementService implements AutoCloseable {
                         key->current.refine(key,errors.getOrDefault(key,0)),
                         (key,cost)->RecentDraws.retain(current.workPriority(key,errors.getOrDefault(key,0),cost),used.contains(key)),
                         key->!unavailable.contains(key),
-                        key->COMPACT_FALLBACKS&&!drawn.contains(key)&&readyCoverage.descendantsCover(key));
+                        key->COMPACT_FALLBACKS&&!drawn.contains(key)&&readyCoverage.descendantsCover(key),
+                        key->ESTIMATE_BASE&&estimates.contains(key));
                 // Visibility governs new work; real current-source GPU residency
                 // can occupy remaining capacity without an offscreen expiry timer.
                 var requests=new LinkedHashSet<LodNodeKey>();

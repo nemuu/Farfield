@@ -2854,7 +2854,7 @@ public final class LodRenderer implements AutoCloseable {
             }
             if(tile==null) {
                 updateUploadReady(key,false);
-                refinementService.update(key,-1);refinementSubmittedCosts.remove(key);refinementSubmittedCodes.remove(key);refinementCosts.remove(key);refinementDirty=true;
+                refinementService.update(key,-1);refinementService.estimate(key,false);refinementSubmittedCosts.remove(key);refinementSubmittedCodes.remove(key);refinementCosts.remove(key);refinementDirty=true;
                 pendingSceneUploads.remove(key);
                 if(activeCut.contains(key)||geometryTargets.contains(key))orphanCandidates.add(key);
                 else {ResidentMesh stale=removeResident(key);if(stale!=null)retire(stale);}
@@ -2902,6 +2902,7 @@ public final class LodRenderer implements AutoCloseable {
         if(costChanged||errorChanged) {
             refinementService.update(tile.key(),conservative,tile.lodCode());refinementDirty=true;
         }
+        if(RefinementService.ESTIMATE_BASE)refinementService.estimate(tile.key(),tile.cacheStamp()!=null&&tile.cacheStamp().derived()>=1L<<62);
     }
 
     private void planRefinements(CameraRenderState camera) {
