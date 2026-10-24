@@ -28,7 +28,7 @@ import java.util.zip.CheckedInputStream;
 
 /** Bounded completed geometry; V7 records per-node provenance so unrelated work cannot invalidate it. */
 public final class HotTerrainSnapshot {
-    private static final int MAGIC = 0x46464853, VERSION = 8;
+    private static final int MAGIC = 0x46464853, VERSION = 9;
     private static final int MATERIAL_MAGIC = 0x46464d53, MATERIAL_VERSION = 1;
     private static final int RECENT_MAGIC = 0x46465248, RECENT_VERSION = 1;
     private static final long MAX_FILE_BYTES = 256L * 1024 * 1024;
@@ -98,7 +98,7 @@ public final class HotTerrainSnapshot {
         for(var key:ordered) {
             var tile=data.tiles().get(key);var geometry=data.packed().get(key);
             if(geometry!=null&&tile.artifact()==null)tile=new RenderTile(key,tile.minY(),tile.mesh(),
-                    new dev.farfield.client.render.BuildArtifact(tile.mesh(),geometry,generation,0,0),tile.lodError(),tile.cacheStamp());
+                    new dev.farfield.client.render.BuildArtifact(tile.mesh(),geometry,generation,0,0),tile.lodError(),tile.cacheStamp(),tile.knownEmpty());
             boolean empty=tile.mesh().quadCount()==0;
             long cost=dev.farfield.lod.VoxelMemory.estimatedBytes(tile.mesh())+(tile.artifact()==null?0:tile.artifact().estimatedBytes());
             if(cost>byteLimit-bytes||empty&&empties>=emptyLimit||!empty&&solids>=solidLimit)continue;
@@ -180,7 +180,7 @@ public final class HotTerrainSnapshot {
                 for (var entry : data.tiles().entrySet()) {
                     var tile = entry.getValue();
                     if (!entry.getKey().equals(tile.key())) throw new IOException("Hot terrain key mismatch");
-                    writeKey(out, entry.getKey()); out.writeInt(tile.minY());out.writeFloat(tile.lodError());
+                    writeKey(out, entry.getKey()); out.writeInt(tile.minY());out.writeFloat(tile.lodError());out.writeInt(tile.knownEmpty()?1:0);
                     out.writeLong(tile.cacheStamp()==null?-1:tile.cacheStamp().source());
                     out.writeLong(tile.cacheStamp()==null?-1:tile.cacheStamp().derived());
                     var mesh = tile.mesh();
@@ -429,6 +429,7 @@ public final class HotTerrainSnapshot {
             LodNodeKey key = readKey(buffer);
             int minY = buffer.getInt();float error=version>=6?buffer.getFloat():-1;
             if(!dev.farfield.lod.selection.ContentLod.validError(error))throw new IOException("Invalid hot terrain reduction error");
+            boolean knownEmpty=version>=9&&checkedCount(buffer.getInt(),1)==1;
             RenderTile.CacheStamp stamp=null;
             if(version>=7) {
                 long fact=buffer.getLong(),derived=buffer.getLong();
@@ -460,7 +461,7 @@ public final class HotTerrainSnapshot {
             long hash=buffer.getLong();
             var mesh = quads == 0 ? QuadMesh.empty()
                     : QuadMesh.fromVerifiedSnapshot(words,quads,materials,corners,bounds,hash);
-            if (tiles.put(key, new RenderTile(key, minY, mesh,null,error,stamp)) != null || !known.contains(key))
+            if (tiles.put(key, new RenderTile(key, minY, mesh,null,error,stamp,knownEmpty)) != null || !known.contains(key))
                 throw new IOException("Duplicate or unknown hot terrain tile");
             int partCount = checkedCount(buffer.getInt(), MAX_PARTS);
             int textured=checkedCount(buffer.getInt(),quads), detail=checkedCount(buffer.getInt(),quads);
@@ -488,7 +489,7 @@ public final class HotTerrainSnapshot {
             if(QuadMesh.compactResidencyEnabled()&&mesh.byteSize()>=16384){
                 try(var lease=dev.farfield.lod.selection.SnapshotLease.tryAcquire(workBudget,mesh.byteSize()*3L+65536)){
                     if(lease!=null){var compact=mesh.compactForResidency();
-                        if(compact!=mesh){var old=tiles.get(key);tiles.put(key,new RenderTile(key,old.minY(),compact,null,old.lodError(),old.cacheStamp()));}}
+                        if(compact!=mesh){var old=tiles.get(key);tiles.put(key,new RenderTile(key,old.minY(),compact,null,old.lodError(),old.cacheStamp(),old.knownEmpty()));}}
                 }
             }
         }

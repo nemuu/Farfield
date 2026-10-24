@@ -17,6 +17,13 @@ public final class RegionPyramid {
             var key=LodNodeKey.fromSection(parent.level()-1,child.chunkX(),child.minY()>>4,child.chunkZ());
             if(updates.put(key,child)!=null)throw new IllegalArgumentException("Duplicate child octant");
         }
+        if(children.stream().allMatch(VoxelTile::isKnownEmpty)){
+            for(var entry:updates.entrySet()){
+                if(!entry.getKey().parent().equals(parent))throw new IllegalArgumentException("Child outside parent");
+                validate(entry.getKey(),entry.getValue());
+            }
+            return VoxelTile.emptyBrick(parent.originChunkX(),parent.originChunkZ(),parent.originBlockY(),cellSize(parent.level()));
+        }
         return patch(parent,null,updates);
     }
     /** Existing parent supplies unchanged octants; absent parent requires all eight children. */

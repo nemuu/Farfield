@@ -53,6 +53,16 @@ public class CoreSectionSource {
     public String noiseBiome(int x,int y,int z){return biomes[x+z*4+y*16];}
     public String[] blockPalette(){return blocks.palette();}
     public String[] noiseBiomes(){return biomes.clone();}
+    private volatile byte knownAir;
+    /** Positive proof from all 4096 authoritative cells; unused palette entries are harmless. */
+    public boolean hasKnownAirCore(){
+        byte cached=knownAir;if(cached!=0)return cached==1;
+        if(blocks.uniform()){boolean empty=air(blocks.state(0,0,0));knownAir=(byte)(empty?1:2);return empty;}
+        for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++)
+            if(!air(blocks.state(x,y,z))){knownAir=2;return false;}
+        knownAir=1;return true;
+    }
+    private static boolean air(String state){return "minecraft:air".equals(state)||"minecraft:cave_air".equals(state)||"minecraft:void_air".equals(state);}
     /** At least one non-air block in the core. */
     public boolean hasBlocks(){
         String last=null;

@@ -73,6 +73,20 @@ public final class WorldFactsStorage implements AutoCloseable {
         catch(IOException failure){reject(key);throw failure;}
     }
     public boolean contains(LodNodeKey key)throws IOException{return revisionOf(key)!=0;}
+    private static byte[] airProofKey(LodNodeKey key){
+        byte[] prefix=ascii("facts.air.v1/");return ByteBuffer.allocate(prefix.length+13).put(prefix).put(WorldDatabase.nodeKey(key)).array();
+    }
+    /** Source revision, not neighborhood revision: a neighbor edit cannot revoke an unchanged air core. */
+    public boolean hasKnownAirProof(LodNodeKey key)throws IOException{
+        ensureOpen();validateKey(key);if(rejectedKeys.contains(key))return false;
+        byte[] proof=database.get(Family.META,airProofKey(key));
+        if(proof==null||proof.length!=8)return false;
+        var meta=metadata(key);return meta!=null&&ByteBuffer.wrap(proof).getLong()==meta.revision;
+    }
+    private void airProof(WorldDatabase.Batch batch,LodNodeKey key,long revision,boolean air)throws IOException{
+        if(air)batch.put(Family.META,airProofKey(key),counter(revision));else batch.delete(Family.META,airProofKey(key));
+    }
+
     /** I/O-owner preflight. Current resource-derived validity must be checked separately. */
     public boolean matches(WorldSectionFacts facts)throws IOException{
         ensureOpen();validateKey(facts.key());
@@ -91,11 +105,18 @@ public final class WorldFactsStorage implements AutoCloseable {
         ensureOpen();validateKey(key);var stored=readSource(key);return Optional.ofNullable(stored==null?null:stored.core);
     }
     /** Called by the serial I/O owner. No writes can interleave this bounded neighborhood read. */
-    public Optional<SourceNeighborhood> loadNeighborhood(LodNodeKey key)throws IOException {
+    public Optional<SourceNeighborhood> loadNeighborhood(LodNodeKey key)throws IOException {return loadNeighborhood(key,false);}
+    /** Rebuild-only snapshot: a proven empty center needs no halo. Never use it to export source facts. */
+    public Optional<SourceNeighborhood> loadRebuildNeighborhood(LodNodeKey key)throws IOException {return loadNeighborhood(key,true);}
+    private Optional<SourceNeighborhood> loadNeighborhood(LodNodeKey key,boolean emptyShortcut)throws IOException {
         ensureOpen();validateKey(key);
         var center=readSource(key);if(center==null)return Optional.empty();
         var cores=new LinkedHashMap<LodNodeKey,CoreSectionSource>();var old=new LinkedHashMap<LodNodeKey,WorldSectionFacts>();
         if(center.core!=null)cores.put(key,center.core);else old.put(key,center.facts);
+        if(emptyShortcut&&(center.core!=null?center.core.hasKnownAirCore():center.facts.hasKnownAirCore())){
+            if(!hasKnownAirProof(key))try(var batch=database.newBatch()){airProof(batch,key,center.revision,true);batch.commit(false);}
+            return Optional.of(new SourceNeighborhood(key,database.nodeStamp(key),cores,old));
+        }
         if(database.coreRecordsEnabled()){
             long owned=center.core!=null?center.core.estimatedBytes():center.facts.estimatedBytes();
             var legacyKeys=new ArrayList<LodNodeKey>();
@@ -228,6 +249,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             for(var core:changed.values()){
                 for(var hash:previousPageHashes(core.key()))pageDeltas.merge(hash,-1L,Long::sum);
                 batch.put(Family.FACTS,sectionKey(core.key()),core.record(nextEpoch));
+                airProof(batch,core.key(),nextEpoch,core.source().hasKnownAirCore());
                 batch.put(Family.META,revisionKey(core.key()),ByteBuffer.allocate(41).putLong(nextEpoch)
                         .put(HexFormat.of().parseHex(core.hash())).put((byte)CoreSourceCodec.VERSION).array());
             }
@@ -299,6 +321,7 @@ public final class WorldFactsStorage implements AutoCloseable {
                         .putInt(compressed.length).putInt(checksum(body)).putLong(nextEpoch).put(compressed).array();
                 totalBytes+=record.length;if(totalBytes+mappings.stagedBytes>MAX_BATCH_BYTES)throw new IOException("Facts and mappings batch exceeds encoded byte budget");
                 batch.put(Family.FACTS,sectionKey(fact.key()),record);
+                airProof(batch,fact.key(),nextEpoch,fact.hasKnownAirCore());
                 batch.put(Family.META,revisionKey(fact.key()),ByteBuffer.allocate(40).putLong(nextEpoch).put(HexFormat.of().parseHex(fact.contentHash())).array());
                 addAncestorStamps(affectedSourceKeys(List.of(fact.key())),stamps);
             }

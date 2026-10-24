@@ -36,6 +36,24 @@ public final class VoxelTile {
     private final VoxelTile fluid;
     /** Accumulated reduction loss in block units, per octant; -1 is legacy/unknown. */
     private final float[] lodErrors;
+    private final boolean knownEmpty;
+    private static final int[] EMPTY_INTS_4096=new int[4096],EMPTY_INTS_512=new int[512];
+    private static final byte[] EMPTY_BYTES_4096=new byte[4096],EMPTY_BYTES_512=new byte[512];
+    private static final float[] EMPTY_ERRORS=new float[8];
+    /** A certificate, never inferred from a zero-face mesh. Shared channels are private and immutable. */
+    public static VoxelTile emptyBrick(int chunkX,int chunkZ,int minY,int cellSize){
+        return new VoxelTile(chunkX,chunkZ,minY,16,16,16,cellSize);
+    }
+    private VoxelTile(int chunkX,int chunkZ,int minY,int width,int height,int depth,int cellSize){
+        int count=checkedCellCount(width,height,depth,cellSize);
+        this.chunkX=chunkX;this.chunkZ=chunkZ;this.minY=minY;this.width=width;this.height=height;this.depth=depth;this.cellSize=cellSize;
+        colors=count==4096?EMPTY_INTS_4096:count==512?EMPTY_INTS_512:new int[count];materialIds=colors;tints=colors;
+        lights=count==4096?EMPTY_BYTES_4096:count==512?EMPTY_BYTES_512:new byte[count];layers=lights;occlusionMasks=lights;
+        materialKeys=new String[]{""};detailCells=new int[0];detailed=new java.util.BitSet();detailMesh=QuadMesh.empty();
+        fluid=null;faceLights=null;lodErrors=EMPTY_ERRORS;knownEmpty=true;
+    }
+    private static boolean zeroErrors(float[] values){for(float value:values)if(value!=0)return false;return true;}
+    public boolean isKnownEmpty(){return knownEmpty;}
 
     public VoxelTile(int chunkX, int chunkZ, int minY, int width, int height,
                      int depth, int cellSize, int[] colors) {
@@ -113,6 +131,7 @@ public final class VoxelTile {
         this.depth = depth;
         this.cellSize = cellSize;
         this.fluid = null;
+        this.knownEmpty = false;
         this.lodErrors = new float[8];
         this.faceLights = null;
         this.colors = colors.clone();
@@ -174,6 +193,7 @@ public final class VoxelTile {
         this.detailCells = solid.detailCells; this.detailed = solid.detailed; this.detailMesh = solid.detailMesh;
         this.fluid = fluid;
         this.lodErrors=lodErrors;
+        this.knownEmpty=solid.knownEmpty&&fluid==null&&zeroErrors(lodErrors);
     }
 
     public float[] lodErrors(){return lodErrors.clone();}
@@ -434,6 +454,7 @@ public final class VoxelTile {
         int nextWidth = (width + 1) / 2;
         int nextHeight = (height + 1) / 2;
         int nextDepth = (depth + 1) / 2;
+        if(knownEmpty)return new VoxelTile(chunkX,chunkZ,minY,nextWidth,nextHeight,nextDepth,cellSize*2);
         int[] nextColors = new int[nextWidth * nextHeight * nextDepth];
         int[] nextIds = new int[nextColors.length];
         int[] nextTints = new int[nextColors.length];

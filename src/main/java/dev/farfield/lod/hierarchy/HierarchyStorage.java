@@ -69,7 +69,15 @@ public final class HierarchyStorage implements AutoCloseable {
         }
         catch(RocksDerivedStorage.CorruptRecordException corrupt){discardCorrupt(key,corrupt);return false;}
     }
-    public boolean contains(LodNodeKey key)throws IOException{checkLevel(key);return isKnown(key)||knownPreview(key);}
+    public boolean contains(LodNodeKey key)throws IOException{
+        checkLevel(key);if(isKnown(key)){scheduleUpper(key);return true;}return knownPreview(key);
+    }
+    public boolean isKnownEmpty(LodNodeKey key)throws IOException{
+        checkLevel(key);if(exterior(key))return true;if(blockedKeys.contains(key))return false;
+        var cached=decoded.get(key);
+        boolean empty=cached!=null&&cached.stamp==records.nodeStamp(key)?cached.tile.isKnownEmpty():records.isKnownEmpty(key);
+        if(empty)scheduleUpper(key);return empty;
+    }
     private boolean locallyKnown(LodNodeKey key)throws IOException{
         return exterior(key)||isKnown(key)&&records.remoteReceipt(key)==null;
     }
@@ -137,7 +145,7 @@ public final class HierarchyStorage implements AutoCloseable {
         try{return previews.load(key);}catch(RocksDerivedStorage.CorruptRecordException corrupt){removeOverlappingPreviews(List.of(key));return Optional.empty();}
     }
     private Optional<VoxelTile> loadReal(LodNodeKey key)throws IOException{
-        if(exterior(key)){checkLevel(key);return Optional.of(new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,1<<key.level(),new int[4096]));}
+        if(exterior(key)){checkLevel(key);return Optional.of(VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),1<<key.level()));}
         checkLevel(key);if(blockedKeys.contains(key))return Optional.empty();
         Cached cached=decoded.get(key);
         if(cached!=null){
@@ -218,6 +226,25 @@ public final class HierarchyStorage implements AutoCloseable {
         }
         return updateLeaves(leaves,false);
     }
+    /** Publish certified empty leaves first; ancestor synthesis is bounded background maintenance. */
+    public Map<LodNodeKey,VoxelTile> updateEmptyBricks(Collection<VoxelTile> bricks)throws IOException{
+        var changed=new LinkedHashMap<LodNodeKey,VoxelTile>();
+        for(var tile:bricks){
+            var key=new LodNodeKey(0,tile.chunkX(),Math.floorDiv(tile.minY(),16),tile.chunkZ());RegionPyramid.validate(key,tile);
+            if(!tile.isKnownEmpty()||dimensionMinY!=null&&(tile.minY()<dimensionMinY||tile.minY()+16>dimensionMinY+dimensionHeight))
+                throw new IllegalArgumentException("Invalid empty source certificate");
+            var old=loadReal(key);if(old.isEmpty()||!old.get().isKnownEmpty())changed.put(key,tile);
+        }
+        if(changed.isEmpty()){
+            for(var tile:bricks){var key=new LodNodeKey(0,tile.chunkX(),tile.minY()>>4,tile.chunkZ());
+                if(key.level()<maxLevel&&!locallyKnown(key.parent()))upperRepairs.add(key.parent());}
+            return Map.of();
+        }
+        if(previews!=null){records.claimReal(changed.keySet());removeOverlappingPreviews(changed.keySet());}
+        records.commit(changed,Set.of());publish(changed,Set.of());
+        for(var key:changed.keySet())if(key.level()<maxLevel)upperRepairs.add(key.parent());
+        return Collections.unmodifiableMap(changed);
+    }
     public Map<LodNodeKey,VoxelTile> importMissing(VoxelTile column)throws IOException{return updateLeaves(new LinkedHashMap<>(splitColumn(column)),true);}
     private Map<LodNodeKey,VoxelTile> updateLeaves(Map<LodNodeKey,VoxelTile> leaves,boolean missingOnly)throws IOException{
         long started=dev.farfield.diagnostics.PerformanceMetrics.start();
@@ -293,6 +320,11 @@ public final class HierarchyStorage implements AutoCloseable {
         }
         public Invalidations(Set<LodNodeKey> keys,Set<LodNodeKey> discarded){this(keys,discarded,Set.of());}
         public boolean isEmpty(){return keys.isEmpty();}
+        /** A replacement became loadable; retain its old GPU fallback until the replacement uploads. */
+        public Invalidations withRefreshed(Set<LodNodeKey> refreshed){
+            if(refreshed.isEmpty())return this;
+            var all=new HashSet<>(keys);all.addAll(refreshed);return new Invalidations(all,discarded,previews);
+        }
         public Invalidations withDiscarded(Set<LodNodeKey> failures){
             if(failures.isEmpty())return this;
             var all=new HashSet<>(keys);all.addAll(failures);
@@ -316,13 +348,16 @@ public final class HierarchyStorage implements AutoCloseable {
     public Set<LodNodeKey> drainRepairedKeys(){var result=Set.copyOf(repairedKeys);repairedKeys.clear();return result;}
     public int pendingRepairCount(){return upperRepairs.size();}
     private void scheduleUpper(LodNodeKey key)throws IOException {
-        if(key.level()>=5&&key.level()<maxLevel&&!exterior(key)&&!isKnown(key.parent()))upperRepairs.add(key.parent());
+        if(key.level()<maxLevel&&!exterior(key)&&records.remoteReceipt(key)==null&&!locallyKnown(key.parent()))upperRepairs.add(key.parent());
     }
-    /** Lazy migration from valid L5 data; no low-level rebuild or source fabrication. */
+    /** Resume missing local parents at any level; every merge still requires eight current known children. */
     public void repairUpper(int count)throws IOException {
         for(int n=0;n<count&&!upperRepairs.isEmpty();n++) {
             var key=upperRepairs.iterator().next();upperRepairs.remove(key);
-            if(isKnown(key)){scheduleUpper(key);continue;}
+            if(locallyKnown(key)){
+                if(key.level()<maxLevel&&!locallyKnown(key.parent()))upperRepairs.add(key.parent());
+                continue;
+            }
             var children=new ArrayList<VoxelTile>(8);boolean complete=true;
             for(var child:key.children())if(!locallyKnown(child)){complete=false;break;}
             if(!complete)continue;
@@ -332,7 +367,8 @@ public final class HierarchyStorage implements AutoCloseable {
             if(!complete)continue;
             var parent=RegionPyramid.combine(key,children);
             records.commit(Map.of(key,parent),Set.of());publish(Map.of(key,parent),Set.of());
-            repairedKeys.add(key);scheduleUpper(key);
+            repairedKeys.add(key);
+            if(key.level()<maxLevel)upperRepairs.add(key.parent());
         }
     }
     /** RocksDB compacts in the background; facts scanning schedules stale leaves for rebaking. */

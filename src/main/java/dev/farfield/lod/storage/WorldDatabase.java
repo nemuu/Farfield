@@ -34,10 +34,10 @@ public final class WorldDatabase implements AutoCloseable {
     private Map<String,Long> nativeMemory=Map.of();
     private final MetadataReadCache metadataReads=new MetadataReadCache(4L*1024*1024);
     /**
-     * farfield.writeBehind (default off): a commit becomes visible in an in-memory overlay at once and a single writer
+     * farfield.writeBehind (default on; false restores synchronous writes): a commit becomes visible in an in-memory overlay at once and a single writer
      * thread applies the batches to RocksDB in commit order.
      */
-    static final boolean WRITE_BEHIND=Boolean.getBoolean("farfield.writeBehind");
+    static final boolean WRITE_BEHIND=!"false".equalsIgnoreCase(System.getProperty("farfield.writeBehind"));
     private static final long WRITE_BEHIND_BYTES=Math.max(16L,Long.getLong("farfield.writeBehindMiB",256L))*1024*1024;
     /** Newest value not yet written to RocksDB; a null value marks a deletion. */
     private record Pending(byte[] value,long sequence) {}

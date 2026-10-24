@@ -166,6 +166,7 @@ public class CapturedNeighborhood {
             return palette[index(x,y,z)];
         }
         public String[] palette() { return palette.clone(); }
+        public boolean uniform(){return bits==0;}
         public int index(int x,int y,int z) {
             return paletteIndex(raw(x,y,z));
         }

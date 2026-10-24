@@ -329,7 +329,7 @@ final class TerrainCache {
     private final ArrayDeque<ReadyRebuild> readyRebuilds=new ArrayDeque<>();
     private TerrainTask activeBake;
     private static final long BAKE_WORK_BYTES=16L*1024*1024;
-    private long unchangedCaptures,backgroundBakes,compatibilityBakes,earlyUnchangedCaptures,knownAirRebuilds;
+    private long unchangedCaptures,backgroundBakes,compatibilityBakes,earlyUnchangedCaptures,knownAirRebuilds,emptyFastPublications,emptyMeshPublications;
     private final dev.farfield.lod.selection.SourceKeyIndex knownFactKeys=new dev.farfield.lod.selection.SourceKeyIndex(StreamingWindow.MAX_KNOWN_NODES);
     private final Map<LodNodeKey,Long> rebakeAfter=new HashMap<>();
     private final dev.farfield.lod.selection.RefreshWindow<LodNodeKey> refreshRebuilds=new dev.farfield.lod.selection.RefreshWindow<>(16384,2,10);
@@ -743,7 +743,13 @@ final class TerrainCache {
                     current.sourceTimeline.accepted(key,current.facts.database().nodeStamp(key),accepted.get(i).queued);
                 var invalidated=current.storage.drainInvalidations();invalidateVersions(current,invalidated);recordStorageStats(current);
                 PerformanceMetrics.end(PerformanceMetrics.Stage.REMOTE_INVALIDATE,invalidationStarted);
-                publishRemoteFacts(current,keys,affectedViews,deferred,invalidated);
+                var emptyKeys=new LinkedHashSet<LodNodeKey>();
+                for(int i=0;i<accepted.size();i++)for(var section:accepted.get(i).batch.sections())
+                    if(commits.get(i).result().sections().get(section.facts().key())==dev.farfield.api.remote.RemoteCommitResult.SectionStatus.STORED
+                            &&section.facts().hasKnownAirCore())emptyKeys.add(section.facts().key());
+                for(var key:affectedViews)if(current.facts.hasKnownAirProof(key))emptyKeys.add(key);
+                var empty=prepareEmptyPublications(current,emptyKeys);
+                publishRemoteFacts(current,keys,affectedViews,deferred,invalidated,empty);
                 for(int i=0;i<accepted.size();i++){
                     var offer=accepted.get(i);
                     offer.result.complete(current.cancelled||remoteCommitEpoch.get()!=offer.epoch?RemoteCommitResult.of(RemoteCommitResult.Status.STALE_SESSION)
@@ -757,22 +763,53 @@ final class TerrainCache {
         }
     }
 
-    /** Keep the callback on the cache owner: an inner-job lambda would retain its facts after budget release. */
+    private record EmptyPublication(RenderTile tile,long version,boolean rebuilt) {}
+    /** Serial owner: source proof is supplied by the just-accepted immutable source or a center-only read. */
+    private Map<LodNodeKey,EmptyPublication> prepareEmptyPublications(Session current,Collection<LodNodeKey> keys)throws IOException{
+        if(current.cancelled||diskUsage.overBudget())return Map.of();
+        var tiles=new LinkedHashMap<LodNodeKey,VoxelTile>();
+        for(var key:keys)if(wanted(current,key))tiles.put(key,VoxelTile.emptyBrick(key.x(),key.z(),key.originBlockY(),1));
+        if(tiles.isEmpty())return Map.of();
+        var changed=current.storage.updateEmptyBricks(tiles.values());
+        var result=new LinkedHashMap<LodNodeKey,EmptyPublication>();
+        for(var key:tiles.keySet()){
+            long version=current.sequence.incrementAndGet();current.versions.put(key,version);
+            var tile=RenderTile.empty(key).withCacheStamp(current.facts.database().nodeStamp(key),current.storage.contentVersion(key));
+            result.put(key,new EmptyPublication(tile,version,changed.containsKey(key)));
+        }
+        return Map.copyOf(result);
+    }
+    /** Client owner: invalidate old data first, then publish the current certificate without a mesh task. */
+    private void publishEmptyPublications(Session current,Map<LodNodeKey,EmptyPublication> values){
+        if(session==current){addSourceKeys(values.keySet());addDiskKeys(values.keySet());}
+        for(var entry:values.entrySet()){
+            var key=entry.getKey();var value=entry.getValue();
+            try{
+                if(session!=current||current.materialGeneration!=MaterialResolver.generation()||!wanted(current,key)
+                        ||hasNativePending(key)||!Objects.equals(current.versions.get(key),value.version()))continue;
+                rebakeKeys.remove(key);rebakeAfter.remove(key);refreshRebuilds.remove(key);
+                putResident(key,value.tile());failedLoads.remove(key);
+                emptyFastPublications++;if(value.rebuilt()){knownAirRebuilds++;rebakedSections++;}
+                dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.COMMITTED);
+            }finally{current.versions.remove(key,value.version());}
+        }
+    }
+
     private void publishRemoteFacts(Session current,Set<LodNodeKey> keys,Set<LodNodeKey> changed,
-                                    Set<LodNodeKey> deferred,HierarchyStorage.Invalidations invalidated){
+                                    Set<LodNodeKey> deferred,HierarchyStorage.Invalidations invalidated,Map<LodNodeKey,EmptyPublication> empty){
         complete(()->{
             if(session!=current)return;
             deferred.removeIf(key->!diskKeys.contains(key)&&!resident.containsKey(key));
-            invalidateNodes(invalidated);addSourceKeys(keys);
+            invalidateNodes(invalidated);addSourceKeys(keys);publishEmptyPublications(current,empty);
             for(var key:changed){
                 if(!keys.contains(key)&&!knownFactKeys.contains(key))continue;
                 if(deferred.contains(key))rebakeAfter.put(key,refreshRebuilds.changed(key,ticks));
                 else{rebakeAfter.remove(key);refreshRebuilds.remove(key);}
             }
-            for(var key:changed)if(keys.contains(key)||knownFactKeys.contains(key)){
+            for(var key:changed)if(!empty.containsKey(key)&&(keys.contains(key)||knownFactKeys.contains(key))){
                 if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
             }
-            for(var key:keys)if(!diskKeys.contains(key)&&!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
+            for(var key:keys)if(!empty.containsKey(key)&&!diskKeys.contains(key)&&!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
         });
     }
 
@@ -863,7 +900,7 @@ final class TerrainCache {
     private static RenderTile compatibleArtifact(RenderTile tile,long generation) {
         var artifact=tile.artifact();
         if(artifact==null||artifact.resourceGeneration()==generation)return tile;
-        return new RenderTile(tile.key(),tile.minY(),tile.mesh(),artifact.forCompatibleResources(generation),tile.lodError(),tile.cacheStamp());
+        return new RenderTile(tile.key(),tile.minY(),tile.mesh(),artifact.forCompatibleResources(generation),tile.lodError(),tile.cacheStamp(),tile.knownEmpty());
     }
 
     private boolean ensureSession(Minecraft mc) {
@@ -1327,7 +1364,7 @@ final class TerrainCache {
         gpuRequestsReceived = gpuRequestsAlreadyResident = gpuRequestsOutsideDesired = preloadNoWorkSkips = 0;
         completedCaptures = 0;
         completedNodeLoads = 0;
-        unchangedCaptures=earlyUnchangedCaptures=backgroundBakes=compatibilityBakes=knownAirRebuilds=0;
+        unchangedCaptures=earlyUnchangedCaptures=backgroundBakes=compatibilityBakes=knownAirRebuilds=emptyFastPublications=emptyMeshPublications=0;
         nextIncrementalPublication=incrementalPublications=incrementalPublishedNodes=0;
         resident.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();dirtyRenderNodes.clear(); refreshingResidents.clear(); diskKeys.clear();diskBounds.clear(); failedLoads.clear();
         residentBytes = 0; residentNonEmpty = 0;
@@ -1513,14 +1550,16 @@ final class TerrainCache {
             long started=PerformanceMetrics.start();Set<LodNodeKey> changed;
             try{changed=current.facts.saveCores(latest);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.CORE_WRITE,started);}
             var views=current.facts.affectedSourceKeys(changed);
+            var emptyKeys=new LinkedHashSet<LodNodeKey>();for(var core:latest)if(core.source().hasKnownAirCore())emptyKeys.add(core.key());
+            for(var key:views)if(current.facts.hasKnownAirProof(key))emptyKeys.add(key);
             var liveFallbacks=new ArrayList<LodNodeKey>();
             if(LIVE_REBUILD){
                 for(var core:latest)current.liveWindow.put(core.key(),current.facts.revisionOf(core.key()),core.source());
                 if(RESOURCE_WARMUP)for(var core:latest)current.rebaker.collectMissing(core.source(),current.warmStates,current.warmBiomes);
                 // Only on-screen LOD-drawn sections get a preview; the rest go straight to their full bake.
-                if(FAST_PREVIEW)for(var key:changed)if(key.level()==0&&(PREVIEW_ALL||liveUrgent(key))&&current.previewRequested.add(key))
+                if(FAST_PREVIEW)for(var key:changed)if(!emptyKeys.contains(key)&&key.level()==0&&(PREVIEW_ALL||liveUrgent(key))&&current.previewRequested.add(key))
                     current.previewReady.add(new PreviewRequest(key,livePriority(key),0,0));
-                acceptLive(current,liveScheduler(current).touched(views,System.nanoTime(),current.facts::revisionOf,this::liveUrgent),liveFallbacks);
+                acceptLive(current,liveScheduler(current).touched(views.stream().filter(key->!emptyKeys.contains(key)).toList(),System.nanoTime(),current.facts::revisionOf,this::liveUrgent),liveFallbacks);
             }
             if(dev.farfield.diagnostics.LiveRebuildProbe.enabled()){
                 var sizes=new ArrayList<long[]>(latest.size());for(var core:latest)sizes.add(new long[]{core.sourceBytes(),core.rawBytes(),core.compressedBytes()});
@@ -1530,19 +1569,27 @@ final class TerrainCache {
             var invalidated=current.storage.drainInvalidations();invalidateVersions(current,invalidated);recordStorageStats(current);
             if(PerformanceMetrics.enabled())for(var ticket:batch.tickets())if(changed.contains(ticket.key()))
                 current.sourceTimeline.accepted(ticket.key(),current.facts.database().nodeStamp(ticket.key()),ticket.acceptedAt());
+            var empty=prepareEmptyPublications(current,emptyKeys);
             current.captureBatches++;batch.finish(keys,false);
-            if(current.nativeRestoreReady&&current.nativeCapture.stats().pending()==0){
-                try{current.nativeJournal.clear();}catch(IOException error){FarField.LOGGER.warn("Cannot retire completed native handoff",error);}
-            }
             complete(()->{
                 if(session!=current)return;
-                invalidateNodes(invalidated);addSourceKeys(keys);completedCaptures+=keys.size();
+                invalidateNodes(invalidated);addSourceKeys(keys);completedCaptures+=keys.size();publishEmptyPublications(current,empty);
                 // With live rebuilding the scheduler owns touched views; only its fallbacks use the storage queue.
                 for(var key:LIVE_REBUILD?liveFallbacks:views){
-                    if(!keys.contains(key)&&!knownFactKeys.contains(key))continue;
+                    if(empty.containsKey(key)||!keys.contains(key)&&!knownFactKeys.contains(key))continue;
                     rebakeAfter.remove(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
                 }
             });
+            if(current.nativeRestoreReady&&current.nativeCapture.stats().pending()==0&&!current.nativeJournalClearing){
+                current.nativeJournalClearing=true;current.inFlight.incrementAndGet();
+                submitEssential(()->{
+                    try{if(!current.cancelled&&current.nativeCapture.stats().pending()==0){
+                        current.facts.database().drain();
+                        if(current.nativeCapture.stats().pending()==0)current.nativeJournal.clear();
+                    }}catch(IOException error){FarField.LOGGER.warn("Cannot retire completed native handoff",error);}
+                    finally{current.nativeJournalClearing=false;current.inFlight.decrementAndGet();}
+                });
+            }
         }catch(IOException|RuntimeException error){batch.finish(Set.of(),true);FarField.LOGGER.warn("Cannot persist accepted native terrain",error);}
         finally{facts.clear();lease.close();current.nativeJobs.decrementAndGet();current.inFlight.decrementAndGet();pumpNativeFacts(current);}
     }
@@ -1927,7 +1974,7 @@ final class TerrainCache {
         volatile String stage="WAITING_PREPARATION";
         final java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
         volatile dev.farfield.lod.facts.SourceNeighborhood source;volatile WorldSectionFacts facts;volatile dev.farfield.lod.facts.SharedFactBudget.Lease shared;TerrainRebaker.PreparedBake prepared;VoxelTile knownAir;
-        long factBytes(){if(shared==null)return facts.estimatedBytes();long bytes=facts.estimatedBytes();var seen=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<dev.farfield.lod.facts.FactPage,Boolean>());for(var page:facts.pages())if(seen.add(page))bytes-=page.estimatedBytes();return bytes;}
+        long factBytes(){if(facts==null)return 0;if(shared==null)return facts.estimatedBytes();long bytes=facts.estimatedBytes();var seen=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<dev.farfield.lod.facts.FactPage,Boolean>());for(var page:facts.pages())if(seen.add(page))bytes-=page.estimatedBytes();return bytes;}
         TerrainTask(Session current,LodNodeKey key,long revision,boolean live,SnapshotLease lease){
             this.current=current;this.key=key;this.revision=revision;this.live=live;this.lease=lease;current.inFlight.incrementAndGet();current.terrainTasks.add(this);
             current.activeRebuilds.admit(key,revision);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.FACTS_READ);
@@ -2042,11 +2089,15 @@ final class TerrainCache {
                         inputLease=SnapshotLease.tryAcquire(captureBytes,36L*1024*1024);
                         if(inputLease==null)retry=true;
                         else{
-                            var snapshot=current.facts.loadNeighborhood(key);
+                            var snapshot=current.facts.loadRebuildNeighborhood(key);
                             if(snapshot.isEmpty())current.remoteAuthority.columnChanged(key.x(),key.z());
                             else{
                                 var input=snapshot.get();
-                                if(!inputLease.resize(input.estimatedBytes()+4L*1024*1024))retry=true;
+                                if(input.hasKnownAirCore()){
+                                    var empty=prepareEmptyPublications(current,List.of(key));
+                                    if(empty.isEmpty())retry=true;
+                                    else {dispatched=true;complete(()->{if(session==current){pendingRebakes.remove(key);publishEmptyPublications(current,empty);}});}
+                                }else if(!inputLease.resize(input.estimatedBytes()+4L*1024*1024))retry=true;
                                 else{
                                     task=new TerrainTask(current,key,input.revision(),false,inputLease);inputLease=null;
                                     task.request=request;task.source=input;task.stage="WAITING_SOURCE_ASSEMBLY";
@@ -2090,11 +2141,20 @@ final class TerrainCache {
         try{
             if(task.current.cancelled){retireTask(task);return;}
             if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
+            if(task.source.hasKnownAirCore()){
+                task.source=null;task.knownAir=VoxelTile.emptyBrick(task.key.x(),task.key.z(),task.key.originBlockY(),1);
+                if(!task.lease.resize(snapshotBytes(task.knownAir)+1024))throw new IllegalStateException("Empty certificate exceeds reservation");
+                task.stage="WAITING_COMMIT";complete(()->{
+                    if(task.current.cancelled||session!=task.current){retireTask(task);return;}
+                    if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
+                    knownAirRebuilds++;readyRebuilds.addLast(new ReadyRebuild(task,task.knownAir,System.nanoTime()));
+                });return;
+            }
             task.stage="ASSEMBLING_SOURCE";task.facts=task.source.assemble();task.source=null;
             if(!task.lease.resize(task.facts.estimatedBytes()+512L*1024))throw new IllegalStateException("Assembled neighborhood exceeds reservation");
             task.shared=sharedFacts.acquire(task.facts,task.lease);
             if(task.facts.hasKnownAirCore()&&task.lease.resize(task.factBytes()+512L*1024)){
-                task.knownAir=new ChunkCapture.Channel(4096).tile(task.key.x(),task.key.z(),task.key.originBlockY(),16,null);
+                task.knownAir=VoxelTile.emptyBrick(task.key.x(),task.key.z(),task.key.originBlockY(),1);
                 if(!task.lease.resize(task.factBytes()+snapshotBytes(task.knownAir)))throw new IllegalStateException("Empty terrain exceeds reservation");
             }
             if(DIRECT_AIR&&task.knownAir!=null){
@@ -2181,7 +2241,12 @@ final class TerrainCache {
             }
             if(accepted.isEmpty())return;
             if(FAST_PREVIEW)current.detailed.addAll(accepted.keySet());
-            var changed=current.storage.updateBricks(accepted.values());
+            var changed=new LinkedHashMap<LodNodeKey,VoxelTile>();
+            var emptyTiles=accepted.values().stream().filter(VoxelTile::isKnownEmpty).toList();
+            var solidTiles=accepted.values().stream().filter(tile->!tile.isKnownEmpty()).toList();
+            if(!emptyTiles.isEmpty())changed.putAll(current.storage.updateEmptyBricks(emptyTiles));
+            if(!solidTiles.isEmpty())changed.putAll(current.storage.updateBricks(solidTiles));
+            for(var tile:emptyTiles)changed.putIfAbsent(new LodNodeKey(0,tile.chunkX(),tile.minY()>>4,tile.chunkZ()),tile);
             var invalidated=current.storage.drainInvalidations();invalidateVersions(current,invalidated);recordStorageStats(current);
             var changedKeys=Set.copyOf(changed.keySet());var acceptedKeys=Set.copyOf(accepted.keySet());dev.farfield.diagnostics.TargetTimeline.markAll(acceptedKeys,dev.farfield.diagnostics.TargetTimeline.Event.COMMITTED);
             complete(()->{if(session==current){invalidateNodes(invalidated);addDiskKeys(changedKeys);rebakedSections+=acceptedKeys.size();}});
@@ -2371,12 +2436,19 @@ final class TerrainCache {
             current.loadStages.put(key,"GEOMETRY_READ");
             try {
                 if(current.storage.exterior(key)) {
-                    var empty=new RenderTile(key,key.originBlockY(),QuadMesh.empty(),null,0)
+                    var empty=RenderTile.empty(key)
                             .withCacheStamp(current.facts.database().nodeStamp(key),current.storage.contentVersion(key));
                     complete(()->{if(session==current&&wanted(current,key)) {
                         addDiskKeys(List.of(key));putResident(key,empty);
                     }});
                     continue;
+                }
+                if(current.storage.isKnownEmpty(key)){
+                    var empty=RenderTile.empty(key).withCacheStamp(current.facts.database().nodeStamp(key),current.storage.contentVersion(key));
+                    long version=current.sequence.incrementAndGet();current.versions.put(key,version);
+                    complete(()->{try{if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
+                        addDiskKeys(List.of(key));putResident(key,empty);failedLoads.remove(key);emptyMeshPublications++;
+                    }}finally{current.versions.remove(key,version);}});continue;
                 }
                 if(GeometryPageStore.enabled()){
                     long version=current.sequence.incrementAndGet();
@@ -2472,6 +2544,13 @@ final class TerrainCache {
                 long sourceStamp,derivedVersion;
                 try{sourceStamp=current.facts.database().nodeStamp(key);derivedVersion=current.storage.contentVersion(key);}
                 catch(IOException error){failure.compareAndSet(null,error);continue;}
+                if(tile.isKnownEmpty()){
+                    var empty=RenderTile.empty(key).withCacheStamp(sourceStamp,derivedVersion);
+                    current.versions.put(key,version);keys.add(key);
+                    complete(()->{if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
+                        built.put(key,empty);putResident(key,empty);failedLoads.remove(key);emptyMeshPublications++;
+                    }});continue;
+                }
                 // Queued work owns its input only. Reserve the output immediately before execution,
                 // then shrink to the immutable result instead of charging worst-case faces until upload.
                 long inputBytes=Math.addExact(snapshotBytes(tile)*2,64L*1024);
@@ -2520,7 +2599,7 @@ final class TerrainCache {
 
     /** Encoding is CPU work; only bounded, immutable compressed records enter the I/O queue. */
     private void queueGeometrySave(Session current,RenderTile tile,long sourceStamp,long derivedVersion){
-        if(!GeometryPageStore.enabled()||current.cancelled||diskUsage.overBudget())return;
+        if(tile.mesh().quadCount()==0||!GeometryPageStore.enabled()||current.cancelled||diskUsage.overBudget())return;
         long reservation=262144L+tile.mesh().quadCount()*256L+VoxelMemory.estimatedBytes(tile.mesh());
         var lease=SnapshotLease.tryAcquire(geometryCacheBytes,reservation);if(lease==null)return;
         current.inFlight.incrementAndGet();
@@ -2617,7 +2696,7 @@ final class TerrainCache {
         if(session==null||session.cancelled||session.materialGeneration!=MaterialResolver.generation()
                 ||current==null||current.mesh()!=uploaded.mesh()||current.artifact()==null)return uploaded;
         if(current.artifact().geometry()==packed)return current;
-        var next=new RenderTile(current.key(),current.minY(),current.mesh(),current.artifact().withGeometry(packed),current.lodError(),current.cacheStamp());
+        var next=new RenderTile(current.key(),current.minY(),current.mesh(),current.artifact().withGeometry(packed),current.lodError(),current.cacheStamp(),current.knownEmpty());
         long cost=meshBytes(next),previousCost=meshBytes(current),delta=cost-previousCost;
         if(delta>0&&delta>cpuBudget()-residentBytes)return uploaded;
         resident.put(next.key(),next);residentPayloads.replace(current,next,previousCost,cost);residentBytes=residentPayloads.totalBytes();
@@ -2935,6 +3014,7 @@ final class TerrainCache {
         result.put("cpuQueued",TerrainWorkExecutor.queued());result.put("cpuActive",TerrainWorkExecutor.active());
         result.put("unchangedCaptures",unchangedCaptures);result.put("backgroundBakes",backgroundBakes);result.put("compatibilityBakes",compatibilityBakes);
         result.put("knownAirRebuilds",knownAirRebuilds);
+        result.put("emptyFastPublications",emptyFastPublications);result.put("emptyMeshPublications",emptyMeshPublications);
         result.put("earlyUnchangedCaptures",earlyUnchangedCaptures);
         {var gate=new LinkedHashMap<String,Long>();for(var stop:BakeStop.values())gate.put(stop.name(),bakeStopTicks[stop.ordinal()]);
             gate.put("BUDGET_BEFORE_ANY_START",bakeStarvedTicks);gate.put("started",bakeStartedTotal);
@@ -3125,7 +3205,7 @@ final class TerrainCache {
                 var current=session;if(current!=null)publishStorageChanges(current);
                 if(worker.getQueue().isEmpty()&&essentialIo.isEmpty()&&readContinuations.isEmpty())closeRetiredSessions();
                 // A busy queue supplies the next step; an idle owner needs one continuation.
-                if((!essentialIo.isEmpty()||!readContinuations.isEmpty()||remoteIo.pending()||geometryWriteback.pending()||checkpointWrites.pending())&&worker.getQueue().isEmpty())submit(()->{});
+                if((!essentialIo.isEmpty()||!readContinuations.isEmpty()||remoteIo.pending()||geometryWriteback.pending()||checkpointWrites.pending()||session!=null&&session.storage.pendingRepairCount()!=0)&&worker.getQueue().isEmpty())submit(()->{});
             }
         }); return true; }
         catch (RejectedExecutionException ignored) { return false; }
@@ -3140,8 +3220,10 @@ final class TerrainCache {
     }
     /** Covers corruption discovered by metadata checks and failed scans as well as normal load/save paths. */
     private void publishStorageChanges(Session current){
+        try{if(!current.cancelled)current.storage.repairUpper(2);}
+        catch(IOException error){FarField.LOGGER.warn("Deferred terrain parent repair failed",error);}
         var repaired=current.storage.drainRepairedKeys();
-        var invalidated=current.storage.drainInvalidations().withDiscarded(repaired);
+        var invalidated=current.storage.drainInvalidations().withRefreshed(repaired);
         if(invalidated.isEmpty()&&repaired.isEmpty())return;
         invalidateVersions(current,invalidated);
         complete(()->{if(session==current){
@@ -3224,7 +3306,7 @@ final class TerrainCache {
             }catch(IOException error){FarField.LOGGER.warn("FarField cache maintenance deferred",error);}
             finally{
                 var repaired=current.storage.drainRepairedKeys();
-                var invalidated=current.storage.drainInvalidations().withDiscarded(repaired);
+                var invalidated=current.storage.drainInvalidations().withRefreshed(repaired);
                 invalidateVersions(current,invalidated);recordStorageStats(current);
                 complete(()->{if(session==current){invalidateNodes(invalidated);addDiskKeys(repaired);}});
                 complete(()->maintenanceQueued=false);
@@ -3528,6 +3610,7 @@ final class TerrainCache {
         final TerrainFactsCapture.Names nativeNames=new TerrainFactsCapture.Names();
         final AtomicInteger nativeJobs=new AtomicInteger();
         final dev.farfield.client.facts.NativeCaptureJournal nativeJournal;
+        boolean nativeJournalClearing;
         final boolean nativeSky;
         volatile boolean nativeRestoreReady,nativeRestoring;boolean nativeCheckpointed;long nativeRestoreAfter;
         final Set<TerrainTask> terrainTasks=ConcurrentHashMap.newKeySet();

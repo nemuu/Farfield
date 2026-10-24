@@ -27,6 +27,9 @@ public final class SourceNeighborhood {
     public long revision(){return revision;}
     public long estimatedBytes(){return bytes;}
     public boolean needsAssembly(){return !cores.isEmpty();}
+    public boolean hasKnownAirCore(){
+        var center=cores.get(key);return center!=null?center.hasKnownAirCore():legacy.get(key).hasKnownAirCore();
+    }
     public WorldSectionFacts assemble(){
         var center=cores.get(key);var oldCenter=legacy.get(key);
         if(cores.isEmpty())return Objects.requireNonNull(oldCenter);

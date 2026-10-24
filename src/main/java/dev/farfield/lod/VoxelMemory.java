@@ -4,6 +4,7 @@ package dev.farfield.lod;
 public final class VoxelMemory {
     private VoxelMemory() {}
     public static long estimatedBytes(VoxelTile tile) {
+        if(tile.isKnownEmpty())return 512; // Per-node state; zero channels are immutable shared constants.
         long cells=(long)tile.width()*tile.height()*tile.depth();
         // Three int arrays, three byte arrays, detail indexes, and a full-sized BitSet backing array.
         long bytes=512+cells*15+tile.detailCells().length*4L+((cells+63)/64)*8;

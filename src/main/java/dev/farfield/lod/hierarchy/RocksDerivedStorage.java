@@ -11,14 +11,14 @@ import java.util.*;
 
 /** Resource-specific derived records in the world's shared database. All calls have one I/O owner. */
 public final class RocksDerivedStorage implements AutoCloseable {
-    public static final int BAKER_SCHEMA = 7;
+    public static final int BAKER_SCHEMA = 8;
     private static final int MAGIC = 0x46464442, HEADER = 16, MAX_PAYLOAD = 32 * 1024 * 1024;
     private final Path ownedRoot;
     private final byte[] prefix;
     private final String resource;
     private WorldDatabase database;
     private boolean closed;
-    private long loads, commits, reads, writes, staleRecords;
+    private long loads, commits, reads, writes, staleRecords,emptyReads,emptyWrites;
     private long revision = -1;
     /** Logical damage to this disposable record, distinct from failures reading the database/WAL. */
     public static final class CorruptRecordException extends IOException {
@@ -90,6 +90,11 @@ public final class RocksDerivedStorage implements AutoCloseable {
         return ByteBuffer.allocate(prefix.length + node.length).put(prefix).put(node).array();
     }
     byte[] levelPrefix(int level) { return ByteBuffer.allocate(prefix.length + 1).put(prefix).put((byte) level).array(); }
+    private byte[] emptyKey(LodNodeKey key){return ByteBuffer.allocate(prefix.length+14).put((byte)'e').put(key(key)).array();}
+    public boolean isKnownEmpty(LodNodeKey key)throws IOException{
+        byte[] flag=db().get(WorldDatabase.Family.META,emptyKey(key));
+        return flag!=null&&flag.length==1&&flag[0]==1&&contains(key);
+    }
     private byte[] stampKey(LodNodeKey key) { byte[] recordKey=key(key); return ByteBuffer.allocate(recordKey.length+1).put((byte)'d').put(recordKey).array(); }
     private byte[] contentKey(LodNodeKey key){return ByteBuffer.allocate(prefix.length+14).put((byte)'v').put(key(key)).array();}
     public long contentVersion(LodNodeKey key)throws IOException{
@@ -153,6 +158,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
     private Optional<VoxelTile> load(LodNodeKey key,boolean retainedCoverage)throws IOException{
         byte[] record = currentRecord(key,retainedCoverage); if (record == null) return Optional.empty();
         loads++;
+        if(record.length==HEADER){emptyReads++;return Optional.of(VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),1<<key.level()));}
         try {
             VoxelTile tile = TileStorage.decodeZstd(Arrays.copyOfRange(record, HEADER, record.length), key.originChunkX(), key.originChunkZ());
             RegionPyramid.validate(key, tile);return Optional.of(tile);
@@ -188,6 +194,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
     }
     private static byte[] encodeOne(LodNodeKey key,VoxelTile tile)throws IOException{
         RegionPyramid.validate(key,tile);
+        if(tile.isKnownEmpty())return new byte[0]; // Stamp-only record; namespace 8 distinguishes this format.
         long started=dev.farfield.diagnostics.PerformanceMetrics.start();byte[] payload;
         try{payload=TileStorage.encodeZstd(tile);}
         finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.DERIVED_ENCODE,started);}
@@ -209,6 +216,8 @@ public final class RocksDerivedStorage implements AutoCloseable {
                 byte[] record = ByteBuffer.allocate(HEADER + payload.length).putInt(MAGIC)
                         .putLong(stamp).putInt(payload.length).put(payload).array();
                 batch.put(WorldDatabase.Family.DERIVED, key(entry.getKey()), record);
+                if(entry.getValue().isKnownEmpty())batch.put(WorldDatabase.Family.META,emptyKey(entry.getKey()),new byte[]{1});
+                else batch.delete(WorldDatabase.Family.META,emptyKey(entry.getKey()));
                 batch.put(WorldDatabase.Family.META,contentKey(entry.getKey()),ByteBuffer.allocate(8).putLong(nextRevision).array());
                 batch.put(WorldDatabase.Family.META,stampKey(entry.getKey()),ByteBuffer.allocate(8).putLong(stamp).array());
                 if(remote==null)batch.delete(WorldDatabase.Family.META,remoteKey(entry.getKey()));
@@ -218,12 +227,14 @@ public final class RocksDerivedStorage implements AutoCloseable {
                 }
             }
             for (var key : deletions) if (!updates.containsKey(key)) {
+                batch.delete(WorldDatabase.Family.META,emptyKey(key));
                 batch.delete(WorldDatabase.Family.DERIVED, key(key));batch.delete(WorldDatabase.Family.META,stampKey(key));batch.delete(WorldDatabase.Family.META,contentKey(key));
                 batch.delete(WorldDatabase.Family.META,remoteKey(key));
             }
             batch.put(WorldDatabase.Family.META,revisionKey(),ByteBuffer.allocate(8).putLong(nextRevision).array());
             // WAL is enabled; the owner's periodic/retirement flush supplies the durability boundary.
             batch.commit(false);revision=nextRevision; commits++; writes += updates.size();
+            emptyWrites+=updates.values().stream().filter(VoxelTile::isKnownEmpty).count();
         }
     }
     public Set<LodNodeKey> listKeys() throws IOException {
@@ -261,6 +272,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
         var result = new LinkedHashMap<String,Long>();
         result.put("databaseBatches", commits); result.put("derivedRecordsWritten", writes);
         result.put("derivedRecordReads", reads); result.put("derivedStaleRecords", staleRecords); result.put("storageReads", loads);
+        result.put("derivedEmptyReads",emptyReads);result.put("derivedEmptyWrites",emptyWrites);
         return result;
     }
     public void flush() throws IOException { if (database != null) database.flush(); }
