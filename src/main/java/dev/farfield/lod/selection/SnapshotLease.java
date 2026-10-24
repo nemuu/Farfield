@@ -2,7 +2,7 @@ package dev.farfield.lod.selection;
 
 /** One transferable reservation across asynchronous stages; release is idempotent. */
 public final class SnapshotLease implements AutoCloseable {
-    private final SnapshotBudget budget;
+    private SnapshotBudget budget;
     private long bytes;
     private boolean closed;
     private SnapshotLease(SnapshotBudget budget,long bytes) { this.budget=budget;this.bytes=bytes; }
@@ -15,6 +15,12 @@ public final class SnapshotLease implements AutoCloseable {
         if(next>bytes&&!budget.tryAcquire(next-bytes))return false;
         if(next<bytes)budget.release(bytes-next);
         bytes=next;return true;
+    }
+    /** Move a whole stage reservation atomically under the same aggregate owner. Failed moves retain ownership. */
+    public synchronized boolean resizeIn(SnapshotBudget target,long next){
+        if(closed||next<0||next>target.limit())return false;
+        if(target==budget)return resize(next);
+        if(!budget.transferTo(target,bytes,next))return false;budget=target;bytes=next;return true;
     }
     public synchronized long bytes() { return bytes; }
     /** Atomically transfers payload ownership to a shared-page owner under the same aggregate cap. */

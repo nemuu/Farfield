@@ -120,6 +120,7 @@ final class TerrainCache {
     private int sourceDemandX=Integer.MIN_VALUE,sourceDemandZ=Integer.MIN_VALUE;
     /** Accepted capture/source snapshots; farfield.captureBudgetMiB raises it (default 64). */
     private final SnapshotBudget captureBytes=new SnapshotBudget(Math.clamp(Long.getLong("farfield.captureBudgetMiB",64L),64L,1024L)*1024*1024,TerrainWorkExecutor.memoryBudget()),meshBytes=new SnapshotBudget(96L*1024*1024,TerrainWorkExecutor.memoryBudget());
+    private final SnapshotBudget rebuildBytes=new SnapshotBudget(Math.min(192L*1024*1024,TerrainWorkExecutor.memoryBudget().limit()),TerrainWorkExecutor.memoryBudget());
     private final SnapshotBudget nativeAssemblyBytes=new SnapshotBudget(96L*1024*1024,TerrainWorkExecutor.memoryBudget());
     private final dev.farfield.lod.facts.SharedFactBudget sharedFacts=new dev.farfield.lod.facts.SharedFactBudget(TerrainWorkExecutor.memoryBudget(),64L*1024*1024);
     private final dev.farfield.lod.selection.MotionPrefetch motionPrefetch=new dev.farfield.lod.selection.MotionPrefetch();
@@ -794,7 +795,7 @@ final class TerrainCache {
             try{
                 if(session!=current||current.materialGeneration!=MaterialResolver.generation()||!wanted(current,key)
                         ||hasNativePending(key)||!Objects.equals(current.versions.get(key),value.version()))continue;
-                rebakeKeys.remove(key);rebakeAfter.remove(key);refreshRebuilds.remove(key);
+                rebakeKeys.remove(key);wakeRebuild(key);refreshRebuilds.remove(key);
                 putResident(key,value.tile());failedLoads.remove(key);
                 emptyFastPublications++;if(value.rebuilt()){knownAirRebuilds++;rebakedSections++;}
                 dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.COMMITTED);
@@ -810,8 +811,8 @@ final class TerrainCache {
             invalidateNodes(invalidated);addSourceKeys(keys);publishEmptyPublications(current,empty);
             for(var key:changed){
                 if(!keys.contains(key)&&!knownFactKeys.contains(key))continue;
-                if(deferred.contains(key))rebakeAfter.put(key,refreshRebuilds.changed(key,ticks));
-                else{rebakeAfter.remove(key);refreshRebuilds.remove(key);}
+                if(deferred.contains(key))deferRebuild(key,refreshRebuilds.changed(key,ticks));
+                else{wakeRebuild(key);refreshRebuilds.remove(key);}
             }
             for(var key:changed)if(!empty.containsKey(key)&&(keys.contains(key)||knownFactKeys.contains(key))){
                 if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
@@ -1585,7 +1586,7 @@ final class TerrainCache {
                 // With live rebuilding the scheduler owns touched views; only its fallbacks use the storage queue.
                 for(var key:LIVE_REBUILD?liveFallbacks:views){
                     if(empty.containsKey(key)||!keys.contains(key)&&!knownFactKeys.contains(key))continue;
-                    rebakeAfter.remove(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
+                    wakeRebuild(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
                 }
             });
             if(current.nativeRestoreReady&&current.nativeCapture.stats().pending()==0&&current.nativeJournal.exists()&&!current.nativeJournalClearing){
@@ -1645,7 +1646,7 @@ final class TerrainCache {
         if(DETAIL_RADIUS<=0||proxyLeaves.isEmpty())return;
         for(var key:proxyLeaves){
             if(!detailWanted(key)||!detailRequested.add(key))continue;
-            detailForced.add(key);rebakeAfter.remove(key);
+            detailForced.add(key);wakeRebuild(key);
             if(rebakeKeys.offerRepair(key,16384))detailUpgrades.incrementAndGet();else{detailRequested.remove(key);detailForced.remove(key);}
         }
     }
@@ -1776,7 +1777,7 @@ final class TerrainCache {
         catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot decide live rebuilds",error);}
         if(!fallbacks.isEmpty())complete(()->{
             if(session!=current)return;
-            for(var key:fallbacks)if(knownFactKeys.contains(key)){rebakeAfter.remove(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;}
+            for(var key:fallbacks)if(knownFactKeys.contains(key)){wakeRebuild(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;}
         });
         int previews=FAST_PREVIEW?dispatchPreviews(current):0;
         if(previews>0&&!current.previewReady.isEmpty())submit(()->{});
@@ -1865,7 +1866,7 @@ final class TerrainCache {
                     }
                 }
                 long workBytes=task.factBytes()+task.prepared.estimatedWorkBytes();task.reservedWork=workBytes;
-                if(workBytes>captureBytes.limit())throw new IllegalStateException("Prepared terrain exceeds snapshot budget");
+                if(workBytes>rebuildBytes.limit())throw new IllegalStateException("Prepared terrain exceeds snapshot budget");
                 if(!ensureBakeRoom(task,workBytes)){bakeStop=BakeStop.MEMORY;return;}
                 if(task.prepared.backgroundSafe()){
                     task.stage="WAITING_BAKE";
@@ -1882,14 +1883,14 @@ final class TerrainCache {
 
     /** Waiting inputs must not consume all memory needed to advance the head task. */
     private boolean ensureBakeRoom(TerrainTask active,long bytes){
-        if(active.lease.resize(bytes))return true;
+        if(active.lease.resizeIn(rebuildBytes,bytes))return true;
         // A running bake will soon shrink its reservation. Retiring waiting facts here would
         // turn a short bounded wait into a disk round trip and the repair retry delay.
         if(active.current.activeBakes.get()!=0)return false;
         while(!readyBakes.isEmpty()){
             var waiting=readyBakes.removeLast();
-            waiting.close();releaseRebuild(waiting,true);rebakeAfter.put(waiting.key,ticks+5);
-            if(active.lease.resize(bytes))return true;
+            waiting.close();releaseRebuild(waiting,true);deferRebuild(waiting.key,ticks+5);
+            if(active.lease.resizeIn(rebuildBytes,bytes))return true;
         }
         return false; // Running conversions/commits settle without waiting for this client.
     }
@@ -2085,14 +2086,14 @@ final class TerrainCache {
                 &&!pendingRebakes.contains(key)&&!hasNativePending(key)&&!pendingColumns.contains(ChunkPos.pack(key.x(),key.z())),
                 frame?FRAME_REBAKE_SCAN:Integer.MAX_VALUE);
         var forced=new HashSet<LodNodeKey>();for(var request:selected)if(detailForced.remove(request.key()))forced.add(request.key());
-        for(var request:selected){var key=request.key();rebakeAfter.remove(key);refreshRebuilds.remove(key);pendingRebakes.add(key);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.REBUILD_ADMITTED);}
+        for(var request:selected){var key=request.key();wakeRebuild(key);refreshRebuilds.remove(key);pendingRebakes.add(key);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.REBUILD_ADMITTED);}
         if(selected.isEmpty())return;
         // Geometry reads and completion wakeups can keep the ordinary queue full.
         // Already-admitted source keys get the same bounded I/O turns as read
         // continuations instead of waiting indefinitely for three ordinary slots.
         readContinuations.add(()->{
             for(var request:selected){var key=request.key();
-                TerrainTask task=null;SnapshotLease inputLease=null;boolean dispatched=false,retry=false;long started=PerformanceMetrics.start();
+                TerrainTask task=null;SnapshotLease inputLease=null;boolean dispatched=false,retry=false,readFailed=false;long started=PerformanceMetrics.start();
                 try{
                     if(wanted(current,key)&&(forced.contains(key)||!current.storage.contains(key))){
                         // Admit before decoding up to 27 bounded sources; shrink to actual ownership immediately.
@@ -2120,13 +2121,13 @@ final class TerrainCache {
                             }
                         }
                     }
-                }catch(IOException|RuntimeException failure){current.remoteAuthority.columnChanged(key.x(),key.z());FarField.LOGGER.warn("Cannot read saved source neighborhood {}",key,failure);retry=true;}
+                }catch(IOException|RuntimeException failure){current.remoteAuthority.columnChanged(key.x(),key.z());FarField.LOGGER.warn("Cannot read saved source neighborhood {}",key,failure);retry=true;readFailed=true;}
                 finally{
                     if(inputLease!=null)inputLease.close();if(task!=null)task.close();
                     PerformanceMetrics.end(PerformanceMetrics.Stage.FACTS_READ,started);
                 }
-                if(!dispatched){boolean again=retry;complete(()->{
-                    if(session!=current)return;pendingRebakes.remove(key);if(again)retryRebake(current,key,request);
+                if(!dispatched){boolean again=retry,slowRetry=readFailed;complete(()->{
+                    if(session!=current)return;pendingRebakes.remove(key);if(again){retryRebake(current,key,request);if(slowRetry)deferRebuild(key,ticks+100);}
                 });}
             }
         });
@@ -2139,7 +2140,7 @@ final class TerrainCache {
         var prepared=task.current.rebaker.prepareOffThread(task.facts);
         if(prepared==null){directMisses.incrementAndGet();return false;}
         long workBytes=task.factBytes()+prepared.estimatedWorkBytes();task.reservedWork=workBytes;
-        if(workBytes>captureBytes.limit()||!task.lease.resize(workBytes)){directMemoryFallbacks.incrementAndGet();return false;}
+        if(workBytes>rebuildBytes.limit()||!task.lease.resizeIn(rebuildBytes,workBytes)){directMemoryFallbacks.incrementAndGet();return false;}
         task.directBake=true;
         task.prepared=prepared;task.stage="WAITING_BAKE";
         dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.ASSEMBLED);dev.farfield.diagnostics.TargetTimeline.mark(task.key,dev.farfield.diagnostics.TargetTimeline.Event.BAKE_STARTED);
@@ -2319,6 +2320,8 @@ final class TerrainCache {
             });
         })){current.inFlight.decrementAndGet();rebuildSourceChecks.remove(key);}
     }
+    private void deferRebuild(LodNodeKey key,long until){rebakeAfter.put(key,until);rebakeKeys.defer(key,until);}
+    private void wakeRebuild(LodNodeKey key){rebakeAfter.remove(key);rebakeKeys.wake(key);}
     private void enqueueRebake(Session current,LodNodeKey key,RebuildQueue.Request request){
         if(session!=current)return;
         // A discovery/invalidation hint does not own an admitted task's slot.
@@ -2328,9 +2331,9 @@ final class TerrainCache {
         if(window!=null&&window.includes(key)){
             // An admitted retry replaces its original queue slot. Keep its age even
             // when the discovery queue is larger than the optional repair limit.
-            if(request!=null){rebakeKeys.retry(request);rebakeAfter.put(key,ticks+100);}
+            if(request!=null){rebakeKeys.retry(request);deferRebuild(key,ticks+2);}
             else if(rebakeKeys.contains(key)){/* Keep the original deadline; a duplicate hint is not a failed attempt. */}
-            else if(rebakeKeys.offerRepair(key,16384))rebakeAfter.put(key,ticks+100);
+            else if(rebakeKeys.offerRepair(key,16384))wakeRebuild(key);
             // Finish a running scan before revisiting overflowed repair hints.
             // Repeated GPU requests must not continually reset its cursor.
             else factsRecheckNeeded=true;
@@ -3138,7 +3141,7 @@ final class TerrainCache {
         result.put("activeRebuildRevisions",session==null?0:session.activeRebuilds.size());
         result.put("rebuildSourceMissSkips",rebuildSourceMissSkips);
         result.put("rebuildSourceProbeHits",rebuildSourceProbeHits);result.put("rebuildSourceProbeMisses",rebuildSourceProbeMisses);
-        result.put("rebuildSourceChecksPending",rebuildSourceChecks.size());result.put("rebuildQueued",rebakeKeys.size());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
+        result.put("rebuildSourceChecksPending",rebuildSourceChecks.size());result.put("rebuildQueued",rebakeKeys.size());result.put("rebuildDelayed",rebakeKeys.delayedCount());result.put("rebuildSnapshotBytes",rebuildBytes.used());result.put("rebuildSnapshotLimit",rebuildBytes.limit());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
         result.put("refreshRebuildRequests",refreshRebuilds.requests());result.put("refreshRebuildMerged",refreshRebuilds.merged());
         result.put("seedPreviewNodes",seedPreviewNodes());
         result.put("rebuildReadingOrBaking",pendingRebakes.size());

@@ -11,7 +11,7 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
     public record Request(LodNodeKey key,long since) {}
     /** Priority changes only while the entry is out of the ranked set; age order never depends on it. */
     private static final class Entry {
-        final LodNodeKey key;final long since,sequence;double priority;
+        final LodNodeKey key;final long since,sequence;double priority;long until;
         Entry(LodNodeKey key,long since,long sequence,double priority){this.key=key;this.since=since;this.sequence=sequence;this.priority=priority;}
         LodNodeKey key(){return key;}
         long since(){return since;}
@@ -28,10 +28,16 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
     };
     private final Map<LodNodeKey,Entry> entries=new LinkedHashMap<>();
     private final NavigableSet<Entry> aged=new TreeSet<>(AGE);
+    private final NavigableSet<Entry> readyAged=new TreeSet<>(AGE);
+    private final NavigableSet<Entry> delayed=new TreeSet<>(Comparator.comparingLong((Entry e)->e.until).thenComparingLong(e->e.sequence));
     private final NavigableSet<Entry> ordered=new TreeSet<>(RANK);
     private ToDoubleFunction<LodNodeKey> priority=key->0;
     private long tick,sequence;
-    public void tick(long value){tick=value;}
+    public void tick(long value){tick=value;while(!delayed.isEmpty()&&delayed.first().until<=tick){var e=delayed.pollFirst();e.until=0;ordered.add(e);readyAged.add(e);}}
+    /** Delayed work owns metadata/age, but never consumes the per-frame ready scan. */
+    public void defer(LodNodeKey key,long until){var e=entries.get(key);if(e==null)return;ordered.remove(e);readyAged.remove(e);delayed.remove(e);e.until=until>tick?until:0;if(e.until==0){ordered.add(e);readyAged.add(e);}else delayed.add(e);}
+    public void wake(LodNodeKey key){defer(key,tick);}
+    public int delayedCount(){return delayed.size();}
     @Override public int size(){return entries.size();}
     @Override public boolean contains(Object key){return entries.containsKey(key);}
     @Override public boolean add(LodNodeKey key){
@@ -60,40 +66,27 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
         if(key.level()!=0)throw new IllegalArgumentException("Rebuild source must be a leaf");
         var previous=entries.get(key);
         if(previous!=null&&previous.since()<=since)return false;
-        if(previous!=null){ordered.remove(previous);aged.remove(previous);}
+        if(previous!=null)remove(key);
         var entry=new Entry(key,Math.min(tick,since),previous==null?sequence++:previous.sequence,priority.applyAsDouble(key));
-        entries.put(key,entry);ordered.add(entry);aged.add(entry);return previous==null;
+        entries.put(key,entry);ordered.add(entry);aged.add(entry);readyAged.add(entry);return previous==null;
     }
-    @Override public boolean remove(Object key){var entry=entries.remove(key);if(entry==null)return false;ordered.remove(entry);aged.remove(entry);return true;}
-    @Override public void clear(){entries.clear();ordered.clear();aged.clear();priority=key->0;sequence=0;}
+    @Override public boolean remove(Object key){var entry=entries.remove(key);if(entry==null)return false;ordered.remove(entry);aged.remove(entry);readyAged.remove(entry);delayed.remove(entry);return true;}
+    @Override public void clear(){entries.clear();ordered.clear();aged.clear();readyAged.clear();delayed.clear();priority=key->0;sequence=0;}
     @Override public Iterator<LodNodeKey> iterator(){
         var iterator=entries.values().iterator();
         return new Iterator<>(){
             Entry current;
             public boolean hasNext(){return iterator.hasNext();}
             public LodNodeKey next(){current=iterator.next();return current.key();}
-            public void remove(){iterator.remove();ordered.remove(current);aged.remove(current);}
+            public void remove(){iterator.remove();ordered.remove(current);aged.remove(current);readyAged.remove(current);delayed.remove(current);}
         };
     }
     /** The client thread re-ranks the whole queue: entries whose rank moved are reinserted,
      * and a broad change is one sort with a linear rebuild of the ranked set. */
     public void prioritize(ToDoubleFunction<LodNodeKey> next){
-        priority=Objects.requireNonNull(next);
-        var ranked=new Entry[entries.size()];var values=new double[ranked.length];int count=0,changed=0;
-        for(var entry:entries.values()){
-            double value=next.applyAsDouble(entry.key);
-            if(Double.compare(value,entry.priority)!=0)changed++;
-            values[count]=value;ranked[count++]=entry;
-        }
-        if(changed<=count/8){
-            for(int i=0;i<count;i++)if(Double.compare(values[i],ranked[i].priority)!=0){
-                ordered.remove(ranked[i]);ranked[i].priority=values[i];ordered.add(ranked[i]);
-            }
-            return;
-        }
-        ordered.clear();
-        for(int i=0;i<count;i++)ranked[i].priority=values[i];
-        Arrays.sort(ranked,RANK);ordered.addAll(new Sorted(Arrays.asList(ranked)));
+        priority=Objects.requireNonNull(next);ordered.clear();var ranked=new ArrayList<Entry>();
+        for(var entry:entries.values()){entry.priority=next.applyAsDouble(entry.key);if(entry.until==0)ranked.add(entry);}
+        ranked.sort(RANK);ordered.addAll(new Sorted(ranked));
     }
     /** TreeSet builds from a SortedSet with its own comparator in linear time; only size and iteration are read. */
     private static final class Sorted extends AbstractSet<Entry> implements SortedSet<Entry> {
@@ -117,7 +110,7 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
         if(limit<1)return List.of();
         var result=new ArrayList<Request>(limit);LodNodeKey agedKey=null;int scanned=0;
         // Reserve one slot only after ten seconds. Invisible source discovery still converges.
-        for(var entry:aged){
+        for(var entry:readyAged){
             if(tick-entry.since()<200||scanned++>=scanLimit)break;
             if(eligible.test(entry.key())){result.add(new Request(entry.key(),entry.since()));agedKey=entry.key();break;}
         }
