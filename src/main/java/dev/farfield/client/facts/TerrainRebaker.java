@@ -515,11 +515,14 @@ public final class TerrainRebaker {
                 details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1,
                         new ModelBlockRenderer(ambientOcclusion,false,colors),new FluidRenderer(new FluidStateModelSet(fluidModels,fallbackFluid)),access);
             } else details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1);
+            var captures=numeric&&Boolean.parseBoolean(System.getProperty("farfield.paletteCapture","true"))?capturePalettes(world.palettes):null;
             var pos=new BlockPos.MutableBlockPos();var neighbour=new BlockPos.MutableBlockPos();
             for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
                 pos.set(originX+x,minY+y,originZ+z);
                 int numericIndex=numeric?NumericBakeInput.coreIndex(x,y,z):-1;
-                var state=numeric?world.coreState(numericIndex,y>>4):world.resolvedState(pos);String key=null;
+                int sourceId=captures!=null?NumericBakeInput.block(world.numeric.cell(numericIndex)):NumericBakeInput.UNKNOWN;
+                var capture=captures!=null&&sourceId!=NumericBakeInput.UNKNOWN?captures[y>>4][sourceId]:null;
+                var state=captures!=null?(capture==null?null:capture.state):numeric?world.coreState(numericIndex,y>>4):world.resolvedState(pos);String key=null;
                 if(state==null){
                     key=world.sourceState(pos);
                     if(key==null)throw new IllegalArgumentException("Unknown source inside section core at "+pos);
@@ -535,9 +538,9 @@ public final class TerrainRebaker {
                 if(state==null)solid.setMissing(index,key,light);
                 else {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
-                    else if(visible)set(solid,index,state,world,pos,light,dark,numeric?sampled:-1);
+                    else if(visible)set(solid,index,state,world,pos,light,dark,numeric?sampled:-1,capture);
                     if(hasFluid){
-                        if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false,-1);
+                        if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false,-1,capture==null?null:capture.fluid);
                         if(FLUID_SEAMS&&y==height-1){
                             var above=world.resolvedState(neighbour.set(pos.getX(),pos.getY()+1,pos.getZ()));
                             if(above!=null&&above.getFluidState().getType().isSame(state.getFluidState().getType()))fluid.continues(index,3);
@@ -554,13 +557,58 @@ public final class TerrainRebaker {
             return tile;
         }
         private static long bakeStage(int index,long started){long now=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(index,now-started);return now;}
-        private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light,boolean dark,long sampled) {
+        /**
+         * Per-bake bindings, indexed by the already decoded source palette. Solid and
+         * fluid bindings are separate because each output channel owns its material IDs.
+         * Nothing survives a resource generation or crosses worker ownership.
+         */
+        private CaptureState[][] capturePalettes(BlockState[][] palettes){
+            var solid=new IdentityHashMap<BlockState,CaptureState>();var fluid=new IdentityHashMap<BlockState,CaptureState>();
+            var result=new CaptureState[palettes.length][];
+            for(int section=0;section<palettes.length;section++){
+                result[section]=new CaptureState[palettes[section].length];
+                for(int id=0;id<palettes[section].length;id++){
+                    var state=palettes[section][id];if(state==null)continue;
+                    var capture=solid.computeIfAbsent(state,value->new CaptureState(value,templates.get(value)));
+                    result[section][id]=capture;
+                    if(!state.getFluidState().isEmpty()&&capture.fluid==null){
+                        var legacy=state.getFluidState().createLegacyBlock();
+                        capture.fluid=fluid.computeIfAbsent(legacy,value->new CaptureState(value,templates.get(value)));
+                    }
+                }
+            }
+            return result;
+        }
+        private static final class CaptureState {
+            final BlockState state;final MaterialResolver.CaptureTemplate template;final boolean constant;
+            MaterialResolver.CaptureMaterial material;CaptureState fluid;
+            String boundKey;int materialId;
+            CaptureState(BlockState state,MaterialResolver.CaptureTemplate template){
+                this.state=state;this.template=template;constant=template!=null&&template.positionIndependent();
+            }
+            void write(ChunkCapture.Channel channel,int index,int color,FactsWorld world,BlockPos pos,int light){
+                var captured=material;
+                if(captured==null||!constant){
+                    captured=template.capture(state,world,pos);
+                    if(constant)material=captured;
+                }
+                if(!captured.key().equals(boundKey)){
+                    materialId=channel.bindMaterial(captured.key());boundKey=captured.key();
+                }
+                channel.setPrepared(index,color,materialId,captured.tint(),captured.layer(),captured.occlusion(),light);
+            }
+        }
+        private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light,boolean dark,long sampled,CaptureState capture) {
             if(!backgroundSafe) {channel.set(index,state,world,pos,light);return;}
-            var map=state.getMapColor(world,pos);var template=templates.get(state);
-            // setPrepared already stores the uniform face light of a dark cell (0).
-            var material=world.numeric!=null&&template.positionIndependent()
-                    ?world.constantMaterials.computeIfAbsent(state,ignored->template.capture(state,world,pos)):template.capture(state,world,pos);
-            channel.setPrepared(index,map==MapColor.NONE?0x858585:map.col,material,light);
+            var map=state.getMapColor(world,pos);int color=map==MapColor.NONE?0x858585:map.col;
+            // Position-dependent tint callbacks still run for every cell.
+            if(capture!=null)capture.write(channel,index,color,world,pos,light);
+            else {
+                var template=templates.get(state);
+                var material=world.numeric!=null&&template.positionIndependent()
+                        ?world.constantMaterials.computeIfAbsent(state,ignored->template.capture(state,world,pos)):template.capture(state,world,pos);
+                channel.setPrepared(index,color,material,light);
+            }
             if(!dark)channel.setFaceLights(index,sampled>=0?sampled&0xffffffffffffL:ChunkCapture.captureFaceLights(world,pos,state));
         }
         /** The whole core one state and every face neighbour outside it opaque and dark; null when any cell differs. */

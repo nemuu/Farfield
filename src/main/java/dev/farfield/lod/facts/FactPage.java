@@ -58,6 +58,17 @@ public final class FactPage {
     public String biomeAt(int index){int id=biomeId(index);return id<0?null:biomes[id];}
     public int blockLightAt(int index){return blockLight[blockLight.length==1?0:index];}
     public int skyLightAt(int index){return skyLight[skyLight.length==1?0:index];}
+    /** Bake-only row: canonical 16-bit IDs (65535 = unknown), followed by packed light.
+     * Caller has checked the row bounds. Read all four channels with one page lookup. */
+    void copyBakeRow(int from,int count,int[] blockRemap,int[] biomeRemap,long[] output,int offset){
+        boolean constantBlock=blocks.length==1,constantBiome=biomeIds.length==1;
+        boolean constantBlockLight=blockLight.length==1,constantSkyLight=skyLight.length==1;
+        for(int i=0;i<count;i++){
+            int at=from+i,block=blocks[constantBlock?0:at]-1,biome=biomeIds[constantBiome?0:at]-1;
+            int light=Math.max(0,blockLight[constantBlockLight?0:at])|Math.max(0,skyLight[constantSkyLight?0:at])<<4;
+            output[offset+i]=(block<0?65535:blockRemap[block])|((long)(biome<0?65535:biomeRemap[biome])<<16)|((long)light<<32);
+        }
+    }
     /** Sixteen consecutive samples occupy an integral number of bytes at every palette width. */
     void packIdRow(boolean biome,int from,int[] remap,int bits,byte[] output,int offset){
         char[] values=biome?biomeIds:blocks;boolean constant=values.length==1;

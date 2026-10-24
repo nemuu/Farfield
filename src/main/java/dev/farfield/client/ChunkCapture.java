@@ -132,6 +132,16 @@ public final class ChunkCapture {
         public void setPrepared(int index, int mapColor, MaterialResolver.CaptureMaterial material, int light) {
             put(index, mapColor, material, light);
         }
+        /** Resolve a material name once; the returned ID belongs to this channel only. */
+        public int bindMaterial(String key) {
+            return paletteIds.computeIfAbsent(key, name -> { int id=palette.size();palette.add(name);return id; });
+        }
+        /** Numeric path: ID was obtained from bindMaterial on this channel. */
+        public void setPrepared(int index,int color,int materialId,int tint,byte layer,byte occludes,int light) {
+            occupied=true;colors[index]=0xff000000|color;ids[index]=materialId;
+            tints[index]=tint;layers[index]=layer;lights[index]=(byte)light;occlusion[index]=occludes;
+            faceLights[index]=(light&255L)*0x010101010101L;
+        }
         public void setFaceLights(int index, long value) { faceLights[index] = value; }
         /** Fluid channel only: the same fluid continues across this outward tile face, which is then no surface. */
         public void continues(int index, int face) { occlusion[index] |= (byte) (1 << face); }
@@ -139,11 +149,7 @@ public final class ChunkCapture {
             put(index, 0xff00ff, new MaterialResolver.CaptureMaterial(key, 0xffffffff, (byte) 0), light);
         }
         private void put(int index, int color, MaterialResolver.CaptureMaterial material, int light) {
-            occupied = true; colors[index] = 0xff000000 | color;
-            ids[index] = paletteIds.computeIfAbsent(material.key(), key -> { int id = palette.size(); palette.add(key); return id; });
-            tints[index] = material.tint(); layers[index] = material.layer(); lights[index] = (byte) light;
-            occlusion[index] = material.occlusion();
-            faceLights[index] = (light & 255L) * 0x010101010101L;
+            setPrepared(index,color,bindMaterial(material.key()),material.tint(),material.layer(),material.occlusion(),light);
         }
         public boolean any() { return occupied; }
         public VoxelTile tile(int x, int z, int minY, int height, NativeDetailCapture details) {

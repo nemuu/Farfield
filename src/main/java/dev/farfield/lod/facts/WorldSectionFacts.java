@@ -105,6 +105,30 @@ public final class WorldSectionFacts {
     private int light(int i,boolean sky){if(pages==null)return (sky?skyLight:blockLight)[i];var p=pages[pageIndex(i)];return sky?p.skyLightAt(localIndex(i)):p.blockLightAt(localIndex(i));}
     private int[] expandedIds(boolean biome){int[] out=new int[SAMPLE_COUNT];for(int i=0;i<out.length;i++)out[i]=id(i,biome);return out;}
     private byte[] expandedLights(boolean sky){byte[] out=new byte[SAMPLE_COUNT];for(int i=0;i<out.length;i++)out[i]=(byte)light(i,sky);return out;}
+    /**
+     * Copy consecutive X samples for baking without exporting or expanding a page.
+     * Low 16 bits are block ID, next 16 biome ID (65535 means unknown); bits 32..39
+     * are block/sky light nibbles, with unknown light clamped to zero. Dimension
+     * and missing-neighbor policies remain the bake caller's responsibility.
+     */
+    public void copyBakeRow(int x,int y,int z,int count,long[] output,int offset){
+        if(count<1||count>EXTENT)throw new IllegalArgumentException("Invalid bake row length");
+        int from=index(x,y,z);index(x+count-1,y,z);
+        Objects.checkFromIndexSize(offset,count,output.length);
+        if(pages==null){
+            for(int j=0;j<count;j++){
+                int at=from+j,block=blockIds[at],biome=biomeIds[at];
+                int light=Math.max(0,blockLight[at])|Math.max(0,skyLight[at])<<4;
+                output[offset+j]=(block<0?65535:block)|((long)(biome<0?65535:biome)<<16)|((long)light<<32);
+            }
+        }else{
+            for(int copied=0;copied<count;){
+                int at=from+copied,pi=pageIndex(at),local=localIndex(at),length=Math.min(count-copied,16-(local&15));
+                pages[pi].copyBakeRow(local,length,blockRemaps[pi],biomeRemaps[pi],output,offset+copied);
+                copied+=length;
+            }
+        }
+    }
     public boolean paged(){return pages!=null;}
     public FactPage[] pages(){return asPaged().pages.clone();}
     public long pageBytes(){

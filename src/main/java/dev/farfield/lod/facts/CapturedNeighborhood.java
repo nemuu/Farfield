@@ -81,17 +81,26 @@ public class CapturedNeighborhood {
     }
     /** Each page receives fresh palette remaps while the immutable biome offset table is shared. */
     public java.util.function.Supplier<FactsAssembler.Source> sources() {
-        int originX = key.x() * 16, originY = key.originBlockY(), originZ = key.z() * 16;
-        int quartMinX = (originX - WorldSectionFacts.HALO - 2) >> 2;
-        int quartMinY = (originY - WorldSectionFacts.HALO - 2) >> 2;
-        int quartMinZ = (originZ - WorldSectionFacts.HALO - 2) >> 2;
-        boolean uniform=true;
-        for(int i=1;i<noiseBiomes.length;i++)if(!Objects.equals(noiseBiomes[0],noiseBiomes[i])){uniform=false;break;}
-        // One immutable offset table per neighborhood, shared by its page sources. A uniform
-        // neighborhood (including all unknown) has the same result for every seeded corner.
-        var zoom = uniform ? null : new BiomeZoomSampler(biomeSeed, quartMinX, quartMinY, quartMinZ, NOISE_EXTENT);
-        return ()->source(zoom);
+        // A page-cache hit never asks for a source. Defer the seeded zoom table
+        // and uniform-biome scan until the first miss, then share one immutable table.
+        return new java.util.function.Supplier<>() {
+            private boolean initialized;private BiomeZoomSampler zoom;
+            @Override public synchronized FactsAssembler.Source get(){
+                if(!initialized){
+                    int originX=key.x()*16,originY=key.originBlockY(),originZ=key.z()*16;
+                    int quartMinX=(originX-WorldSectionFacts.HALO-2)>>2;
+                    int quartMinY=(originY-WorldSectionFacts.HALO-2)>>2;
+                    int quartMinZ=(originZ-WorldSectionFacts.HALO-2)>>2;
+                    boolean uniform=true;
+                    for(int i=1;i<noiseBiomes.length;i++)if(!Objects.equals(noiseBiomes[0],noiseBiomes[i])){uniform=false;break;}
+                    zoom=uniform?null:new BiomeZoomSampler(biomeSeed,quartMinX,quartMinY,quartMinZ,NOISE_EXTENT);
+                    initialized=true;
+                }
+                return source(zoom);
+            }
+        };
     }
+
     private FactsAssembler.Source source(BiomeZoomSampler zoom) {
         int originX = key.x() * 16, originY = key.originBlockY(), originZ = key.z() * 16;
         return new FactsAssembler.Source() {
