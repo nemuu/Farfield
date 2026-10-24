@@ -53,7 +53,7 @@ public final class GenerationService implements AutoCloseable {
     private record FastTask(int priority,long sequence,Runnable work) implements Runnable,Comparable<FastTask>{
         FastTask(int priority,Runnable work){this(priority,FAST_SEQUENCE.getAndIncrement(),work);}
         @Override public void run(){work.run();}
-        @Override public int compareTo(FastTask other){return priority!=other.priority?Integer.compare(priority,other.priority):Long.compare(sequence,other.sequence);}
+        @Override public int compareTo(FastTask other){return FastWorkOrder.compare(priority,sequence,other.priority,other.sequence);}
     }
     private final java.util.concurrent.atomic.AtomicLong estimates=new java.util.concurrent.atomic.AtomicLong();
     /** Look-alike trees within this many chunks of the nearest player; bare terrain farther out. */

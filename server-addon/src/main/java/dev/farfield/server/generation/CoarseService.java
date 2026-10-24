@@ -61,7 +61,7 @@ public final class CoarseService implements AutoCloseable {
         try{worker.execute(()->step(job));}catch(RejectedExecutionException busy){jobs.remove(key);requests.finish(key,null,busy);}
         return subscription;
     }
-    private void abandon(Key key){requireOwner();var job=jobs.remove(key);if(job!=null){job.cancelled=true;cancelled++;}}
+    private void abandon(Key key){requireOwner();var job=jobs.remove(key);if(job!=null){job.cancelled=true;job.source.cancelEstimates();cancelled++;}}
     public void changed(ServerLevel level,int x,int z){
         requireOwner();
         if(changes.size()>=2048||dirty.size()>=8192){epoch.incrementAndGet();changes.clear();columnChanges.clear();dirty.clear();}
@@ -133,6 +133,7 @@ public final class CoarseService implements AutoCloseable {
         private void check()throws IOException{if(closed||job.cancelled)throw new InterruptedIOException("Coarse request cancelled");}
         boolean prepare()throws IOException{
             check();
+            if(job.estimate)return true; // Never force live saves to start a bounded fast-source tile.
             if(job.passive){
                 // A 16x16 startup floor must not serialize/save hundreds of
                 // live chunks or fingerprint partially written new regions.
@@ -184,7 +185,7 @@ public final class CoarseService implements AutoCloseable {
         }
         public boolean anySaved(CoarseBuild.Node key)throws IOException{
             check();int span=1<<key.level(),x=key.x()*span,z=key.z()*span;
-            if(job.estimate){prefetch(key);return true;}
+            if(job.estimate)return true;
             for(int rz=z>>5;rz<=((z+span-1)>>5);rz++)for(int rx=x>>5;rx<=((x+span-1)>>5);rx++){
                 Path path=regions.resolve("r."+rx+"."+rz+".mca");
                 if(presence.any(path,Math.max(x,rx*32)-rx*32,Math.min(x+span,rx*32+32)-rx*32,
@@ -225,29 +226,22 @@ public final class CoarseService implements AutoCloseable {
         }
         public long revision()throws IOException{return generation.revisionClock().next();}
         /** Hierarchy worker only: estimates requested for this job's columns. */
-        private final Map<Long,CompletableFuture<NativeColumn>> estimates=new HashMap<>();
+        private final Map<Long,CompletableFuture<NativeColumn>> estimates=new java.util.concurrent.ConcurrentHashMap<>();
+        void cancelEstimates(){estimates.values().forEach(f->f.cancel(false));estimates.clear();}
         private boolean savedColumn(int x,int z)throws IOException{
             int rx=x>>5,rz=z>>5;Path path=regions.resolve("r."+rx+"."+rz+".mca");
             return presence.any(path,x-rx*32,x-rx*32+1,z-rz*32,z-rz*32+1,epoch.get(),changes.getOrDefault(new Region(level,rx,rz),0L));
-        }
-        /** Every unsaved column of the node goes to the fast-terrain workers at once; reads then collect them. */
-        private void prefetch(CoarseBuild.Node key)throws IOException{
-            int span=1<<key.level();
-            for(int dz=0;dz<span;dz++)for(int dx=0;dx<span;dx++){
-                int x=key.x()*span+dx,z=key.z()*span+dz;long column=ChunkPos.pack(x,z);
-                if(!estimates.containsKey(column)&&!savedColumn(x,z))estimates.put(column,generation.estimate(level,x,z,1+key.level(),()->closed||job.cancelled));
-            }
         }
         private NativeColumn estimated(int x,int z)throws IOException{
             long column=ChunkPos.pack(x,z);
             var future=estimates.computeIfAbsent(column,k->generation.estimate(level,x,z,1,()->closed||job.cancelled));
             if(!future.isDone())throw new CoarseBuild.NotReadyException(future);
-            try{return future.join();}
+            try{var result=future.join();estimates.remove(column);return result;}
             catch(CompletionException|CancellationException failed){estimates.remove(column);throw new IOException("Fast terrain estimate failed",failed);}
         }
     }
     public Map<String,Object> status(){var result=new LinkedHashMap<String,Object>(Map.of("pending",jobs.size(),"completed",completed,"failed",failed,"missing",missing,
         "cancelled",cancelled,"nativeReads",reads,"reductions",reductions,"cacheHits",hits,"cacheBytes",cache==null?0:cache.stats().get("nativeCacheBytes"),"lastError",lastError));result.put("retries",retries);result.put("passiveDeferred",passiveDeferred);result.put("preflightForcedSaves",preflightForcedSaves);result.put("fingerprintedColumns",content.payloadReads());result.put("fingerprintedRegions",content.size());return result;}
     private void requireOwner(){if(!server.isSameThread())throw new IllegalStateException("Coarse owner is the server thread");}
-    @Override public void close(){requireOwner();closed=true;jobs.values().forEach(j->j.cancelled=true);jobs.clear();requests.cancelAll();worker.shutdownNow();completions.clear();}
+    @Override public void close(){requireOwner();closed=true;jobs.values().forEach(j->{j.cancelled=true;j.source.cancelEstimates();});jobs.clear();requests.cancelAll();worker.shutdownNow();completions.clear();}
 }
