@@ -24,7 +24,16 @@ public final class ColumnRecovery {
         public void clear(){nextGroup=0;frontiers.clear();}
         public java.util.List<LodNodeKey> demanded(java.util.Collection<LodNodeKey> gaps,int minY,int height,
                 Predicate<LodNodeKey> includes,Predicate<LodNodeKey> present){
-            var groups=java.util.List.copyOf(new java.util.LinkedHashSet<>(gaps));
+            return demanded(gaps,minY,height,includes,present,key->0);
+        }
+        public java.util.List<LodNodeKey> demanded(java.util.Collection<LodNodeKey> gaps,int minY,int height,
+                Predicate<LodNodeKey> includes,Predicate<LodNodeKey> present,java.util.function.ToDoubleFunction<LodNodeKey> priority){
+            var ranks=new java.util.HashMap<LodNodeKey,Double>();
+            java.util.Comparator<LodNodeKey> order=java.util.Comparator.comparingDouble((LodNodeKey key)->ranks.computeIfAbsent(key,priority::applyAsDouble))
+                    .thenComparing(java.util.Comparator.comparingInt(LodNodeKey::level).reversed())
+                    .thenComparingInt(LodNodeKey::x).thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z);
+            var groups=new java.util.ArrayList<>(new java.util.LinkedHashSet<>(gaps));groups.sort(order);
+            var reordered=new java.util.HashSet<LodNodeKey>();
             if(groups.isEmpty()){clear();return java.util.List.of();}
             frontiers.keySet().retainAll(new java.util.HashSet<>(groups));
             var exhausted=new java.util.HashSet<LodNodeKey>();
@@ -34,13 +43,14 @@ public final class ColumnRecovery {
                 int index=Math.floorMod(nextGroup,groups.size());nextGroup=(index+1)%groups.size();
                 var group=groups.get(index);if(exhausted.contains(group))continue;
                 var pending=frontiers.computeIfAbsent(group,k->{var q=new java.util.ArrayDeque<LodNodeKey>();q.add(k);return q;});
+                if(reordered.add(group)&&pending.size()>1){var ranked=new java.util.ArrayList<>(pending);ranked.sort(order);pending.clear();pending.addAll(ranked);}
                 LodNodeKey unit=null;
                 while(!pending.isEmpty()&&visited<8192){
                     var key=pending.removeFirst();
                     if(key.level()<=2){unit=key;break;}
                     visited++;
                     if(!includes.test(key)||dev.farfield.lod.hierarchy.HierarchyStorage.exterior(key,minY,height))continue;
-                    var children=key.children();for(int i=7;i>=0;i--)pending.addFirst(children.get(i));
+                    var children=new java.util.ArrayList<>(key.children());children.sort(order);for(int i=7;i>=0;i--)pending.addFirst(children.get(i));
                 }
                 if(unit!=null){
                     int leaves=1<<(unit.level()*3),nodes=(leaves*8-1)/7;
@@ -50,7 +60,7 @@ public final class ColumnRecovery {
                         var key=walk.removeFirst();visited++;
                         if(!includes.test(key)||dev.farfield.lod.hierarchy.HierarchyStorage.exterior(key,minY,height))continue;
                         if(key.level()==0){if(!present.test(key))missing.add(key);continue;}
-                        var children=key.children();for(int i=7;i>=0;i--)walk.addFirst(children.get(i));
+                        var children=new java.util.ArrayList<>(key.children());children.sort(order);for(int i=7;i>=0;i--)walk.addFirst(children.get(i));
                     }
                     var added=new java.util.HashSet<Long>();for(var key:missing){long column=((long)key.x()<<32)|(key.z()&0xffffffffL);if(!columns.contains(column))added.add(column);}
                     if(columns.size()+added.size()>112){pending.addFirst(unit);if(resume<0)resume=index;if(++blocked>=groups.size()-exhausted.size())break;continue;}

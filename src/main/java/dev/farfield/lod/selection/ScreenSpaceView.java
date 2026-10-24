@@ -57,6 +57,23 @@ public final class ScreenSpaceView {
         double cost=1+Math.max(0,bytes)/65536.0;
         return Math.min(1e6,cost/Math.max(.01,demand(key,errorCode)-1));
     }
+    /** Near coverage bands guide work only; screen-space quality and visibility stay unchanged. */
+    public double streamingPriority(LodNodeKey key,int errorCode,long bytes){
+        if(!visible(key))return outsidePriority(key);
+        double work=workPriority(key,errorCode,bytes);
+        return distanceBand(key)+work/(1+work);
+    }
+    /** Cheap source ordering: avoid projection-area work while expanding a bounded request frontier. */
+    public double sourcePriority(LodNodeKey key){
+        if(!visible(key))return outsidePriority(key);
+        double distance=key.distanceSquaredTo(x,y,z);
+        return distanceBand(key)+distance/(1+distance);
+    }
+    private double distanceBand(LodNodeKey key){
+        double minX=key.originChunkX()*16.0,minZ=key.originChunkZ()*16.0,span=key.spanBlocks();
+        double dx=Math.max(0,Math.max(minX-x,x-(minX+span))),dz=Math.max(0,Math.max(minZ-z,z-(minZ+span)));
+        return Math.floor(Math.hypot(dx,dz)/128.0);
+    }
     private double outsidePriority(LodNodeKey key){
         double span=key.spanBlocks();return 1e12+key.distanceSquaredTo(x,y,z)/(span*span);
     }

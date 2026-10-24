@@ -125,7 +125,7 @@ final class RefinementService implements AutoCloseable {
                 long start=System.nanoTime();var plan=planner.plan(ResidencyAdmission.fillLimit(cap),cap,retained,
                         key->RecentDraws.priority(current,key,errors.getOrDefault(key,0),used),
                         key->current.refine(key,errors.getOrDefault(key,0)),
-                        (key,cost)->RecentDraws.retain(current.workPriority(key,errors.getOrDefault(key,0),cost),used.contains(key)),
+                        (key,cost)->RecentDraws.retain(current.streamingPriority(key,errors.getOrDefault(key,0),cost),used.contains(key)),
                         key->!unavailable.contains(key),
                         key->COMPACT_FALLBACKS&&!drawn.contains(key)&&readyCoverage.descendantsCover(key),
                         key->(PROGRESSIVE||ESTIMATE_BASE)&&estimates.contains(key),key->restoring.isEmpty()&&underlay(key,estimates.contains(key)));

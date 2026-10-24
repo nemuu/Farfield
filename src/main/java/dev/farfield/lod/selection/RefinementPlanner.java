@@ -125,16 +125,22 @@ public final class RefinementPlanner {
         // the full budget, otherwise a smaller child group can displace an untouched base node.
         for(Node n:base)if(n.bytes<=budget-bytes){selected.add(n.key);bytes+=n.bytes;pending.add(n);}else {deferred++;budgetGroups++;}
         // Admit the coarsest available descendants across a missing intermediate while retaining base coverage.
-        var below=new ArrayDeque<Node>();
+        var below=new ArrayDeque<Node>();var partial=new ArrayList<Node>();
         for(Node n:base)if(selected.contains(n.key)&&underlay.test(n.key)&&refine.test(n.key)&&hasMissingGeometry(n)){
             for(Node child:n.children)if(child!=null)below.push(child);
             while(!below.isEmpty()){
                 Node child=below.pop();
                 if(child.bytes<0){for(Node next:child.children)if(next!=null)below.push(next);continue;}
                 if(estimate.test(child.key)&&!estimate.test(n.key)||selected.contains(child.key))continue;
-                if(child.bytes>fillBudget-bytes){deferred++;budgetGroups++;continue;}
-                selected.add(child.key);bytes+=child.bytes;rank(child,priority,work);pending.add(child);
+                rank(child,priority,work);partial.add(child);
             }
+        }
+        // Budget competition is global, independent of base/hash membership and child traversal order.
+        partial.sort(Comparator.comparingDouble((Node n)->n.workRank).thenComparing(order));
+        for(var child:partial){
+            if(selected.contains(child.key))continue;
+            if(child.bytes>fillBudget-bytes){deferred++;budgetGroups++;continue;}
+            selected.add(child.key);bytes+=child.bytes;pending.add(child);
         }
         while(coverageBytes<=budget&&!pending.isEmpty()) {
             Node parent=pending.remove();if(parent.key.level()==0||!refine.test(parent.key))continue;

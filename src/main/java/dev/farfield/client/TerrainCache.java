@@ -651,9 +651,11 @@ final class TerrainCache {
                 ||session==null||!factsIndexReady||mc.player==null)return List.of();
         int x=mc.player.chunkPosition().x(),z=mc.player.chunkPosition().z(),radius=Math.min(64,config.distanceChunks());
         if(sourceDemandX!=x||sourceDemandZ!=z){sourceDemand.clear();sourceDemandX=x;sourceDemandZ=z;}
+        var screen=renderer.residencyView();
+        java.util.function.ToDoubleFunction<LodNodeKey> order=screen==null?key->key.distanceSquaredTo(mc.player.getX(),mc.player.getY(),mc.player.getZ()):screen::sourcePriority;
         return sourceDemand.demanded(renderer.refinementSourceGaps(),session.minY,session.height,
                 key->key.originChunkX()<=x+radius&&(long)key.originChunkX()+(1<<key.level())>x-radius
-                        &&key.originChunkZ()<=z+radius&&(long)key.originChunkZ()+(1<<key.level())>z-radius,knownFactKeys::contains);
+                        &&key.originChunkZ()<=z+radius&&(long)key.originChunkZ()+(1<<key.level())>z-radius,knownFactKeys::contains,order);
     }
 
     java.util.concurrent.CompletableFuture<dev.farfield.api.remote.RemoteCommitResult> offerRemote(
@@ -1580,11 +1582,11 @@ final class TerrainCache {
                     rebakeAfter.remove(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
                 }
             });
-            if(current.nativeRestoreReady&&current.nativeCapture.stats().pending()==0&&!current.nativeJournalClearing){
+            if(current.nativeRestoreReady&&current.nativeCapture.stats().pending()==0&&current.nativeJournal.exists()&&!current.nativeJournalClearing){
                 current.nativeJournalClearing=true;current.inFlight.incrementAndGet();
                 submitEssential(()->{
-                    try{if(!current.cancelled&&current.nativeCapture.stats().pending()==0){
-                        current.facts.database().drain();
+                    try{if(!current.cancelled&&current.nativeCapture.stats().pending()==0&&current.nativeJournal.exists()){
+                        current.nativeJournalDrains++;current.facts.database().drain();
                         if(current.nativeCapture.stats().pending()==0)current.nativeJournal.clear();
                     }}catch(IOException error){FarField.LOGGER.warn("Cannot retire completed native handoff",error);}
                     finally{current.nativeJournalClearing=false;current.inFlight.decrementAndGet();}
@@ -2201,7 +2203,7 @@ final class TerrainCache {
             var hint=residentCostHints.get(leaf);bytes+=hint==null?65536:hint.bytes();
         }
         var coarse=resident.get(group);
-        double score=screen.workPriority(group,coarse==null?0:coarse.lodCode(),bytes);
+        double score=screen.streamingPriority(group,coarse==null?0:coarse.lodCode(),bytes);
         if(!screen.visible(group))return score;
         if(rebuildNativeReadiness!=null){
             boolean nativeCovered=true;
@@ -2414,7 +2416,8 @@ final class TerrainCache {
             for(var child:parent.children()){
                 var hint=residentCostHints.get(child);bytes+=hint==null?65536:hint.bytes();
             }
-            return residentBudget.workPriority(key,bytes);
+            var screen=renderer.residencyView();var coarse=resident.get(parent);
+            return screen==null?residentBudget.workPriority(parent,bytes):screen.streamingPriority(parent,coarse==null?0:coarse.lodCode(),bytes);
         });
     }
 
@@ -3015,6 +3018,7 @@ final class TerrainCache {
         result.put("unchangedCaptures",unchangedCaptures);result.put("backgroundBakes",backgroundBakes);result.put("compatibilityBakes",compatibilityBakes);
         result.put("knownAirRebuilds",knownAirRebuilds);
         result.put("emptyFastPublications",emptyFastPublications);result.put("emptyMeshPublications",emptyMeshPublications);
+        result.put("nativeJournalDrains",session==null?0L:session.nativeJournalDrains);
         result.put("earlyUnchangedCaptures",earlyUnchangedCaptures);
         {var gate=new LinkedHashMap<String,Long>();for(var stop:BakeStop.values())gate.put(stop.name(),bakeStopTicks[stop.ordinal()]);
             gate.put("BUDGET_BEFORE_ANY_START",bakeStarvedTicks);gate.put("started",bakeStartedTotal);
@@ -3220,7 +3224,10 @@ final class TerrainCache {
     }
     /** Covers corruption discovered by metadata checks and failed scans as well as normal load/save paths. */
     private void publishStorageChanges(Session current){
-        try{if(!current.cancelled)current.storage.repairUpper(2);}
+        // Visible reads and incoming coverage get most owner turns during startup; keep one repair turn in eight.
+        boolean busy=remoteIo.pending()||!readContinuations.isEmpty()||!essentialIo.isEmpty()||!worker.getQueue().isEmpty();
+        int repairs=busy?((++current.parentRepairTurns&7)==0?1:0):2;
+        try{if(!current.cancelled&&repairs>0)current.storage.repairUpper(repairs);}
         catch(IOException error){FarField.LOGGER.warn("Deferred terrain parent repair failed",error);}
         var repaired=current.storage.drainRepairedKeys();
         var invalidated=current.storage.drainInvalidations().withRefreshed(repaired);
@@ -3610,7 +3617,7 @@ final class TerrainCache {
         final TerrainFactsCapture.Names nativeNames=new TerrainFactsCapture.Names();
         final AtomicInteger nativeJobs=new AtomicInteger();
         final dev.farfield.client.facts.NativeCaptureJournal nativeJournal;
-        boolean nativeJournalClearing;
+        boolean nativeJournalClearing;volatile long nativeJournalDrains;long parentRepairTurns;
         final boolean nativeSky;
         volatile boolean nativeRestoreReady,nativeRestoring;boolean nativeCheckpointed;long nativeRestoreAfter;
         final Set<TerrainTask> terrainTasks=ConcurrentHashMap.newKeySet();
