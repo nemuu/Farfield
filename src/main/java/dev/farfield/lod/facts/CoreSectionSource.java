@@ -5,6 +5,10 @@ import java.util.*;
 
 /** Immutable 16-cubed source. No client world, registry, palette or mutable light object escapes. */
 public class CoreSectionSource {
+    private static final java.util.concurrent.atomic.AtomicLong PAGE_IDENTITIES=new java.util.concurrent.atomic.AtomicLong();
+    private final long pageIdentity;
+    final long pageIdentity(){return pageIdentity;}
+
     private static final boolean INDEXED_BIOME_NEIGHBORHOOD=Boolean.parseBoolean(System.getProperty("farfield.indexedBiomeNeighborhood","true"));
     protected final LodNodeKey key;
     protected final int minY,height;
@@ -21,10 +25,10 @@ public class CoreSectionSource {
         WorldSectionFacts.validateDimension(minY,height);
         if(key.level()!=0||biomes.length!=64||key.originBlockY()<minY||(long)key.originBlockY()+16>(long)minY+height)
             throw new IllegalArgumentException("Invalid native core");
-        this.key=key;this.minY=minY;this.height=height;this.sky=sky;this.seed=seed;
+        this.key=key;this.minY=minY;this.height=height;this.sky=sky;this.seed=seed;pageIdentity=PAGE_IDENTITIES.incrementAndGet();
         this.blocks=Objects.requireNonNull(blocks);this.blockLight=Objects.requireNonNull(blockLight);this.skyLight=Objects.requireNonNull(skyLight);
         this.biomes=biomes.clone();
-        long size=768+blocks.estimatedBytes()+blockLight.estimatedBytes()+skyLight.estimatedBytes();
+        long size=776+blocks.estimatedBytes()+blockLight.estimatedBytes()+skyLight.estimatedBytes();
         // readUTF creates a fresh String for each quart. Reestablish local sharing so a
         // bounded live snapshot remains equally bounded after its durable handoff.
         boolean uniform=true;for(int i=1;i<this.biomes.length;i++)if(!Objects.equals(this.biomes[0],this.biomes[i])){uniform=false;break;}
@@ -42,7 +46,7 @@ public class CoreSectionSource {
         bytes=size;
     }
     protected CoreSectionSource(CoreSectionSource source) {
-        key=source.key;minY=source.minY;height=source.height;sky=source.sky;seed=source.seed;blocks=source.blocks;
+        pageIdentity=source.pageIdentity;key=source.key;minY=source.minY;height=source.height;sky=source.sky;seed=source.seed;blocks=source.blocks;
         blockLight=source.blockLight;skyLight=source.skyLight;biomes=source.biomes;bytes=source.bytes;
     }
     public int minY(){return minY;}

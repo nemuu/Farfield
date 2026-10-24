@@ -30,7 +30,9 @@ public final class SourceNeighborhood {
     public boolean hasKnownAirCore(){
         var center=cores.get(key);return center!=null?center.hasKnownAirCore():legacy.get(key).hasKnownAirCore();
     }
-    public WorldSectionFacts assemble(){
+    public WorldSectionFacts assemble(){return assemble(null);}
+    /** Only pure core inputs use cross-neighborhood reuse; mixed legacy ownership retains its existing semantics. */
+    public WorldSectionFacts assemble(SourcePageCache cache){
         var center=cores.get(key);var oldCenter=legacy.get(key);
         if(cores.isEmpty())return Objects.requireNonNull(oldCenter);
         int minY=center!=null?center.minY():oldCenter.dimensionMinY(),height=center!=null?center.height():oldCenter.dimensionHeight();
@@ -40,7 +42,9 @@ public final class SourceNeighborhood {
         var root=center!=null?center:new CoreSectionSource(key,minY,height,sky,seedSource.biomeSeed(),
                 new CapturedNeighborhood.BlockSection(0,new String[]{"minecraft:air"},new long[0],null),
                 CapturedNeighborhood.LightSection.constant(0),CapturedNeighborhood.LightSection.constant(0),new String[64]);
-        var captured=root.captureNeighborhood(cores,new FactsAssembler.PageBatch());
+        var batch=cache!=null&&legacy.isEmpty()
+                ?new FactsAssembler.PageBatch((page,create)->cache.get(page,root,cores,create)):new FactsAssembler.PageBatch();
+        var captured=root.captureNeighborhood(cores,batch);
         if(legacy.isEmpty())return captured.assemble();
         var nativeSources=captured.sources();
         // Fixed arrays avoid allocating a coordinate key for every sample in a mixed neighborhood.

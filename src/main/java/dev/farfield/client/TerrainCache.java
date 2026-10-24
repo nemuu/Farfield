@@ -2211,7 +2211,7 @@ final class TerrainCache {
             }
             task.stage="ASSEMBLING_SOURCE";
             long expandStarted=PerformanceMetrics.start();
-            try{task.facts=task.source.assemble();}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.FACTS_EXPAND,expandStarted);}
+            try{task.facts=task.source.assemble(Boolean.parseBoolean(System.getProperty("farfield.sourcePageReuse","true"))?task.current.sourcePages:null);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.FACTS_EXPAND,expandStarted);}
             task.source=null;
             if(!task.lease.resize(task.facts.estimatedBytes()+512L*1024))throw new IllegalStateException("Assembled neighborhood exceeds reservation");
             task.shared=sharedFacts.acquire(task.facts,task.lease);
@@ -3151,6 +3151,7 @@ final class TerrainCache {
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
         result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
+        if(session!=null)result.putAll(session.sourcePages.stats());
         result.putAll(sharedFacts.stats());result.putAll(geometryWriteback.stats());result.put("geometryCacheWorkBytes",geometryCacheBytes.used());result.put("prefetchWorkBytes",prefetchBytes.used());result.put("prefetchRequested",prefetchRequested);result.put("prefetchUsed",prefetchUsed);result.put("prefetchCancelled",prefetchCancelled);
         result.put("buildWorkBytes",TerrainWorkExecutor.memoryBudget().used());result.put("buildWorkers",TerrainWorkExecutor.workers());
         result.put("buildPeakWorkBytes",TerrainWorkExecutor.memoryBudget().peak());
@@ -3730,6 +3731,7 @@ final class TerrainCache {
                 })));
     }
     private static final class Session {
+        final dev.farfield.lod.facts.SourcePageCache sourcePages=new dev.farfield.lod.facts.SourcePageCache(2048);
         final dev.farfield.lod.selection.SourceSurfaceHints surfaceIndex=new dev.farfield.lod.selection.SourceSurfaceHints(8192);
         final dev.farfield.client.facts.NativeCaptureBuffer nativeCapture=dev.farfield.client.facts.NativeCaptureBuffer.direct(
                 new SnapshotBudget(64L*1024*1024,TerrainWorkExecutor.memoryBudget()));
