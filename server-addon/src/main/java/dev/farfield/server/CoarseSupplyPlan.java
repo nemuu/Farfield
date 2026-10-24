@@ -19,4 +19,19 @@ public final class CoarseSupplyPlan {
   }
   var result=new ArrayList<CoarseOrder.Key>();for(int i=0;i<128;i++)for(var band:bands)if(i<band.size())result.add(band.get(i));return List.copyOf(result);
  }
+ /** Fill the gap between vanilla visibility and the raw fast-column ring without waiting for L0 tessellation. */
+ public static List<CoarseOrder.Key> withNear(int x,int z,int radius,int nativeRadius,int rawRadius,float yaw,Set<CoarseOrder.Key> delivered,int phase){
+  var far=around(x,z,radius,rawRadius,yaw,delivered,phase);
+  int end=Math.min(radius,rawRadius);if(end<=nativeRadius||end<=0)return far;
+  int span=2;double a=Math.toRadians(yaw),fx=-Math.sin(a),fz=Math.cos(a);var near=new ArrayList<CoarseOrder.Key>();
+  for(int tz=Math.floorDiv(z-end,span);tz<=Math.floorDiv(z+end,span);tz++)for(int tx=Math.floorDiv(x-end,span);tx<=Math.floorDiv(x+end,span);tx++){
+   if(Math.abs((long)tx*span)>1_875_000||Math.abs((long)tz*span)>1_875_000)continue;
+   var key=new CoarseOrder.Key(1,tx,tz);
+   if(eligible(key,x,z,nativeRadius,end)&&!delivered.contains(key))near.add(key);
+  }
+  near.sort(Comparator.comparingDouble((CoarseOrder.Key k)->{double dx=k.minX()+1-x,dz=k.minZ()+1-z,len=Math.hypot(dx,dz),f=len==0?1:Math.max(0,(dx*fx+dz*fz)/len);return nearest(k,x,z)/(.1+.9*f*f);}).thenComparingInt(CoarseOrder.Key::x).thenComparingInt(CoarseOrder.Key::z));
+  int count=Math.min(64,near.size()),farCount=Math.min(512-count,far.size());var result=new ArrayList<CoarseOrder.Key>(count+farCount);
+  for(int i=0;i<Math.max(count,farCount);i++){if(i<count)result.add(near.get(i));if(i<farCount)result.add(far.get(i));}
+  return List.copyOf(result);
+ }
 }

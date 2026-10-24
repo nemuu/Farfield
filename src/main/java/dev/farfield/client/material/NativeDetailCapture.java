@@ -73,6 +73,9 @@ public final class NativeDetailCapture {
     private final List<Integer> cells = new ArrayList<>();
     private final Map<String, Integer> palette = new HashMap<>();
     private int paletteBytes;
+    private final NativeGeometryReuse reuse;
+    private final List<Surface> pending = new ArrayList<>();
+    private final Map<String,Integer> additions = new HashMap<>();
 
     public NativeDetailCapture(BlockAndTintGetter world, Predicate<BlockPos> known, int chunkX, int chunkZ, int minY, int cellSize) {
         this(world, known, chunkX, chunkZ, minY, cellSize, liveBlocks(),
@@ -93,6 +96,12 @@ public final class NativeDetailCapture {
     /** Worker path: renderers are exclusive to this task and access only frozen model inputs. */
     public NativeDetailCapture(BlockAndTintGetter world, Predicate<BlockPos> known, int chunkX, int chunkZ, int minY, int cellSize,
                                ModelBlockRenderer blocks, FluidRenderer fluids, ModelAccess access) {
+        this(world,known,chunkX,chunkZ,minY,cellSize,blocks,fluids,access,NativeGeometryReuse.ENABLED);
+    }
+    /** Explicit reference mode is used by the in-game byte-equivalence check. */
+    public NativeDetailCapture(BlockAndTintGetter world, Predicate<BlockPos> known, int chunkX, int chunkZ, int minY, int cellSize,
+                               ModelBlockRenderer blocks, FluidRenderer fluids, ModelAccess access, boolean reuseStatic) {
+        reuse = reuseStatic ? new NativeGeometryReuse() : null;
         if (cellSize != 1) throw new IllegalArgumentException("Native detail cells must be one block wide");
         this.cellSize = cellSize;
         this.world = world; this.known = known; this.originX = chunkX * 16; this.originZ = chunkZ * 16; this.minY = minY;
@@ -126,7 +135,7 @@ public final class NativeDetailCapture {
                 return;
             }
         }
-        List<Surface> pending = new ArrayList<>();
+        pending.clear();
         try {
             for (int dy = 0; dy < cellSize; dy++) for (int dz = 0; dz < cellSize; dz++) for (int dx = 0; dx < cellSize; dx++) {
                 BlockPos pos = base.offset(dx, dy, dz);
@@ -167,7 +176,7 @@ public final class NativeDetailCapture {
                 }
             }
             if (surfaces.size() + pending.size() > MAX_TILE_QUADS) throw new CapacityException();
-            Map<String, Integer> additions = new HashMap<>();
+            additions.clear();
             int extraBytes = 0;
             for (Surface surface : pending) {
                 for (int vertex = 0; vertex < 4; vertex++) {
@@ -200,7 +209,7 @@ public final class NativeDetailCapture {
         }
     }
 
-    private static net.minecraft.client.renderer.block.dispatch.BlockStateModel visibleModel(
+    private net.minecraft.client.renderer.block.dispatch.BlockStateModel visibleModel(
             net.minecraft.client.renderer.block.dispatch.BlockStateModel source, BlockAndTintGetter world,
             BlockPos pos, BlockState state) {
         int visible = 0;
@@ -211,6 +220,7 @@ public final class NativeDetailCapture {
             if (seam || Block.shouldRenderFace(world, pos, state, world.getBlockState(pos.relative(direction)), direction))
                 visible |= 1 << direction.ordinal();
         }
+        if(reuse!=null){var cached=reuse.visibleModel(source,visible);if(cached!=null)return cached;}
         return new VisibleModel(source, visible);
     }
 
@@ -291,18 +301,19 @@ public final class NativeDetailCapture {
         return new QuadMesh(words, surfaces.size(), keys, attributes);
     }
 
-    private static void blockQuad(List<Surface> result, String source, float x, float y, float z,
+    private void blockQuad(List<Surface> result, String source, float x, float y, float z,
                                   BakedQuad quad, QuadInstance instance) {
-        float[] positions = new float[12], uv = new float[8];
+        float[] positions = new float[12], uv = reuse==null?new float[8]:null;
         int[] colors = new int[4], light = new int[4];
         for (int vertex = 0; vertex < 4; vertex++) {
             var position = quad.position(vertex);
             positions[vertex * 3] = x + position.x(); positions[vertex * 3 + 1] = y + position.y(); positions[vertex * 3 + 2] = z + position.z();
-            uv[vertex * 2] = UVPair.unpackU(quad.packedUV(vertex)); uv[vertex * 2 + 1] = UVPair.unpackV(quad.packedUV(vertex));
+            if(uv!=null){uv[vertex * 2] = UVPair.unpackU(quad.packedUV(vertex)); uv[vertex * 2 + 1] = UVPair.unpackV(quad.packedUV(vertex));}
             colors[vertex] = ARGB.multiply(instance.getColor(vertex), quad.bakedColors().color(vertex));
             light[vertex] = instance.getLightCoordsWithEmission(vertex, quad.materialInfo().lightEmission());
         }
-        add(result, source, quad.materialInfo().sprite(), layer(quad.materialInfo().layer()), positions, uv, colors, light);
+        if(reuse==null)add(result, source, quad.materialInfo().sprite(), layer(quad.materialInfo().layer()), positions, uv, colors, light);
+        else {var material=reuse.material(source,quad);append(result,material.key(),material.layer(),positions,colors,light);}
     }
 
     private static void add(List<Surface> result, String source, TextureAtlasSprite sprite, int layer,
@@ -315,6 +326,11 @@ public final class NativeDetailCapture {
             local[i * 2] = Math.round((uv[i * 2] - sprite.getU0()) / (sprite.getU1() - sprite.getU0()) * 65536f) / 65536f;
             local[i * 2 + 1] = Math.round((uv[i * 2 + 1] - sprite.getV0()) / (sprite.getV1() - sprite.getV0()) * 65536f) / 65536f;
         }
+        String key = DetailMaterialKey.encode(source, DetailMaterialKey.spriteName(sprite.contents().name()), layer, local);
+        append(result,key,layer,positions,colors,light);
+    }
+    private static void append(List<Surface> result,String key,int layer,float[] positions,int[] colors,int[] light) {
+        if(result.size()>=MAX_CELL_QUADS)throw new CapacityException();
         int a = 0, r = 0, g = 0, b = 0, block = 0, sky = 0;
         int[] cornerLights = new int[4];
         for (int i = 0; i < 4; i++) {
@@ -322,7 +338,6 @@ public final class NativeDetailCapture {
             block = Math.max(block, LightCoordsUtil.block(light[i])); sky = Math.max(sky, LightCoordsUtil.sky(light[i]));
             cornerLights[i] = LightCoordsUtil.block(light[i]) | LightCoordsUtil.sky(light[i]) << 4;
         }
-        String key = DetailMaterialKey.encode(source, DetailMaterialKey.spriteName(sprite.contents().name()), layer, local);
         result.add(new Surface(positions, key, block | sky << 4, face(positions), layer,
                 a / 4 << 24 | r / 4 << 16 | g / 4 << 8 | b / 4, new CornerLighting(colors, cornerLights)));
     }

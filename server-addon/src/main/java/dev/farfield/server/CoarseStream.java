@@ -44,10 +44,11 @@ final class CoarseStream implements AutoCloseable {
      * chunks. Measured at 128 chunks: neutral for coverage and frames, but few of the built nodes replace the seed
      * estimates on screen within three minutes, since an estimate stays until real terrain covers its whole subtree.
      */
+    private static final boolean NEAR_COARSE=FAST&&GenerationService.FAST_TERRAIN&&dev.farfield.server.FastDefaults.enabled("farfield.server.nearCoarse");
     private static final int FAST_COARSE_LEVEL=Math.clamp(Integer.getInteger("farfield.server.fastCoarseLevel",3),0,CoarseColumn.MAX_LEVEL),
             FAST_COARSE_RADIUS=Math.clamp(Integer.getInteger("farfield.server.fastCoarseRadius",FAST?2048:0),0,2048),
-            // L1 nodes cost a transfer and a bake per four columns: the ring that demands them stays on seed estimates.
-            FAST_COARSE_MIN_LEVEL=Math.clamp(Integer.getInteger("farfield.server.fastCoarseMinLevel",2),1,CoarseColumn.MAX_LEVEL),
+            // L1 FastTerrain coverage bridges vanilla visibility and the raw-column ring; explicit minimum levels still win.
+            FAST_COARSE_MIN_LEVEL=Math.clamp(Integer.getInteger("farfield.server.fastCoarseMinLevel",NEAR_COARSE?1:2),1,CoarseColumn.MAX_LEVEL),
             // Estimate builds wait on fast-terrain workers; their own slots keep saved builds and seed previews flowing.
             MAX_ESTIMATES=2;
     /** Ancestor estimates requested for missing demanded nodes; demanded on their own behalf. */
@@ -129,7 +130,7 @@ final class CoarseStream implements AutoCloseable {
         int near=Math.clamp(Math.min(player.level().getServer().getPlayerList().getViewDistance(),player.requestedViewDistance())-2,0,64);
         if(x!=pos.x()||z!=pos.z()||direction!=heading||nativeRadius!=near||demandChanged&&tick-lastDemandTick>=4){
             x=pos.x();z=pos.z();direction=heading;nativeRadius=near;demandChanged=false;lastDemandTick=tick;
-            fastCoverage.clear();if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=2&&FAST_COARSE_MIN_LEVEL<=2)fastCoverage.addAll(CoarseSupplyPlan.around(x,z,Math.min(radius,FAST_COARSE_RADIUS),NATIVE_LIMIT,player.getYRot(),fastDelivered,fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
+            fastCoverage.clear();if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=1&&FAST_COARSE_MIN_LEVEL<=2)fastCoverage.addAll(fastPlan(fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
             order.clear();order.addAll(CoarseOrder.around(x,z,radius,near,player.getYRot(),demand));
             coverage.clear();coverage.addAll(CoarseOrder.coverage(x,z,radius,near,player.getYRot()));
             bootstrap.clear();bootstrap.addAll(CoarseOrder.bootstrap(x,z,radius,near,player.getYRot()));
@@ -146,8 +147,8 @@ final class CoarseStream implements AutoCloseable {
         cancelPending(k->k.outside(x,z,radius));
         retireTransfers(t->t.key.outside(x,z,radius)||t.preview&&!demanded(t.key)||tick-t.started>1200);
         if(paused)return;
-        if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=2&&FAST_COARSE_MIN_LEVEL<=2&&tick>=nextFastPlanTick&&fastCoverage.stream().allMatch(sent::contains)){
-            nextFastPlanTick=tick+100;fastDelivered.removeIf(k->k.outside(x,z,radius));fastCoverage.clear();fastCoverage.addAll(CoarseSupplyPlan.around(x,z,Math.min(radius,FAST_COARSE_RADIUS),NATIVE_LIMIT,player.getYRot(),fastDelivered,++fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
+        if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=1&&FAST_COARSE_MIN_LEVEL<=2&&tick>=nextFastPlanTick&&fastCoverage.stream().allMatch(sent::contains)){
+            nextFastPlanTick=tick+100;fastDelivered.removeIf(k->k.outside(x,z,radius));fastCoverage.clear();fastCoverage.addAll(fastPlan(++fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
         }
         for(var t:transfers.values()){
             if(!t.requested)continue;
@@ -218,9 +219,16 @@ final class CoarseStream implements AutoCloseable {
         long dx=Math.max(0,Math.max(minX-x,x-(minX+span-1))),dz=Math.max(0,Math.max(minZ-z,z-(minZ+span-1)));
         return Math.max(dx,dz);
     }
+    private List<CoarseOrder.Key> fastPlan(int phase){
+        int requested=Math.min(radius,FAST_COARSE_RADIUS);
+        return NEAR_COARSE&&FAST_COARSE_MIN_LEVEL<=1
+                ?CoarseSupplyPlan.withNear(x,z,requested,Math.min(64,nativeRadius+2),NATIVE_LIMIT,player.getYRot(),fastDelivered,phase)
+                :CoarseSupplyPlan.around(x,z,requested,NATIVE_LIMIT,player.getYRot(),fastDelivered,phase);
+    }
     private boolean estimated(CoarseOrder.Key key){
         if(!GenerationService.FAST_TERRAIN||key.level()>FAST_COARSE_LEVEL||key.level()<FAST_COARSE_MIN_LEVEL)return false;
-        return CoarseSupplyPlan.eligible(key,x,z,GenerationService.FAST_NATIVE_RADIUS,Math.min(radius,FAST_COARSE_RADIUS));
+        int covered=key.level()==1&&NEAR_COARSE?Math.min(64,nativeRadius+2):GenerationService.FAST_NATIVE_RADIUS;
+        return CoarseSupplyPlan.eligible(key,x,z,covered,Math.min(radius,FAST_COARSE_RADIUS));
     }
     private boolean previewEnabled(){return demand!=null&&demand.preview()&&player.connection.hasChannel(Packets.PreviewOffer.TYPE)&&previews.availability(player.level())==SeedPreviewService.READY;}
     private void startPreview(CoarseOrder.Key key){startPreview(key,pending);}
@@ -299,7 +307,7 @@ final class CoarseStream implements AutoCloseable {
         var result=new LinkedHashMap<String,Object>(Map.of("previewSent",previewSent.size(),"sent",sent.size(),"bytes",bytes,"acks",acks,"unknown",unknown,"errors",errors,"pending",pending.size(),"transfer",!transfers.isEmpty(),"retries",retries));
         result.put("transfers",transfers.size());result.put("estimating",estimating.size());result.put("deferred",deferred);
         result.put("coverageDemand",coverage.size());result.put("detailDemand",order.size());
-        result.put("fastCoverageDemand",fastCoverage.size());result.put("fastCoarseRadius",FAST_COARSE_RADIUS);result.put("bootstrapDemand",bootstrap.size());result.put("bootstrapAcknowledged",sent.stream().filter(bootstrap::contains).count());
+        result.put("nearCoarse",NEAR_COARSE&&FAST_COARSE_MIN_LEVEL<=1);result.put("fastCoverageDemand",fastCoverage.size());result.put("fastCoarseRadius",FAST_COARSE_RADIUS);result.put("bootstrapDemand",bootstrap.size());result.put("bootstrapAcknowledged",sent.stream().filter(bootstrap::contains).count());
         var levels=new TreeMap<Integer,Integer>();int covered=0;
         for(var key:sent){levels.merge(key.level(),1,Integer::sum);if(coverage.contains(key))covered++;}
         result.put("sentByLevel",levels);result.put("coverageAcknowledged",covered);return result;

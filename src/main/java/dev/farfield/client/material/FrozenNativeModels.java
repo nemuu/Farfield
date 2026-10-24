@@ -88,6 +88,33 @@ public final class FrozenNativeModels {
     public static int quadCount(BlockStateModel model) {
         return ((FrozenModel)model).quadCount();
     }
+    static int partCount(BlockStateModel model) { return model instanceof FrozenModel frozen ? frozen.parts().size() : -1; }
+    static BlockStateModel visibleModel(BlockStateModel model,int visible) {
+        var frozen=(FrozenModel)model;
+        return visibleParts(frozen.parts(),frozen.materialFlags(),visible);
+    }
+    /** Keep every part's order and AO policy whenever any quad remains: the renderer may use the first part's AO. */
+    static BlockStateModel visibleParts(List<BlockStateModelPart> parts,int flags,int visible) {
+        int count=0;
+        for(var part:parts) {
+            count+=part.getQuads(null).size();
+            for(var face:DIRECTIONS)if((visible&(1<<face.ordinal()))!=0)count+=part.getQuads(face).size();
+        }
+        if(count==0)return new FrozenModel(List.of(),0,flags);
+        var views=new ArrayList<BlockStateModelPart>(parts.size());
+        for(var part:parts)views.add(new VisiblePart(part,visible));
+        return new FrozenModel(List.copyOf(views),count,flags);
+    }
+    private record VisiblePart(BlockStateModelPart source,int visible) implements BlockStateModelPart {
+        @Override public List<BakedQuad> getQuads(Direction direction) {
+            return direction==null||(visible&(1<<direction.ordinal()))!=0?source.getQuads(direction):List.of();
+        }
+        @Override public boolean useAmbientOcclusion(){return source.useAmbientOcclusion();}
+        @Override public TriState ambientOcclusion(){return source.ambientOcclusion();}
+        @Override public Material.Baked particleMaterial(){return source.particleMaterial();}
+        @Override public int materialFlags(){return source.materialFlags();}
+    }
+
     private FrozenPart copy(BlockStateModelPart part) {
         var faces = new ArrayList<List<BakedQuad>>(7);
         int count=0;

@@ -5,6 +5,7 @@ import java.util.*;
 
 /** Immutable 16-cubed source. No client world, registry, palette or mutable light object escapes. */
 public class CoreSectionSource {
+    private static final boolean INDEXED_BIOME_NEIGHBORHOOD=Boolean.parseBoolean(System.getProperty("farfield.indexedBiomeNeighborhood","true"));
     protected final LodNodeKey key;
     protected final int minY,height;
     protected final boolean sky;
@@ -101,18 +102,20 @@ public class CoreSectionSource {
     }
     /** Includes last accepted neighbors after vanilla unload; absent input stays unknown. */
     public CapturedNeighborhood captureNeighborhood(Map<LodNodeKey,? extends CoreSectionSource> sources,FactsAssembler.PageBatch pages){
+        var nearby=new CoreSectionSource[27];
         var b=new CapturedNeighborhood.BlockSection[27];
         var bl=new CapturedNeighborhood.LightSection[27];var sl=new CapturedNeighborhood.LightSection[27];
         for(int y=-1;y<=1;y++)for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++){
             var core=sources.get(new LodNodeKey(0,key.x()+x,key.y()+y,key.z()+z));
             if(core==null)continue;
             if(core.minY!=minY||core.height!=height||core.sky!=sky||core.seed!=seed)throw new IllegalArgumentException("Mixed native world");
-            int i=x+1+(z+1)*3+(y+1)*9;b[i]=core.blocks;bl[i]=core.blockLight;sl[i]=core.skyLight;
+            int i=x+1+(z+1)*3+(y+1)*9;nearby[i]=core;b[i]=core.blocks;bl[i]=core.blockLight;sl[i]=core.skyLight;
         }
         var noise=new String[1000];int qx=key.x()*4-3,qy=key.y()*4-3,qz=key.z()*4-3;
         for(int y=0;y<10;y++)for(int z=0;z<10;z++)for(int x=0;x<10;x++){
             int wy=Math.clamp(qy+y,minY>>2,(int)(((long)minY+height-1)>>2)),wx=qx+x,wz=qz+z;
-            var core=sources.get(new LodNodeKey(0,wx>>2,wy>>2,wz>>2));
+            var core=INDEXED_BIOME_NEIGHBORHOOD?nearby[((wx>>2)-key.x()+1)+((wz>>2)-key.z()+1)*3+((wy>>2)-key.y()+1)*9]
+                    :sources.get(new LodNodeKey(0,wx>>2,wy>>2,wz>>2));
             if(core!=null)noise[x+z*10+y*100]=core.biomes[(wx&3)+(wz&3)*4+(wy&3)*16];
         }
         return new CapturedNeighborhood(key,minY,height,sky,seed,b,bl,sl,noise,pages);

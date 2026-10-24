@@ -461,7 +461,7 @@ public final class TerrainRebaker {
         public long generation() {return generation;}
         public long estimatedBytes() {return sections.stream().mapToLong(WorldSectionFacts::estimatedBytes).sum()+modelBytes+nativeModels.length*8L+templates.size()*256L;}
         /** Scheduling charge, not a JVM/native allocator hard limit. */
-        public long estimatedWorkBytes() {if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+Math.min(65536,potentialQuads)*QUAD_WORK_BYTES+nativeModels.length*64L);}
+        public long estimatedWorkBytes() {if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+(scale==1&&dev.farfield.client.material.NativeGeometryReuse.ENABLED?dev.farfield.client.material.NativeGeometryReuse.WORK_BYTES:0)+Math.min(65536,potentialQuads)*QUAD_WORK_BYTES+nativeModels.length*64L);}
         public VoxelTile bake() {return bake(true);}
         /** The same cells, materials and light without native model detail: every block is its full-cell proxy. */
         public VoxelTile bakePreview() {return bake(false);}
