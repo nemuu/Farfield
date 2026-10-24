@@ -1109,7 +1109,7 @@ public final class LodRenderer implements AutoCloseable {
             ResidentMesh old = before < 0 ? null : gpuResidentOrder.get(before);
             boolean admitted = stableSlots.replace(key,now == null || now.bytes() == 0 ? List.of() : now.parts());
             int index = stableSlots.nodeId(key);
-            if (now != null && admitted) {gpuReadyKeys = gpuReadyKeys.with(key);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);}
+            if (now != null && admitted) {gpuReadyKeys = gpuReadyKeys.with(key);if(now.receipt()!=null)now.receipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.GPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);}
             else gpuReadyKeys = gpuReadyKeys.without(key);
             if (before >= 0) {
                 dirtyFrameNodes.add(before);
