@@ -117,6 +117,7 @@ final class TerrainCache {
     private final ConcurrentLinkedQueue<Runnable> readContinuations = new ConcurrentLinkedQueue<>();
     private final dev.farfield.client.cache.RemoteCommitQueue remoteIo=new dev.farfield.client.cache.RemoteCommitQueue();
     private final dev.farfield.client.cache.ColumnRecovery.DemandCursor sourceDemand=new dev.farfield.client.cache.ColumnRecovery.DemandCursor();
+    private int sourceDemandX=Integer.MIN_VALUE,sourceDemandZ=Integer.MIN_VALUE;
     /** Accepted capture/source snapshots; farfield.captureBudgetMiB raises it (default 64). */
     private final SnapshotBudget captureBytes=new SnapshotBudget(Math.clamp(Long.getLong("farfield.captureBudgetMiB",64L),64L,1024L)*1024*1024,TerrainWorkExecutor.memoryBudget()),meshBytes=new SnapshotBudget(96L*1024*1024,TerrainWorkExecutor.memoryBudget());
     private final SnapshotBudget nativeAssemblyBytes=new SnapshotBudget(96L*1024*1024,TerrainWorkExecutor.memoryBudget());
@@ -649,6 +650,7 @@ final class TerrainCache {
         if(shuttingDown||remoteSession==null||!remoteSession.equals(token)||remoteLevel!=mc.level
                 ||session==null||!factsIndexReady||mc.player==null)return List.of();
         int x=mc.player.chunkPosition().x(),z=mc.player.chunkPosition().z(),radius=Math.min(64,config.distanceChunks());
+        if(sourceDemandX!=x||sourceDemandZ!=z){sourceDemand.clear();sourceDemandX=x;sourceDemandZ=z;}
         return sourceDemand.demanded(renderer.refinementSourceGaps(),session.minY,session.height,
                 key->key.originChunkX()<=x+radius&&(long)key.originChunkX()+(1<<key.level())>x-radius
                         &&key.originChunkZ()<=z+radius&&(long)key.originChunkZ()+(1<<key.level())>z-radius,knownFactKeys::contains);
@@ -2151,7 +2153,7 @@ final class TerrainCache {
         }
         // Receiving the missing facts is only half the repair. Finish the same
         // visible child group before unrelated detail; queue aging still advances old work.
-        if(rebuildDemandGroups.contains(group))return -1e8+score;
+        if(dev.farfield.client.cache.ColumnRecovery.coversGroup(rebuildDemandGroups,group))return -1e8+score;
         // Keep sibling closure ahead of embellishing an already covered region.
         for(var ancestor=group;;ancestor=ancestor.parent()){
             if(resident.containsKey(ancestor))return 1e8+score;

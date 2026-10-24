@@ -45,9 +45,10 @@ final class RefinementService implements AutoCloseable {
      * hid captured terrain for a minute, until natives completed its far octants.
      */
     static final boolean ESTIMATE_UNDERLAY=ESTIMATE_BASE&&Boolean.getBoolean("farfield.estimateUnderlay");
-    /** The fragment mask keeps underlay coverage in the upper half of each column's 128 section bits. */
-    static final int UNDERLAY_MAX_LEVEL=3;
-    static boolean underlay(LodNodeKey key,boolean estimate){return ESTIMATE_UNDERLAY&&estimate&&key.level()>0&&key.level()<=UNDERLAY_MAX_LEVEL;}
+    /** Ready descendants may replace part of a retained coarse tile across missing intermediate levels. */
+    static final boolean PROGRESSIVE=!"false".equals(System.getProperty("farfield.progressiveRefinement"));
+    static final int UNDERLAY_MAX_LEVEL=GpuHierarchy.ROOT_LEVEL;
+    static boolean underlay(LodNodeKey key,boolean estimate){return key.level()>0&&(PROGRESSIVE||ESTIMATE_UNDERLAY&&estimate&&key.level()<=3);}
     private final Set<LodNodeKey> estimates=java.util.concurrent.ConcurrentHashMap.newKeySet();
     void estimate(LodNodeKey key,boolean estimate){if(estimate)estimates.add(key);else estimates.remove(key);}
     synchronized void sourceAvailable(Collection<LodNodeKey> keys,boolean available){
@@ -127,7 +128,7 @@ final class RefinementService implements AutoCloseable {
                         (key,cost)->RecentDraws.retain(current.workPriority(key,errors.getOrDefault(key,0),cost),used.contains(key)),
                         key->!unavailable.contains(key),
                         key->COMPACT_FALLBACKS&&!drawn.contains(key)&&readyCoverage.descendantsCover(key),
-                        key->ESTIMATE_BASE&&estimates.contains(key),key->underlay(key,estimates.contains(key)));
+                        key->(PROGRESSIVE||ESTIMATE_BASE)&&estimates.contains(key),key->restoring.isEmpty()&&underlay(key,estimates.contains(key)));
                 // Visibility governs new work; real current-source GPU residency
                 // can occupy remaining capacity without an offscreen expiry timer.
                 var requests=new LinkedHashSet<LodNodeKey>();

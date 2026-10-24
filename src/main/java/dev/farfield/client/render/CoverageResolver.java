@@ -21,16 +21,30 @@ final class CoverageResolver {
         private Set<LodNodeKey> detailBase,detailReady,detailResult,wantedSplits=Set.of();
         private ScreenSpaceView detailView;
         private long detailRevision;
+        private Set<LodNodeKey> partialReady;
         private final SubtreeCoverage coverage = new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
         private final SceneNodeIndex<Boolean> readyIndex = new SceneNodeIndex<>();
         /** Refine the safe source-distance cut with the same pixel demand as GPU traversal. */
         Set<LodNodeKey> resolve(Set<LodNodeKey> desired, Set<LodNodeKey> ready, Set<LodNodeKey> active,
                                ScreenSpaceView view,
                                java.util.function.ToIntFunction<LodNodeKey> codes,long revision) {
+            return resolve(desired,ready,active,view,codes,revision,key->false,Set.of());
+        }
+        Set<LodNodeKey> resolve(Set<LodNodeKey> desired,Set<LodNodeKey> ready,Set<LodNodeKey> active,ScreenSpaceView view,
+                java.util.function.ToIntFunction<LodNodeKey> codes,long revision,java.util.function.Predicate<LodNodeKey> underlay,Set<LodNodeKey> currentReady){
             Set<LodNodeKey> base=resolve(desired,ready,active);
-            if(detailBase==base&&detailReady==ready&&detailRevision==revision&&view.similar(detailView))return detailResult;
+            if(detailBase==base&&detailReady==ready&&detailRevision==revision&&partialReady==currentReady&&view.similar(detailView))return detailResult;
             var selected=new HashSet<LodNodeKey>();var wanted=new HashSet<LodNodeKey>();
             for(var key:base)refine(key,ready,view,codes,selected,wanted);
+            for(var parent:new ArrayList<>(selected))if(underlay.test(parent)&&view.refine(parent,codes.applyAsInt(parent))){
+                readyIndex.under(parent,(below,ignored)->{
+                    if(below.level()>=parent.level()||!currentReady.contains(below))return;
+                    for(var a=below.parent();a.level()<parent.level();a=a.parent())
+                        if(currentReady.contains(a)&&!view.refine(a,codes.applyAsInt(a)))return;
+                    selected.add(below);
+                });
+            }
+            partialReady=currentReady;
             if(selected.equals(base))detailResult=base;
             else if(!selected.equals(detailResult))detailResult=Set.copyOf(selected);
             detailBase=base;detailReady=ready;detailView=view;detailRevision=revision;wantedSplits=wanted;
@@ -95,7 +109,7 @@ final class CoverageResolver {
             if(present)readyIndex.put(key,Boolean.TRUE);else readyIndex.remove(key);
         }
         void clear() {
-            desired=ready=active=result=detailBase=detailReady=detailResult=null;detailView=null;wantedSplits=Set.of();coverage.clear();readyIndex.clear();
+            desired=ready=active=result=detailBase=detailReady=detailResult=partialReady=null;detailView=null;wantedSplits=Set.of();coverage.clear();readyIndex.clear();
         }
     }
 

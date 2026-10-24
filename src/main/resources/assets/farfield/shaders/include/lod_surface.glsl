@@ -143,7 +143,7 @@ bool columnIsReady(ivec2 chunk, ivec3 cameraInteger, vec3 cameraFraction, float 
     vec2 horizontal = vec2(sectionDistance(worldChunk.x, cameraInteger.x, cameraFraction.x),
                            sectionDistance(worldChunk.y, cameraInteger.z, cameraFraction.z));
     if (dot(horizontal, horizontal) >= radius * radius) return false;
-    uvec4 ready = texelFetch(SectionReadiness, int(maskInfo.x) + chunk.y * span + chunk.x);
+    uvec4 ready = texelFetch(SectionReadiness, int(maskInfo.x) + (chunk.y * span + chunk.x) * 2);
     // A boundary may be either a top or a bottom face. With no mesh normals,
     // require both neighbours ready so clipping never removes the only surface.
     float sectionY = lodLocalPosition.y / 16.0;
@@ -184,11 +184,10 @@ bool nativeTerrainCovers() {
     return neighbour == chunk || columnIsReady(neighbour, cameraInteger, cameraFraction, radius);
 }
 
-// farfield.estimateUnderlay: bits 64..127 mark sections drawn by an estimate's ready descendants beneath it.
-// Only tiles of at most 8 chunks carry them. A face on a section boundary belongs to the cell behind it, so an
+// Progressive coverage uses a separate 128-bit plane for current ready descendants at every stored level. A face on a section boundary belongs to the cell behind it, so an
 // estimate's ground over a section real terrain owns is clipped, while its walls next to uncovered sections stay.
 bool underlayCovers() {
-    if (maskInfo.x == 0u || maskInfo.y > 8u) return false;
+    if (maskInfo.x == 0u) return false;
     uint face = materialInfo.y;
     vec3 inward = face == 0u ? vec3(0.01, 0.0, 0.0) : face == 1u ? vec3(-0.01, 0.0, 0.0)
                 : face == 2u ? vec3(0.0, 0.01, 0.0) : face == 3u ? vec3(0.0, -0.01, 0.0)
@@ -196,10 +195,10 @@ bool underlayCovers() {
     vec3 owner = lodLocalPosition + inward;
     int span = int(maskInfo.y);
     ivec2 chunk = clamp(ivec2(floor(owner.xz / 16.0)), ivec2(0), ivec2(span - 1));
-    int section = int(floor(owner.y / 16.0)) + 1;
-    if (section < 0 || section >= 64) return false;
-    uvec4 bits = texelFetch(SectionReadiness, int(maskInfo.x) + chunk.y * span + chunk.x);
-    return ((section < 32 ? bits.z : bits.w) & (1u << uint(section & 31))) != 0u;
+    int section = int(floor(owner.y / 16.0));
+    if (section < 0 || section >= 128) return false;
+    uvec4 bits = texelFetch(SectionReadiness, int(maskInfo.x) + (chunk.y * span + chunk.x) * 2 + 1);
+    return (bits[section >> 5] & (1u << uint(section & 31))) != 0u;
 }
 
 void main() {

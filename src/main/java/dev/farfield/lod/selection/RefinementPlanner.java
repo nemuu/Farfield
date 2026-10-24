@@ -124,14 +124,14 @@ public final class RefinementPlanner {
         // Growth reserve applies to optional refinements. Required coverage may use
         // the full budget, otherwise a smaller child group can displace an untouched base node.
         for(Node n:base)if(n.bytes<=budget-bytes){selected.add(n.key);bytes+=n.bytes;pending.add(n);}else {deferred++;budgetGroups++;}
-        // The coarsest real nodes below a missing intermediate are the ones the GPU draws beneath the estimate.
+        // Admit the coarsest available descendants across a missing intermediate while retaining base coverage.
         var below=new ArrayDeque<Node>();
-        for(Node n:base)if(selected.contains(n.key)&&underlay.test(n.key)){
+        for(Node n:base)if(selected.contains(n.key)&&underlay.test(n.key)&&refine.test(n.key)&&hasMissingGeometry(n)){
             for(Node child:n.children)if(child!=null)below.push(child);
             while(!below.isEmpty()){
                 Node child=below.pop();
                 if(child.bytes<0){for(Node next:child.children)if(next!=null)below.push(next);continue;}
-                if(estimate.test(child.key)||selected.contains(child.key))continue;
+                if(estimate.test(child.key)&&!estimate.test(n.key)||selected.contains(child.key))continue;
                 if(child.bytes>fillBudget-bytes){deferred++;budgetGroups++;continue;}
                 selected.add(child.key);bytes+=child.bytes;rank(child,priority,work);pending.add(child);
             }
@@ -165,6 +165,10 @@ public final class RefinementPlanner {
         }
         return new Plan(Set.copyOf(selected),bytes,complete,deferred,Collections.unmodifiableSet(requests),coverageBytes,Collections.unmodifiableSet(gaps),
                 new Status(sourceGroups,budgetGroups,missingChildren,unavailableChildren,fallbackBytes,bytes-fallbackBytes));
+    }
+    private static boolean hasMissingGeometry(Node node){
+        for(var child:node.children)if(child==null||child.bytes<0)return true;
+        return false;
     }
     private static void rank(Node n,ToDoubleFunction<LodNodeKey> priority,GroupPriority work){
         n.rank=priority.applyAsDouble(n.key);
