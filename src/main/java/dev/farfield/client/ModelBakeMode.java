@@ -19,7 +19,7 @@ public final class ModelBakeMode {
     public static boolean needsNativeScan(boolean backgroundSafe,int scale){return backgroundSafe&&scale==1&&!shared();}
     public static String cacheSuffix(Mode mode,boolean nativeDetailRequested){
         if(!nativeDetailRequested)return "-proxy-v1";
-        return mode==Mode.SHARED?"-shared-model-v2":"";
+        return mode==Mode.SHARED?"-shared-model-v3":"";
     }
     public static String cacheSuffix(){return cacheSuffix(MODE,Boolean.parseBoolean(System.getProperty("farfield.nativeDetail","true")));}
 }

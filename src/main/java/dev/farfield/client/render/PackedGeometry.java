@@ -42,6 +42,15 @@ public final class PackedGeometry {
                 for(int i=0;i<quadCount;i++)if(Integer.compareUnsigned(header.getInt(20+i*8),entries)>=0)
                     throw new IllegalArgumentException("Invalid geometry dictionary index");
             }
+            if(format==PagedGeometryCodec.INLINE_TINT){
+                if(data==null||data.length<16)throw new IllegalArgumentException("Truncated inline tint palette");
+                var header=ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);int colors=header.getInt(4);
+                if(colors<1||colors>8||header.getInt(0)!=4+quadCount*2)throw new IllegalArgumentException("Invalid inline tint palette");
+                payload+=16L+colors*4L;
+                if(payload>data.length)throw new IllegalArgumentException("Truncated inline tint colors");
+                for(int i=0;i<quadCount;i++)if((header.getInt(20+i*8)>>>29)>=colors)
+                    throw new IllegalArgumentException("Invalid inline tint index");
+            }
             if (quadCount <= 0 || bytes <= 0 || (bytes & 63) != 0
                     || rectangle!=((format&3)==1||(format&3)==2)
                     || detailAttributes!=((format&3)==3||(format&12)!=0)
@@ -94,7 +103,7 @@ public final class PackedGeometry {
         public int metadataOffset() { return PagedGeometryCodec.metadataOffset(format); }
         public int stride() { return PagedGeometryCodec.stride(format); }
         public int materialCount() {return materialCount;}
-        public int materialOffset(int index) {return format==PagedGeometryCodec.DICTIONARY?16+quadCount*8+index*8:index*stride()+metadataOffset();}
+        public int materialOffset(int index) {return format==PagedGeometryCodec.DICTIONARY?16+quadCount*8+index*8:(format==PagedGeometryCodec.INLINE_TINT?16:0)+index*stride()+metadataOffset();}
     }
 
     /** token = local material ID << 3 | face; encoded layer is the original baked layer. */

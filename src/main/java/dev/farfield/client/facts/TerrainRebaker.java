@@ -61,6 +61,12 @@ public final class TerrainRebaker {
     private record Resources(long generation,Function<BlockState,BlockStateModel> models,Map<String,KeyResolution> keys,
                              Map<BlockState,StateResources> states,Map<String,Biome> biomes) {}
     private volatile Resources resources;
+    private BakeRegistry numericRegistry;
+    private synchronized BakeRegistry numericRegistry(long generation){
+        if(numericRegistry==null||numericRegistry.generation!=generation)numericRegistry=new BakeRegistry(generation);
+        return numericRegistry;
+    }
+
     /** Scan cells and freeze native models on the bake worker instead of the client thread (default off). */
     public static final boolean OFFTHREAD_SCAN=dev.farfield.client.ExecutionDefaults.enabled("farfield.offthreadPrepare");
     /**
@@ -163,8 +169,8 @@ public final class TerrainRebaker {
     /** Any thread: adds the block-state and biome keys of assembled facts that the published snapshot does not resolve yet. */
     public void collectMissing(WorldSectionFacts facts,java.util.Set<String> states,java.util.Set<String> biomes){
         var r=resources;boolean stale=r==null||r.generation!=MaterialResolver.generation();
-        for(String key:facts.blockStates())if(!key.equals("minecraft:air")&&(stale||!r.keys.containsKey(key)))states.add(key);
-        for(String key:facts.biomes())if(key!=null&&(stale||!r.biomes.containsKey(key)))biomes.add(key);
+        for(String key:facts.blockKeys())if(!key.equals("minecraft:air")&&(stale||!r.keys.containsKey(key)))states.add(key);
+        for(String key:facts.biomeKeys())if(key!=null&&(stale||!r.biomes.containsKey(key)))biomes.add(key);
     }
     /** Any thread: adds this core's block-state and biome keys that the published snapshot does not resolve yet. */
     public void collectMissing(dev.farfield.lod.facts.CoreSectionSource core,java.util.Set<String> states,java.util.Set<String> biomes){
@@ -229,7 +235,7 @@ public final class TerrainRebaker {
         var resolvedStates=new HashMap<String,BlockState>();resolvedStates.put("minecraft:air",Blocks.AIR.defaultBlockState());
         var keys=new IdentityHashMap<BlockState,String>();var templates=new IdentityHashMap<BlockState,MaterialResolver.CaptureTemplate>();
         var tints=new IdentityHashMap<BlockState,List<BlockTintSource>>();var fluidModels=new IdentityHashMap<Fluid,FluidModel>();
-        for(var key:facts.blockStates()){
+        for(var key:facts.blockKeys()){
             if(resolvedStates.containsKey(key))continue;
             var resolution=r.keys.get(key);if(resolution==null)return null;
             resolvedStates.put(key,resolution.state());
@@ -241,11 +247,11 @@ public final class TerrainRebaker {
             }
         }
         var biomes=new HashMap<String,Biome>();
-        for(var key:facts.biomes()){if(biomes.containsKey(key))continue;var biome=r.biomes.get(key);if(biome==null)return null;biomes.put(key,biome);}
+        for(var key:facts.biomeKeys()){if(biomes.containsKey(key))continue;var biome=r.biomes.get(key);if(biome==null)return null;biomes.put(key,biome);}
         var sections=List.of(facts);boolean coarse=scale>1,skipNative=coarse||dev.farfield.client.ModelBakeMode.shared();
         return new PreparedBake(sections,r.generation,java.util.Collections.unmodifiableMap(resolvedStates),Map.copyOf(biomes),Map.copyOf(keys),
                 Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tints),new BlockStateModel[skipNative?0:4096],true,cardinal,coarse?0:blend,fallback,
-                0,skipNative?0:estimateQuads(sections,resolvedStates),ambientOcclusion,scale,skipNative?null:r.models);
+                0,skipNative?0:estimateQuads(sections,resolvedStates),ambientOcclusion,scale,skipNative?null:r.models,numericRegistry(r.generation));
     }
     public boolean preparationWaitingForModels() { return preparing!=null && preparing.modelsPending; }
     public void cancelPreparation() { requireClientThread(); preparing=null; }
@@ -302,15 +308,17 @@ public final class TerrainRebaker {
             this.input=List.copyOf(input);this.scale=scale;this.deferScan=deferScan;
             sections=input.stream().sorted(java.util.Comparator.comparingInt(f->f.key().y())).toList();
             var first=sections.getFirst();
+            var stateNames=new java.util.LinkedHashSet<String>();var biomeNames=new java.util.LinkedHashSet<String>();
             for(int i=0;i<sections.size();i++) {
                 var fact=sections.get(i);
                 if(fact.key().level()!=0 || fact.key().x()!=first.key().x() || fact.key().z()!=first.key().z()
                         || fact.key().y()!=first.key().y()+i || fact.dimensionMinY()!=first.dimensionMinY()
                         || fact.dimensionHeight()!=first.dimensionHeight() || fact.hasSky()!=first.hasSky())
                     throw new IllegalArgumentException("Inconsistent source column");
-                java.util.Collections.addAll(stateKeys,fact.blockStates());
-                java.util.Collections.addAll(biomeKeys,fact.biomes());
+                for(var name:fact.blockKeys())stateNames.add(name);
+                for(var name:fact.biomeKeys())biomeNames.add(name);
             }
+            stateKeys.addAll(stateNames);biomeKeys.addAll(biomeNames);
             resolvedStates.putIfAbsent("minecraft:air",Blocks.AIR.defaultBlockState());
             world=new FactsWorld(sections,resolvedStates,resolvedBiomes,cardinal,scale>1?0:blend,fallback,scale);
             originX=first.key().x()*16;originZ=first.key().z()*16;minY=first.key().originBlockY();
@@ -335,7 +343,6 @@ public final class TerrainRebaker {
                 resolutions.put(key,new KeyResolution(state,List.copyOf(added),List.copyOf(addedKeys)));
             }
             if(stateCursor<stateKeys.size())return false;
-            world.resolvePalettes();
             while(biomeCursor<biomeKeys.size() && operations++<96 && System.nanoTime()<deadline) {
                 String key=biomeKeys.get(biomeCursor++);resolvedBiomes.computeIfAbsent(key,TerrainRebaker.this::biome);
             }
@@ -379,7 +386,7 @@ public final class TerrainRebaker {
             return new PreparedBake(sections,generation,java.util.Collections.unmodifiableMap(new HashMap<>(resolvedStates)),
                     Map.copyOf(resolvedBiomes),Map.copyOf(keys),Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tintSources),
                     nativeModels,backgroundSafe,cardinal,scale>1?0:blend,fallback,snapshots.estimatedBytes(),potentialQuads,ambientOcclusion,scale,
-                    backgroundSafe&&scale==1?deferredModels:null);
+                    backgroundSafe&&scale==1?deferredModels:null,numericRegistry(generation));
         }
     }
     /** Scheduling estimate for a deferred scan: six faces per model cell, sixteen per fluid cell. */
@@ -447,11 +454,13 @@ public final class TerrainRebaker {
         private final Biome fallback;
         private final long modelBytes,potentialQuads;
         private final Function<BlockState,BlockStateModel> deferredModels;
+        private final BakeRegistry.View numericRegistry;
         private PreparedBake(List<WorldSectionFacts> sections,long generation,Map<String,BlockState> states,Map<String,Biome> biomes,
                              Map<BlockState,String> keys,Map<BlockState,MaterialResolver.CaptureTemplate> templates,Map<Fluid,FluidModel> fluidModels,
                              BlockColors colors,BlockStateModel[] nativeModels,boolean backgroundSafe,CardinalLighting cardinal,int blend,Biome fallback,
-                             long modelBytes,long potentialQuads,boolean ambientOcclusion,int scale,Function<BlockState,BlockStateModel> deferredModels) {
+                             long modelBytes,long potentialQuads,boolean ambientOcclusion,int scale,Function<BlockState,BlockStateModel> deferredModels,BakeRegistry registry) {
             this.deferredModels=deferredModels;
+            this.numericRegistry=backgroundSafe?registry.view(states,biomes):null;
             this.sections=sections;this.generation=generation;this.states=states;this.biomes=biomes;this.keys=keys;this.templates=templates;
             this.fluidModels=fluidModels;this.colors=colors;this.nativeModels=nativeModels;this.backgroundSafe=backgroundSafe;
             this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;this.modelBytes=modelBytes;this.potentialQuads=potentialQuads;
@@ -481,8 +490,15 @@ public final class TerrainRebaker {
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
             long stage=System.nanoTime(),detailNanos=0;
             var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback,scale);
-            world.resolvePalettes();world.extrapolateUnknownLight=preview;
-            if(numeric)world.numeric=new NumericBakeInput(sections,LIT_FRONTIER,(section,id)->world.palettes[section][id]!=null);
+            world.extrapolateUnknownLight=preview;
+            if(numeric&&numericRegistry!=null&&Boolean.parseBoolean(System.getProperty("farfield.sharedTintPages","true")))world.sharedTints=numericRegistry.tints();
+            if(numeric&&numericRegistry!=null&&Boolean.parseBoolean(System.getProperty("farfield.globalBakeIds","true")))
+                world.numeric=new NumericBakeInput(sections,LIT_FRONTIER,numericRegistry);
+            else {
+                world.resolvePalettes();
+                if(numeric)world.numeric=new NumericBakeInput(sections,LIT_FRONTIER,(section,id)->world.palettes[section][id]!=null);
+            }
+            try {
             var first=sections.getFirst();int minY=first.key().originBlockY(),height=sections.size()*16;
             int originX=first.key().x()*16,originZ=first.key().z()*16;
             stage=bakeStage(0,stage);
@@ -515,19 +531,33 @@ public final class TerrainRebaker {
                 details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1,
                         new ModelBlockRenderer(ambientOcclusion,false,colors),new FluidRenderer(new FluidStateModelSet(fluidModels,fallbackFluid)),access);
             } else details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1);
-            var captures=numeric&&Boolean.parseBoolean(System.getProperty("farfield.paletteCapture","true"))?capturePalettes(world.palettes):null;
+            boolean bindCaptures=numeric&&Boolean.parseBoolean(System.getProperty("farfield.paletteCapture","true"));
+            var captureWork=bindCaptures&&world.numeric.global()?CaptureWorkspace.acquire(world.numeric.states().length):null;
+            try {
+            var captures=bindCaptures?(captureWork!=null?captureWork.rows:capturePalettes(world.palettes)):null;
             var pos=new BlockPos.MutableBlockPos();var neighbour=new BlockPos.MutableBlockPos();
             for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
                 pos.set(originX+x,minY+y,originZ+z);
                 int numericIndex=numeric?NumericBakeInput.coreIndex(x,y,z):-1;
-                int sourceId=captures!=null?NumericBakeInput.block(world.numeric.cell(numericIndex)):NumericBakeInput.UNKNOWN;
-                var capture=captures!=null&&sourceId!=NumericBakeInput.UNKNOWN?captures[y>>4][sourceId]:null;
-                var state=captures!=null?(capture==null?null:capture.state):numeric?world.coreState(numericIndex,y>>4):world.resolvedState(pos);String key=null;
+                var state=numeric?world.coreState(numericIndex,y>>4):world.resolvedState(pos);String key=null;
                 if(state==null){
                     key=world.sourceState(pos);
                     if(key==null)throw new IllegalArgumentException("Unknown source inside section core at "+pos);
                 }
                 if(state!=null && state.isAir())continue;
+                CaptureState capture=null;
+                if(captures!=null&&state!=null){
+                    int sourceId=NumericBakeInput.block(world.numeric.cell(numericIndex)),section=world.numeric.global()?0:y>>4;
+                    capture=captures[section][sourceId];
+                    if(capture==null){
+                        capture=new CaptureState(state,templates.get(state));
+                        if(captureWork!=null)captureWork.record(sourceId);
+                        captures[section][sourceId]=capture;
+                        if(!state.getFluidState().isEmpty()){
+                            var legacy=state.getFluidState().createLegacyBlock();capture.fluid=new CaptureState(legacy,templates.get(legacy));
+                        }
+                    }
+                }
                 boolean entityProxy=state!=null && state.hasBlockEntity() && state.getRenderShape()==RenderShape.INVISIBLE;
                 boolean visible=state==null || entityProxy || state.getRenderShape()!=RenderShape.INVISIBLE;
                 boolean hasFluid=state!=null && !state.getFluidState().isEmpty();
@@ -555,6 +585,8 @@ public final class TerrainRebaker {
             bakeStage(4,stage);BAKE_STAGE_NANOS.incrementAndGet(5);
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during bake");
             return tile;
+            } finally {if(captureWork!=null)captureWork.close();}
+            } finally {if(world.numeric!=null)world.numeric.close();}
         }
         private static long bakeStage(int index,long started){long now=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(index,now-started);return now;}
         /**
@@ -578,6 +610,26 @@ public final class TerrainRebaker {
                 }
             }
             return result;
+        }
+        private static final ThreadLocal<CaptureWorkspace> CAPTURE_WORK=ThreadLocal.withInitial(CaptureWorkspace::new);
+        private static final class CaptureWorkspace implements AutoCloseable {
+            final CaptureState[][] rows={new CaptureState[0]};
+            int[] used=new int[0];int count;boolean active;
+            static CaptureWorkspace acquire(int capacity){
+                var value=CAPTURE_WORK.get();if(value.active)value=new CaptureWorkspace();
+                if(value.rows[0].length<capacity)value.rows[0]=new CaptureState[capacity];
+                value.active=true;return value;
+            }
+            void record(int id){
+                if(count==used.length)used=java.util.Arrays.copyOf(used,Math.max(16,count*2));
+                used[count++]=id;
+            }
+            public void close(){
+                for(int i=0;i<count;i++)rows[0][used[i]]=null;
+                count=0;active=false;
+                if(rows[0].length>65536)rows[0]=new CaptureState[0];
+                if(used.length>65536)used=new int[0];
+            }
         }
         private static final class CaptureState {
             final BlockState state;final MaterialResolver.CaptureTemplate template;final boolean constant;
@@ -668,7 +720,11 @@ public final class TerrainRebaker {
             TintSlice(int y){this.y=y;}
             void reset(int y){this.y=y;queries=0;built=false;java.util.Arrays.fill(valid,0);}
         }
-        private static final class RawTintPlane {final int[] colors=new int[1024];final long[] valid=new long[16];}
+        private TintPageCache sharedTints;
+        private static final class RawTintPlane {
+            final int[] colors;final long[] valid;final TintPageCache.Page[] pages;
+            RawTintPlane(boolean shared){colors=shared?null:new int[1024];valid=shared?null:new long[16];pages=shared?new TintPageCache.Page[4]:null;}
+        }
         private FactsWorld(List<WorldSectionFacts> sections,Map<String,BlockState> states,Map<String,Biome> biomes,
                            CardinalLighting cardinal,int blend,Biome fallback,int scale) {
             this.sections=sections;first=sections.getFirst();this.states=states;this.biomes=biomes;
@@ -700,12 +756,14 @@ public final class TerrainRebaker {
                 int index=numeric.index(pos.getX(),pos.getY(),pos.getZ());
                 if(index>=0){
                     int id=NumericBakeInput.block(numeric.cell(index));
-                    return id==NumericBakeInput.OUTSIDE?Blocks.AIR.defaultBlockState():id==NumericBakeInput.UNKNOWN?null:palettes[numeric.sectionAt(pos.getY())][id];
+                    return id==NumericBakeInput.OUTSIDE?Blocks.AIR.defaultBlockState():id==NumericBakeInput.UNKNOWN?null:numeric.global()?numeric.state(id):palettes[numeric.sectionAt(pos.getY())][id];
                 }
             }
             if(outsideHeight(pos))return Blocks.AIR.defaultBlockState();
             int section=sectionIndex(pos);var facts=sections.get(section);
             if(!contains(facts,pos))return null;
+            if(numeric!=null&&numeric.global())return numeric.state(NumericBakeInput.block(numeric.mappedSample(section,pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16)));
+            resolvePalettes();
             int id=facts.blockIdAt(pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16);
             return id<0?null:palettes[section][id];
         }
@@ -744,15 +802,17 @@ public final class TerrainRebaker {
         }
         private BlockState coreState(int index,int section){
             int id=NumericBakeInput.block(numeric.cell(index));
-            return id==NumericBakeInput.UNKNOWN?null:palettes[section][id];
+            return id==NumericBakeInput.UNKNOWN?null:numeric.global()?numeric.state(id):palettes[section][id];
         }
         private Biome resolvedBiome(BlockPos pos){
             if(numeric!=null){
                 int index=numeric.index(pos.getX(),pos.getY(),pos.getZ());
-                if(index>=0){int id=NumericBakeInput.biome(numeric.cell(index));return id==NumericBakeInput.UNKNOWN?null:biomePalettes[numeric.sectionAt(pos.getY())][id];}
+                if(index>=0){int id=NumericBakeInput.biome(numeric.cell(index));return id==NumericBakeInput.UNKNOWN?null:numeric.global()?numeric.resolvedBiome(id):biomePalettes[numeric.sectionAt(pos.getY())][id];}
             }
             int section=sectionIndex(pos);var facts=sections.get(section);
             if(!contains(facts,pos))return null;
+            if(numeric!=null&&numeric.global())return numeric.resolvedBiome(NumericBakeInput.biome(numeric.mappedSample(section,pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16)));
+            resolvePalettes();
             int id=facts.biomeIdAt(pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16);
             return id<0?null:biomePalettes[section][id];
         }
@@ -763,7 +823,16 @@ public final class TerrainRebaker {
             var plane=planes.get(biome);
             if(plane==null){
                 if(planes.size()>=32)return resolver.getColor(biome,x*(double)scale+(scale-1)*.5,z*(double)scale+(scale-1)*.5);
-                plane=new RawTintPlane();planes.put(biome,plane);
+                plane=new RawTintPlane(sharedTints!=null);planes.put(biome,plane);
+            }
+            if(plane.pages!=null){
+                int pageIndex=(dx>>4)|((dz>>4)<<1);var page=plane.pages[pageIndex];
+                if(page==null){
+                    page=sharedTints.page(resolver,biome,scale,first.key().x()+(dx>>4),first.key().z()+(dz>>4),
+                            (sx,sz)->resolver.getColor(biome,sx*(double)scale+(scale-1)*.5,sz*(double)scale+(scale-1)*.5));
+                    plane.pages[pageIndex]=page;
+                }
+                return page.color((dx&15)+((dz&15)<<4));
             }
             int index=dx+dz*32;long bit=1L<<(index&63);
             if((plane.valid[index>>>6]&bit)==0){

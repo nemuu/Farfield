@@ -15,7 +15,7 @@ import java.util.zip.CRC32C;
 
 /** Disposable, resource-scoped node/part cache. All database calls belong to the serial I/O owner. */
 public final class GeometryPageStore {
-    private static final int MAGIC=0x46464750,VERSION=5,ABI=6,HEADER=40,MAX_BYTES=32*1024*1024;
+    private static final int MAGIC=0x46464750,VERSION=6,ABI=7,HEADER=40,MAX_BYTES=32*1024*1024;
     private static final long LIMIT=Math.clamp(Long.getLong("farfield.geometryCacheMiB",512),0L,4096L)*1024*1024;
     private final WorldDatabase db;
     private final long byteLimit;

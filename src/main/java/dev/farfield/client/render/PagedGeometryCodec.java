@@ -7,16 +7,17 @@ import java.util.List;
 
 /** Byte-exact word streams, with shape and corner attributes independent. */
 final class PagedGeometryCodec {
-    static final int ABI = 3, FULL = 0, RECT = 1, GRID = 2, LEGACY_DETAIL = 3;
+    static final int ABI = 4, FULL = 0, RECT = 1, GRID = 2, LEGACY_DETAIL = 3;
     static final int COLORS = 4, LIGHTS = 8, COLORS_RGB = 32;
     static final boolean COLOR_PACKING = !Boolean.getBoolean("farfield.disableColorPacking");
-    static final int DICTIONARY = 18;
+    static final int DICTIONARY = 18, INLINE_TINT = 66;
+    static final boolean INLINE_TINT_ENABLED=Boolean.parseBoolean(System.getProperty("farfield.inlineTintGeometry","true"));
     static final boolean DICTIONARY_ENABLED = Boolean.parseBoolean(System.getProperty("farfield.geometryDictionary","true"));
     static final boolean ENABLED = !Boolean.getBoolean("farfield.legacyGeometry");
     private PagedGeometryCodec() {}
 
     static int stride(int format) {
-        if(format==DICTIONARY)return 8;
+        if(format==DICTIONARY||format==INLINE_TINT)return 8;
         if (format < 0 || (format & ~47)!=0 || (format & 3) == 3 && format != LEGACY_DETAIL
                 || (format & COLORS_RGB)!=0 && (format & COLORS)==0)
             throw new IllegalArgumentException("Invalid geometry format: " + format);
@@ -76,9 +77,16 @@ final class PagedGeometryCodec {
             int end=first+1;
             while(end<limit&&formats[order[end]]==f&&(((view.metadata(order[end])>>>27)&3)==2)==alpha)end++;
             int size=Math.addExact((end-first)*stride,63)&~63;
+            if(INLINE_TINT_ENABLED&&f==GRID){
+                int[] colors=inlineColors(view,order,first,end);
+                if(colors!=null){
+                    int inlineSize=(16+(end-first)*8+colors.length*4+63)&~63;
+                    if(inlineSize<size){f=INLINE_TINT;size=inlineSize;}
+                }
+            }
             if(DICTIONARY_ENABLED&&f==GRID&&end-first>=64) {
-                var attributes=new AttributeDictionary(end-first);
-                for(int i=first;i<end;i++)attributes.intern(attribute(view,order[i]));
+                var attributes=new PartAttributes(view,end-first);
+                for(int i=first;i<end;i++)attributes.intern(view,order[i]);
                 int dictionarySize=(16+(end-first)*8+attributes.size()*8+63)&~63;
                 if(dictionarySize+64<=size){f=DICTIONARY;size=dictionarySize;}
             }
@@ -94,20 +102,63 @@ final class PagedGeometryCodec {
     static void writePart(ByteBuffer out,QuadMesh mesh,int[] words,GeometryEncoder.PackedPart part,int[] order) {writePart(out,new QuadView(mesh,words,null),part,order);}
     static void writePart(ByteBuffer out,QuadView view,GeometryEncoder.PackedPart part,int[] order) {
         int end=part.sourceQuad()+part.quadCount();
+        if(part.format()==INLINE_TINT){
+            int[] colors=inlineColors(view,order,part.sourceQuad(),end);
+            if(colors==null)throw new IllegalArgumentException("Inline tint palette no longer fits");
+            out.putInt(4+part.quadCount()*2).putInt(colors.length).putLong(0);
+            for(int i=part.sourceQuad();i<end;i++){
+                int quad=order[i],color=view.color(quad),index=0;
+                while(colors[index]!=color)index++;
+                out.putInt(view.grid(quad)).putInt(view.metadata(quad)|(index<<29));
+            }
+            for(int color:colors)out.putInt(color);
+            return;
+        }
         if(part.format()!=DICTIONARY){for(int i=part.sourceQuad();i<end;i++)write(out,view,order[i],part.format());return;}
-        var dictionary=new AttributeDictionary(part.quadCount());
+        var dictionary=new PartAttributes(view,part.quadCount());
         out.putInt(4+part.quadCount()*2).putInt(0).putLong(0);
         for(int i=part.sourceQuad();i<end;i++) {
-            int q=order[i];long key=attribute(view,q);
-            int index=dictionary.intern(key);
+            int q=order[i];
+            int index=dictionary.intern(view,q);
             out.putInt(view.grid(q)).putInt(index);
         }
         out.putInt(4,dictionary.size());
         for(int i=0;i<dictionary.size();i++)out.putLong(dictionary.key(i));
     }
+    /** Up to eight exact colors fit in the unused top three bits of ordinary grid metadata. */
+    private static int[] inlineColors(QuadView view,int[] order,int first,int end){
+        int[] colors=new int[8];int size=0;
+        for(int i=first;i<end;i++){
+            int quad=order[i];if((view.metadata(quad)&0xe0000000)!=0)return null;
+            int color=view.color(quad),index=0;
+            while(index<size&&colors[index]!=color)index++;
+            if(index==size){if(size==8)return null;colors[size++]=color;}
+        }
+        return java.util.Arrays.copyOf(colors,size);
+    }
+    /** Repeated source IDs bypass hashing; first encounters still deduplicate layer overlays exactly. */
+    private static final class PartAttributes {
+        final int[] remap;
+        final AttributeDictionary dictionary;
+        PartAttributes(QuadView view,int count){
+            int attributes=view.attributeCount();
+            remap=attributes>0&&attributes<=Math.max(256,count*4)?new int[attributes]:null;
+            if(remap!=null)java.util.Arrays.fill(remap,-1);
+            dictionary=new AttributeDictionary(count);
+        }
+        int intern(QuadView view,int quad){
+            int source=remap==null?-1:view.attributeId(quad);
+            if(source<0)return dictionary.intern(attribute(view,quad));
+            int value=remap[source];
+            if(value<0)remap[source]=value=dictionary.intern(attribute(view,quad));
+            return value;
+        }
+        int size(){return dictionary.size();}
+        long key(int index){return dictionary.key(index);}
+    }
     static void write(ByteBuffer out,QuadMesh mesh,int[] words,int quad,int format) {write(out,new QuadView(mesh,words,null),quad,format);}
     static void write(ByteBuffer out,QuadView view,int quad,int format) {
-        if(format==DICTIONARY)throw new IllegalArgumentException("Dictionary requires a complete part");
+        if(format==DICTIONARY||format==INLINE_TINT)throw new IllegalArgumentException("Palette geometry requires a complete part");
         int base=quad*8,kind=format&3;
         if(kind==LEGACY_DETAIL){
             for(int w=0;w<8;w++)out.putInt(view.word(quad,w));

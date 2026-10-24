@@ -22,13 +22,8 @@ public final class VoxelTile {
     private final int height;
     private final int depth;
     private final int cellSize;
-    private final int[] colors;
+    private final PackedVoxelCells cells;
     private final String[] materialKeys;
-    private final int[] materialIds;
-    private final int[] tints;
-    private final byte[] lights;
-    private final byte[] layers;
-    private final byte[] occlusionMasks;
     private final long[] faceLights;
     private final int[] detailCells;
     private final java.util.BitSet detailed;
@@ -37,8 +32,7 @@ public final class VoxelTile {
     /** Accumulated reduction loss in block units, per octant; -1 is legacy/unknown. */
     private final float[] lodErrors;
     private final boolean knownEmpty;
-    private static final int[] EMPTY_INTS_4096=new int[4096],EMPTY_INTS_512=new int[512];
-    private static final byte[] EMPTY_BYTES_4096=new byte[4096],EMPTY_BYTES_512=new byte[512];
+    private static final PackedVoxelCells EMPTY_CELLS_4096=new PackedVoxelCells(4096),EMPTY_CELLS_512=new PackedVoxelCells(512);
     private static final float[] EMPTY_ERRORS=new float[8];
     /** A certificate, never inferred from a zero-face mesh. Shared channels are private and immutable. */
     public static VoxelTile emptyBrick(int chunkX,int chunkZ,int minY,int cellSize){
@@ -47,8 +41,7 @@ public final class VoxelTile {
     private VoxelTile(int chunkX,int chunkZ,int minY,int width,int height,int depth,int cellSize){
         int count=checkedCellCount(width,height,depth,cellSize);
         this.chunkX=chunkX;this.chunkZ=chunkZ;this.minY=minY;this.width=width;this.height=height;this.depth=depth;this.cellSize=cellSize;
-        colors=count==4096?EMPTY_INTS_4096:count==512?EMPTY_INTS_512:new int[count];materialIds=colors;tints=colors;
-        lights=count==4096?EMPTY_BYTES_4096:count==512?EMPTY_BYTES_512:new byte[count];layers=lights;occlusionMasks=lights;
+        cells=count==4096?EMPTY_CELLS_4096:count==512?EMPTY_CELLS_512:new PackedVoxelCells(count);
         materialKeys=new String[]{""};detailCells=new int[0];detailed=new java.util.BitSet();detailMesh=QuadMesh.empty();
         fluid=null;faceLights=null;lodErrors=EMPTY_ERRORS;knownEmpty=true;
     }
@@ -91,11 +84,14 @@ public final class VoxelTile {
                       int depth, int cellSize, int[] colors, String[] materialKeys,
                       int[] materialIds, int[] tints, byte[] lights, byte[] layers,
                       int[] detailCells, QuadMesh detailMesh, byte[] occlusionMasks, boolean colorOnly) {
-        int count = checkedCellCount(width, height, depth, cellSize);
-        Objects.requireNonNull(colors, "colors");
-        if (colors.length != count) {
-            throw new IllegalArgumentException("Expected " + count + " colors, got " + colors.length);
-        }
+        this(chunkX,chunkZ,minY,width,height,depth,cellSize,
+                PackedVoxelCells.copy(checkedCellCount(width,height,depth,cellSize),materialKeys,colors,materialIds,tints,lights,layers,occlusionMasks,colorOnly),
+                checkedMaterialKeys(materialKeys),detailCells,detailMesh,null);
+    }
+    private VoxelTile(int chunkX,int chunkZ,int minY,int width,int height,int depth,int cellSize,
+                      PackedVoxelCells cells,String[] materialKeys,int[] detailCells,QuadMesh detailMesh,long[] faceLights){
+        int count=checkedCellCount(width,height,depth,cellSize);
+        if(cells.size()!=count)throw new IllegalArgumentException("Cell count does not match dimensions");
         Objects.requireNonNull(detailCells, "detailCells");
         this.detailMesh = Objects.requireNonNull(detailMesh, "detailMesh");
         if (detailCells.length > count || detailMesh.quadCount() > MAX_DETAIL_QUADS
@@ -123,51 +119,41 @@ public final class VoxelTile {
                 throw new IllegalArgumentException("Detail geometry extends outside the tile's model-overhang allowance");
             }
         }
-        this.chunkX = chunkX;
-        this.chunkZ = chunkZ;
-        this.minY = minY;
-        this.width = width;
-        this.height = height;
-        this.depth = depth;
-        this.cellSize = cellSize;
-        this.fluid = null;
-        this.knownEmpty = false;
-        this.lodErrors = new float[8];
-        this.faceLights = null;
-        this.colors = colors.clone();
-        this.materialKeys = checkedMaterialKeys(materialKeys);
-        if (colorOnly) {
-            this.materialIds = new int[count];
-            this.tints = this.colors.clone();
-            this.lights = new byte[count];
-            for (int i = 0; i < count; i++) if (this.colors[i] != 0) this.lights[i] = (byte) 0xf0;
-            this.layers = new byte[count];
-        } else {
-            Objects.requireNonNull(materialIds, "materialIds");
-            Objects.requireNonNull(tints, "tints");
-            Objects.requireNonNull(lights, "lights");
-            Objects.requireNonNull(layers, "layers");
-            if (materialIds.length != count || tints.length != count || lights.length != count || layers.length != count) {
-                throw new IllegalArgumentException("Every voxel channel must match the cell count");
-            }
-            this.materialIds = materialIds.clone();
-            this.tints = tints.clone();
-            this.lights = lights.clone();
-            this.layers = layers.clone();
-            for (int i = 0; i < count; i++) {
-                if (this.materialIds[i] < 0 || this.materialIds[i] >= this.materialKeys.length
-                        || Byte.toUnsignedInt(this.layers[i]) > 2) {
-                    throw new IllegalArgumentException("Invalid material or render layer at cell " + i);
-                }
-            }
+        this.chunkX=chunkX;this.chunkZ=chunkZ;this.minY=minY;this.width=width;this.height=height;this.depth=depth;this.cellSize=cellSize;
+        this.cells=cells;this.materialKeys=materialKeys;this.faceLights=faceLights;
+        this.fluid=null;this.knownEmpty=false;this.lodErrors=new float[8];
+    }
+
+    /**
+     * Single-owner capture buffer. build transfers the buffers and seals this builder;
+     * every subsequent write fails, so a frozen tile never needs channel-sized clones.
+     */
+    public static final class Builder {
+        private final PackedVoxelCells cells;
+        private final long[] faces;
+        private boolean sealed;
+        private int maxMaterial;
+        public Builder(int count){
+            if(count<1||count>MAX_CELLS)throw new IllegalArgumentException("Invalid capture cell count");
+            cells=new PackedVoxelCells(count);faces=new long[count];
         }
-        if (occlusionMasks != null && occlusionMasks.length != count)
-            throw new IllegalArgumentException("Occlusion channel must match cell count");
-        this.occlusionMasks = occlusionMasks == null ? new byte[count] : occlusionMasks.clone();
-        for (int i = 0; i < count; i++) {
-            if (occlusionMasks == null && this.colors[i] != 0 && this.layers[i] == 0) this.occlusionMasks[i] = 63;
-            if (Byte.toUnsignedInt(this.occlusionMasks[i]) > 63)
-                throw new IllegalArgumentException("Invalid face occlusion mask");
+        private void writable(){if(sealed)throw new IllegalStateException("Capture builder is sealed");}
+        public void set(int index,int color,int material,int tint,int light,int layer,int occlusion){
+            writable();cells.set(index,color,material,tint,light,layer,occlusion);
+            maxMaterial=Math.max(maxMaterial,material);faces[index]=(light&255L)*0x010101010101L;
+        }
+        public void faceLights(int index,long value){
+            writable();if((value>>>48)!=0)throw new IllegalArgumentException("Invalid face light bits");faces[index]=value;
+        }
+        public void continues(int index,int face){
+            writable();if(face<0||face>=6)throw new IllegalArgumentException("Invalid face");
+            cells.metadata[index]|=1<<(26+face);
+        }
+        public VoxelTile build(int x,int z,int minY,int width,int height,int depth,int cellSize,String[] keys,int[] detailCells,QuadMesh details){
+            writable();var palette=checkedMaterialKeys(keys);
+            if(maxMaterial>=palette.length)throw new IllegalArgumentException("Capture material exceeds palette");
+            var result=new VoxelTile(x,z,minY,width,height,depth,cellSize,cells,palette,detailCells,details,faces);
+            sealed=true;return result;
         }
     }
 
@@ -186,9 +172,7 @@ public final class VoxelTile {
         }
         this.chunkX = solid.chunkX; this.chunkZ = solid.chunkZ; this.minY = solid.minY;
         this.width = solid.width; this.height = solid.height; this.depth = solid.depth; this.cellSize = solid.cellSize;
-        this.colors = solid.colors; this.materialKeys = solid.materialKeys; this.materialIds = solid.materialIds;
-        this.tints = solid.tints; this.lights = solid.lights; this.layers = solid.layers;
-        this.occlusionMasks = solid.occlusionMasks;
+        this.cells=solid.cells;this.materialKeys=solid.materialKeys;
         this.faceLights = faceLights;
         this.detailCells = solid.detailCells; this.detailed = solid.detailed; this.detailMesh = solid.detailMesh;
         this.fluid = fluid;
@@ -223,7 +207,7 @@ public final class VoxelTile {
     /** Optional six directional light bytes, WEST/EAST/DOWN/UP/NORTH/SOUTH. */
     public VoxelTile withFaceLights(long[] values) {
         if (values == null) return faceLights == null ? this : new VoxelTile(this, fluid, null);
-        if (values.length != colors.length) throw new IllegalArgumentException("Face light channel must match cell count");
+        if (values.length != cells.size()) throw new IllegalArgumentException("Face light channel must match cell count");
         for (long value : values) if ((value >>> 48) != 0) throw new IllegalArgumentException("Invalid face light bits");
         return new VoxelTile(this, fluid, values.clone());
     }
@@ -245,19 +229,17 @@ public final class VoxelTile {
     public VoxelTile sliceY(int firstCellY, int cellCount) {
         int count = checkedCellCount(width, cellCount, depth, cellSize);
         int nextMinY = Math.toIntExact((long) minY + (long) firstCellY * cellSize);
-        int[] nextColors = new int[count], nextIds = new int[count], nextTints = new int[count];
-        byte[] nextLights = new byte[count], nextLayers = new byte[count], nextOcclusion = new byte[count];
+        if(firstCellY==0&&cellCount==height)return this;
+        var nextCells=new PackedVoxelCells(count);
+        long[] nextFaces=faceLights==null?null:new long[count];
         int plane = width * depth;
         for (int y = 0; y < cellCount; y++) {
             long sourceY = (long) firstCellY + y;
             if (sourceY < 0 || sourceY >= height) continue;
             int source = (int) sourceY * plane, target = y * plane;
-            System.arraycopy(colors, source, nextColors, target, plane);
-            System.arraycopy(materialIds, source, nextIds, target, plane);
-            System.arraycopy(tints, source, nextTints, target, plane);
-            System.arraycopy(lights, source, nextLights, target, plane);
-            System.arraycopy(layers, source, nextLayers, target, plane);
-            System.arraycopy(occlusionMasks, source, nextOcclusion, target, plane);
+            System.arraycopy(cells.appearance,source,nextCells.appearance,target,plane);
+            System.arraycopy(cells.metadata,source,nextCells.metadata,target,plane);
+            if(nextFaces!=null)System.arraycopy(faceLights,source,nextFaces,target,plane);
         }
         int[] nextDetails = java.util.Arrays.stream(detailCells)
                 .filter(index -> index / plane >= firstCellY && (long) index / plane < (long) firstCellY + cellCount)
@@ -294,18 +276,8 @@ public final class VoxelTile {
             detailMesh.copyCornerAttributes(quad, attributes, out);
         }
         QuadMesh nextMesh = selectedCount == 0 ? QuadMesh.empty() : new QuadMesh(words, selectedCount, selectedKeys, attributes);
-        VoxelTile result = new VoxelTile(chunkX, chunkZ, nextMinY, width, cellCount, depth, cellSize,
-                nextColors, materialKeys, nextIds, nextTints, nextLights, nextLayers, nextDetails, nextMesh, nextOcclusion);
+        VoxelTile result=new VoxelTile(chunkX,chunkZ,nextMinY,width,cellCount,depth,cellSize,nextCells,materialKeys,nextDetails,nextMesh,nextFaces);
         float[] sliceErrors=new float[8];java.util.Arrays.fill(sliceErrors,channelLodError());result=result.withLodErrors(sliceErrors);
-        if (faceLights != null) {
-            long[] nextFaces = new long[count];
-            for (int y = 0; y < cellCount; y++) {
-                int sourceY = firstCellY + y;
-                if (sourceY >= 0 && sourceY < height)
-                    System.arraycopy(faceLights, sourceY * width * depth, nextFaces, y * width * depth, width * depth);
-            }
-            result = result.withFaceLights(nextFaces);
-        }
         return fluid == null ? result : result.withFluid(fluid.sliceY(firstCellY, cellCount));
     }
 
@@ -390,36 +362,42 @@ public final class VoxelTile {
     public int depth() { return depth; }
     public int cellSize() { return cellSize; }
 
-    public int[] colors() { return colors.clone(); }
+    public int[] colors() { var out=new int[cells.size()];for(int i=0;i<out.length;i++)out[i]=colorAt(i);return out; }
     public String[] materialKeys() { return materialKeys.clone(); }
-    public int[] materialIds() { return materialIds.clone(); }
-    public int[] tints() { return tints.clone(); }
-    public byte[] lights() { return lights.clone(); }
-    public byte[] layers() { return layers.clone(); }
-    public byte[] occlusionMasks() { return occlusionMasks.clone(); }
-    public int occlusionMask(int x, int y, int z) { return Byte.toUnsignedInt(occlusionMasks[index(x, y, z)]); }
+    public int[] materialIds() { var out=new int[cells.size()];for(int i=0;i<out.length;i++)out[i]=materialIdAt(i);return out; }
+    public int[] tints() { var out=new int[cells.size()];for(int i=0;i<out.length;i++)out[i]=tintAt(i);return out; }
+    public byte[] lights() { var out=new byte[cells.size()];for(int i=0;i<out.length;i++)out[i]=(byte)lightAt(i);return out; }
+    public byte[] layers() { var out=new byte[cells.size()];for(int i=0;i<out.length;i++)out[i]=(byte)layerAt(i);return out; }
+    public byte[] occlusionMasks() { var out=new byte[cells.size()];for(int i=0;i<out.length;i++)out[i]=(byte)occlusionAt(i);return out; }
+    public int occlusionMask(int x, int y, int z) { return occlusionAt(index(x, y, z)); }
     public int[] detailCells() { return detailCells.clone(); }
     public QuadMesh detailMesh() { return detailMesh; }
     public VoxelTile withSurfacePatches(int[] cells,QuadMesh mesh){
-        var result=new VoxelTile(chunkX,chunkZ,minY,width,height,depth,cellSize,colors,materialKeys,materialIds,tints,lights,layers,cells,mesh,occlusionMasks)
-                .withFaceLights(faceLights).withLodErrors(lodErrors);
+        var result=new VoxelTile(chunkX,chunkZ,minY,width,height,depth,cellSize,this.cells,materialKeys,cells,mesh,faceLights).withLodErrors(lodErrors);
         return fluid==null?result:result.withFluid(fluid);
     }
     public boolean hasDetails() { return detailCells.length != 0; }
     public boolean isDetailedCell(int index) {
-        if (index < 0 || index >= colors.length) throw new IndexOutOfBoundsException("Cell outside tile");
+        if (index < 0 || index >= cells.size()) throw new IndexOutOfBoundsException("Cell outside tile");
         return detailed.get(index);
     }
-    public int materialId(int x, int y, int z) { return materialIds[index(x, y, z)]; }
-    public int tint(int x, int y, int z) { return tints[index(x, y, z)]; }
-    public int light(int x, int y, int z) { return Byte.toUnsignedInt(lights[index(x, y, z)]); }
-    public int layer(int x, int y, int z) { return Byte.toUnsignedInt(layers[index(x, y, z)]); }
-    int colorAt(int index) { return colors[index]; }
-    int materialIdAt(int index) { return materialIds[index]; }
-    int tintAt(int index) { return tints[index]; }
-    int lightAt(int index) { return Byte.toUnsignedInt(lights[index]); }
-    int layerAt(int index) { return Byte.toUnsignedInt(layers[index]); }
-    int occlusionAt(int index) { return Byte.toUnsignedInt(occlusionMasks[index]); }
+    public int materialId(int x, int y, int z) { return materialIdAt(index(x, y, z)); }
+    public int tint(int x, int y, int z) { return tintAt(index(x, y, z)); }
+    public int light(int x, int y, int z) { return lightAt(index(x, y, z)); }
+    public int layer(int x, int y, int z) { return layerAt(index(x, y, z)); }
+    /** Exact merge identity: material, layer, directional light and tint/proxy color. */
+    long surfaceKey(int index,int face){
+        int metadata=cells.metadata[index],material=metadata&65535;
+        int value=material==0?cells.color(index):cells.tint(index);
+        int surface=(metadata&0x0300ffff)|(faceLight(index,face)<<16);
+        return Integer.toUnsignedLong(value)|((long)surface<<32);
+    }
+    int colorAt(int index) { return cells.color(index); }
+    int materialIdAt(int index) { return cells.material(index); }
+    int tintAt(int index) { return cells.tint(index); }
+    int lightAt(int index) { return cells.light(index); }
+    int layerAt(int index) { return cells.layer(index); }
+    int occlusionAt(int index) { return cells.occlusion(index); }
     int materialKeyCount() { return materialKeys.length; }
     String materialKeyAt(int index) { return materialKeys[index]; }
     int detailCellCount() { return detailCells.length; }
@@ -427,7 +405,7 @@ public final class VoxelTile {
 
     /** Coordinates are grid cells, not blocks; indexing is x + z * width + y * width * depth. */
     public int color(int x, int y, int z) {
-        return colors[index(x, y, z)];
+        return colorAt(index(x, y, z));
     }
 
     private int index(int x, int y, int z) {
@@ -455,13 +433,8 @@ public final class VoxelTile {
         int nextHeight = (height + 1) / 2;
         int nextDepth = (depth + 1) / 2;
         if(knownEmpty)return new VoxelTile(chunkX,chunkZ,minY,nextWidth,nextHeight,nextDepth,cellSize*2);
-        int[] nextColors = new int[nextWidth * nextHeight * nextDepth];
-        int[] nextIds = new int[nextColors.length];
-        int[] nextTints = new int[nextColors.length];
-        byte[] nextLights = new byte[nextColors.length];
-        byte[] nextLayers = new byte[nextColors.length];
-        byte[] nextOcclusion = new byte[nextColors.length];
-        long[] nextFaces = faceLights == null ? null : new long[nextColors.length];
+        var nextCells=new PackedVoxelCells(nextWidth*nextHeight*nextDepth);
+        long[] nextFaces=faceLights==null?null:new long[nextCells.size()];
         int[] childIndices = new int[8];
         float[] nextErrors=new float[8];
         for (int y = 0; y < nextHeight; y++) {
@@ -476,7 +449,7 @@ public final class VoxelTile {
                         for (int dz = 0; dz < 2 && z * 2 + dz < depth; dz++) {
                             for (int dx = 0; dx < 2 && x * 2 + dx < width; dx++) {
                                 int child = x * 2 + dx + (z * 2 + dz) * width + (y * 2 + dy) * width * depth;
-                                int color = colors[child];
+                                int color = colorAt(child);
                                 if (color != 0) {
                                     childIndices[occupied] = child;
                                     red += (color >>> 16) & 255;
@@ -496,13 +469,12 @@ public final class VoxelTile {
                                 | ((green + occupied / 2) / occupied) << 8
                                 | ((blue + occupied / 2) / occupied);
                         int index = x + z * nextWidth + y * nextWidth * nextDepth;
-                        nextColors[index] = color;
                         int representative = childIndices[0], bestCount = -1;
                         for (int a = 0; a < occupied; a++) {
                             int candidate = childIndices[a], count = 0;
                             for (int b = 0; b < occupied; b++) {
                                 int other = childIndices[b];
-                                if (materialIds[candidate] == materialIds[other] && layers[candidate] == layers[other]) count++;
+                                if (materialIdAt(candidate) == materialIdAt(other) && layerAt(candidate) == layerAt(other)) count++;
                             }
                             // Prefer the top sample on ties so a grass/dirt boundary
                             // does not become dirt merely because of palette ordering.
@@ -512,28 +484,26 @@ public final class VoxelTile {
                                 bestCount = count;
                             }
                         }
-                        int id = materialIds[representative], layer = layerAt(representative);
-                        nextIds[index] = id;
-                        nextLayers[index] = (byte) layer;
-                        nextOcclusion[index] = (byte) reducedOcclusion(x, y, z, representative);
-                        nextLights[index] = (byte) (block | sky << 4);
+                        int id = materialIdAt(representative), layer = layerAt(representative);
+                        int nextOcclusion=reducedOcclusion(x,y,z,representative),nextLight=block|sky<<4,nextTint;
                         if (nextFaces != null) {
                             nextFaces[index] = reducedFaceLights(x, y, z, representative);
-                            nextLights[index] = lights[representative];
+                            nextLight=lightAt(representative);
                         }
-                        if (id == 0) nextTints[index] = color;
+                        if (id == 0) nextTint = color;
                         else {
                             int alpha = 0, tr = 0, tg = 0, tb = 0, count = 0;
                             for (int a = 0; a < occupied; a++) {
                                 int child = childIndices[a];
-                                if (materialIds[child] != id || layerAt(child) != layer) continue;
-                                int tint = tints[child];
+                                if (materialIdAt(child) != id || layerAt(child) != layer) continue;
+                                int tint = tintAt(child);
                                 alpha += tint >>> 24; tr += (tint >>> 16) & 255;
                                 tg += (tint >>> 8) & 255; tb += tint & 255; count++;
                             }
-                            nextTints[index] = ((alpha + count / 2) / count << 24) | ((tr + count / 2) / count << 16)
+                            nextTint = ((alpha + count / 2) / count << 24) | ((tr + count / 2) / count << 16)
                                     | ((tg + count / 2) / count << 8) | (tb + count / 2) / count;
                         }
+                        nextCells.set(index,color,id,nextTint,nextLight,layer,nextOcclusion);
                     }
                     float loss=reductionError(x,y,z,occupied,childIndices);
                     int octant=(x*2>=nextWidth?1:0)|(y*2>=nextHeight?2:0)|(z*2>=nextDepth?4:0);
@@ -541,10 +511,8 @@ public final class VoxelTile {
                 }
             }
         }
-        VoxelTile result = new VoxelTile(chunkX, chunkZ, minY, nextWidth, nextHeight, nextDepth,
-                cellSize * 2, nextColors, materialKeys, nextIds, nextTints, nextLights, nextLayers,
-                new int[0], QuadMesh.empty(), nextOcclusion).withLodErrors(nextErrors);
-        if (nextFaces != null) result = result.withFaceLights(nextFaces);
+        VoxelTile result=new VoxelTile(chunkX,chunkZ,minY,nextWidth,nextHeight,nextDepth,cellSize*2,
+                nextCells,materialKeys,new int[0],QuadMesh.empty(),nextFaces).withLodErrors(nextErrors);
         if(fluid!=null)result=result.withFluid(fluid.coarsen(false));
         if(surfaces)result=CoarseSurfaces.reduce(this,result);
         return result;
@@ -567,15 +535,15 @@ public final class VoxelTile {
         long firstLight=packedFaceLights(first);
         for(int i=0;i<occupied;i++){
             int child=children[i];
-            if(materialIds[child]!=materialIds[first]||layers[child]!=layers[first])loss=Math.max(loss,1);
-            if(occlusionMasks[child]!=occlusionMasks[first]||layers[child]!=0)loss=Math.max(loss,1);
+            if(materialIdAt(child)!=materialIdAt(first)||layerAt(child)!=layerAt(first))loss=Math.max(loss,1);
+            if(occlusionAt(child)!=occlusionAt(first)||layerAt(child)!=0)loss=Math.max(loss,1);
             if(detailed.get(child)){
-                if(occlusionMasks[child]!=63)return inherited+1.733f*cellSize;
+                if(occlusionAt(child)!=63)return inherited+1.733f*cellSize;
                 loss=Math.max(loss,.25f);
             }
-            if(tints[child]!=tints[first]||colors[child]!=colors[first])for(int shift=0;shift<32;shift+=8){
-                loss=Math.max(loss,Math.abs(((tints[child]>>>shift)&255)-((tints[first]>>>shift)&255))/255f);
-                loss=Math.max(loss,Math.abs(((colors[child]>>>shift)&255)-((colors[first]>>>shift)&255))/255f);
+            if(tintAt(child)!=tintAt(first)||colorAt(child)!=colorAt(first))for(int shift=0;shift<32;shift+=8){
+                loss=Math.max(loss,Math.abs(((tintAt(child)>>>shift)&255)-((tintAt(first)>>>shift)&255))/255f);
+                loss=Math.max(loss,Math.abs(((colorAt(child)>>>shift)&255)-((colorAt(first)>>>shift)&255))/255f);
             }
             long a=packedFaceLights(child),b=firstLight;
             if(a!=b)
@@ -607,7 +575,7 @@ public final class VoxelTile {
                     point[axis] = origin[axis] + ((face & 1) == 0 ? step : 1 - step);
                     if (point[axis] >= size[axis]) continue;
                     int child = point[0] + point[2] * width + point[1] * width * depth;
-                    if (colors[child] == 0) continue;
+                    if (colorAt(child) == 0) continue;
                     int light = faceLight(child, face); block += light & 15; sky += light >>> 4; samples++; break;
                 }
             }
@@ -620,7 +588,7 @@ public final class VoxelTile {
 
     /** A representative material cannot prove that holes in the other boundary children are opaque. */
     private int reducedOcclusion(int x, int y, int z, int representative) {
-        int mask = Byte.toUnsignedInt(occlusionMasks[representative]);
+        int mask = occlusionAt(representative);
         int x0=x*2, y0=y*2, z0=z*2;
         int x1=Math.min(x0+1,width-1), y1=Math.min(y0+1,height-1), z1=Math.min(z0+1,depth-1);
         for (int face=0; face<6; face++) {
@@ -632,7 +600,7 @@ public final class VoxelTile {
                 int edge=switch(face){case 0->x0;case 1->x1;case 2->y0;case 3->y1;case 4->z0;default->z1;};
                 if (coordinate!=edge) continue;
                 int child=sx+sz*width+sy*width*depth;
-                if (colors[child]==0 || (Byte.toUnsignedInt(occlusionMasks[child])&bit)==0) {
+                if (colorAt(child)==0 || (occlusionAt(child)&bit)==0) {
                     mask&=~bit;
                     break boundary;
                 }

@@ -176,14 +176,15 @@ public final class TileMesher {
                         long active=rows[row];if(active==0)break;
                         u=Long.numberOfTrailingZeros(active);cell=slice*ds+u*du+v*dv;
                     } else {cell=out.mask[u+v*width]-1;if(cell<0){u++;continue;}}
+                    long surface=tile.surfaceKey(cell,face);
                     int spanU=1;
-                    while(u+spanU<width && (bits ? (rows[row]&(1L<<(u+spanU)))!=0 && sameSurface(tile,cell,cell+spanU*du,face)
-                            : sameSurface(tile,cell,out.mask[u+spanU+v*width]-1,face)))spanU++;
+                    while(u+spanU<width && (bits ? (rows[row]&(1L<<(u+spanU)))!=0 && surface==tile.surfaceKey(cell+spanU*du,face)
+                            : sameSurfaceKey(tile,surface,out.mask[u+spanU+v*width]-1,face)))spanU++;
                     long range=spanU==64?-1L:((1L<<spanU)-1)<<u;
                     int spanV=1;
                     rowsLoop:while(v+spanV<height) {
                         if(bits && (rows[row+spanV]&range)!=range)break;
-                        for(int offset=0;offset<spanU;offset++)if(!sameSurface(tile,cell,bits?cell+offset*du+spanV*dv:out.mask[u+offset+(v+spanV)*width]-1,face))break rowsLoop;
+                        for(int offset=0;offset<spanU;offset++)if(!sameSurfaceKey(tile,surface,bits?cell+offset*du+spanV*dv:out.mask[u+offset+(v+spanV)*width]-1,face))break rowsLoop;
                         spanV++;
                     }
                     out.emit(tile,owner,face,slice,u,v,spanU,spanV,cell);
@@ -314,10 +315,8 @@ public final class TileMesher {
         return Math.max(maxBlock-minBlock,maxSky-minSky);
     }
 
-    private static boolean sameSurface(VoxelTile tile, int first, int other, int face) {
-        if (other < 0 || tile.materialIdAt(first) != tile.materialIdAt(other)
-                || tile.layerAt(first) != tile.layerAt(other) || tile.faceLight(first,face) != tile.faceLight(other,face)) return false;
-        return tile.materialIdAt(first) == 0 ? tile.colorAt(first) == tile.colorAt(other) : tile.tintAt(first) == tile.tintAt(other);
+    private static boolean sameSurfaceKey(VoxelTile tile,long surface,int other,int face){
+        return other>=0&&surface==tile.surfaceKey(other,face);
     }
 
     /**

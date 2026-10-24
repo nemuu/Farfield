@@ -143,6 +143,9 @@ public final class QuadMesh {
     }
     static QuadMesh fromCompactSource(CompactQuadSource source,String[] keys){return new QuadMesh(source,keys);}
     public boolean hasCompactRecords(){return records!=null;}
+    public int compactAttributeCount(){return records==null?0:records.attributes.length;}
+    public int compactAttributeId(int quad){offset(quad);return records==null||records.records[quad*2]<0?-1:records.records[quad*2+1];}
+
     public byte[] compactRecordEncoding(){return records==null?null:records.encode();}
     public static QuadMesh fromCompactRecordEncoding(byte[] encoded,String[] keys){
         var checked=VoxelTile.checkedMaterialKeys(keys);return new QuadMesh(CompactQuadSource.decode(encoded,checked.length),checked);

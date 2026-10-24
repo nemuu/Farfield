@@ -9,6 +9,9 @@ final class QuadView {
     final int[] words,layers;
     QuadView(QuadMesh mesh,int[] words,int[] layers){this.mesh=mesh;this.words=words;this.layers=layers;}
     int count(){return mesh.quadCount();}
+    int attributeCount(){return words==null?mesh.compactAttributeCount():0;}
+    int attributeId(int quad){return words==null?mesh.compactAttributeId(quad):-1;}
+
     int metadata(int q){
         int value=words==null?mesh.metadata(q):words[q*8+6];
         if(layers!=null&&(value&65535)!=0){int token=((value&65535)<<3)|((value>>>24)&7);value=(value&~(3<<27))|(layers[token]<<27);}

@@ -104,23 +104,19 @@ public final class ChunkCapture {
 
     /** Shared mutable capture builder; immutable results are the only objects sent to workers. */
     public static final class Channel {
-        private final int[] colors, ids, tints;
-        private final byte[] lights, layers, occlusion;
-        private final long[] faceLights;
+        private final VoxelTile.Builder cells;
         private final ArrayList<String> palette = new ArrayList<>();
         private final Map<String, Integer> paletteIds = new HashMap<>();
         private boolean occupied;
         public Channel(int count) {
             if (count < 1 || count > VoxelTile.MAX_CELLS) throw new IllegalArgumentException("Unsupported capture height");
-            colors = new int[count]; ids = new int[count]; tints = new int[count];
-            lights = new byte[count]; layers = new byte[count]; occlusion = new byte[count]; palette.add("");
-            faceLights = new long[count];
+            cells=new VoxelTile.Builder(count);palette.add("");
         }
         public void set(int index, BlockState state, BlockAndTintGetter world, BlockPos pos, int light) {
             var map = state.getMapColor(world, pos);
             var material = MaterialResolver.capture(state, world, pos);
             put(index, map == MapColor.NONE ? 0x858585 : map.col, material, light);
-            faceLights[index] = captureFaceLights(world, pos, state);
+            cells.faceLights(index,captureFaceLights(world,pos,state));
         }
         /** Map-color volume, never a full-face occluder or a persisted BER frame. */
         public void setEntityProxy(int index, BlockState state, BlockAndTintGetter world, BlockPos pos, int light) {
@@ -138,13 +134,11 @@ public final class ChunkCapture {
         }
         /** Numeric path: ID was obtained from bindMaterial on this channel. */
         public void setPrepared(int index,int color,int materialId,int tint,byte layer,byte occludes,int light) {
-            occupied=true;colors[index]=0xff000000|color;ids[index]=materialId;
-            tints[index]=tint;layers[index]=layer;lights[index]=(byte)light;occlusion[index]=occludes;
-            faceLights[index]=(light&255L)*0x010101010101L;
+            occupied=true;cells.set(index,0xff000000|color,materialId,tint,light,Byte.toUnsignedInt(layer),Byte.toUnsignedInt(occludes));
         }
-        public void setFaceLights(int index, long value) { faceLights[index] = value; }
+        public void setFaceLights(int index, long value) { cells.faceLights(index,value); }
         /** Fluid channel only: the same fluid continues across this outward tile face, which is then no surface. */
-        public void continues(int index, int face) { occlusion[index] |= (byte) (1 << face); }
+        public void continues(int index, int face) { cells.continues(index,face); }
         public void setMissing(int index, String key, int light) {
             put(index, 0xff00ff, new MaterialResolver.CaptureMaterial(key, 0xffffffff, (byte) 0), light);
         }
@@ -153,9 +147,8 @@ public final class ChunkCapture {
         }
         public boolean any() { return occupied; }
         public VoxelTile tile(int x, int z, int minY, int height, NativeDetailCapture details) {
-            return new VoxelTile(x, z, minY, 16, height, 16, 1, colors, palette.toArray(String[]::new), ids,
-                    tints, lights, layers, details == null ? new int[0] : details.detailCells(),
-                    details == null ? dev.farfield.lod.QuadMesh.empty() : details.mesh(), occlusion).withFaceLights(faceLights);
+            return cells.build(x,z,minY,16,height,16,1,palette.toArray(String[]::new),
+                    details==null?new int[0]:details.detailCells(),details==null?dev.farfield.lod.QuadMesh.empty():details.mesh());
         }
     }
 }

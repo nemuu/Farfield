@@ -130,10 +130,14 @@ void main() {
     uint format=GeometryInfo.y,kind=format&3u;
     uint baseWords=kind==1u?4u:kind==2u?3u:kind==3u?16u:8u;
     uint colorWords=(format&4u)==0u?0u:(format&32u)!=0u?3u:4u;
-    uint stride=format==18u?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
+    uint stride=(format==18u||format==66u)?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
     uint address=GeometryInfo.x+uint(quadIndex)*stride;
     uvec4 first;
-    if(format==18u){
+    if(format==66u){
+        uvec2 record=geometryPair(address+4u);
+        uint color=geometryWord(GeometryInfo.x+geometryWord(GeometryInfo.x)+(record.y>>29u));
+        first=uvec4(record.x,record.y&0x1fffffffu,color,0u);
+    }else if(format==18u){
         uvec2 record=geometryPair(address+4u);
         uint attributes=GeometryInfo.x+geometryWord(GeometryInfo.x)+record.y*2u;
         first=uvec4(record.x,geometryPair(attributes),0u);
