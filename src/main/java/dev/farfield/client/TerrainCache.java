@@ -236,7 +236,10 @@ final class TerrainCache {
     private final dev.farfield.lod.selection.RebuildQueue rebakeKeys=new dev.farfield.lod.selection.RebuildQueue();
     private long rebuildPriorityView=-1,nextRebuildPriorityTick,lastRebuildPriorityTick=Long.MIN_VALUE/2;
     private final Map<LodNodeKey,Double> rebuildGroupPriorities=new HashMap<>();
-    private Set<LodNodeKey> rebuildDemandGroups=Set.of();
+    private Set<LodNodeKey> rebuildDemandGroups=Set.of(),rebuildDemandNodes=Set.of();
+    private final Set<LodNodeKey> rebuildSourceChecks=new HashSet<>();
+    private final LinkedHashMap<LodNodeKey,Long> rebuildSourceCheckAfter=new LinkedHashMap<>();
+    private long rebuildSourceMissSkips,rebuildSourceProbeHits,rebuildSourceProbeMisses;
     private SodiumBridge.ReadinessSnapshot rebuildNativeReadiness;
     private final Set<LodNodeKey> pendingRebakes=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     /** Saved-source rebuilds in flight; farfield.storageInFlight raises it (default 16). */
@@ -648,11 +651,13 @@ final class TerrainCache {
         var mc=Minecraft.getInstance();
         if(!mc.isSameThread())throw new IllegalStateException("Remote API requires the client thread");
         if(shuttingDown||remoteSession==null||!remoteSession.equals(token)||remoteLevel!=mc.level
-                ||session==null||!factsIndexReady||mc.player==null)return List.of();
+                ||session==null||mc.player==null)return List.of();
         int x=mc.player.chunkPosition().x(),z=mc.player.chunkPosition().z(),radius=Math.min(64,config.distanceChunks());
         if(sourceDemandX!=x||sourceDemandZ!=z){sourceDemand.clear();sourceDemandX=x;sourceDemandZ=z;}
         var screen=renderer.residencyView();
         java.util.function.ToDoubleFunction<LodNodeKey> order=screen==null?key->key.distanceSquaredTo(mc.player.getX(),mc.player.getY(),mc.player.getZ()):screen::sourcePriority;
+        // Index pages are hints, not a prerequisite for demand. Missing-only
+        // commits recheck authoritative storage before accepting duplicate facts.
         return sourceDemand.demanded(renderer.refinementSourceGaps(),session.minY,session.height,
                 key->key.originChunkX()<=x+radius&&(long)key.originChunkX()+(1<<key.level())>x-radius
                         &&key.originChunkZ()<=z+radius&&(long)key.originChunkZ()+(1<<key.level())>z-radius,knownFactKeys::contains,order);
@@ -1341,7 +1346,8 @@ final class TerrainCache {
             retiredSessions.add(previous);
         }
         session = next;recentlyRendered=Set.of();geometryWorkingSet=Set.of();
-        memoryPressure.reset();sourceDemand.clear();
+        memoryPressure.reset();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
+        rebuildSourceChecks.clear();rebuildSourceCheckAfter.clear();rebuildDemandNodes=Set.of();
         nextCheckpointTick=ticks+200;checkpointQueued=false;
         window=null;diskPriority=null;windowEpoch++;metadataOmitted=indexRegions=indexTotalRegions=0;
         hotSnapshotRoute="pending";hotSnapshotMissing=0;
@@ -2048,6 +2054,7 @@ final class TerrainCache {
     }
 
     private void addSourceKeys(Collection<LodNodeKey> keys){
+        for(var key:keys)rebuildSourceCheckAfter.remove(key);
         knownFactKeys.addAll(keys);dev.farfield.diagnostics.TargetTimeline.markAll(keys,dev.farfield.diagnostics.TargetTimeline.Event.FACT_INDEXED);
     }
 
@@ -2186,13 +2193,25 @@ final class TerrainCache {
         // A turning camera changes the view every frame; follow it at most four times a second.
         if(ticks<nextRebuildPriorityTick&&(viewEpoch==rebuildPriorityView||ticks<lastRebuildPriorityTick+5))return;
         rebuildPriorityView=viewEpoch;lastRebuildPriorityTick=ticks;nextRebuildPriorityTick=ticks+20;rebuildGroupPriorities.clear();
-        rebuildDemandGroups=dev.farfield.client.cache.ColumnRecovery.rebuildGroups(renderer.refinementSourceGaps());
+        rebuildDemandNodes=Set.copyOf(renderer.refinementSourceGaps());
+        rebuildDemandGroups=dev.farfield.client.cache.ColumnRecovery.rebuildGroups(rebuildDemandNodes);
         rebuildNativeReadiness=SodiumBridge.readinessSnapshot(Minecraft.getInstance().level);
         rebakeKeys.prioritize(this::rebuildPriority);
     }
     private double rebuildPriority(LodNodeKey key){
-        // Finish the bounded 64-source closure for a 64-block fallback before moving on.
-        // Ranking individual leaves can indefinitely postpone off-frustum siblings needed by that cover.
+        var screen=renderer.residencyView();
+        // Vanilla already supplies this individual section. Group-wide readiness
+        // is too coarse here: one missing sibling must not promote all the native
+        // sections in its L2 group ahead of genuinely absent distant geometry.
+        if(screen!=null&&rebuildNativeReadiness!=null
+                &&(rebuildNativeReadiness.readySectionMasks(key.x(),key.z(),key.y())[0]&1)!=0)
+            return 1e10+screen.sourcePriority(key);
+        // Progressive admission can draw a leaf without its entire L2 closure.
+        // Repair visible holes first, then finish the group; RebuildQueue still
+        // reserves aged work so off-screen siblings are not starved.
+        if(screen!=null&&screen.visible(key)
+                &&dev.farfield.client.cache.ColumnRecovery.coversGroup(rebuildDemandNodes,key))
+            return -2e8+screen.sourcePriority(key);
         return rebuildGroupPriorities.computeIfAbsent(key.parent().parent(),this::rebuildGroupPriority);
     }
     private double rebuildGroupPriority(LodNodeKey group){
@@ -2270,6 +2289,36 @@ final class TerrainCache {
         retryRebake(current,key,null);
     }
     private void retryRebake(Session current,LodNodeKey key,RebuildQueue.Request request){
+        if(session!=current)return;
+        // SourceKeyIndex is bounded: absence is only a hint. Probe authoritative
+        // metadata before spending a rebuild slot, including during index scanning
+        // or after a distant source hint was evicted. Unknown space stays a gap.
+        if(request==null&&!knownFactKeys.contains(key)){
+            rebuildSourceMissSkips++;checkRebuildSource(current,key);return;
+        }
+        enqueueRebake(current,key,request);
+    }
+    private void checkRebuildSource(Session current,LodNodeKey key){
+        if(window==null||!window.includes(key)||ticks<rebuildSourceCheckAfter.getOrDefault(key,0L)
+                ||rebuildSourceChecks.size()>=16||!rebuildSourceChecks.add(key))return;
+        current.inFlight.incrementAndGet();long retryAt=ticks+100;
+        if(!submit(()->{
+            boolean present=false;
+            try{if(!current.cancelled)present=current.facts.contains(key);}
+            catch(IOException failure){FarField.LOGGER.warn("Cannot check rebuild source {}",key,failure);}
+            finally{current.inFlight.decrementAndGet();}
+            boolean found=present;
+            complete(()->{
+                if(session!=current)return;rebuildSourceChecks.remove(key);
+                if(found){rebuildSourceProbeHits++;addSourceKeys(List.of(key));enqueueRebake(current,key,null);}
+                else{
+                    rebuildSourceProbeMisses++;rebuildSourceCheckAfter.put(key,retryAt);
+                    while(rebuildSourceCheckAfter.size()>2048)rebuildSourceCheckAfter.remove(rebuildSourceCheckAfter.keySet().iterator().next());
+                }
+            });
+        })){current.inFlight.decrementAndGet();rebuildSourceChecks.remove(key);}
+    }
+    private void enqueueRebake(Session current,LodNodeKey key,RebuildQueue.Request request){
         if(session!=current)return;
         // A discovery/invalidation hint does not own an admitted task's slot.
         // Keep that task in flight until its own completion/retry releases it;
@@ -3086,7 +3135,9 @@ final class TerrainCache {
         result.put("rebuildCommitBatches",session==null?0:session.rebuildCommitBatches);
         result.put("supersededRebuilds",session==null?0:session.supersededRebuilds.get());
         result.put("activeRebuildRevisions",session==null?0:session.activeRebuilds.size());
-        result.put("rebuildQueued",rebakeKeys.size());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
+        result.put("rebuildSourceMissSkips",rebuildSourceMissSkips);
+        result.put("rebuildSourceProbeHits",rebuildSourceProbeHits);result.put("rebuildSourceProbeMisses",rebuildSourceProbeMisses);
+        result.put("rebuildSourceChecksPending",rebuildSourceChecks.size());result.put("rebuildQueued",rebakeKeys.size());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
         result.put("refreshRebuildRequests",refreshRebuilds.requests());result.put("refreshRebuildMerged",refreshRebuilds.merged());
         result.put("seedPreviewNodes",seedPreviewNodes());
         result.put("rebuildReadingOrBaking",pendingRebakes.size());
@@ -3172,7 +3223,7 @@ final class TerrainCache {
     Set<LodNodeKey> debugSelectedNodes() { return selectedKeys; }
     boolean debugTerrainIdle() {
         return session != null && indexReady && !indexQueued && pendingColumns.isEmpty() && pendingColumnChecks.isEmpty() && pendingJobs.isEmpty() && completions.isEmpty()
-                && refreshingResidents.isEmpty()&&factsIndexReady&&!factsIndexQueued&&!factsRecheckNeeded&&rebakeKeys.isEmpty()&&pendingRebakes.isEmpty()&&readyBakes.isEmpty()&&activeBake==null
+                && refreshingResidents.isEmpty()&&rebuildSourceChecks.isEmpty()&&factsIndexReady&&!factsIndexQueued&&!factsRecheckNeeded&&rebakeKeys.isEmpty()&&pendingRebakes.isEmpty()&&readyBakes.isEmpty()&&activeBake==null
                 &&session.nativeRestoreReady&&session.nativeCapture.stats().pending()==0&&session.inFlight.get()==0&&essentialIo.isEmpty()
                 &&readContinuations.isEmpty()&&worker.getActiveCount() == 0 && worker.getQueue().isEmpty() && TerrainWorkExecutor.meshActive() == 0 && TerrainWorkExecutor.meshQueued()==0;
     }

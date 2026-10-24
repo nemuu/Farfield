@@ -186,12 +186,19 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
     private void evictCore(LodNodeKey key){var previous=coreCache.remove(key);if(previous!=null)coreCacheBytes-=previous.core.estimatedBytes();}
     /** Native cores are authoritative only for their own cells; affected views have distinct stamps. */
-    public Set<LodNodeKey> affectedSourceKeys(Collection<LodNodeKey> changed){
+    public Set<LodNodeKey> affectedSourceKeys(Collection<LodNodeKey> changed)throws IOException{
         if(!database.coreRecordsEnabled())return Set.copyOf(changed);
         var targets=new LinkedHashSet<LodNodeKey>();
         for(var key:changed)FactDependencies.section(key.x(),key.y(),key.z(),at->{
             if(at.originBlockY()>=minY&&(long)at.originBlockY()+16<=(long)minY+height)targets.add(at);
         });
+        // A proven air center has no geometry whose faces/light depend on its halo.
+        // Keep its derived stamp stable until that center itself changes. Unknown
+        // or rejected proofs still take the conservative neighborhood path.
+        var centers=new HashSet<>(changed);
+        for(var it=targets.iterator();it.hasNext();){var key=it.next();
+            if(!centers.contains(key)&&hasKnownAirProof(key))it.remove();
+        }
         return targets;
     }
     private void addAncestorStamps(Collection<LodNodeKey> leaves,Set<LodNodeKey> stamps){
@@ -323,8 +330,9 @@ public final class WorldFactsStorage implements AutoCloseable {
                 batch.put(Family.FACTS,sectionKey(fact.key()),record);
                 airProof(batch,fact.key(),nextEpoch,fact.hasKnownAirCore());
                 batch.put(Family.META,revisionKey(fact.key()),ByteBuffer.allocate(40).putLong(nextEpoch).put(HexFormat.of().parseHex(fact.contentHash())).array());
-                addAncestorStamps(affectedSourceKeys(List.of(fact.key())),stamps);
+
             }
+            addAncestorStamps(affectedSourceKeys(changed.keySet()),stamps);
             for(var entry:pageDeltas.entrySet()){
                 String hash=entry.getKey();long count=Math.addExact(WorldDatabase.decodeCounter(database.get(Family.META,pageRefKey(hash)),"page references"),entry.getValue());
                 if(count<0)throw new IOException("Inconsistent fact page references");

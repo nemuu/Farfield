@@ -41,7 +41,14 @@ public final class CoarseOrder {
     public static List<Key> coverage(int x,int z,int radius,int nativeRadius,float yaw){
         return around(x,z,radius,nativeRadius,Float.NaN,null,true);
     }
+    /** Small startup floor, kept as a fallback while the normal cut refines it. */
+    public static List<Key> bootstrap(int x,int z,int radius,int nativeRadius,float yaw){
+        return around(x,z,radius,nativeRadius,yaw,null,true,4);
+    }
     private static List<Key> around(int x,int z,int radius,int nativeRadius,float yaw,SourceDemand demand,boolean coverage){
+        return around(x,z,radius,nativeRadius,yaw,demand,coverage,coverage?2:1);
+    }
+    private static List<Key> around(int x,int z,int radius,int nativeRadius,float yaw,SourceDemand demand,boolean coverage,int minimumLevel){
         if(radius<2||radius>2048||nativeRadius<0||nativeRadius>64)throw new IllegalArgumentException("Invalid demand bounds");
         Set<Key> result=null;
         for(double quality=1;;quality*=.5){
@@ -49,7 +56,7 @@ public final class CoarseOrder {
             var candidate=new HashSet<Key>();int level=CoarseColumn.MAX_LEVEL,span=1<<level;
         for(int rz=Math.floorDiv(Math.max(-1_875_000,z-radius),span);rz<=Math.floorDiv(Math.min(1_875_000,z+radius),span);rz++)
             for(int rx=Math.floorDiv(Math.max(-1_875_000,x-radius),span);rx<=Math.floorDiv(Math.min(1_875_000,x+radius),span);rx++)
-                visit(new Key(level,rx,rz),x,z,radius,nativeRadius,candidate,projection,coverage);
+                visit(new Key(level,rx,rz),x,z,radius,nativeRadius,candidate,projection,coverage,minimumLevel);
             if(candidate.size()<=MAX_NODES){result=candidate;break;}
         }
         double angle=Math.toRadians(yaw),fx=-Math.sin(angle),fz=Math.cos(angle);
@@ -66,15 +73,15 @@ public final class CoarseOrder {
         double facing=length==0?1:Math.max(0,(fx*dx+fz*dz)/length);
         return distance/(.25+.75*facing*facing);
     }
-    private static void visit(Key key,int x,int z,int radius,int near,Set<Key> into,SourceDemand.Projection demand,boolean coverage){
+    private static void visit(Key key,int x,int z,int radius,int near,Set<Key> into,SourceDemand.Projection demand,boolean coverage,int minimumLevel){
         if(into.size()>MAX_NODES)return;
         if(key.outside(x,z,radius))return;
         if(key.minX()>1_875_000||key.minX()+key.span()<=-1_875_000||key.minZ()>1_875_000||key.minZ()+key.span()<=-1_875_000)return;
         if(key.minX()>=x-(long)near&&key.minX()+key.span()-1<=x+(long)near
                 &&key.minZ()>=z-(long)near&&key.minZ()+key.span()-1<=z+(long)near)return;
         double distance=distance(key,x,z),factor=coverage?2:demand==null?16:demand.factor(key,x,z,distance);
-        if(key.level>(coverage?2:1)&&distance<factor*key.span()){
-            for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++)visit(new Key(key.level-1,key.x*2+dx,key.z*2+dz),x,z,radius,near,into,demand,coverage);
+        if(key.level>minimumLevel&&distance<factor*key.span()){
+            for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++)visit(new Key(key.level-1,key.x*2+dx,key.z*2+dz),x,z,radius,near,into,demand,coverage,minimumLevel);
         }else{
             into.add(key);
         }
