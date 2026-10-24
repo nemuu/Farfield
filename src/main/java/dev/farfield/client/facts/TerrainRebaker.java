@@ -62,7 +62,7 @@ public final class TerrainRebaker {
                              Map<BlockState,StateResources> states,Map<String,Biome> biomes) {}
     private volatile Resources resources;
     /** Scan cells and freeze native models on the bake worker instead of the client thread (default off). */
-    public static final boolean OFFTHREAD_SCAN=Boolean.getBoolean("farfield.offthreadPrepare");
+    public static final boolean OFFTHREAD_SCAN=dev.farfield.client.ExecutionDefaults.enabled("farfield.offthreadPrepare");
     /**
      * Light faces toward uncaptured neighbors with open sky instead of darkness (default off). Such a face is the cut
      * edge of known terrain: unlit it draws as a black wall until the neighbor arrives and the face is culled.
@@ -87,7 +87,7 @@ public final class TerrainRebaker {
         ClientPreparationRequired(){super("Native model scan needs the client preparation path",null,false,false);}
     }
     /** Per potential quad in the bake work estimate; calibrated against measured bake allocation (farfield.calibratedBakeMemory, default off). */
-    private static final long QUAD_WORK_BYTES=Boolean.getBoolean("farfield.calibratedBakeMemory")?128L:768L;
+    private static final long QUAD_WORK_BYTES=dev.farfield.client.ExecutionDefaults.enabled("farfield.calibratedBakeMemory")?128L:768L;
     /** Diagnostic nanoseconds per bake stage: setup, model scan, cell capture, native detail, tile assembly; and bake count. */
     private static final java.util.concurrent.atomic.AtomicLongArray BAKE_STAGE_NANOS=new java.util.concurrent.atomic.AtomicLongArray(6);
     public static long[] bakeStageNanos(){var out=new long[6];for(int i=0;i<6;i++)out[i]=BAKE_STAGE_NANOS.get(i);return out;}

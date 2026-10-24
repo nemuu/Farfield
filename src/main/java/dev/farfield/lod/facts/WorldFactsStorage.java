@@ -42,7 +42,7 @@ public final class WorldFactsStorage implements AutoCloseable {
      * their own hashes, so a (key, revision) that already matched its stored content hash is not re-serialized and
      * re-hashed on every neighbourhood read. That SHA-256 pass was a sixth of the storage owner's time.
      */
-    private static final boolean HASH_MEMO=Boolean.getBoolean("farfield.factsHashMemo");
+    private static final boolean HASH_MEMO=dev.farfield.client.ExecutionDefaults.enabled("farfield.factsHashMemo");
     private final LinkedHashMap<LodNodeKey,Long> verifiedRevisions=new LinkedHashMap<>(1024,.75f,true){
         @Override protected boolean removeEldestEntry(Map.Entry<LodNodeKey,Long> eldest){return size()>65536;}
     };

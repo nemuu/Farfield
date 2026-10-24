@@ -168,7 +168,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
      * farfield.parallelDerivedEncode (default off): a transaction's payloads are encoded on helper threads while the
      * owner encodes one itself. Encoding ran serially on the storage owner, about a quarter of that saturated thread.
      */
-    private static final boolean PARALLEL_ENCODE=Boolean.getBoolean("farfield.parallelDerivedEncode");
+    private static final boolean PARALLEL_ENCODE=dev.farfield.client.ExecutionDefaults.enabled("farfield.parallelDerivedEncode");
     private static final java.util.concurrent.ExecutorService ENCODERS=PARALLEL_ENCODE?java.util.concurrent.Executors.newFixedThreadPool(
             Math.clamp(Runtime.getRuntime().availableProcessors()/4,2,4),r->{var t=new Thread(r,"FarField derived encode");t.setDaemon(true);return t;}):null;
     private static Map<LodNodeKey,byte[]> encode(Map<LodNodeKey,VoxelTile> updates)throws IOException{

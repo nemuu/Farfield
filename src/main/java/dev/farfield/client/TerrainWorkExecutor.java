@@ -14,7 +14,7 @@ public final class TerrainWorkExecutor {
     public static final long SCRATCH_RESERVATION=(WORKERS+2L)*2*1024*1024;
     static {if(!MEMORY.tryAcquire(SCRATCH_RESERVATION))throw new ExceptionInInitializerError("Scratch exceeds work budget");}
     // Live rebuilding (farfield.liveRebuild) scales terrain assembly/bake concurrency with the worker count.
-    private static final int TERRAIN_WORKERS=Boolean.getBoolean("farfield.liveRebuild")?Math.max(2,WORKERS/2):2;
+    private static final int TERRAIN_WORKERS=ExecutionDefaults.terrainWorkers(WORKERS);
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
             new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,2,2},new int[]{16,32,64,8},250_000_000L);
     private TerrainWorkExecutor() {}

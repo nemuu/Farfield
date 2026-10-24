@@ -77,7 +77,7 @@ final class TerrainCache {
     private static final boolean CACHE_REPLAY = Boolean.getBoolean("farfield.cacheReplay");
     private static final boolean TRACE_FRAME_EVENTS = Boolean.getBoolean("farfield.traceFrameEvents");
     /** Rebuild live captures from committed cores held in memory instead of reading them back (default off). */
-    static final boolean LIVE_REBUILD = Boolean.getBoolean("farfield.liveRebuild");
+    static final boolean LIVE_REBUILD = dev.farfield.client.ExecutionDefaults.enabled("farfield.liveRebuild");
     private static final long LIVE_WINDOW_BYTES=64L*1024*1024,LIVE_DEBOUNCE_NANOS=3_000_000_000L;
     /** Coalesce rebuilds of a recently built view for one debounce period (farfield.liveCooldown, default off). */
     private static final boolean LIVE_COOLDOWN=Boolean.getBoolean("farfield.liveCooldown");
@@ -243,7 +243,7 @@ final class TerrainCache {
     private SodiumBridge.ReadinessSnapshot rebuildNativeReadiness;
     private final Set<LodNodeKey> pendingRebakes=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     /** Saved-source rebuilds in flight; farfield.storageInFlight raises it (default 16). */
-    private static final int REBAKE_BATCH_SIZE=8,REBAKE_PREFETCH_LIMIT=Math.clamp(Integer.getInteger("farfield.storageInFlight",16),16,256);
+    private static final int REBAKE_BATCH_SIZE=8,REBAKE_PREFETCH_LIMIT=Math.clamp(Integer.getInteger("farfield.storageInFlight",64),16,256);
     private final TickWorkBudget clientWorkBudget=new TickWorkBudget(4_000_000L);
     private int bakesStartedThisTick;
     /** Known-air rebuilds skip baking; with this switch they stop using sectionsPerTick slots (default off). */
@@ -255,9 +255,9 @@ final class TerrainCache {
     private BakeStop bakeStop=BakeStop.NOT_RUN;
     private final AtomicLong offthreadScanFallbacks=new AtomicLong();
     /** Bake assembled neighborhoods on the assembling worker when the published resources cover them (default off). */
-    private static final boolean DIRECT_BAKE=Boolean.getBoolean("farfield.directBake");
+    private static final boolean DIRECT_BAKE=dev.farfield.client.ExecutionDefaults.enabled("farfield.directBake");
     /** Known-air results go from the assembling worker straight to commit, outside sectionsPerTick (default off). */
-    private static final boolean DIRECT_AIR=Boolean.getBoolean("farfield.directAir");
+    private static final boolean DIRECT_AIR=dev.farfield.client.ExecutionDefaults.enabled("farfield.directAir");
     /**
      * Two-stage live rebuilding (default off): each newly captured section first gets a cheap preview without native
      * model detail, built from whatever neighbors are captured, meshed and shown from memory only (never stored,
@@ -267,7 +267,7 @@ final class TerrainCache {
     /** Diagnostic: preview every captured section instead of only urgent ones. */
     private static final boolean PREVIEW_ALL=Boolean.getBoolean("farfield.previewAll");
     /** Resolve the block states and biomes of each committed core for bake workers right away (default off). */
-    private static final boolean RESOURCE_WARMUP=Boolean.getBoolean("farfield.resourceWarmup");
+    private static final boolean RESOURCE_WARMUP=dev.farfield.client.ExecutionDefaults.enabled("farfield.resourceWarmup");
     /**
      * Native model detail only within this horizontal chunk distance of the camera (0: everywhere, the default).
      * Farther leaves bake as full-cell proxies, which is all their coarse parents use; a proxy leaf is rebaked once
