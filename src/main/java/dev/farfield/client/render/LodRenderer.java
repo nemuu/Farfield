@@ -322,7 +322,8 @@ public final class LodRenderer implements AutoCloseable {
     private boolean ssaoAttempted;
     private volatile boolean ssaoEnabled = true;
     private volatile int ssaoStrength = 50;
-    private String ssaoFailure = "";
+    private String ssaoFailure = "", ssaoPath = "not-drawn";
+    private boolean ssaoHookWarning;
     private boolean gpuCullingEnabled = !Boolean.getBoolean("farfield.disableGpuCulling");
     private boolean secondPassOcclusionEnabled = !Boolean.getBoolean("farfield.disableSecondPassOcclusion");
     private boolean staticReuseEnabled = true;
@@ -509,7 +510,7 @@ public final class LodRenderer implements AutoCloseable {
         RenderSystem.assertOnRenderThread();
         var result = new LinkedHashMap<String, Object>();
         result.put("enabled", ssaoEnabled); result.put("strength", ssaoStrength);
-        result.put("initializationFailure", ssaoFailure);
+        result.put("initializationFailure", ssaoFailure); result.put("ordinaryPath", ssaoPath);
         if (ssao != null) result.putAll(ssao.diagnostics());
         return Map.copyOf(result);
     }
@@ -978,13 +979,17 @@ public final class LodRenderer implements AutoCloseable {
             if (disabledAo == null) disabledAo = VulkanSsao.createDisabledData();
             if (ssaoEnabled && !ssaoAttempted) {
                 ssaoAttempted = true;
-                try { ssao = VulkanSsao.create(); }
+                try {
+                    ssao = VulkanSsao.create();
+                    if(ssao==null)ssaoFailure="Vulkan graphics queue with compute support unavailable";
+                }
                 catch (RuntimeException | LinkageError failure) {
                     ssaoFailure = failure.toString();
                     FarField.LOGGER.warn("FarField SSAO unavailable; retaining terrain rendering", failure);
                 }
             }
             if (ssao != null) ssao.beginFrame();
+            ssaoPath="not-drawn";
         }
         if (gpuVisibility != null) for (LodNodeKey key : gpuVisibility.drainStreamingRequests()) {
             if (debugEvicted.remove(key)) {
@@ -1684,10 +1689,12 @@ public final class LodRenderer implements AutoCloseable {
         PreparedFrame frame = event.getLevelRenderState().getRenderData(PREPARED);
         GpuBufferSlice projection = RenderSystem.getProjectionMatrixBuffer();
         boolean computeAo = ssaoEnabled && ssaoStrength > 0 && ssao != null;
+        ssaoPath=!ssaoEnabled?"disabled":ssaoStrength==0?"zero-strength":ssao==null?"unavailable":"pending";
         if(frame!=null && projection!=null && staticReuseEnabled && secondPassOcclusionEnabled && frame.gpuFrame()!=null
                 && gpuVisibility!=null) {
             var depth=VulkanPassHooks.depth(event.getRenderPass());
-            if(depth!=null && (!computeAo||ssao.reuse(depth)) && gpuVisibility.canReuse(frame.gpuFrame(),depth)) {
+            if(depth!=null && gpuVisibility.canReuse(frame.gpuFrame(),depth) && (!computeAo||ssao.reuse(depth))) {
+                if(computeAo)ssaoPath="reused";
                 long start=System.nanoTime();
                 try {drawFrame(event.getLevelRenderState(),event.getRenderPass(),SurfacePass.OPAQUE);}
                 finally {drawNanosLastFrame+=System.nanoTime()-start;}
@@ -1709,14 +1716,25 @@ public final class LodRenderer implements AutoCloseable {
                         }
                         if (dispatched && secondPassOcclusionEnabled)
                             gpuVisibility.dispatchFinal(frame.gpuFrame(), descriptor.depthAttachment().textureView(), projection, frame.transform());
-                        if (computeAo) ssao.dispatch(descriptor.depthAttachment().textureView(), projection, ssaoStrength / 100.0f,
-                                frame.gpuFrame() == null ? null : frame.gpuFrame().timing());
+                        if (computeAo) ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(), projection, ssaoStrength / 100.0f,
+                                frame.gpuFrame() == null ? null : frame.gpuFrame().timing())?"computed":"dispatch-skipped";
                     }
                     try (RenderPass resumed = RenderSystem.getDevice().createCommandEncoder()
                             .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
                         drawFrame(event.getLevelRenderState(), resumed, SurfacePass.OPAQUE);
                     } finally { drawNanosLastFrame += System.nanoTime() - start; }
-                })) return;
+                })) {
+            if(computeAo)ssaoPath="scheduled";
+            return;
+        }
+        if(computeAo) {
+            ssao.disable();
+            ssaoPath=frame==null?"missing-frame":projection==null?"missing-projection":"missing-pass-hook";
+            if(frame!=null&&projection!=null&&!ssaoHookWarning) {
+                ssaoHookWarning=true;
+                FarField.LOGGER.warn("FARFIELD_SSAO ordinary path cannot schedule compute: missing depth/pass-close hook");
+            }
+        }
         long start = System.nanoTime();
         try {
             drawFrame(event.getLevelRenderState(), event.getRenderPass(), SurfacePass.OPAQUE);

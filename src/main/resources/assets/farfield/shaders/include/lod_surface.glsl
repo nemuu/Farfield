@@ -46,15 +46,7 @@ bool transitionRejects() {
     return fine != childPixel;
 }
 
-float ambientVisibility() {
-    uvec4 meta = texelFetch(LodAo, 0);
-    if (meta.z == 0u) return 1.0;
-    ivec2 pixel = clamp(ivec2(gl_FragCoord.xy) / int(meta.w), ivec2(0), ivec2(meta.xy) - 1);
-    uvec4 value = texelFetch(LodAo, 1 + pixel.y * int(meta.x) + pixel.x);
-    float depth = uintBitsToFloat(value.y);
-    if (depth <= 0.0 || gl_FragCoord.z <= 0.0 || abs(gl_FragCoord.z - depth) > max(1e-8, abs(gl_FragCoord.z) * .02)) return 1.0;
-    return clamp(uintBitsToFloat(value.x), 0.0, 1.0);
-}
+#include <farfield:ambient_visibility.glsl>
 
 // Parametric coordinates follow QuadMesh corners 0,1,2,3 on every face.
 // Absolute tile-local positions preserve a one-block texture repeat on greedy faces.
@@ -350,7 +342,7 @@ void main() {
     if (color.a < 0.01) discard;
 #if !defined(LOD_TRANSLUCENT) && !defined(FARFIELD_PACK_SHADE)
     // Native terrain has already been shaded. DETAIL captures native AO; only
-    // coarse proxies use additional SSAO. Transparent passes never consume it.
+    // shared model faces use SSAO, including level zero. Transparent passes never consume it.
     if (!detail) color.rgb *= ambientVisibility();
 #endif
 #ifdef FARFIELD_PACK_SHADE

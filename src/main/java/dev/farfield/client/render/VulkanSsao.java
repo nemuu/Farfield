@@ -34,9 +34,9 @@ final class VulkanSsao implements AutoCloseable {
     private NativeBuffer raw, filtered;
     private SsaoRules.Plan plan;
     private int depthWidth,depthHeight;
-    private long frames,resizes;
+    private long frames,resizes,colorBindings;
     private boolean active,closed;
-    private String failure="";
+    private String failure="",skipReason="not-dispatched";
 
     static VulkanSsao create() {
         if(!(RenderSystem.getDevice() instanceof FrontendDeviceAccessor access)
@@ -83,24 +83,33 @@ final class VulkanSsao implements AutoCloseable {
     }
 
     /** Call before preparing every frame, including frames where the option is off. */
-    void beginFrame() { active=false; }
-    void disable() { active=false; }
+    void beginFrame() { active=false;skipReason="not-dispatched"; }
+    void disable() { active=false;skipReason="disabled"; }
     /** Depth and camera are unchanged; keep the completed full-quality AO buffer. */
     boolean reuse(GpuTextureView depth) {
         if(closed||!failure.isEmpty()||filtered==null||!(depth instanceof VulkanGpuTextureView view)
                 ||view.getWidth(0)!=depthWidth||view.getHeight(0)!=depthHeight)return false;
-        active=true;
+        active=true;skipReason="";
         return true;
     }
     GpuBuffer data() { return active&&filtered!=null?filtered:disabled; }
     /** PRE_DEPTH and every transparent pass must pass false even after dispatch. */
-    GpuBuffer data(boolean applyToThisPass) { return applyToThisPass?data():disabled; }
+    GpuBuffer data(boolean applyToThisPass) {
+        if(applyToThisPass&&active&&filtered!=null) {colorBindings++;return filtered;}
+        return disabled;
+    }
 
     boolean dispatch(GpuTextureView depth,GpuBufferSlice projection,float requestedStrength,VulkanGpuTimings.Ticket timing) {
         active=false;
         float strength=SsaoRules.strength(requestedStrength);
-        if(closed||!failure.isEmpty()||strength==0||projection==null||!(depth instanceof VulkanGpuTextureView view)
-                ||!(projection.buffer() instanceof VulkanGpuBuffer projectionBuffer))return false;
+        if(closed||!failure.isEmpty()||strength==0||projection==null||!(depth instanceof VulkanGpuTextureView)
+                ||!(projection.buffer() instanceof VulkanGpuBuffer)) {
+            skipReason=closed?"closed":!failure.isEmpty()?"backend-failure":strength==0?"zero-strength":
+                    projection==null?"missing-projection":!(depth instanceof VulkanGpuTextureView)?"unsupported-depth":"unsupported-projection";
+            return false;
+        }
+        var view=(VulkanGpuTextureView)depth;
+        var projectionBuffer=(VulkanGpuBuffer)projection.buffer();
         try {
             ensureSize(view.getWidth(0),view.getHeight(0));
             VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
@@ -135,9 +144,12 @@ final class VulkanSsao implements AutoCloseable {
                 if(timing!=null)timing.endCompute(command,VulkanGpuTimings.Stage.SSAO_FILTER);
                 check(vkEndCommandBuffer(command),"finish SSAO command buffer");
             }
-            encoder.execute(command);frames++;active=true;return true;
+            encoder.execute(command);frames++;active=true;skipReason="";
+            if(frames==1)FarField.LOGGER.info("FARFIELD_SSAO active size={}x{} downsample={} samples={} radius={} strength={}",
+                    plan.width(),plan.height(),plan.downsample(),SsaoRules.SAMPLES,SsaoRules.MIN_RADIUS,strength);
+            return true;
         } catch(RuntimeException|LinkageError error) {
-            failure=error.toString();active=false;releaseBuffers();
+            failure=error.toString();skipReason="backend-failure";active=false;releaseBuffers();
             FarField.LOGGER.warn("FarField SSAO disabled after a backend failure; terrain rendering remains available",error);
             return false;
         }
@@ -162,9 +174,14 @@ final class VulkanSsao implements AutoCloseable {
         vkCmdDispatch(command,(plan.width()+7)/8,(plan.height()+7)/8,1);
     }
     Map<String,Object> diagnostics() {
-        return Map.of("active",active,"frames",frames,"resizes",resizes,"failure",failure,
-                "width",plan==null?0:plan.width(),"height",plan==null?0:plan.height(),"downsample",plan==null?0:plan.downsample(),
-                "bytes",raw==null?0:raw.size()+filtered.size(),"maxTexelRecords",maxRecords);
+        var result=new java.util.LinkedHashMap<String,Object>();
+        result.put("active",active);result.put("frames",frames);result.put("colorBindings",colorBindings);
+        result.put("resizes",resizes);result.put("failure",failure);result.put("skipReason",skipReason);
+        result.put("width",plan==null?0:plan.width());result.put("height",plan==null?0:plan.height());
+        result.put("downsample",plan==null?0:plan.downsample());result.put("bytes",raw==null?0:raw.size()+filtered.size());
+        result.put("maxTexelRecords",maxRecords);result.put("samples",SsaoRules.SAMPLES);
+        result.put("contactRadius",SsaoRules.MIN_RADIUS);
+        return Map.copyOf(result);
     }
     private static void bufferDescriptor(VkWriteDescriptorSet write,int binding,VulkanGpuBuffer buffer,long offset,long size,int type,MemoryStack stack) {
         var info=VkDescriptorBufferInfo.calloc(1,stack).buffer(buffer.vkBuffer()).offset(offset).range(size);

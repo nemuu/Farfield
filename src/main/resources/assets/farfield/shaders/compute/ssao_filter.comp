@@ -41,5 +41,8 @@ void main() {
         sum+=uintBitsToFloat(neighbour.x)*weight;weights+=weight;
     }
     float ao=clamp(1.0-p.options.x*sum/max(weights,.00001),.15,1.0);
-    filteredAo[index]=uvec4(floatBitsToUint(ao),center.yzw);
+    int scale=int(p.options.y);
+    ivec2 unclamped=xy*scale+scale/2;
+    uvec2 edgeOffset=uvec2(max(unclamped-(p.size.zw-1),ivec2(0)));
+    filteredAo[index]=uvec4(floatBitsToUint(ao),center.yz,edgeOffset.x|(edgeOffset.y<<16u));
 }
