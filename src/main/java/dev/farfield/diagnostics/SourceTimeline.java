@@ -17,7 +17,7 @@ public final class SourceTimeline {
         private Receipt(long accepted){this.accepted=accepted;}
         public long acceptedNanos(){return accepted;}
         public synchronized long select(long frameStarted){
-            if(selected||frameStarted<accepted)return -1;selected=true;stages[Stage.SELECTED.ordinal()]=frameStarted;return frameStarted-accepted;
+            if(selected||frameStarted<accepted)return -1;selected=true;stages[Stage.SELECTED.ordinal()]=Math.max(frameStarted,System.nanoTime());return frameStarted-accepted;
         }
     }
     private final LinkedHashMap<LodNodeKey,Entry> entries=new LinkedHashMap<>();

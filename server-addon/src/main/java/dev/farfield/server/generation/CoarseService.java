@@ -25,7 +25,7 @@ public final class CoarseService implements AutoCloseable {
         public SourceDeferredException(){super("Startup source is incomplete or still changing");}
         @Override public synchronized Throwable fillInStackTrace(){return this;}
     }
-    private record Key(ServerLevel level,CoarseOrder.Key node){}
+    record Key(ServerLevel level,CoarseOrder.Key node,boolean estimate,boolean passive){}
     private record Region(ServerLevel level,int x,int z){}
     private record Column(ServerLevel level,int x,int z){}
     private final MinecraftServer server;private final GenerationService generation;
@@ -53,7 +53,7 @@ public final class CoarseService implements AutoCloseable {
     /** estimate: columns with no complete saved chunk are estimated by fast terrain, so the node completes. */
     public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node,boolean estimate){return subscribe(level,node,estimate,false);}
     public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node,boolean estimate,boolean passive){
-        requireOwner();var key=new Key(level,node);
+        requireOwner();var key=new Key(level,node,estimate,passive);
         if(closed)return SharedRequests.Subscription.failed(new CancellationException());
         if(requests.containsKey(key))return requests.subscribe(key);
         if(jobs.size()>=32)return SharedRequests.Subscription.failed(new RejectedExecutionException("Far hierarchy queue full"));
@@ -114,17 +114,19 @@ public final class CoarseService implements AutoCloseable {
             jobs.remove(job.key);if(error==null)completed++;else if(error instanceof CoarseBuild.RetryException)retries++;
             else if(error instanceof SourceDeferredException)passiveDeferred++;
             else{failed++;lastError=job.key.node+": "+error;}
-            requests.finish(job.key,value,error);
+            job.cancelled=true;job.source.cancelEstimates();requests.finish(job.key,value,error);
         });
     }
     private final class Job {
         final Key key;final boolean estimate,passive;final SavedSource source;volatile boolean cancelled;CoarseBuild build;
         Job(Key key,boolean estimate,boolean passive){this.key=key;this.estimate=estimate;this.passive=passive;source=new SavedSource(this);}
     }
+    static String namespace(String dimension,int level,boolean estimate){return dimension+(estimate?"/coarse-fast-v1/":"/coarse-v1/")+level;}
     private final class SavedSource implements CoarseBuild.Source {
         final Job job;final ServerLevel level;final String dimension;final Path regions;final int minY,height;final boolean sky;
         final net.minecraft.server.level.ChunkMap chunks;
         ColumnFiles.Write writing;CoarseBuild.Node writeKey;
+        final SourcePreparation preparation=new SourcePreparation();
         SavedSource(Job job){
             this.job=job;level=job.key.level;dimension=level.dimension().identifier().toString();
             regions=DimensionType.getStorageFolder(level.dimension(),server.getWorldPath(LevelResource.ROOT)).resolve("region");
@@ -133,6 +135,7 @@ public final class CoarseService implements AutoCloseable {
         private void check()throws IOException{if(closed||job.cancelled)throw new InterruptedIOException("Coarse request cancelled");}
         boolean prepare()throws IOException{
             check();
+            if(preparation.pending()){preparation.await();return false;}
             if(job.estimate)return true; // Never force live saves to start a bounded fast-source tile.
             if(job.passive){
                 // A 16x16 startup floor must not serialize/save hundreds of
@@ -151,8 +154,7 @@ public final class CoarseService implements AutoCloseable {
                 selected.put(entry.getKey(),entry.getValue());if(selected.size()==2)break;
             }
             if(selected.isEmpty())return true;
-            try{
-                server.submit(()->{
+            preparation.start(server.submit(()->{
                     var receipts=new ArrayList<CompletableFuture<?>>();
                     for(var entry:selected.entrySet()){
                         if(closed||job.cancelled)throw new CancellationException();
@@ -162,13 +164,10 @@ public final class CoarseService implements AutoCloseable {
                         preflightForcedSaves++;receipts.add(((TrackedChunkSave)chunks).farfield$saveSnapshot(loaded).thenRun(()->dirty.remove(key,entry.getValue())));
                     }
                     return CompletableFuture.allOf(receipts.toArray(CompletableFuture[]::new));
-                }).thenCompose(value->value).get(10,TimeUnit.SECONDS);
-                return false;
-            }catch(InterruptedException e){Thread.currentThread().interrupt();throw new InterruptedIOException();}
-            catch(ExecutionException e){if(e.getCause() instanceof CoarseBuild.RetryException retry)throw retry;throw new IOException("Live coarse source save failed",e.getCause());}
-            catch(TimeoutException e){throw new IOException("Live coarse source save timed out",e);}
+                }).thenCompose(value->value).orTimeout(10,TimeUnit.SECONDS));
+            preparation.await();return false;
         }
-        private String namespace(CoarseBuild.Node node){return dimension+"/coarse-v1/"+node.level();}
+        private String namespace(CoarseBuild.Node node){return CoarseService.namespace(dimension,node.level(),job.estimate);}
         public String stamp(CoarseBuild.Node key)throws IOException{
             check();int span=1<<key.level(),x=key.x()*span,z=key.z()*span;
             var stamp=new StringBuilder().append(epoch.get()).append(':').append(minY).append(':').append(height).append(':').append(sky);
@@ -227,7 +226,7 @@ public final class CoarseService implements AutoCloseable {
         public long revision()throws IOException{return generation.revisionClock().next();}
         /** Hierarchy worker only: estimates requested for this job's columns. */
         private final Map<Long,CompletableFuture<NativeColumn>> estimates=new java.util.concurrent.ConcurrentHashMap<>();
-        void cancelEstimates(){estimates.values().forEach(f->f.cancel(false));estimates.clear();}
+        void cancelEstimates(){preparation.cancel();estimates.values().forEach(f->f.cancel(false));estimates.clear();}
         private boolean savedColumn(int x,int z)throws IOException{
             int rx=x>>5,rz=z>>5;Path path=regions.resolve("r."+rx+"."+rz+".mca");
             return presence.any(path,x-rx*32,x-rx*32+1,z-rz*32,z-rz*32+1,epoch.get(),changes.getOrDefault(new Region(level,rx,rz),0L));

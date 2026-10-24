@@ -87,6 +87,10 @@ final class TerrainCache {
     private volatile long liveTick;
     private volatile int liveCameraX,liveCameraY,liveCameraZ,liveNativeDistance;
     private volatile dev.farfield.lod.selection.ScreenSpaceView liveScreen;
+    private volatile Map<Long,Integer> surfaceHints=Map.of();
+    private static final boolean SURFACE_PRIORITY=dev.farfield.client.ExecutionDefaults.enabled("farfield.surfacePriority");
+    private volatile dev.farfield.lod.selection.NativeCoverage liveNativeCoverage=dev.farfield.lod.selection.NativeCoverage.empty();
+    private final AtomicLong liveNativeDeferred=new AtomicLong();
     private final AtomicLong liveUrgent=new AtomicLong();
     private record LiveReady(LodNodeKey key,dev.farfield.lod.facts.SourceNeighborhood input,long priority) {}
     private long frameStartTraceCalls,frameStartTraceNanos,tickTraceCalls,tickTraceNanos;
@@ -745,6 +749,7 @@ final class TerrainCache {
                 }
                 long invalidationStarted=PerformanceMetrics.start();
                 current.nativeCapture.invalidate(changed);
+                if(SURFACE_PRIORITY)publishSurfaceHints(current,keys);
                 var affectedViews=current.facts.affectedSourceKeys(changed);
                 current.sourceWrites+=changed.size();current.activeRebuilds.invalidate(affectedViews);current.storage.invalidateSourceChanges(affectedViews);
                 if(PerformanceMetrics.enabled())for(int i=0;i<commits.size();i++)for(var key:commits.get(i).changed())
@@ -815,9 +820,9 @@ final class TerrainCache {
                 else{wakeRebuild(key);refreshRebuilds.remove(key);}
             }
             for(var key:changed)if(!empty.containsKey(key)&&(keys.contains(key)||knownFactKeys.contains(key))){
-                if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
+                if(!offerReadyRepair(key,16384))factsRecheckNeeded=true;
             }
-            for(var key:keys)if(!empty.containsKey(key)&&!diskKeys.contains(key)&&!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
+            for(var key:keys)if(!empty.containsKey(key)&&!diskKeys.contains(key)&&!offerReadyRepair(key,16384))factsRecheckNeeded=true;
         });
     }
 
@@ -1360,7 +1365,7 @@ final class TerrainCache {
         nativeUnaccepted=0;if(next!=null)captures.dimension(next.minY>>4,next.height>>4);
         clientWorkBudget.reset();bakesStartedThisTick=0;captureFirst=true;
         rebuildPriorityView=-1;nextRebuildPriorityTick=0;
-        rebuildGroupPriorities.clear();rebuildDemandGroups=Set.of();rebuildNativeReadiness=null;
+        rebuildGroupPriorities.clear();rebuildDemandGroups=Set.of();rebuildNativeReadiness=null;surfaceHints=Map.of();liveNativeCoverage=dev.farfield.lod.selection.NativeCoverage.empty();
         while(!readyBakes.isEmpty())retireTask(readyBakes.removeFirst());
         // These derived results already own persisted facts. They must release their
         // session leases even when shutdown prevents the next tick from flushing them.
@@ -1558,6 +1563,7 @@ final class TerrainCache {
             for(int i=0;i<facts.size();i++)if(current.nativeCapture.current(batch.tickets().get(i))){latest.add(facts.get(i));keys.add(facts.get(i).key());}
             long started=PerformanceMetrics.start();Set<LodNodeKey> changed;
             try{changed=current.facts.saveCores(latest);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.CORE_WRITE,started);}
+            if(SURFACE_PRIORITY)publishSurfaceHints(current,keys);
             var views=current.facts.affectedSourceKeys(changed);
             var emptyKeys=new LinkedHashSet<LodNodeKey>();for(var core:latest)if(core.source().hasKnownAirCore())emptyKeys.add(core.key());
             for(var key:views)if(current.facts.hasKnownAirProof(key))emptyKeys.add(key);
@@ -1586,7 +1592,7 @@ final class TerrainCache {
                 // With live rebuilding the scheduler owns touched views; only its fallbacks use the storage queue.
                 for(var key:LIVE_REBUILD?liveFallbacks:views){
                     if(empty.containsKey(key)||!keys.contains(key)&&!knownFactKeys.contains(key))continue;
-                    wakeRebuild(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;
+                    wakeRebuild(key);if(!offerReadyRepair(key,16384))factsRecheckNeeded=true;
                 }
             });
             if(current.nativeRestoreReady&&current.nativeCapture.stats().pending()==0&&current.nativeJournal.exists()&&!current.nativeJournalClearing){
@@ -1630,7 +1636,7 @@ final class TerrainCache {
     }
     /** On screen and outside the vanilla render distance, where only LOD geometry draws it. */
     private boolean liveUrgent(LodNodeKey key){
-        var screen=liveScreen;if(screen==null)return false;
+        var screen=liveScreen;if(screen==null||liveNativeCoverage.ready(key))return false;
         long dx=key.x()-liveCameraX,dy=URGENT_3D?key.y()-liveCameraY:0,dz=key.z()-liveCameraZ,near=liveNativeDistance;
         return dx*dx+dy*dy+dz*dz>near*near&&screen.visible(key);
     }
@@ -1647,7 +1653,7 @@ final class TerrainCache {
         for(var key:proxyLeaves){
             if(!detailWanted(key)||!detailRequested.add(key))continue;
             detailForced.add(key);wakeRebuild(key);
-            if(rebakeKeys.offerRepair(key,16384))detailUpgrades.incrementAndGet();else{detailRequested.remove(key);detailForced.remove(key);}
+            if(offerReadyRepair(key,16384))detailUpgrades.incrementAndGet();else{detailRequested.remove(key);detailForced.remove(key);}
         }
     }
     /** On-screen LOD-drawn views first, each tier nearest first. */
@@ -1777,7 +1783,7 @@ final class TerrainCache {
         catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot decide live rebuilds",error);}
         if(!fallbacks.isEmpty())complete(()->{
             if(session!=current)return;
-            for(var key:fallbacks)if(knownFactKeys.contains(key)){wakeRebuild(key);if(!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;}
+            for(var key:fallbacks)if(knownFactKeys.contains(key)){wakeRebuild(key);if(!offerReadyRepair(key,16384))factsRecheckNeeded=true;}
         });
         int previews=FAST_PREVIEW?dispatchPreviews(current):0;
         if(previews>0&&!current.previewReady.isEmpty())submit(()->{});
@@ -1785,6 +1791,10 @@ final class TerrainCache {
         while(dispatched<64&&liveInFlight.get()<limit&&!current.liveReady.isEmpty()){
             var next=current.liveReady.peek();
             if(current.liveReadyLatest.get(next.key())!=next){current.liveReady.poll();continue;} // superseded by a newer decision
+            if(liveNativeCoverage.ready(next.key())){
+                current.liveReady.poll();current.liveReadyLatest.remove(next.key());liveNativeDeferred.incrementAndGet();
+                complete(()->{if(session==current)retryRebake(current,next.key());});continue;
+            }
             if(TerrainWorkExecutor.remainingCapacity()<1)break;
             long stamp;
             try{stamp=current.facts.neighborhoodRevisionOf(next.key());}
@@ -2045,7 +2055,7 @@ final class TerrainCache {
                     if(session!=current)return;factsIndexQueued=false;
                     if(windowEpoch!=epoch)return;
                     addSourceKeys(discovered);factsIndexReady=scanDone;nextFactsIndexTick=ticks;
-                    for(var key:missing)if(!pendingRebakes.contains(key)&&!rebakeKeys.offerRankedRepair(key,16384))factsRecheckNeeded=true;
+                    for(var key:missing)if(!pendingRebakes.contains(key)&&!offerRankedRepair(key,16384))factsRecheckNeeded=true;
                     dev.farfield.diagnostics.TargetTimeline.markAll(missing,dev.farfield.diagnostics.TargetTimeline.Event.REBUILD_QUEUED);
                 });
             }catch(IOException|RuntimeException error){
@@ -2055,6 +2065,11 @@ final class TerrainCache {
         });
     }
 
+    /** I/O owner publishes immutable metadata; neither native world state nor source payloads cross threads. */
+    private void publishSurfaceHints(Session current,Collection<LodNodeKey> keys)throws IOException{
+        boolean changed=false;for(var key:keys)if(current.facts.contains(key))changed|=current.surfaceIndex.update(key,!current.facts.hasKnownAirProof(key));
+        if(changed){var hints=current.surfaceIndex.snapshot();complete(()->{if(session==current){surfaceHints=hints;nextRebuildPriorityTick=0;}});}
+    }
     private void addSourceKeys(Collection<LodNodeKey> keys){
         for(var key:keys)rebuildSourceCheckAfter.remove(key);
         knownFactKeys.addAll(keys);dev.farfield.diagnostics.TargetTimeline.markAll(keys,dev.farfield.diagnostics.TargetTimeline.Event.FACT_INDEXED);
@@ -2198,6 +2213,7 @@ final class TerrainCache {
         rebuildDemandNodes=Set.copyOf(renderer.refinementSourceGaps());
         rebuildDemandGroups=dev.farfield.client.cache.ColumnRecovery.rebuildGroups(rebuildDemandNodes);
         rebuildNativeReadiness=SodiumBridge.readinessSnapshot(Minecraft.getInstance().level);
+        if(session!=null){var masks=new HashMap<Long,int[]>();for(long column:loaded){int x=ChunkPos.getX(column),z=ChunkPos.getZ(column);masks.put((long)x<<32|z&0xffffffffL,rebuildNativeReadiness.readySectionMasks(x,z,session.minY>>4));}liveNativeCoverage=new dev.farfield.lod.selection.NativeCoverage(session.minY>>4,masks);}
         rebakeKeys.prioritize(this::rebuildPriority);
     }
     private double rebuildPriority(LodNodeKey key){
@@ -2208,6 +2224,11 @@ final class TerrainCache {
         if(screen!=null&&rebuildNativeReadiness!=null
                 &&(rebuildNativeReadiness.readySectionMasks(key.x(),key.z(),key.y())[0]&1)!=0)
             return 1e10+screen.sourcePriority(key);
+        var player=Minecraft.getInstance().player;var own=resident.get(key);
+        if(SURFACE_PRIORITY&&screen!=null&&player!=null&&screen.visible(key)&&(own==null||own.mesh().quadCount()==0)
+                &&dev.farfield.lod.selection.SourceSurfaceHints.preferred(surfaceHints,key,player.blockPosition().getY()>>4))
+            return -3e8+screen.sourcePriority(key);
+
         // Progressive admission can draw a leaf without its entire L2 closure.
         // Repair visible holes first, then finish the group; RebuildQueue still
         // reserves aged work so off-screen siblings are not starved.
@@ -2320,6 +2341,8 @@ final class TerrainCache {
             });
         })){current.inFlight.decrementAndGet();rebuildSourceChecks.remove(key);}
     }
+    private boolean offerReadyRepair(LodNodeKey key,int limit){boolean accepted=rebakeKeys.offerRepair(key,limit);Long until=rebakeAfter.get(key);if(accepted&&until!=null)rebakeKeys.defer(key,until);return accepted;}
+    private boolean offerRankedRepair(LodNodeKey key,int limit){boolean accepted=rebakeKeys.offerRankedRepair(key,limit);Long until=rebakeAfter.get(key);if(accepted&&until!=null)rebakeKeys.defer(key,until);return accepted;}
     private void deferRebuild(LodNodeKey key,long until){rebakeAfter.put(key,until);rebakeKeys.defer(key,until);}
     private void wakeRebuild(LodNodeKey key){rebakeAfter.remove(key);rebakeKeys.wake(key);}
     private void enqueueRebake(Session current,LodNodeKey key,RebuildQueue.Request request){
@@ -2333,7 +2356,7 @@ final class TerrainCache {
             // when the discovery queue is larger than the optional repair limit.
             if(request!=null){rebakeKeys.retry(request);deferRebuild(key,ticks+2);}
             else if(rebakeKeys.contains(key)){/* Keep the original deadline; a duplicate hint is not a failed attempt. */}
-            else if(rebakeKeys.offerRepair(key,16384))wakeRebuild(key);
+            else if(offerReadyRepair(key,16384))wakeRebuild(key);
             // Finish a running scan before revisiting overflowed repair hints.
             // Repeated GPU requests must not continually reset its cursor.
             else factsRecheckNeeded=true;
@@ -3141,7 +3164,7 @@ final class TerrainCache {
         result.put("activeRebuildRevisions",session==null?0:session.activeRebuilds.size());
         result.put("rebuildSourceMissSkips",rebuildSourceMissSkips);
         result.put("rebuildSourceProbeHits",rebuildSourceProbeHits);result.put("rebuildSourceProbeMisses",rebuildSourceProbeMisses);
-        result.put("rebuildSourceChecksPending",rebuildSourceChecks.size());result.put("rebuildQueued",rebakeKeys.size());result.put("rebuildDelayed",rebakeKeys.delayedCount());result.put("rebuildSnapshotBytes",rebuildBytes.used());result.put("rebuildSnapshotLimit",rebuildBytes.limit());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
+        result.put("rebuildSourceChecksPending",rebuildSourceChecks.size());result.put("rebuildQueued",rebakeKeys.size());result.put("surfaceHintColumns",surfaceHints.size());result.put("liveNativeDeferred",liveNativeDeferred.get());result.put("rebuildDelayed",rebakeKeys.delayedCount());result.put("rebuildSnapshotBytes",rebuildBytes.used());result.put("rebuildSnapshotLimit",rebuildBytes.limit());result.put("rebuildOldestTicks",rebakeKeys.oldestTicks());
         result.put("refreshRebuildRequests",refreshRebuilds.requests());result.put("refreshRebuildMerged",refreshRebuilds.merged());
         result.put("seedPreviewNodes",seedPreviewNodes());
         result.put("rebuildReadingOrBaking",pendingRebakes.size());
@@ -3480,7 +3503,7 @@ final class TerrainCache {
                 current.nativeCapture.invalidate(sourceChanges);
                 var affected=current.facts.affectedSourceKeys(sourceChanges);current.activeRebuilds.invalidate(affected);
                 current.storage.invalidateSourceChanges(affected);
-                complete(()->{if(session==current)for(var key:affected)if(knownFactKeys.contains(key)&&!rebakeKeys.offerRepair(key,16384))factsRecheckNeeded=true;});
+                complete(()->{if(session==current)for(var key:affected)if(knownFactKeys.contains(key)&&!offerReadyRepair(key,16384))factsRecheckNeeded=true;});
                 var leaves=accepted.stream().map(facts->tile.sliceY(facts.key().y()*16-tile.minY(),16)).toList();
                 changed=current.storage.updateBricks(leaves);
             }
@@ -3667,6 +3690,7 @@ final class TerrainCache {
                 })));
     }
     private static final class Session {
+        final dev.farfield.lod.selection.SourceSurfaceHints surfaceIndex=new dev.farfield.lod.selection.SourceSurfaceHints(8192);
         final dev.farfield.client.facts.NativeCaptureBuffer nativeCapture=dev.farfield.client.facts.NativeCaptureBuffer.direct(
                 new SnapshotBudget(64L*1024*1024,TerrainWorkExecutor.memoryBudget()));
         final TerrainFactsCapture.Names nativeNames=new TerrainFactsCapture.Names();

@@ -45,7 +45,7 @@ final class CoarseStream implements AutoCloseable {
      * estimates on screen within three minutes, since an estimate stays until real terrain covers its whole subtree.
      */
     private static final int FAST_COARSE_LEVEL=Math.clamp(Integer.getInteger("farfield.server.fastCoarseLevel",3),0,CoarseColumn.MAX_LEVEL),
-            FAST_COARSE_RADIUS=Math.clamp(Integer.getInteger("farfield.server.fastCoarseRadius",FAST?64:0),0,2048),
+            FAST_COARSE_RADIUS=Math.clamp(Integer.getInteger("farfield.server.fastCoarseRadius",FAST?2048:0),0,2048),
             // L1 nodes cost a transfer and a bake per four columns: the ring that demands them stays on seed estimates.
             FAST_COARSE_MIN_LEVEL=Math.clamp(Integer.getInteger("farfield.server.fastCoarseMinLevel",2),1,CoarseColumn.MAX_LEVEL),
             // Estimate builds wait on fast-terrain workers; their own slots keep saved builds and seed previews flowing.
@@ -63,6 +63,8 @@ final class CoarseStream implements AutoCloseable {
     private final Map<CoarseOrder.Key,Retry> retry=new HashMap<>();
     private final LinkedHashSet<CoarseOrder.Key> order=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> coverage=new LinkedHashSet<>();
+    private final LinkedHashSet<CoarseOrder.Key> fastDelivered=new LinkedHashSet<>();
+    private long nextFastPlanTick;private int fastPlanPhase;
     private final LinkedHashSet<CoarseOrder.Key> fastCoverage=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> bootstrap=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> partial=new LinkedHashSet<>();
@@ -100,7 +102,7 @@ final class CoarseStream implements AutoCloseable {
         cancelPending(k->k.contains(cx,cz));
         for(var t:transfers.values())if(t.key.contains(cx,cz))t.invalidated=true;
     }
-    void invalidateAll(){sent.clear();previewSent.clear();previewTargets.clear();refresh.clear();retry.clear();ready.clear();cancelPending(k->true);for(var t:transfers.values())t.invalidated=true;}
+    void invalidateAll(){sent.clear();fastDelivered.clear();previewSent.clear();previewTargets.clear();refresh.clear();retry.clear();ready.clear();cancelPending(k->true);for(var t:transfers.values())t.invalidated=true;}
     void demand(SourceDemand next){
         if(!next.equals(demand)){
             if(demand==null||demand.preview()!=next.preview()){
@@ -127,7 +129,7 @@ final class CoarseStream implements AutoCloseable {
         int near=Math.clamp(Math.min(player.level().getServer().getPlayerList().getViewDistance(),player.requestedViewDistance())-2,0,64);
         if(x!=pos.x()||z!=pos.z()||direction!=heading||nativeRadius!=near||demandChanged&&tick-lastDemandTick>=4){
             x=pos.x();z=pos.z();direction=heading;nativeRadius=near;demandChanged=false;lastDemandTick=tick;
-            fastCoverage.clear();if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=2&&FAST_COARSE_MIN_LEVEL<=2)fastCoverage.addAll(CoarseSupplyPlan.around(x,z,Math.min(radius,FAST_COARSE_RADIUS),NATIVE_LIMIT,player.getYRot()));
+            fastCoverage.clear();if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=2&&FAST_COARSE_MIN_LEVEL<=2)fastCoverage.addAll(CoarseSupplyPlan.around(x,z,Math.min(radius,FAST_COARSE_RADIUS),NATIVE_LIMIT,player.getYRot(),fastDelivered,fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
             order.clear();order.addAll(CoarseOrder.around(x,z,radius,near,player.getYRot(),demand));
             coverage.clear();coverage.addAll(CoarseOrder.coverage(x,z,radius,near,player.getYRot()));
             bootstrap.clear();bootstrap.addAll(CoarseOrder.bootstrap(x,z,radius,near,player.getYRot()));
@@ -144,6 +146,9 @@ final class CoarseStream implements AutoCloseable {
         cancelPending(k->k.outside(x,z,radius));
         retireTransfers(t->t.key.outside(x,z,radius)||t.preview&&!demanded(t.key)||tick-t.started>1200);
         if(paused)return;
+        if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=2&&FAST_COARSE_MIN_LEVEL<=2&&tick>=nextFastPlanTick&&fastCoverage.stream().allMatch(sent::contains)){
+            nextFastPlanTick=tick+100;fastDelivered.removeIf(k->k.outside(x,z,radius));fastCoverage.clear();fastCoverage.addAll(CoarseSupplyPlan.around(x,z,Math.min(radius,FAST_COARSE_RADIUS),NATIVE_LIMIT,player.getYRot(),fastDelivered,++fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
+        }
         for(var t:transfers.values()){
             if(!t.requested)continue;
             for(int i=0;i<2&&t.offset<t.column.data().wireBytes();i++){
@@ -242,7 +247,7 @@ final class CoarseStream implements AutoCloseable {
     private CoarseOrder.Key next(){
         var completed=ready.poll(k->!busy(k)&&retry.getOrDefault(k,Retry.NONE).due<=tick);
         if(completed!=null)return completed;
-        if(!ready.canStart(pending.size()))return null;
+        if(!ready.canStart(pending.size()+estimating.size()))return null;
         if((admissions&3)<2){var fast=CoarseOrder.next(fastCoverage,this::admissible);if(fast!=null){admissions++;return fast;}}
         // Reserve most cold-start admissions for coverage. Details and edits keep
         // explicit turns even when a distant saved-source search is still incomplete.
@@ -268,10 +273,10 @@ final class CoarseStream implements AutoCloseable {
     }
     private boolean inTransfer(CoarseOrder.Key key){for(var t:transfers.values())if(t.key.equals(key))return true;return false;}
     private boolean demanded(CoarseOrder.Key key){
-        if(previewTargets.contains(key)||fastCoverage.contains(key))return true;
+        if(previewTargets.contains(key)||fastCoverage.contains(key)||fastDelivered.contains(key))return true;
         for(var next=key;;next=next.parent()){if(order.contains(next)||coverage.contains(next)||bootstrap.contains(next))return true;if(next.level()==CoarseColumn.MAX_LEVEL)return false;}
     }
-    private boolean retained(CoarseOrder.Key key){return fastCoverage.contains(key)||order.contains(key)||coverage.contains(key)||bootstrap.contains(key)||partial.contains(key)||previewTargets.contains(key);}
+    private boolean retained(CoarseOrder.Key key){return fastDelivered.contains(key)||fastCoverage.contains(key)||order.contains(key)||coverage.contains(key)||bootstrap.contains(key)||partial.contains(key)||previewTargets.contains(key);}
     private void cancelPending(java.util.function.Predicate<CoarseOrder.Key> predicate){
         var cancelled=new ArrayList<Pending>();
         for(var map:List.of(pending,building,estimating))
@@ -285,7 +290,7 @@ final class CoarseStream implements AutoCloseable {
         if(receipt.result()==1){
             if(t.requested&&t.offset!=t.column.data().wireBytes())return;
             if(t.preview){if(!t.invalidated)previewSent.add(t.key);retry.put(t.key,new Retry(t.invalidated?tick:tick+1200,true));}
-            else{sent.add(t.key);acks++;if(t.invalidated)refresh.add(t.key);else refresh.remove(t.key);}
+            else{sent.add(t.key);if(estimated(t.key)){fastDelivered.add(t.key);while(fastDelivered.size()>CoarseOrder.MAX_NODES)fastDelivered.removeFirst();}acks++;if(t.invalidated)refresh.add(t.key);else refresh.remove(t.key);}
         }else retry.put(t.key,new Retry(tick+100,false));
         t.lease.close();transfers.remove(t.id);
     }
