@@ -47,7 +47,7 @@ public final class ClientReceiver {
         catch(NoSuchMethodException olderApi){return null;}
     }
     private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Remote cache maintenance failed",error));
-    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",Boolean.getBoolean("farfield.server.fastPreview")?40:8,cacheWrites,()->false);
+    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",dev.farfield.server.FastDefaults.supply()?40:8,cacheWrites,()->false);
     /**
      * Fast supply: section assembly (fact pages, content hashes) runs on these threads, while the one I/O worker keeps
      * cache reads, decoding and writes. A work's slices still run one at a time; its sources are confined to them.
@@ -639,7 +639,7 @@ public final class ClientReceiver {
      * between round trips while thousands of received columns waited.
      */
     private static final class Track {
-        static final int COUNT=Math.clamp(Integer.getInteger("farfield.server.receiverTracks",Boolean.getBoolean("farfield.server.fastPreview")?4:1),1,16);
+        static final int COUNT=Math.clamp(Integer.getInteger("farfield.server.receiverTracks",dev.farfield.server.FastDefaults.supply()?4:1),1,16);
         Work work;RemoteFactsBatch ready;boolean assembling,offering;Long processingKey;int offers;
         static Track[] create(){var tracks=new Track[COUNT];for(int i=0;i<COUNT;i++)tracks[i]=new Track();return tracks;}
     }

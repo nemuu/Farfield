@@ -39,13 +39,13 @@ public final class GenerationService implements AutoCloseable {
     private final ConcurrentLinkedQueue<Runnable> completions = new ConcurrentLinkedQueue<>();
     private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Native cache maintenance failed",error));
     // Fast mode runs up to 32 generation jobs; each may queue a cache read and a snapshot encode here.
-    private final ThreadPoolExecutor io = new ColumnIoExecutor("FarField-server-cache",Boolean.getBoolean("farfield.server.fastPreview")?72:4,cacheWrites,()->GenerationService.this.closed);
+    private final ThreadPoolExecutor io = new ColumnIoExecutor("FarField-server-cache",dev.farfield.server.FastDefaults.supply()?72:4,cacheWrites,()->GenerationService.this.closed);
     /**
-     * farfield.server.fastTerrain (default off): a column with no complete saved chunk is estimated from the world's
+     * farfield.server.fastTerrain (default on; false restores real generation): a column with no complete saved chunk is estimated from the world's
      * generator in a temporary chunk (see FastTerrain) instead of generating, lighting and saving a real one.
      * Manual pregeneration still generates real chunks.
      */
-    public static final boolean FAST_TERRAIN=Boolean.getBoolean("farfield.server.fastTerrain");
+    public static final boolean FAST_TERRAIN=dev.farfield.server.FastDefaults.terrain();
     /** With fast terrain, native columns go only this far (farfield.server.fastNativeRadius); coarse nodes cover the rest. */
     public static final int FAST_NATIVE_RADIUS=Math.clamp(Integer.getInteger("farfield.server.fastNativeRadius",32),8,64);
     private static final java.util.concurrent.atomic.AtomicLong FAST_SEQUENCE=new java.util.concurrent.atomic.AtomicLong();
@@ -89,7 +89,7 @@ public final class GenerationService implements AutoCloseable {
         diskPaused=java.nio.file.Files.getFileStore(root).getUsableSpace()<256L*1024*1024;
         settings=ServerSettings.load(FMLPaths.CONFIGDIR.get());
         // A job mostly waits on server ticks (ticket, lighting, save); fast mode runs more of them at once.
-        queue=new GenerationQueue<>(512,Boolean.getBoolean("farfield.server.fastPreview")
+        queue=new GenerationQueue<>(512,dev.farfield.server.FastDefaults.supply()
                 ?Math.max(settings.concurrent(),Math.clamp(Integer.getInteger("farfield.server.generationConcurrency",8),1,32)):settings.concurrent());
         identity = SourceIdentity.open(FMLPaths.CONFIGDIR.get(), root);
         store = new ServerSourceStore(root, identity, UUID.randomUUID().toString());

@@ -70,7 +70,14 @@ public final class RegionContentIndex {
                 }else{data=new byte[length-1];input.readFully(data);}
                 hash.reset();hash.update((byte)(codec&127));next.tree[leaf]=hash.digest(data);payloadReads++;
             }
+        }catch(IOException invalid){
+            // A live region writer can publish its new header while this reader
+            // still holds the old file size. Retry that snapshot; stable damage
+            // remains an error and must never become a valid content proof.
+            if(!Objects.equals(file,attributes(path)))throw new ChangedException();
+            throw invalid;
         }
+        for(int slot=0;slot<1024;slot++)if(next.versions[slot]!=versions.applyAsLong(slot))throw new ChangedException();
         for(int node=340;node>=0;node--){hash.reset();for(int i=1;i<=4;i++)hash.update(next.tree[node*4+i]);next.tree[node]=hash.digest();}
         if(!Objects.equals(file,attributes(path)))throw new ChangedException();
         for(var external:next.external.values())if(!Objects.equals(external.file,attributes(external.path)))throw new ChangedException();

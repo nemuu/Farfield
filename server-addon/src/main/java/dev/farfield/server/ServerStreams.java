@@ -44,7 +44,7 @@ public final class ServerStreams {
     /** A completed save can turn a previously unknown far column into available terrain. */
     public void saved(ServerLevel level,int x,int z){
         coarse.saved(level,x,z);
-        for(var session:sessions.values())if(session.level==level&&session.coarse!=null)session.coarse.changed(x,z);
+        for(var session:sessions.values())if(session.level==level&&session.coarse!=null)session.coarse.saved(x,z);
     }
     /** Invalidate the disk fingerprint before an owned save, without cancelling its own coarse preflight. */
     public void trackedSave(ServerLevel level,int x,int z){coarse.saved(level,x,z);}

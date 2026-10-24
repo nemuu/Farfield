@@ -45,6 +45,10 @@ public final class CoarseOrder {
     public static List<Key> bootstrap(int x,int z,int radius,int nativeRadius,float yaw){
         return around(x,z,radius,nativeRadius,yaw,null,true,4);
     }
+    /** Ordinary/partial demand must still explore saved children of an incomplete root. */
+    static boolean bootstrapOnly(Key key,Set<Key> bootstrap,Set<Key> detail,Set<Key> coverage,Set<Key> partial){
+        return bootstrap.contains(key)&&!detail.contains(key)&&!coverage.contains(key)&&!partial.contains(key);
+    }
     private static List<Key> around(int x,int z,int radius,int nativeRadius,float yaw,SourceDemand demand,boolean coverage){
         return around(x,z,radius,nativeRadius,yaw,demand,coverage,coverage?2:1);
     }

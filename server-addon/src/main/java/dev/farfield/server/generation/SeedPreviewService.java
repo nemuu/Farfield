@@ -16,14 +16,14 @@ import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
  * farfield.server.fastPreview uses a third of the cores, 32 jobs, a 64 MiB cache and no pause between steps.
  */
 public final class SeedPreviewService implements AutoCloseable {
-    private static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
+    private static final boolean FAST=dev.farfield.server.FastDefaults.supply();
     private static final int WORKERS=Math.clamp(Integer.getInteger("farfield.server.previewWorkers",FAST?Math.max(2,Runtime.getRuntime().availableProcessors()/3):1),1,16),JOBS=FAST?32:8,
             STEP_COLUMNS=FAST?16:4,CACHE_ENTRIES=FAST?4096:256;
     private static final long STEP_NANOS=FAST?8_000_000L:4_000_000L,CACHE_BYTES=(FAST?64L:16L)*1024*1024;
     /** Noise only in a band around the preliminary surface of each sampled column; the full column when terrain leaves it. */
-    private static final boolean BAND=Boolean.getBoolean("farfield.server.previewBand");
+    private static final boolean BAND=dev.farfield.server.FastDefaults.enabled("farfield.server.previewBand");
     /** A forest column carries a leaf canopy at about its biome's tree density, so far forests read as forests. */
-    private static final boolean CANOPY=Boolean.getBoolean("farfield.server.previewCanopy");
+    private static final boolean CANOPY=dev.farfield.server.FastDefaults.enabled("farfield.server.previewCanopy");
     public static final int READY=0,SERVER_DISABLED=1,UNSUPPORTED=2,RADIUS_TOO_SMALL=3;
     private record Key(ServerLevel level,CoarseOrder.Key node){}
     private final MinecraftServer server;private final GenerationService generation;

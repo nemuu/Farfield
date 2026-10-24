@@ -23,7 +23,7 @@ import net.neoforged.neoforge.client.network.ClientPacketDistributor;
  * preparation, sections are prepared one by one on the client thread, one column at a time.
  */
 final class CoarseReceiver implements AutoCloseable {
-    private static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
+    private static final boolean FAST=dev.farfield.server.FastDefaults.supply();
     /** Fast mode commits whole columns, at most two at once: coarse commits share the remote I/O lane with native facts. */
     private static final int MAX_INCOMING=8,BATCH_TILES=FAST?16:4,MAX_COMMITS=FAST?2:Integer.MAX_VALUE;
     private int commitsInFlight;

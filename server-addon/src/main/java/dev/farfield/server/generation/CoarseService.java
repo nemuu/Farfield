@@ -20,6 +20,11 @@ import net.minecraft.world.level.storage.LevelResource;
 
 /** Saved-only far supply. One bounded I/O/aggregation owner, shared cancellable root demands. */
 public final class CoarseService implements AutoCloseable {
+    /** A passive startup floor may use stable saved terrain, never force its production. */
+    public static final class SourceDeferredException extends IOException {
+        public SourceDeferredException(){super("Startup source is incomplete or still changing");}
+        @Override public synchronized Throwable fillInStackTrace(){return this;}
+    }
     private record Key(ServerLevel level,CoarseOrder.Key node){}
     private record Region(ServerLevel level,int x,int z){}
     private record Column(ServerLevel level,int x,int z){}
@@ -37,7 +42,7 @@ public final class CoarseService implements AutoCloseable {
     private final RegionPresence presence=new RegionPresence(2048);
     private final RegionContentIndex content=new RegionContentIndex(128);
     private final DecodedCoarseCache decoded=new DecodedCoarseCache(8L*1024*1024);
-    private volatile long reads,reductions,hits,missing,completed,failed,cancelled,retries;
+    private volatile long reads,reductions,hits,missing,completed,failed,cancelled,retries,passiveDeferred,preflightForcedSaves;
     private volatile String lastError="";
     public CoarseService(MinecraftServer server,GenerationService generation){
         this.server=server;this.generation=generation;var identity=generation.identity();
@@ -46,12 +51,13 @@ public final class CoarseService implements AutoCloseable {
     }
     public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node){return subscribe(level,node,false);}
     /** estimate: columns with no complete saved chunk are estimated by fast terrain, so the node completes. */
-    public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node,boolean estimate){
+    public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node,boolean estimate){return subscribe(level,node,estimate,false);}
+    public SharedRequests.Subscription<CoarseBuild.Result> subscribe(ServerLevel level,CoarseOrder.Key node,boolean estimate,boolean passive){
         requireOwner();var key=new Key(level,node);
         if(closed)return SharedRequests.Subscription.failed(new CancellationException());
         if(requests.containsKey(key))return requests.subscribe(key);
         if(jobs.size()>=32)return SharedRequests.Subscription.failed(new RejectedExecutionException("Far hierarchy queue full"));
-        var subscription=requests.subscribe(key);var job=new Job(key,estimate);jobs.put(key,job);
+        var subscription=requests.subscribe(key);var job=new Job(key,estimate,passive);jobs.put(key,job);
         try{worker.execute(()->step(job));}catch(RejectedExecutionException busy){jobs.remove(key);requests.finish(key,null,busy);}
         return subscription;
     }
@@ -106,13 +112,14 @@ public final class CoarseService implements AutoCloseable {
         completions.add(()->{
             if(jobs.get(job.key)!=job||job.cancelled||closed)return;
             jobs.remove(job.key);if(error==null)completed++;else if(error instanceof CoarseBuild.RetryException)retries++;
+            else if(error instanceof SourceDeferredException)passiveDeferred++;
             else{failed++;lastError=job.key.node+": "+error;}
             requests.finish(job.key,value,error);
         });
     }
     private final class Job {
-        final Key key;final boolean estimate;final SavedSource source;volatile boolean cancelled;CoarseBuild build;
-        Job(Key key,boolean estimate){this.key=key;this.estimate=estimate;source=new SavedSource(this);}
+        final Key key;final boolean estimate,passive;final SavedSource source;volatile boolean cancelled;CoarseBuild build;
+        Job(Key key,boolean estimate,boolean passive){this.key=key;this.estimate=estimate;this.passive=passive;source=new SavedSource(this);}
     }
     private final class SavedSource implements CoarseBuild.Source {
         final Job job;final ServerLevel level;final String dimension;final Path regions;final int minY,height;final boolean sky;
@@ -125,7 +132,20 @@ public final class CoarseService implements AutoCloseable {
         }
         private void check()throws IOException{if(closed||job.cancelled)throw new InterruptedIOException("Coarse request cancelled");}
         boolean prepare()throws IOException{
-            check();var selected=new LinkedHashMap<Column,Long>();
+            check();
+            if(job.passive){
+                // A 16x16 startup floor must not serialize/save hundreds of
+                // live chunks or fingerprint partially written new regions.
+                for(var column:dirty.keySet())if(column.level==level&&job.key.node.contains(column.x,column.z))throw new SourceDeferredException();
+                int span=job.key.node.span(),x=(int)job.key.node.minX(),z=(int)job.key.node.minZ();
+                for(int rz=z>>5;rz<=((z+span-1)>>5);rz++)for(int rx=x>>5;rx<=((x+span-1)>>5);rx++){
+                    var region=new Region(level,rx,rz);Path path=regions.resolve("r."+rx+"."+rz+".mca");
+                    if(!presence.all(path,Math.max(x,rx*32)-rx*32,Math.min(x+span,rx*32+32)-rx*32,
+                            Math.max(z,rz*32)-rz*32,Math.min(z+span,rz*32+32)-rz*32,epoch.get(),changes.getOrDefault(region,0L)))throw new SourceDeferredException();
+                }
+                return true;
+            }
+            var selected=new LinkedHashMap<Column,Long>();
             for(var entry:dirty.entrySet())if(entry.getKey().level==level&&job.key.node.contains(entry.getKey().x,entry.getKey().z)){
                 selected.put(entry.getKey(),entry.getValue());if(selected.size()==2)break;
             }
@@ -138,7 +158,7 @@ public final class CoarseService implements AutoCloseable {
                         var key=entry.getKey();var loaded=level.getChunkSource().getChunkNow(key.x,key.z);
                         if(loaded==null){dirty.remove(key,entry.getValue());continue;}
                         if(!loaded.isLightCorrect())return CompletableFuture.failedFuture(new CoarseBuild.RetryException("Live source is still lighting"));
-                        receipts.add(((TrackedChunkSave)chunks).farfield$saveSnapshot(loaded).thenRun(()->dirty.remove(key,entry.getValue())));
+                        preflightForcedSaves++;receipts.add(((TrackedChunkSave)chunks).farfield$saveSnapshot(loaded).thenRun(()->dirty.remove(key,entry.getValue())));
                     }
                     return CompletableFuture.allOf(receipts.toArray(CompletableFuture[]::new));
                 }).thenCompose(value->value).get(10,TimeUnit.SECONDS);
@@ -227,7 +247,7 @@ public final class CoarseService implements AutoCloseable {
         }
     }
     public Map<String,Object> status(){var result=new LinkedHashMap<String,Object>(Map.of("pending",jobs.size(),"completed",completed,"failed",failed,"missing",missing,
-        "cancelled",cancelled,"nativeReads",reads,"reductions",reductions,"cacheHits",hits,"cacheBytes",cache==null?0:cache.stats().get("nativeCacheBytes"),"lastError",lastError));result.put("retries",retries);result.put("fingerprintedColumns",content.payloadReads());result.put("fingerprintedRegions",content.size());return result;}
+        "cancelled",cancelled,"nativeReads",reads,"reductions",reductions,"cacheHits",hits,"cacheBytes",cache==null?0:cache.stats().get("nativeCacheBytes"),"lastError",lastError));result.put("retries",retries);result.put("passiveDeferred",passiveDeferred);result.put("preflightForcedSaves",preflightForcedSaves);result.put("fingerprintedColumns",content.payloadReads());result.put("fingerprintedRegions",content.size());return result;}
     private void requireOwner(){if(!server.isSameThread())throw new IllegalStateException("Coarse owner is the server thread");}
     @Override public void close(){requireOwner();closed=true;jobs.values().forEach(j->j.cancelled=true);jobs.clear();requests.cancelAll();worker.shutdownNow();completions.clear();}
 }

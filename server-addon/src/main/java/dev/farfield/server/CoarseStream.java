@@ -8,29 +8,29 @@ import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.neoforged.neoforge.network.PacketDistributor;
 
 /**
- * Bounded saved-source slots and transfers, sharing the native stream's byte budgets. The default three transfers
- * leave one native-source window slot available; farfield.server.fastPreview widens both and previews every node
- * that has no saved terrain.
+ * Fast supply defaults on, preserving fastload11's separate coarse/native windows.
+ * Explicit farfield.server.fastPreview=false uses three shared coarse transfers,
+ * leaving one native-source slot. All paths retain byte and memory budgets.
  */
 final class CoarseStream implements AutoCloseable {
-    static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
-    private static final int MAX_TRANSFERS=FAST?8:3,MAX_PENDING=FAST?8:4,STARTS_PER_TICK=4,READY_CAPACITY=FAST?16:8;
+    static final boolean FAST=dev.farfield.server.FastDefaults.supply();
+    private static final int MAX_TRANSFERS=FAST?8:3,MAX_PENDING=FAST?8:2,READY_CAPACITY=FAST?16:8;
     /** Without fastPreview, estimates fill only beyond the radius where real terrain is generated automatically. */
     private static final int PREVIEW_MIN_RADIUS=FAST?0:64;
     /** Fast mode estimates a missing fine node through its ancestor at this level: one sample set covers 16 or 64 fine nodes. */
     private static final int PREVIEW_MIN_LEVEL=FAST?Math.clamp(Integer.getInteger("farfield.server.previewLevel",3),1,CoarseColumn.MAX_LEVEL):1;
     /**
-     * farfield.server.previewChain (default off): a preview target also gets every coarser unsent preview above it. The
+     * farfield.server.previewChain (default on): a preview target also gets every coarser unsent preview above it. The
      * client splits a node only once each child has arrived, so a skipped level kept the top-level estimate on screen.
      */
-    private static final boolean PREVIEW_CHAIN=FAST&&Boolean.getBoolean("farfield.server.previewChain");
+    private static final boolean PREVIEW_CHAIN=FAST&&dev.farfield.server.FastDefaults.enabled("farfield.server.previewChain");
     /**
-     * farfield.server.previewViewFirst (default off): admissions prefer nodes inside the camera's view cone in every
+     * farfield.server.previewViewFirst (default on): admissions prefer nodes inside the camera's view cone in every
      * lane; one admission in four keeps the plain order, so the surroundings still fill for a turning player. Coverage
      * was omnidirectional and took half the admissions: most of the first minute of estimates went to level-7 nodes
      * outside the view while the visible area waited at 128-block cells.
      */
-    private static final boolean VIEW_FIRST=FAST&&Boolean.getBoolean("farfield.server.previewViewFirst");
+    private static final boolean VIEW_FIRST=FAST&&dev.farfield.server.FastDefaults.enabled("farfield.server.previewViewFirst");
     /** The square, in chunks around the player, that native columns cover; as in ServerStreams. */
     private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
     /**
@@ -56,6 +56,7 @@ final class CoarseStream implements AutoCloseable {
     private final CoarseService service;private final SeedPreviewService previews;private final ByteBudget budget,global;
     private final TransferBudget window;private final boolean v2;
     private final CoarseReadyQueue ready=new CoarseReadyQueue(READY_CAPACITY);
+    private final CoarseProbeBudget probeBudget=new CoarseProbeBudget();
     private final Set<CoarseOrder.Key> sent=new HashSet<>(),previewSent=new HashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> refresh=new LinkedHashSet<>();
     private record Retry(long due,boolean unknown){static final Retry NONE=new Retry(0,false);}
@@ -67,7 +68,7 @@ final class CoarseStream implements AutoCloseable {
     /** View-first subsets of order and coverage in their own ranking, rebuilt with them. */
     private final LinkedHashSet<CoarseOrder.Key> orderFacing=new LinkedHashSet<>(),coverageFacing=new LinkedHashSet<>();
     private SourceDemand.Projection view;
-    private int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1;private long tick,ids,bytes,acks,unknown,errors,admissions,retries;
+    private int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1;private long tick,ids,bytes,acks,unknown,errors,admissions,retries,deferred;
     private final Map<CoarseOrder.Key,Pending> pending=new LinkedHashMap<>();
     /** Seed estimates for nodes whose fast-terrain build is pending under the same key. */
     private final Map<CoarseOrder.Key,Pending> building=new LinkedHashMap<>();
@@ -80,15 +81,19 @@ final class CoarseStream implements AutoCloseable {
         this.player=player;this.nonce=nonce;this.radius=radius;this.service=service;this.previews=previews;this.budget=budget;this.global=global;
         this.window=window;this.v2=v2;
     }
-    void changed(int cx,int cz){
+    void changed(int cx,int cz){changed(cx,cz,false);}
+    void saved(int cx,int cz){changed(cx,cz,true);}
+    private void changed(int cx,int cz,boolean saved){
         ready.removeIf(k->k.contains(cx,cz));
         // A column can affect only one aligned node at each level. Scanning the
         // entire 2048-radius demand for every arriving column stalls the shared
         // integrated server and competes with client reconstruction.
         for(var key:CoarseOrder.containing(cx,cz)){
-            // Fast mode keeps an incomplete node's backoff while it generates: native supply delivers that terrain,
-            // and rebuilding the node per arriving column re-read its saved columns on the IOWorker that generation needs.
-            previewSent.remove(key);if(!FAST||!retry.getOrDefault(key,Retry.NONE).unknown)retry.remove(key);
+            // Lighting/block changes do not create saved source. Preserve a
+            // negative result until a completed save, then wake within one second.
+            previewSent.remove(key);var previous=retry.getOrDefault(key,Retry.NONE);
+            if(!previous.unknown)retry.remove(key);
+            else retry.put(key,new Retry(CoarseProbeBudget.changedRetry(tick,previous.due,saved),true));
             if(sent.contains(key)||order.contains(key)||coverage.contains(key)||bootstrap.contains(key))refresh.add(key);
         }
         cancelPending(k->k.contains(cx,cz));
@@ -150,13 +155,13 @@ final class CoarseStream implements AutoCloseable {
         // The ready queue and shared byte/slot leases bound every retained payload.
         // A slow root must not block a second, ready subtree. Synchronous cache hits
         // still consume this tick's admission limit, rather than draining an entire cut.
-        for(int i=0;i<STARTS_PER_TICK&&pending.size()<MAX_PENDING;i++){
-            var key=next();if(key==null)break;start(key);
+        for(int i=0,limit=probeBudget.limit(tick,FAST);i<limit&&pending.size()<MAX_PENDING;i++){
+            var key=next();if(key==null)break;probeBudget.admitted(tick,FAST);start(key);
         }
     }
     private void start(CoarseOrder.Key key){
         boolean estimate=estimated(key)&&estimating.size()<MAX_ESTIMATES;var into=estimate?estimating:pending;
-        var p=new Pending(key);into.put(key,p);p.subscription=service.subscribe(player.level(),key,estimate);
+        var p=new Pending(key);into.put(key,p);p.subscription=service.subscribe(player.level(),key,estimate,!estimate&&CoarseOrder.bootstrapOnly(key,bootstrap,order,coverage,partial));
         // A seed estimate fills this node while its fast-terrain build runs, so a coarse ancestor can split around it.
         if(estimate&&previewEnabled()){
             var target=key;while(target.level()<PREVIEW_MIN_LEVEL)target=target.parent();
@@ -166,6 +171,7 @@ final class CoarseStream implements AutoCloseable {
         }
         p.subscription.future().whenComplete((result,error)->{
             if(closed||into.get(key)!=p)return;into.remove(key);
+            if(error instanceof CoarseService.SourceDeferredException){deferred++;retry.put(key,new Retry(this.tick+100,true));return;}
             if(error!=null){if(error instanceof CoarseBuild.RetryException)retries++;else errors++;retry.put(key,new Retry(this.tick+100,false));return;}
             if(key.outside(x,z,radius)||!demanded(key))return;
             if(!result.complete()){
@@ -284,7 +290,7 @@ final class CoarseStream implements AutoCloseable {
     private void send(CustomPacketPayload value){PacketDistributor.sendToPlayer(player,value);}
     Map<String,Object> status(){
         var result=new LinkedHashMap<String,Object>(Map.of("previewSent",previewSent.size(),"sent",sent.size(),"bytes",bytes,"acks",acks,"unknown",unknown,"errors",errors,"pending",pending.size(),"transfer",!transfers.isEmpty(),"retries",retries));
-        result.put("transfers",transfers.size());result.put("estimating",estimating.size());
+        result.put("transfers",transfers.size());result.put("estimating",estimating.size());result.put("deferred",deferred);
         result.put("coverageDemand",coverage.size());result.put("detailDemand",order.size());
         result.put("bootstrapDemand",bootstrap.size());result.put("bootstrapAcknowledged",sent.stream().filter(bootstrap::contains).count());
         var levels=new TreeMap<Integer,Integer>();int covered=0;

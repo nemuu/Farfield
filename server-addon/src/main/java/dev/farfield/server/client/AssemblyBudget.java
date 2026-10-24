@@ -5,7 +5,7 @@ final class AssemblyBudget {
     // Full-height continuations may coalesce cheap sections into fewer WAL round trips.
     // The shared tick allowance and the assembler's 8 ms slice remain unchanged.
     /** Fast supply (farfield.server.fastPreview) lets the serial assembler use a whole core: native supply outruns 16 sections per tick. */
-    private static final boolean FAST=Boolean.getBoolean("farfield.server.fastPreview");
+    private static final boolean FAST=dev.farfield.server.FastDefaults.supply();
     /** Fast supply assembles on this many threads (farfield.server.assemblyThreads); the tick allowance scales with them. */
     static final int THREADS=FAST?Math.clamp(Integer.getInteger("farfield.server.assemblyThreads",Math.max(2,Runtime.getRuntime().availableProcessors()/4)),0,8):0;
     static final int MAX_SECTIONS=FAST?48*Math.max(1,THREADS):16,BATCH_SECTIONS=FAST?16:8;

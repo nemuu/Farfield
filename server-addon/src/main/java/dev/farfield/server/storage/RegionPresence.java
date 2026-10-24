@@ -28,6 +28,13 @@ public final class RegionPresence {
         for(int z=minZ;z<maxZ;z++){int first=entry.occupied.nextSetBit(z*32+minX);if(first>=0&&first<z*32+maxX)return true;}
         return false;
     }
+    /** Header-only admission hint. FULL/light/content validation still happens at read time. */
+    public boolean all(Path path,int minX,int maxX,int minZ,int maxZ,long epoch,long change)throws IOException{
+        if(!any(path,minX,maxX,minZ,maxZ,epoch,change))return false;
+        var occupied=entries.get(path).occupied;
+        for(int z=minZ;z<maxZ;z++)if(occupied.nextClearBit(z*32+minX)<z*32+maxX)return false;
+        return true;
+    }
     public long reads(){return reads;}
     public long hits(){return hits;}
     public int size(){return entries.size();}
