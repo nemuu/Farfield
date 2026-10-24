@@ -11,7 +11,7 @@ final class PagedGeometryCodec {
     static final int COLORS = 4, LIGHTS = 8, COLORS_RGB = 32;
     static final boolean COLOR_PACKING = !Boolean.getBoolean("farfield.disableColorPacking");
     static final int DICTIONARY = 18;
-    static final boolean DICTIONARY_ENABLED = Boolean.getBoolean("farfield.geometryDictionary");
+    static final boolean DICTIONARY_ENABLED = Boolean.parseBoolean(System.getProperty("farfield.geometryDictionary","true"));
     static final boolean ENABLED = !Boolean.getBoolean("farfield.legacyGeometry");
     private PagedGeometryCodec() {}
 
@@ -73,8 +73,8 @@ final class PagedGeometryCodec {
             while(end<limit&&formats[order[end]]==f&&(((words[order[end]*8+6]>>>27)&3)==2)==alpha)end++;
             int size=Math.addExact((end-first)*stride,63)&~63;
             if(DICTIONARY_ENABLED&&f==GRID&&end-first>=64) {
-                var attributes=new java.util.HashSet<Long>();
-                for(int i=first;i<end;i++)attributes.add(attribute(words,order[i]));
+                var attributes=new AttributeDictionary(end-first);
+                for(int i=first;i<end;i++)attributes.intern(attribute(words,order[i]));
                 int dictionarySize=(16+(end-first)*8+attributes.size()*8+63)&~63;
                 if(dictionarySize+64<=size){f=DICTIONARY;size=dictionarySize;}
             }
@@ -89,15 +89,15 @@ final class PagedGeometryCodec {
     static void writePart(ByteBuffer out,QuadMesh mesh,int[] words,GeometryEncoder.PackedPart part,int[] order) {
         int end=part.sourceQuad()+part.quadCount();
         if(part.format()!=DICTIONARY){for(int i=part.sourceQuad();i<end;i++)write(out,mesh,words,order[i],part.format());return;}
-        var dictionary=new java.util.LinkedHashMap<Long,Integer>();
+        var dictionary=new AttributeDictionary(part.quadCount());
         out.putInt(4+part.quadCount()*2).putInt(0).putLong(0);
         for(int i=part.sourceQuad();i<end;i++) {
             int q=order[i];long key=attribute(words,q);
-            int index=dictionary.computeIfAbsent(key,ignored->dictionary.size());
+            int index=dictionary.intern(key);
             out.putInt(gridBits(words,q)).putInt(index);
         }
         out.putInt(4,dictionary.size());
-        for(long key:dictionary.keySet())out.putLong(key);
+        for(int i=0;i<dictionary.size();i++)out.putLong(dictionary.key(i));
     }
     static void write(ByteBuffer out,QuadMesh mesh,int[] words,int quad,int format) {
         if(format==DICTIONARY)throw new IllegalArgumentException("Dictionary requires a complete part");

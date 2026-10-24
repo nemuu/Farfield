@@ -165,7 +165,6 @@ public final class TileMesher {
     private static final class Scratch {
         int[] words=new int[2048],lights=new int[256],mask=new int[0];
         boolean[] used=new boolean[0]; boolean lit; int count;
-        final float[] corners=new float[12];
         final long[][] faces=new long[6][],occlusion=new long[6][];
         long[] occupied=new long[0];
         void reset(int materials){count=0;lit=false;if(used.length<materials)used=new boolean[materials];else Arrays.fill(used,0,materials,false);}
@@ -176,15 +175,9 @@ public final class TileMesher {
             int axis=face/2,uAxis=(axis+1)%3;
             int x=axis==0?slice:uAxis==0?u:v,y=axis==1?slice:uAxis==1?u:v,z=axis==2?slice:uAxis==2?u:v;
             int sx=axis==0?1:uAxis==0?spanU:spanV,sy=axis==1?1:uAxis==1?spanU:spanV,sz=axis==2?1:uAxis==2?spanU:spanV;
-            for(int c=0;c<4;c++) {
-                int[] point=FACE_CORNERS[face][c];
-                corners[c*3]=(float)((long)x+point[0]*sx)*tile.cellSize();
-                corners[c*3+1]=(float)((long)y+point[1]*sy)*tile.cellSize();
-                corners[c*3+2]=(float)((long)z+point[2]*sz)*tile.cellSize();
-            }
             int material=tile.materialIdAt(cell);used[material]=true;
             int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
-            QuadMesh.writeQuad(words,count,corners,material,tile.faceLight(cell,face),face,tile.layerAt(cell),color,false);
+            writeRectangle(words,count,x,y,z,sx,sy,sz,tile.cellSize(),material,tile.faceLight(cell,face),face,tile.layerAt(cell),color);
             if(tile.cellSize()>1 && material!=0) {
                 int light=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);
                 if(lightRange(light)>1) {
@@ -339,6 +332,23 @@ public final class TileMesher {
         // Partial solid proxies retain water on their open sides and above their shape.
         return channel != owner && !owner.isDetailedCell(index)
                 && owner.colorAt(index) != 0 && (owner.occlusionAt(index) & (1 << face)) != 0;
+    }
+
+    /** Integer source rectangles never need a float vertex array or quantization round trip. */
+    static void writeRectangle(int[] words,int quad,int x,int y,int z,int sx,int sy,int sz,int scale,
+                               int material,int light,int face,int layer,int color){
+        if(quad<0||(long)quad*8+8>words.length||face<0||face>5||material<0||material>65535
+                ||light<0||light>255||layer<0||layer>2||scale<1)
+            throw new IllegalArgumentException("Invalid rectangle record");
+        for(int c=0;c<4;c++){
+            int[] point=FACE_CORNERS[face][c];
+            long px=((long)x+point[0]*(long)sx)*scale*16,py=((long)y+point[1]*(long)sy)*scale*16,pz=((long)z+point[2]*(long)sz)*scale*16;
+            if(px<0||px>65535||py<0||py>65535||pz<0||pz>65535)throw new IllegalArgumentException("Rectangle outside normal coordinate range");
+            int at=quad*8+c*3/2;
+            if((c&1)==0){words[at]=(int)px|((int)py<<16);words[at+1]=(int)pz;}
+            else {words[at]|=(int)px<<16;words[at+1]=(int)py|((int)pz<<16);}
+        }
+        words[quad*8+6]=material|light<<16|face<<24|layer<<27;words[quad*8+7]=color;
     }
 
     /** Original expanded implementation, retained as an independent geometry reference. */

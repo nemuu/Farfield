@@ -3142,7 +3142,7 @@ final class TerrainCache {
             if(session!=null)result.put("rebuildRevisionPreemptions",session.activeRebuilds.preemptions());
             if(DETAIL_RADIUS>0||!NATIVE_DETAIL){result.put("detailSkipped",detailSkipped.get());result.put("detailUpgrades",detailUpgrades.get());result.put("proxyLeaves",proxyLeaves.size());}
             {var stages=TerrainRebaker.bakeStageNanos();var named=new LinkedHashMap<String,Long>();String[] names={"setup","modelScan","cells","nativeDetail","tile","bakes"};
-                for(int i=0;i<names.length;i++)named.put(names[i],stages[i]);result.put("bakeStageNanos",named);result.put("modelBaking",ModelBakeMode.name());result.put("sharedModelBakes",TerrainRebaker.SHARED_MODEL_BAKES.sum());}
+                for(int i=0;i<names.length;i++)named.put(names[i],stages[i]);result.put("bakeStageNanos",named);result.put("modelBaking",ModelBakeMode.name());result.put("sharedNumeric",Boolean.parseBoolean(System.getProperty("farfield.sharedNumeric","true")));result.put("sharedModelBakes",TerrainRebaker.SHARED_MODEL_BAKES.sum());}
             gate.put("directAir",directAir.get());gate.put("uniformSolid",dev.farfield.client.facts.TerrainRebaker.UNIFORM_SOLID_BAKES.get());
             {var steps=new LinkedHashMap<String,Long>();String[] names={"drain","publish","factsIndex","bakes","savedRebuilds"};
                 for(int i=0;i<names.length;i++)steps.put(names[i],frameStepNanos[i]);result.put("frameStepNanos",steps);}

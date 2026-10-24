@@ -205,6 +205,7 @@ public final class WorldSectionFacts {
         }
         return true;
     }
+    public int biomeIdAt(int x,int y,int z){return id(index(x,y,z),true);}
     public String biomeAt(int x,int y,int z){int id=id(index(x,y,z),true);return id==UNKNOWN?null:biomes[id];}
     public int blockLightAt(int x,int y,int z){return light(index(x,y,z),false);}
     public int skyLightAt(int x,int y,int z){return light(index(x,y,z),true);}

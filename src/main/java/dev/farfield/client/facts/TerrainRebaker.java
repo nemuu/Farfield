@@ -465,18 +465,24 @@ public final class TerrainRebaker {
         public long estimatedWorkBytes() {if(dev.farfield.client.ModelBakeMode.sharedFor(backgroundSafe))return Math.min(48L*1024*1024,estimatedBytes()+4L*1024*1024);if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+(scale==1&&dev.farfield.client.material.NativeGeometryReuse.ENABLED?dev.farfield.client.material.NativeGeometryReuse.WORK_BYTES:0)+Math.min(65536,potentialQuads)*QUAD_WORK_BYTES+nativeModels.length*64L);}
         public VoxelTile bake() {
             if(dev.farfield.client.ModelBakeMode.sharedFor(backgroundSafe)){
-                VoxelTile result=bake(false,false);SHARED_MODEL_BAKES.increment();return result;
+                VoxelTile result=bake(false,false,Boolean.parseBoolean(System.getProperty("farfield.sharedNumeric","true")));SHARED_MODEL_BAKES.increment();return result;
             }
-            return bake(true,false);
+            return bake(true,false,false);
         }
         /** The same cells, materials and light without native model detail: every block is its full-cell proxy. */
-        public VoxelTile bakePreview() {return bake(false,true);}
-        private VoxelTile bake(boolean detail,boolean preview) {
+        public VoxelTile bakePreview() {return bake(false,true,false);}
+        /** Same shared representation with the scalar lookup path, for differential diagnostics. */
+        public VoxelTile bakeSharedReference() {
+            if(!backgroundSafe)throw new IllegalStateException("Reference requires a frozen shared bake");
+            return bake(false,false,false);
+        }
+        private VoxelTile bake(boolean detail,boolean preview,boolean numeric) {
             if(!backgroundSafe)requireClientThread();
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
             long stage=System.nanoTime(),detailNanos=0;
             var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback,scale);
             world.resolvePalettes();world.extrapolateUnknownLight=preview;
+            if(numeric)world.numeric=new NumericBakeInput(sections,LIT_FRONTIER,(section,id)->world.palettes[section][id]!=null);
             var first=sections.getFirst();int minY=first.key().originBlockY(),height=sections.size()*16;
             int originX=first.key().x()*16,originZ=first.key().z()*16;
             stage=bakeStage(0,stage);
@@ -511,21 +517,27 @@ public final class TerrainRebaker {
             } else details=new NativeDetailCapture(world,world::known,first.key().x(),first.key().z(),minY,1);
             var pos=new BlockPos.MutableBlockPos();var neighbour=new BlockPos.MutableBlockPos();
             for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
-                pos.set(originX+x,minY+y,originZ+z);String key=world.sourceState(pos);
-                if(key==null)throw new IllegalArgumentException("Unknown source inside section core at "+pos);
-                var state=states.get(key);if(state!=null && state.isAir())continue;
+                pos.set(originX+x,minY+y,originZ+z);
+                int numericIndex=numeric?NumericBakeInput.coreIndex(x,y,z):-1;
+                var state=numeric?world.coreState(numericIndex,y>>4):world.resolvedState(pos);String key=null;
+                if(state==null){
+                    key=world.sourceState(pos);
+                    if(key==null)throw new IllegalArgumentException("Unknown source inside section core at "+pos);
+                }
+                if(state!=null && state.isAir())continue;
                 boolean entityProxy=state!=null && state.hasBlockEntity() && state.getRenderShape()==RenderShape.INVISIBLE;
                 boolean visible=state==null || entityProxy || state.getRenderShape()!=RenderShape.INVISIBLE;
                 boolean hasFluid=state!=null && !state.getFluidState().isEmpty();
                 if(!visible && !hasFluid)continue;
                 boolean dark=ENCLOSED_DARK&&backgroundSafe&&state!=null&&!entityProxy&&!hasFluid&&enclosed(world,state,pos,neighbour);
-                int index=x+z*16+y*256,light=dark?0:ChunkCapture.captureLight(world,pos);
+                long sampled=!dark&&numeric&&state!=null&&!entityProxy?world.numeric.combinedLight(numericIndex,state.getLightEmission(world,pos),state.isCollisionShapeFullBlock(world,pos)):0;
+                int index=x+z*16+y*256,light=dark?0:numeric&&state!=null&&!entityProxy?(int)(sampled>>>48):ChunkCapture.captureLight(world,pos);
                 if(state==null)solid.setMissing(index,key,light);
                 else {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
-                    else if(visible)set(solid,index,state,world,pos,light,dark);
+                    else if(visible)set(solid,index,state,world,pos,light,dark,numeric?sampled:-1);
                     if(hasFluid){
-                        if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false);
+                        if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false,-1);
                         if(FLUID_SEAMS&&y==height-1){
                             var above=world.resolvedState(neighbour.set(pos.getX(),pos.getY()+1,pos.getZ()));
                             if(above!=null&&above.getFluidState().getType().isSame(state.getFluidState().getType()))fluid.continues(index,3);
@@ -542,12 +554,14 @@ public final class TerrainRebaker {
             return tile;
         }
         private static long bakeStage(int index,long started){long now=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(index,now-started);return now;}
-        private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light,boolean dark) {
+        private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light,boolean dark,long sampled) {
             if(!backgroundSafe) {channel.set(index,state,world,pos,light);return;}
             var map=state.getMapColor(world,pos);var template=templates.get(state);
             // setPrepared already stores the uniform face light of a dark cell (0).
-            channel.setPrepared(index,map==MapColor.NONE?0x858585:map.col,template.capture(state,world,pos),light);
-            if(!dark)channel.setFaceLights(index,ChunkCapture.captureFaceLights(world,pos,state));
+            var material=world.numeric!=null&&template.positionIndependent()
+                    ?world.constantMaterials.computeIfAbsent(state,ignored->template.capture(state,world,pos)):template.capture(state,world,pos);
+            channel.setPrepared(index,map==MapColor.NONE?0x858585:map.col,material,light);
+            if(!dark)channel.setFaceLights(index,sampled>=0?sampled&0xffffffffffffL:ChunkCapture.captureFaceLights(world,pos,state));
         }
         /** The whole core one state and every face neighbour outside it opaque and dark; null when any cell differs. */
         private VoxelTile uniformSolid(FactsWorld world,int originX,int minY,int originZ){
@@ -595,6 +609,18 @@ public final class TerrainRebaker {
         private final Biome fallback;
         private final int scale;
         private BlockState[][] palettes;
+        private Biome[][] biomePalettes;
+        private NumericBakeInput numeric;
+        private final Map<BlockState,MaterialResolver.CaptureMaterial> constantMaterials=new IdentityHashMap<>();
+        private final Map<ColorResolver,Map<Biome,RawTintPlane>> rawTints=new IdentityHashMap<>();
+        private final Map<ColorResolver,TintSlice> tintSlices=new IdentityHashMap<>();
+        private static final class TintSlice {
+            int y,queries;boolean built;TintIntegral integral;
+            final int[] colors=new int[256];final long[] valid=new long[4];
+            TintSlice(int y){this.y=y;}
+            void reset(int y){this.y=y;queries=0;built=false;java.util.Arrays.fill(valid,0);}
+        }
+        private static final class RawTintPlane {final int[] colors=new int[1024];final long[] valid=new long[16];}
         private FactsWorld(List<WorldSectionFacts> sections,Map<String,BlockState> states,Map<String,Biome> biomes,
                            CardinalLighting cardinal,int blend,Biome fallback,int scale) {
             this.sections=sections;first=sections.getFirst();this.states=states;this.biomes=biomes;
@@ -606,10 +632,14 @@ public final class TerrainRebaker {
         private void resolvePalettes() {
             if(palettes!=null)return;
             palettes=new BlockState[sections.size()][];
+            biomePalettes=new Biome[sections.size()][];
             for(int section=0;section<sections.size();section++){
                 var names=sections.get(section).blockStates();var values=new BlockState[names.length];
                 for(int i=0;i<names.length;i++)values[i]=states.get(names[i]);
                 palettes[section]=values;
+                var biomeNames=sections.get(section).biomes();var biomeValues=new Biome[biomeNames.length];
+                for(int i=0;i<biomeNames.length;i++)biomeValues[i]=biome(biomeNames[i]);
+                biomePalettes[section]=biomeValues;
             }
         }
         private Biome biome(String key) { return key==null?fallback:biomes.getOrDefault(key,fallback); }
@@ -618,6 +648,13 @@ public final class TerrainRebaker {
         }
         private int sectionIndex(BlockPos pos) {return sections.size()==1?0:Math.clamp((pos.getY()>>4)-first.key().y(),0,sections.size()-1);}
         private BlockState resolvedState(BlockPos pos) {
+            if(numeric!=null){
+                int index=numeric.index(pos.getX(),pos.getY(),pos.getZ());
+                if(index>=0){
+                    int id=NumericBakeInput.block(numeric.cell(index));
+                    return id==NumericBakeInput.OUTSIDE?Blocks.AIR.defaultBlockState():id==NumericBakeInput.UNKNOWN?null:palettes[numeric.sectionAt(pos.getY())][id];
+                }
+            }
             if(outsideHeight(pos))return Blocks.AIR.defaultBlockState();
             int section=sectionIndex(pos);var facts=sections.get(section);
             if(!contains(facts,pos))return null;
@@ -641,6 +678,10 @@ public final class TerrainRebaker {
         @Override public CardinalLighting cardinalLighting() { return cardinal; }
         @Override public LevelLightEngine getLightEngine() { return LevelLightEngine.EMPTY; }
         @Override public int getBrightness(LightLayer layer, BlockPos pos) {
+            if(numeric!=null){
+                int index=numeric.index(pos.getX(),pos.getY(),pos.getZ());
+                if(index>=0){int light=NumericBakeInput.light(numeric.cell(index));return layer==LightLayer.SKY?light>>>4:light&15;}
+            }
             if (outsideHeight(pos)) return layer == LightLayer.SKY && first.hasSky() && pos.getY() >= first.dimensionMinY() ? 15 : 0;
             var facts = section(pos);
             int x = pos.getX() - facts.key().x() * 16, y = pos.getY() - facts.key().originBlockY(), z = pos.getZ() - facts.key().z() * 16;
@@ -653,26 +694,88 @@ public final class TerrainRebaker {
         @Override public int getRawBrightness(BlockPos pos, int darkening) {
             return Math.max(getBrightness(LightLayer.BLOCK, pos), getBrightness(LightLayer.SKY, pos) - darkening);
         }
+        private BlockState coreState(int index,int section){
+            int id=NumericBakeInput.block(numeric.cell(index));
+            return id==NumericBakeInput.UNKNOWN?null:palettes[section][id];
+        }
+        private Biome resolvedBiome(BlockPos pos){
+            if(numeric!=null){
+                int index=numeric.index(pos.getX(),pos.getY(),pos.getZ());
+                if(index>=0){int id=NumericBakeInput.biome(numeric.cell(index));return id==NumericBakeInput.UNKNOWN?null:biomePalettes[numeric.sectionAt(pos.getY())][id];}
+            }
+            int section=sectionIndex(pos);var facts=sections.get(section);
+            if(!contains(facts,pos))return null;
+            int id=facts.biomeIdAt(pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16);
+            return id<0?null:biomePalettes[section][id];
+        }
+        private int rawTint(ColorResolver resolver,Biome biome,int x,int z){
+            int dx=x-first.key().x()*16+8,dz=z-first.key().z()*16+8;
+            if(dx<0||dx>=32||dz<0||dz>=32)return resolver.getColor(biome,x*(double)scale+(scale-1)*.5,z*(double)scale+(scale-1)*.5);
+            var planes=rawTints.computeIfAbsent(resolver,ignored->new IdentityHashMap<>());
+            var plane=planes.get(biome);
+            if(plane==null){
+                if(planes.size()>=32)return resolver.getColor(biome,x*(double)scale+(scale-1)*.5,z*(double)scale+(scale-1)*.5);
+                plane=new RawTintPlane();planes.put(biome,plane);
+            }
+            int index=dx+dz*32;long bit=1L<<(index&63);
+            if((plane.valid[index>>>6]&bit)==0){
+                plane.colors[index]=resolver.getColor(biome,x*(double)scale+(scale-1)*.5,z*(double)scale+(scale-1)*.5);
+                plane.valid[index>>>6]|=bit;
+            }
+            return plane.colors[index];
+        }
+        private TintSlice tintSlice(ColorResolver resolver,int y){
+            var slice=tintSlices.get(resolver);
+            if(slice==null){slice=new TintSlice(y);tintSlices.put(resolver,slice);}
+            else if(slice.y!=y)slice.reset(y);
+            return slice;
+        }
+        private long integralTint(BlockPos pos,ColorResolver resolver,TintSlice slice){
+            if(blend==0||++slice.queries<16)return -1;
+            if(!slice.built){
+                var sample=new BlockPos.MutableBlockPos();int ox=first.key().x()*16-8,oz=first.key().z()*16-8,y=pos.getY();
+                java.util.function.IntToLongFunction source=index->{
+                    int x=ox+(index&31),z=oz+(index>>>5);var b=resolvedBiome(sample.set(x,y,z));
+                    return b==null?-1:Integer.toUnsignedLong(rawTint(resolver,b,x,z));
+                };
+                if(slice.integral==null)slice.integral=new TintIntegral(32,source);else slice.integral.fill(source);
+                slice.built=true;
+            }
+            int x=pos.getX()-first.key().x()*16+8,z=pos.getZ()-first.key().z()*16+8;
+            return slice.integral.tint(x-blend,z-blend,x+blend+1,z+blend+1);
+        }
         private String sourceBiome(BlockPos pos) {
             var facts = section(pos);
             return contains(facts, pos) ? facts.biomeAt(pos.getX() - facts.key().x() * 16,
                     pos.getY() - facts.key().originBlockY(), pos.getZ() - facts.key().z() * 16) : null;
         }
         @Override public int getBlockTint(BlockPos pos, ColorResolver resolver) {
-            var cache = tints.computeIfAbsent(resolver, ignored -> new HashMap<>());
-            if (cache.size() >= 65536) cache.clear();
-            return cache.computeIfAbsent(pos.asLong(), ignored -> {
-                int red = 0, green = 0, blue = 0, count = (blend * 2 + 1) * (blend * 2 + 1);
-                String fallback = sourceBiome(pos);
-                var sample = new BlockPos.MutableBlockPos();
-                for (int z = pos.getZ() - blend; z <= pos.getZ() + blend; z++)
-                    for (int x = pos.getX() - blend; x <= pos.getX() + blend; x++) {
-                        String key = sourceBiome(sample.set(x, pos.getY(), z));
-                        int color = resolver.getColor(biome(key == null ? fallback : key), x*(double)scale+(scale-1)*.5, z*(double)scale+(scale-1)*.5);
-                        red += color >> 16 & 255; green += color >> 8 & 255; blue += color & 255;
-                    }
-                return 0xff000000 | red / count << 16 | green / count << 8 | blue / count;
-            });
+            if(numeric!=null){
+                int x=pos.getX()-first.key().x()*16,z=pos.getZ()-first.key().z()*16;
+                if(x>=0&&x<16&&z>=0&&z<16){
+                    var slice=tintSlice(resolver,pos.getY());int index=x+z*16;long bit=1L<<(index&63);
+                    if((slice.valid[index>>>6]&bit)!=0)return slice.colors[index];
+                    long averaged=integralTint(pos,resolver,slice);
+                    int color=averaged>=0?(int)averaged:calculateTint(pos,resolver);
+                    // Standard tint callbacks only read this Y. Keep one bounded plane per resolver.
+                    slice.colors[index]=color;slice.valid[index>>>6]|=bit;return color;
+                }
+            }
+            var cache=tints.computeIfAbsent(resolver,ignored->new HashMap<>());
+            if(cache.size()>=65536)cache.clear();
+            return cache.computeIfAbsent(pos.asLong(),ignored->calculateTint(pos,resolver));
+        }
+        private int calculateTint(BlockPos pos,ColorResolver resolver){
+            int red=0,green=0,blue=0,count=(blend*2+1)*(blend*2+1);
+            String fallback=numeric==null?sourceBiome(pos):null;Biome center=numeric==null?null:resolvedBiome(pos);
+            var sample=new BlockPos.MutableBlockPos();
+            for(int z=pos.getZ()-blend;z<=pos.getZ()+blend;z++)for(int x=pos.getX()-blend;x<=pos.getX()+blend;x++){
+                sample.set(x,pos.getY(),z);int color;
+                if(numeric!=null){var b=resolvedBiome(sample);color=rawTint(resolver,b!=null?b:center!=null?center:this.fallback,x,z);}
+                else {String key=sourceBiome(sample);color=resolver.getColor(biome(key==null?fallback:key),x*(double)scale+(scale-1)*.5,z*(double)scale+(scale-1)*.5);}
+                red+=color>>16&255;green+=color>>8&255;blue+=color&255;
+            }
+            return 0xff000000|red/count<<16|green/count<<8|blue/count;
         }
         @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
         @Override public BlockState getBlockState(BlockPos pos) {
