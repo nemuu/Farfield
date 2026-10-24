@@ -29,7 +29,9 @@ final class PagedGeometryCodec {
 
     /** Exact rectangle expressed in five five-bit integers and a four-bit fixed-point exponent. */
     static int gridBits(int[] words,int quad) {
-        long rectangle=GeometryEncoder.rectangleBits(words,quad,true);
+        return gridBits(GeometryEncoder.rectangleBits(words,quad,true));
+    }
+    static int gridBits(long rectangle){
         if(rectangle<0)return -1;
         int exponent=(int)(rectangle>>>50);
         int x=(int)rectangle&1023,y=(int)(rectangle>>>10)&1023,z=(int)(rectangle>>>20)&1023;
@@ -40,41 +42,43 @@ final class PagedGeometryCodec {
         if(((x|y|z|u|v)&((1<<shift)-1))!=0||exponent+shift>15)return -1;
         return (x>>>shift)|((y>>>shift)<<5)|((z>>>shift)<<10)|((u>>>shift)<<15)|((v>>>shift)<<20)|((exponent+shift)<<25);
     }
-    static int format(QuadMesh mesh,int[] words,int quad) {
-        int metadata=words[quad*8+6], result=gridBits(words,quad)>=0?GRID:
-                GeometryEncoder.rectangleBits(words,quad,true)>=0?RECT:FULL;
+    static int format(QuadMesh mesh,int[] words,int quad) {return format(new QuadView(mesh,words,null),quad);}
+    static int format(QuadView view,int quad) {
+        int metadata=view.metadata(quad),result=view.grid(quad)>=0?GRID:view.rectangle(quad)>=0?RECT:FULL;
+        if(!view.mesh.hasCornerAttributes())return result;
         boolean sharedAlpha=true;
         for(int corner=0;corner<4;corner++) {
-            int color=mesh.cornerColor(quad,corner),baseColor=words[quad*8+7];
+            int color=view.cornerColor(quad,corner),baseColor=view.color(quad);
             if(color!=baseColor)result|=COLORS;
             sharedAlpha&=(color>>>24)==(baseColor>>>24);
-            if(mesh.cornerLight(quad,corner)!=((metadata>>>16)&255))result|=LIGHTS;
+            if(view.cornerLight(quad,corner)!=((metadata>>>16)&255))result|=LIGHTS;
         }
         return COLOR_PACKING&&sharedAlpha&&(result&COLORS)!=0?result|COLORS_RGB:result;
     }
-    static GeometryPlanCache.Plan plan(QuadMesh mesh,int[] words,int maxPartBytes) {
+    static GeometryPlanCache.Plan plan(QuadMesh mesh,int[] words,int maxPartBytes) {return plan(new QuadView(mesh,words,null),maxPartBytes);}
+    static GeometryPlanCache.Plan plan(QuadView view,int maxPartBytes) {
         if(maxPartBytes<64||(maxPartBytes&63)!=0)throw new IllegalArgumentException("Invalid geometry part limit");
-        int count=words.length/8;
+        int count=view.count();
         int[] order=new int[count];byte[] formats=new byte[count];int[] counts=new int[64];
         for(int q=0;q<count;q++) {
-            int f=format(mesh,words,q);formats[q]=(byte)f;
-            if(((words[q*8+6]>>>27)&3)!=2)counts[f]++;
+            int f=format(view,q);formats[q]=(byte)f;
+            if(((view.metadata(q)>>>27)&3)!=2)counts[f]++;
         }
         int[] next=new int[64];int transparent=0;
         for(int f=0;f<64;f++){next[f]=transparent;transparent+=counts[f];}
-        for(int q=0;q<count;q++)order[((words[q*8+6]>>>27)&3)==2?transparent++:next[formats[q]]++]=q;
+        for(int q=0;q<count;q++)order[((view.metadata(q)>>>27)&3)==2?transparent++:next[formats[q]]++]=q;
         var parts=new ArrayList<GeometryEncoder.PackedPart>();long bytes=0;
         for(int first=0;first<count;) {
             int f=formats[order[first]], stride=stride(f);
-            boolean alpha=((words[order[first]*8+6]>>>27)&3)==2;
+            boolean alpha=((view.metadata(order[first])>>>27)&3)==2;
             int limit=Math.min(count,first+(maxPartBytes&~63)/stride);
             if(alpha)limit=Math.min(limit,first+QuadMesh.TRANSLUCENT_SORT_THRESHOLD);
             int end=first+1;
-            while(end<limit&&formats[order[end]]==f&&(((words[order[end]*8+6]>>>27)&3)==2)==alpha)end++;
+            while(end<limit&&formats[order[end]]==f&&(((view.metadata(order[end])>>>27)&3)==2)==alpha)end++;
             int size=Math.addExact((end-first)*stride,63)&~63;
             if(DICTIONARY_ENABLED&&f==GRID&&end-first>=64) {
                 var attributes=new AttributeDictionary(end-first);
-                for(int i=first;i<end;i++)attributes.intern(attribute(words,order[i]));
+                for(int i=first;i<end;i++)attributes.intern(attribute(view,order[i]));
                 int dictionarySize=(16+(end-first)*8+attributes.size()*8+63)&~63;
                 if(dictionarySize+64<=size){f=DICTIONARY;size=dictionarySize;}
             }
@@ -86,33 +90,44 @@ final class PagedGeometryCodec {
     static long attribute(int[] words,int quad) {
         return Integer.toUnsignedLong(words[quad*8+6])|(Integer.toUnsignedLong(words[quad*8+7])<<32);
     }
-    static void writePart(ByteBuffer out,QuadMesh mesh,int[] words,GeometryEncoder.PackedPart part,int[] order) {
+    static long attribute(QuadView view,int quad){return Integer.toUnsignedLong(view.metadata(quad))|(Integer.toUnsignedLong(view.color(quad))<<32);}
+    static void writePart(ByteBuffer out,QuadMesh mesh,int[] words,GeometryEncoder.PackedPart part,int[] order) {writePart(out,new QuadView(mesh,words,null),part,order);}
+    static void writePart(ByteBuffer out,QuadView view,GeometryEncoder.PackedPart part,int[] order) {
         int end=part.sourceQuad()+part.quadCount();
-        if(part.format()!=DICTIONARY){for(int i=part.sourceQuad();i<end;i++)write(out,mesh,words,order[i],part.format());return;}
+        if(part.format()!=DICTIONARY){for(int i=part.sourceQuad();i<end;i++)write(out,view,order[i],part.format());return;}
         var dictionary=new AttributeDictionary(part.quadCount());
         out.putInt(4+part.quadCount()*2).putInt(0).putLong(0);
         for(int i=part.sourceQuad();i<end;i++) {
-            int q=order[i];long key=attribute(words,q);
+            int q=order[i];long key=attribute(view,q);
             int index=dictionary.intern(key);
-            out.putInt(gridBits(words,q)).putInt(index);
+            out.putInt(view.grid(q)).putInt(index);
         }
         out.putInt(4,dictionary.size());
         for(int i=0;i<dictionary.size();i++)out.putLong(dictionary.key(i));
     }
-    static void write(ByteBuffer out,QuadMesh mesh,int[] words,int quad,int format) {
+    static void write(ByteBuffer out,QuadMesh mesh,int[] words,int quad,int format) {write(out,new QuadView(mesh,words,null),quad,format);}
+    static void write(ByteBuffer out,QuadView view,int quad,int format) {
         if(format==DICTIONARY)throw new IllegalArgumentException("Dictionary requires a complete part");
         int base=quad*8,kind=format&3;
-        if(kind==LEGACY_DETAIL){GeometryEncoder.putCompact(out,words,quad,false,mesh);return;}
-        if(kind==GRID)out.putInt(gridBits(words,quad));
-        else if(kind==RECT){long r=GeometryEncoder.rectangleBits(words,quad,true);out.putInt((int)r).putInt((int)(r>>>32));}
-        else for(int word=0;word<6;word++)out.putInt(words[base+word]);
-        out.putInt(words[base+6]).putInt(words[base+7]);
+        if(kind==LEGACY_DETAIL){
+            for(int w=0;w<8;w++)out.putInt(view.word(quad,w));
+            if((view.metadata(quad)&(QuadMesh.DETAIL_FLAG|QuadMesh.COARSE_LIGHT_FLAG))!=0){
+                for(int c=0;c<4;c++)out.putInt(view.cornerColor(quad,c));
+                int lights=0;for(int c=0;c<4;c++)lights|=view.cornerLight(quad,c)<<(c*8);
+                out.putInt(lights).putInt(0).putInt(0).putInt(0);
+            }
+            return;
+        }
+        if(kind==GRID)out.putInt(view.grid(quad));
+        else if(kind==RECT){long r=view.rectangle(quad);out.putInt((int)r).putInt((int)(r>>>32));}
+        else for(int word=0;word<6;word++)out.putInt(view.word(quad,word));
+        out.putInt(view.metadata(quad)).putInt(view.color(quad));
         if((format&COLORS_RGB)!=0){
-            int a=mesh.cornerColor(quad,0)&0xffffff,b=mesh.cornerColor(quad,1)&0xffffff;
-            int c=mesh.cornerColor(quad,2)&0xffffff,d=mesh.cornerColor(quad,3)&0xffffff;
+            int a=view.cornerColor(quad,0)&0xffffff,b=view.cornerColor(quad,1)&0xffffff;
+            int c=view.cornerColor(quad,2)&0xffffff,d=view.cornerColor(quad,3)&0xffffff;
             out.putInt(a|(b<<24)).putInt((b>>>8)|(c<<16)).putInt((c>>>16)|(d<<8));
-        }else if((format&COLORS)!=0)for(int corner=0;corner<4;corner++)out.putInt(mesh.cornerColor(quad,corner));
-        if((format&LIGHTS)!=0){int lights=0;for(int c=0;c<4;c++)lights|=mesh.cornerLight(quad,c)<<(c*8);out.putInt(lights);}
+        }else if((format&COLORS)!=0)for(int corner=0;corner<4;corner++)out.putInt(view.cornerColor(quad,corner));
+        if((format&LIGHTS)!=0){int lights=0;for(int c=0;c<4;c++)lights|=view.cornerLight(quad,c)<<(c*8);out.putInt(lights);}
     }
     static int color(ByteBuffer data,int offset,int format,int corner){
         int baseColor=data.getInt(offset+metadataOffset(format)+4);

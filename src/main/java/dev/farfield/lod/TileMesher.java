@@ -41,10 +41,46 @@ public final class TileMesher {
     /** Cancellation is checked between slices, never from an individual surface comparison. */
     public static QuadMesh quads(VoxelTile tile, java.util.function.BooleanSupplier cancelled) {
         Objects.requireNonNull(tile, "tile"); Objects.requireNonNull(cancelled, "cancelled");
+        if(Boolean.parseBoolean(System.getProperty("farfield.compactCpuGeometry","true")))return directQuads(tile,cancelled);
         QuadMesh solid = quadsChannel(tile, tile, cancelled);
         QuadMesh combined = tile.hasFluid() ? merge(solid, quadsChannel(tile.fluid(), tile, cancelled)) : solid;
         checkCancelled(cancelled);
         return combined.spatiallyOrderTranslucent();
+    }
+
+    /** Array-based control used by differential and allocation diagnostics. */
+    public static QuadMesh quadsReference(VoxelTile tile){
+        QuadMesh solid=quadsChannel(tile,tile,NEVER_CANCELLED);
+        return (tile.hasFluid()?merge(solid,quadsChannel(tile.fluid(),tile,NEVER_CANCELLED)):solid).spatiallyOrderTranslucent();
+    }
+    private static void collectKeys(VoxelTile tile,TreeSet<String> keys){
+        for(int i=0;i<tile.materialKeyCount();i++)keys.add(tile.materialKeyAt(i));
+        var details=tile.detailMesh();for(int i=0;i<details.materialKeyCount();i++)keys.add(details.materialKeyAt(i));
+    }
+    private static int[] remap(VoxelTile tile,String[] palette){
+        int[] result=new int[tile.materialKeyCount()];for(int i=1;i<result.length;i++)result[i]=Arrays.binarySearch(palette,tile.materialKeyAt(i));return result;
+    }
+    private static void appendDetails(CompactQuadSource.Builder builder,QuadMesh details,String[] palette){
+        int[] remap=new int[details.materialKeyCount()];for(int i=1;i<remap.length;i++)remap[i]=Arrays.binarySearch(palette,details.materialKeyAt(i));builder.append(details,remap);
+    }
+    private static QuadMesh directQuads(VoxelTile tile,java.util.function.BooleanSupplier cancelled){
+        var keys=new TreeSet<String>();collectKeys(tile,keys);if(tile.hasFluid())collectKeys(tile.fluid(),keys);
+        // Pathological palettes may contain more unused keys than fit a local material token.
+        if(keys.size()>VoxelTile.MAX_MATERIALS)return quadsReference(tile);
+        String[] palette=keys.toArray(String[]::new);Scratch scratch=SCRATCH.get();
+        try{
+            scratch.reset(0);
+            if(scratch.reusable==null)scratch.reusable=new CompactQuadSource.Builder(palette);else scratch.reusable.reset(palette);
+            scratch.direct=scratch.reusable;scratch.remap=remap(tile,palette);
+            packedRectangles(tile,tile,scratch,cancelled);appendDetails(scratch.direct,tile.detailMesh(),palette);
+            int solid=scratch.direct.count;
+            if(tile.hasFluid()){
+                var fluid=tile.fluid();scratch.remap=remap(fluid,palette);
+                packedRectangles(fluid,tile,scratch,cancelled);appendDetails(scratch.direct,fluid.detailMesh(),palette);
+                scratch.direct.fillNormals=solid>0&&scratch.direct.count>solid;
+            }
+            checkCancelled(cancelled);return scratch.direct.finish().spatiallyOrderTranslucent();
+        }finally{scratch.direct=null;scratch.remap=null;if(scratch.reusable!=null)scratch.reusable.clearAndTrim();scratch.trim();}
     }
 
     private static void checkCancelled(java.util.function.BooleanSupplier cancelled) {
@@ -165,11 +201,19 @@ public final class TileMesher {
     private static final class Scratch {
         int[] words=new int[2048],lights=new int[256],mask=new int[0];
         boolean[] used=new boolean[0]; boolean lit; int count;
+        CompactQuadSource.Builder direct,reusable;int[] remap;
         final long[][] faces=new long[6][],occlusion=new long[6][];
         long[] occupied=new long[0];
         void reset(int materials){count=0;lit=false;if(used.length<materials)used=new boolean[materials];else Arrays.fill(used,0,materials,false);}
         void trim(){if(words.length>65536)words=new int[2048];if(lights.length>8192)lights=new int[256];if(mask.length>65536)mask=new int[0];}
         void emit(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV,int cell) {
+            if(direct!=null){
+                int material=tile.materialIdAt(cell),faceLight=tile.faceLight(cell,face);
+                int meta=remap[material]|faceLight<<16|face<<24|tile.layerAt(cell)<<27,light=0;
+                if(tile.cellSize()>1&&material!=0){int sampled=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);if(lightRange(sampled)>1){meta|=QuadMesh.COARSE_LIGHT_FLAG;light=sampled;}}
+                int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
+                direct.rectangle(face,slice,u,v,spanU,spanV,tile.cellSize(),meta,color,light);return;
+            }
             if(count>=QuadMesh.MAX_QUADS)throw new IllegalArgumentException("Tile produces too many quads");
             if((count+1)*8>words.length)words=Arrays.copyOf(words,Math.min(QuadMesh.MAX_QUADS*8,Math.max((count+1)*8,words.length*2)));
             int axis=face/2,uAxis=(axis+1)%3;

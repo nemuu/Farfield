@@ -137,48 +137,38 @@ public final class PackedGeometry {
     }
 
     public static PackedGeometry pack(QuadMesh mesh) {
-        int[] words = mesh.words();
-        var plan = PagedGeometryCodec.ENABLED?PagedGeometryCodec.plan(mesh,words,GeometryMode.COMPACT.pageBytes)
-                :GeometryPlanCache.plan(words, GeometryMode.COMPACT);
-        return pack(mesh,words,plan);
+        if(!PagedGeometryCodec.ENABLED){int[] words=mesh.words();return pack(mesh,words,GeometryPlanCache.plan(words,GeometryMode.COMPACT));}
+        var view=new QuadView(mesh,null,null);return pack(view,PagedGeometryCodec.plan(view,GeometryMode.COMPACT.pageBytes));
     }
-    /** Current-session layer classification copied by the render owner; IDs stay local. */
+    /** Current resource layers overlay immutable source metadata without cloning its geometry. */
     public static PackedGeometry packWithLayers(QuadMesh mesh,int[] layers) {
-        int[] words=mesh.words();
-        for(int at=6;at<words.length;at+=8) {
-            int token=((words[at]&65535)<<3)|((words[at]>>>24)&7);
-            if((words[at]&65535)!=0)words[at]=(words[at]&~(3<<27))|(layers[token]<<27);
+        if(!PagedGeometryCodec.ENABLED){
+            int[] words=mesh.words();
+            for(int at=6;at<words.length;at+=8){int token=((words[at]&65535)<<3)|((words[at]>>>24)&7);if((words[at]&65535)!=0)words[at]=(words[at]&~(3<<27))|(layers[token]<<27);}
+            return pack(mesh,words,GeometryPlanCache.plan(words,GeometryMode.COMPACT));
         }
-        var plan=PagedGeometryCodec.ENABLED?PagedGeometryCodec.plan(mesh,words,GeometryMode.COMPACT.pageBytes)
-                :GeometryPlanCache.plan(words,GeometryMode.COMPACT);
-        return pack(mesh,words,plan);
+        var view=new QuadView(mesh,null,layers);return pack(view,PagedGeometryCodec.plan(view,GeometryMode.COMPACT.pageBytes));
     }
     public static boolean backgroundEnabled(){return "compact".equals(System.getProperty("farfield.geometry","compact"));}
-    static PackedGeometry pack(QuadMesh mesh,int[] words,GeometryPlanCache.Plan plan) {
-        int[] order = plan.order();
-        var parts = new ArrayList<Part>(plan.parts().size());
-        for (var planned : plan.parts()) {
-            byte[] bytes = new byte[planned.bytes()];
-            ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-            PagedGeometryCodec.writePart(out,mesh,words,planned,order);
-            int[] maskOrder = order;
-            int layerMask = GeometryEncoder.layerMask(words, maskOrder, planned.sourceQuad(), planned.quadCount());
-            float[] center = GeometryEncoder.partCenter(mesh, planned, order);
-            parts.add(new Part(planned.quadCount(), planned.bytes(), planned.rectangle(),
-                    planned.detailAttributes(), layerMask, center[0], center[1], center[2], bytes,planned.format(),true));
+    static PackedGeometry pack(QuadMesh mesh,int[] words,GeometryPlanCache.Plan plan){return pack(new QuadView(mesh,words,null),plan);}
+    private static PackedGeometry pack(QuadView view,GeometryPlanCache.Plan plan) {
+        QuadMesh mesh=view.mesh;int[] order=plan.order();var parts=new ArrayList<Part>(plan.parts().size());
+        for(var planned:plan.parts()){
+            byte[] bytes=new byte[planned.bytes()];ByteBuffer out=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+            PagedGeometryCodec.writePart(out,view,planned,order);
+            int layerMask=0;
+            for(int i=planned.sourceQuad();i<planned.sourceQuad()+planned.quadCount();i++)layerMask|=((view.metadata(order[i])>>>27)&3)==2?2:1;
+            float[] center=GeometryEncoder.partCenter(mesh,planned,order);
+            parts.add(new Part(planned.quadCount(),planned.bytes(),planned.rectangle(),planned.detailAttributes(),layerMask,center[0],center[1],center[2],bytes,planned.format(),true));
         }
-        int textured = 0, detail = 0, cutout = 0, translucent = 0;
-        Map<Integer,Integer> used = new HashMap<>();
-        for (int i = 6; i < words.length; i += QuadMesh.WORDS_PER_QUAD) {
-            int metadata = words[i], local = metadata & 65535, face = (metadata >>> 24) & 7;
-            int layer = (metadata >>> 27) & 3;
-            if (local != 0) { textured++; used.put((local << 3) | face, layer); }
-            if ((metadata & QuadMesh.DETAIL_FLAG) != 0) detail++;
-            if (layer == 1) cutout++;
-            if (layer == 2) translucent++;
+        int textured=0,detail=0,cutout=0,translucent=0;Map<Integer,Integer> used=new HashMap<>();
+        for(int q=0;q<view.count();q++){
+            int metadata=view.metadata(q),local=metadata&65535,face=(metadata>>>24)&7,layer=(metadata>>>27)&3;
+            if(local!=0){textured++;used.put((local<<3)|face,layer);}
+            if((metadata&QuadMesh.DETAIL_FLAG)!=0)detail++;if(layer==1)cutout++;if(layer==2)translucent++;
         }
-        var materials = used.entrySet().stream().map(entry -> new Material(entry.getKey(), entry.getValue())).toList();
-        return new PackedGeometry(parts, materials, mesh.quadCount(), textured, detail, cutout, translucent);
+        var materials=used.entrySet().stream().map(e->new Material(e.getKey(),e.getValue())).toList();
+        return new PackedGeometry(parts,materials,mesh.quadCount(),textured,detail,cutout,translucent);
     }
 
     public List<Part> parts() { return parts; }

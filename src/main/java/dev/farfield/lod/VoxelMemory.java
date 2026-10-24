@@ -12,7 +12,7 @@ public final class VoxelMemory {
         bytes+=paletteBytes(tile.materialKeys())+estimatedBytes(tile.detailMesh());
         return bytes+(tile.hasFluid()?estimatedBytes(tile.fluid()):0);
     }
-    public static long estimatedBytes(QuadMesh mesh){return 256L+mesh.residentSourceBytes()+paletteBytes(mesh.materialKeys());}
+    public static long estimatedBytes(QuadMesh mesh){return 256L+(mesh.hasCompactRecords()?128:0)+mesh.residentSourceBytes()+paletteBytes(mesh.materialKeys());}
     private static long paletteBytes(String[] palette){
         long bytes=24L+palette.length*8L;
         for(String key:palette)bytes+=64L+((key.length()*2L+7)&~7L);

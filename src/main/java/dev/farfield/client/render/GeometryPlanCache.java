@@ -17,7 +17,7 @@ final class GeometryPlanCache {
 
     Plan get(QuadMesh mesh) {
         return plans.computeIfAbsent(mesh, value -> mode==GeometryMode.COMPACT&&PagedGeometryCodec.ENABLED
-                ?PagedGeometryCodec.plan(value,value.words(),pageBytes):plan(value.words(), mode, pageBytes));
+                ?PagedGeometryCodec.plan(new QuadView(value,null,null),pageBytes):plan(value.words(), mode, pageBytes));
     }
 
     static Plan plan(int[] words, GeometryMode mode) {

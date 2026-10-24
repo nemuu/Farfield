@@ -15,7 +15,7 @@ import java.util.zip.CRC32C;
 
 /** Disposable, resource-scoped node/part cache. All database calls belong to the serial I/O owner. */
 public final class GeometryPageStore {
-    private static final int MAGIC=0x46464750,VERSION=4,ABI=5,HEADER=40,MAX_BYTES=32*1024*1024;
+    private static final int MAGIC=0x46464750,VERSION=5,ABI=6,HEADER=40,MAX_BYTES=32*1024*1024;
     private static final long LIMIT=Math.clamp(Long.getLong("farfield.geometryCacheMiB",512),0L,4096L)*1024*1024;
     private final WorldDatabase db;
     private final long byteLimit;
@@ -98,12 +98,13 @@ public final class GeometryPageStore {
     /** Called on the CPU worker while its input/output reservation is still owned. */
     public static Encoded encode(RenderTile tile)throws IOException{
         var mesh=tile.mesh();var packed=tile.artifact()==null?PackedGeometry.pack(mesh):tile.artifact().geometry();
-        long estimate=128L+mesh.quadCount()*52L+packed.bytes()+packed.parts().size()*40L;
+        long estimate=160L+(mesh.hasCompactRecords()?mesh.residentSourceBytes():mesh.quadCount()*52L)+packed.bytes()+packed.parts().size()*40L;
         if(estimate>MAX_BYTES)throw new IOException("Geometry node exceeds disposable cache record budget");
         int cornerCount=mesh.hasCornerAttributes()?mesh.quadCount()*QuadMesh.CORNER_WORDS:0;
-        int sourceBytes=mesh.byteSize();
+        int sourceBytes=mesh.hasCompactRecords()?Math.toIntExact(mesh.residentSourceBytes()+32):mesh.byteSize();
         if(sourceBytes>MAX_BYTES)throw new IOException("Source mesh exceeds cache record budget");
-        byte[] compressedSource=mesh.compactEncoding();
+        int sourceKind=mesh.hasCompactRecords()?1:0;
+        byte[] compressedSource=sourceKind==1?mesh.compactRecordEncoding():mesh.compactEncoding();
         if(compressedSource==null){
             var source=ByteBuffer.allocate(sourceBytes);for(int word:mesh.words())source.putInt(word);for(int corner:mesh.cornerAttributes())source.putInt(corner);
             compressedSource=Zstd.compress(source.array(),1);
@@ -112,7 +113,7 @@ public final class GeometryPageStore {
         try(var out=new DataOutputStream(bytes)){
             out.writeInt(tile.minY());out.writeFloat(tile.lodError());out.writeInt(mesh.quadCount());String[] materials=mesh.materialKeys();out.writeInt(materials.length);
             for(String material:materials){byte[] name=material.getBytes(StandardCharsets.UTF_8);if(name.length>4096||bytes.size()>MAX_BYTES-name.length-4)throw new IOException("Geometry material too long");out.writeInt(name.length);out.write(name);}
-            out.writeInt(cornerCount);out.writeInt(compressedSource.length);out.write(compressedSource);
+            out.writeInt(sourceKind);out.writeInt(cornerCount);out.writeInt(compressedSource.length);out.write(compressedSource);
             var b=mesh.bounds();out.writeFloat(b.minX());out.writeFloat(b.minY());out.writeFloat(b.minZ());out.writeFloat(b.maxX());out.writeFloat(b.maxY());out.writeFloat(b.maxZ());out.writeLong(mesh.contentHash());
             out.writeInt(packed.texturedQuads());out.writeInt(packed.detailQuads());out.writeInt(packed.cutoutQuads());out.writeInt(packed.translucentQuads());
             out.writeInt(packed.usedMaterials().size());for(var material:packed.usedMaterials()){out.writeInt(material.token());out.writeInt(material.layer());}
@@ -187,17 +188,24 @@ public final class GeometryPageStore {
         if(metadata==null||metadata.length!=HEADER)return 0;var header=ByteBuffer.wrap(metadata);int bytes=header.getInt(28);
         return header.getInt(0)==MAGIC&&supportedAbi(header.getInt(4))&&bytes>0&&bytes<=MAX_BYTES?bytes:0;
     }
-    private static boolean supportedAbi(int abi){return abi==4||abi==ABI;}
+    private static boolean supportedAbi(int abi){return abi==ABI;}
     private static RenderTile decode(LodNodeKey key,byte[] bytes,int sourceBytes,long generation,long version,long submitted)throws IOException{
         var in=ByteBuffer.wrap(bytes);try{
             int minY=in.getInt();float error=in.getFloat();int quads=count(in,QuadMesh.MAX_QUADS),materialCount=count(in,65536);if(materialCount==0)throw new IOException("Empty geometry palette");
             String[] materials=new String[materialCount];for(int i=0;i<materialCount;i++){int length=count(in,4096);byte[] name=new byte[length];in.get(name);
                 materials[i]=StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).decode(ByteBuffer.wrap(name)).toString();}
-            int cornerCount=count(in,quads*5);if(cornerCount!=0&&cornerCount!=quads*5||sourceBytes!=quads*32L+cornerCount*4L)throw new IOException("Invalid source payload");
+            int sourceKind=count(in,1),cornerCount=count(in,quads*5);
+            if(cornerCount!=0&&cornerCount!=quads*5||sourceKind==0&&sourceBytes!=quads*32L+cornerCount*4L)throw new IOException("Invalid source payload");
             int sourceLength=count(in,MAX_BYTES);if(sourceLength>in.remaining())throw new IOException("Truncated source payload");
             byte[] compressedSource=new byte[sourceLength];in.get(compressedSource);
             var bounds=new QuadMesh.Bounds(in.getFloat(),in.getFloat(),in.getFloat(),in.getFloat(),in.getFloat(),in.getFloat());long hash=in.getLong();
-            var mesh=QuadMesh.fromVerifiedCompactSnapshot(quads,materials,cornerCount,bounds,hash,compressedSource);
+            QuadMesh mesh;
+            if(sourceKind==1){
+                if(sourceBytes!=compressedSource.length)throw new IOException("Invalid compact source size");
+                mesh=QuadMesh.fromCompactRecordEncoding(compressedSource,materials);
+                if(mesh.quadCount()!=quads||mesh.hasCornerAttributes()!=(cornerCount!=0)||!mesh.bounds().equals(bounds)||mesh.contentHash()!=hash)
+                    throw new IOException("Compact source identity mismatch");
+            }else mesh=QuadMesh.fromVerifiedCompactSnapshot(quads,materials,cornerCount,bounds,hash,compressedSource);
             int textured=count(in,quads),detail=count(in,quads),cutout=count(in,quads),translucent=count(in,quads);
             int usedCount=count(in,Math.min(quads,65536*6));var used=new ArrayList<PackedGeometry.Material>(usedCount);for(int i=0;i<usedCount;i++)used.add(new PackedGeometry.Material(in.getInt(),in.getInt()));
             int parts=count(in,65536);if(parts*28L>in.remaining())throw new IOException("Invalid part count");var packedParts=new ArrayList<PackedGeometry.Part>(parts);

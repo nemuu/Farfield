@@ -20,9 +20,13 @@ public final class QuadMesh {
     /** Matches the classic-alpha part cap; smaller meshes gain nothing from spatial ordering. */
     public static final int TRANSLUCENT_SORT_THRESHOLD = 512;
     public static final float MAX_NORMAL_COORDINATE = 65535 / 16f;
+    private static final ThreadLocal<int[]> TRANSLATION_WORDS=ThreadLocal.withInitial(()->new int[8]);
     private static final int[] TRIANGLE_CORNERS = {0, 1, 2, 0, 2, 3};
     private static final QuadMesh EMPTY = new QuadMesh(new int[0], 0);
     private final int[] words;
+    private CompactQuadSource records;
+    public static final java.util.concurrent.atomic.LongAdder RECORD_MESHES=new java.util.concurrent.atomic.LongAdder();
+    public static final java.util.concurrent.atomic.LongAdder SOURCE_EXPANSIONS=new java.util.concurrent.atomic.LongAdder();
     private final int quadCount;
     private final Bounds bounds;
     private final long contentHash;
@@ -44,7 +48,7 @@ public final class QuadMesh {
     public static boolean compactResidencyEnabled(){return !Boolean.getBoolean("farfield.disableCompactResidency")
             &&!Boolean.getBoolean("farfield.legacyGeometry")&&"compact".equals(System.getProperty("farfield.geometry","compact"));}
     public boolean compactSource(){return scopedSource;}
-    public long residentSourceBytes(){return scopedSource?retainedEncodingBytes:(long)byteSize()+retainedEncodingBytes;}
+    public long residentSourceBytes(){return records!=null?records.bytes():scopedSource?retainedEncodingBytes:(long)byteSize()+retainedEncodingBytes;}
     public long sourceWorkBytes(){return scopedSource?3L*byteSize()+65536:0;}
     /** An owned copy permits cache writeback without expanding an already packed source. */
     public byte[] compactEncoding(){return scopedSource?compactEncoding.clone():null;}
@@ -81,7 +85,7 @@ public final class QuadMesh {
     }
     /** Called by a budgeted build/cache worker after packed geometry has been produced. */
     public QuadMesh compactForResidency(){
-        if(scopedSource||!compactResidencyEnabled()||byteSize()<16384||byteSize()>MAX_COMPACT_SOURCE)return this;
+        if(records!=null||scopedSource||!compactResidencyEnabled()||byteSize()<16384||byteSize()>MAX_COMPACT_SOURCE)return this;
         var bytes=java.nio.ByteBuffer.allocate(byteSize());
         for(int word:sourceWords())bytes.putInt(word);for(int word:sourceCorners())bytes.putInt(word);
         byte[] encoded=com.github.luben.zstd.Zstd.compress(bytes.array(),1);
@@ -109,8 +113,14 @@ public final class QuadMesh {
     public boolean sourceMaterialized(){return words!=null||decodedSource!=null;}
     /** Fixed conservative charge, including overlap if a CPU fallback later expands the source. */
     public int retainedEncodingBytes(){return retainedEncodingBytes;}
-    private int[] sourceWords(){return words!=null?words:sourceArrays().words;}
-    private int[] sourceCorners(){return cornerAttributes!=null?cornerAttributes:sourceArrays().corners;}
+    private int[] sourceWords(){
+        if(records!=null){SOURCE_EXPANSIONS.increment();int[] result=new int[quadCount*8];for(int q=0;q<quadCount;q++)records.copyWords(q,result,q*8);return result;}
+        return words!=null?words:sourceArrays().words;
+    }
+    private int[] sourceCorners(){
+        if(records!=null){int[] result=new int[cornerWordCount];for(int i=0;i<result.length;i++)result[i]=records.physicalCorner(i/5,i%5);return result;}
+        return cornerAttributes!=null?cornerAttributes:sourceArrays().corners;
+    }
     private SourceArrays sourceArrays(){
         if(scopedSource){var scopes=SOURCE_SCOPES.get();var data=scopes==null?null:scopes.get(this);
             if(data==null)throw new IllegalStateException("Compact source accessed outside a budgeted worker scope");return data.data;}
@@ -124,6 +134,42 @@ public final class QuadMesh {
             }
             return decodedSource;
         }
+    }
+
+    private QuadMesh(CompactQuadSource source,String[] keys){
+        records=source;words=null;cornerAttributes=null;quadCount=source.count();materialKeys=VoxelTile.checkedMaterialKeys(keys);
+        cornerWordCount=source.hasCorners?quadCount*CORNER_WORDS:0;retainedEncodingBytes=0;
+        bounds=measureRecords(source);contentHash=hashRecords(source,materialKeys);RECORD_MESHES.increment();
+    }
+    static QuadMesh fromCompactSource(CompactQuadSource source,String[] keys){return new QuadMesh(source,keys);}
+    public boolean hasCompactRecords(){return records!=null;}
+    public byte[] compactRecordEncoding(){return records==null?null:records.encode();}
+    public static QuadMesh fromCompactRecordEncoding(byte[] encoded,String[] keys){
+        var checked=VoxelTile.checkedMaterialKeys(keys);return new QuadMesh(CompactQuadSource.decode(encoded,checked.length),checked);
+    }
+    /** Read-only logical access. A compact source never constructs a full mesh-sized word array. */
+    public int encodedWord(int quad,int word){if(word<0||word>=8)throw new IndexOutOfBoundsException(word);offset(quad);return records!=null?records.word(quad,word):sourceWords()[quad*8+word];}
+    public int metadata(int quad){offset(quad);return records!=null?records.metadata(quad):sourceWords()[quad*8+6];}
+    public long compactRectangle(int quad){offset(quad);return records==null?-1:records.rectangle(quad);}
+    public int compactGrid(int quad){offset(quad);return records==null?-1:records.grid(quad);}
+    private static Bounds measureRecords(CompactQuadSource source){
+        if(source.count()==0)return new Bounds(0,0,0,0,0,0);
+        float[] bounds={Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
+        for(int q=0;q<source.count();q++)source.includeBounds(q,bounds);
+        return new Bounds(bounds[0],bounds[1],bounds[2],bounds[3],bounds[4],bounds[5]);
+    }
+    private static long hashRecords(CompactQuadSource source,String[] keys){
+        long hash=0xcbf29ce484222325L^(source.count()*8);
+        int[] words=new int[8];
+        for(int q=0;q<source.count();q++){source.copyWords(q,words,0);for(int word:words)hash=(hash^Integer.toUnsignedLong(word))*0x100000001b3L;}
+        for(int q=0;q<source.count();q++){
+            if((source.metadata(q)&(DETAIL_FLAG|COARSE_LIGHT_FLAG))==0)continue;
+            for(int c=0;c<4;c++)hash=(hash^Integer.toUnsignedLong(source.cornerColor(q,c)))*0x100000001b3L;
+            int lights=0;for(int c=0;c<4;c++)lights|=source.cornerLight(q,c)<<(c*8);
+            hash=(hash^Integer.toUnsignedLong(lights))*0x100000001b3L;
+        }
+        for(String key:keys){hash=(hash^key.length())*0x100000001b3L;for(int i=0;i<key.length();i++)hash=(hash^key.charAt(i))*0x100000001b3L;}
+        hash=(hash^(hash>>>33))*0xff51afd7ed558ccdL;hash=(hash^(hash>>>33))*0xc4ceb9fe1a85ec53L;return hash^(hash>>>33);
     }
 
     public QuadMesh(int[] words, int quadCount) { this(words, quadCount, new String[]{""}); }
@@ -165,13 +211,13 @@ public final class QuadMesh {
     static QuadMesh takeOwnership(int[] words, int count, String[] keys, int[] attributes) {
         return new QuadMesh(words, count, keys, attributes, true);
     }
-    public int[] words() { return sourceWords().clone(); }
-    int wordAt(int index) { return sourceWords()[index]; }
+    public int[] words() { return records!=null?sourceWords():sourceWords().clone(); }
+    int wordAt(int index) { return records!=null?records.word(index/8,index%8):sourceWords()[index]; }
     int materialKeyCount() { return materialKeys.length; }
     String materialKeyAt(int index) { return materialKeys[index]; }
     public String[] materialKeys() { return materialKeys.clone(); }
     /** Packed per-corner color/light words for persistent premeshed caches. */
-    public int[] cornerAttributes() { return sourceCorners().clone(); }
+    public int[] cornerAttributes() { return records!=null?sourceCorners():sourceCorners().clone(); }
     public int quadCount() { return quadCount; }
     public int vertexCount() { return quadCount * 6; }
     public int byteSize() { return quadCount * BYTES_PER_QUAD + cornerWordCount * Integer.BYTES; }
@@ -179,15 +225,22 @@ public final class QuadMesh {
     public int cornerColor(int quad, int corner) {
         if (corner < 0 || corner > 3) throw new IndexOutOfBoundsException("Corner outside quad");
         offset(quad);
+        if(records!=null)return records.cornerColor(quad,corner);
         return cornerWordCount == 0 || !isDetail(quad) ? color(quad) : sourceCorners()[quad * CORNER_WORDS + corner];
     }
     public int cornerLight(int quad, int corner) {
         if (corner < 0 || corner > 3) throw new IndexOutOfBoundsException("Corner outside quad");
         offset(quad);
+        if(records!=null)return records.cornerLight(quad,corner);
         return cornerWordCount == 0 || !hasCornerLights(quad) ? light(quad)
                 : (sourceCorners()[quad * CORNER_WORDS + 4] >>> (corner * 8)) & 255;
     }
     public void copyCornerAttributes(int quad, int[] target, int targetQuad) {
+        if(records!=null){
+            offset(quad);int to=targetQuad*CORNER_WORDS;
+            for(int c=0;c<4;c++)target[to+c]=cornerColor(quad,c);
+            int lights=0;for(int c=0;c<4;c++)lights|=cornerLight(quad,c)<<(c*8);target[to+4]=lights;return;
+        }
         int offset=offset(quad),to=targetQuad*CORNER_WORDS;int[] source=sourceWords();int metadata=source[offset+6];
         if(cornerWordCount!=0&&(metadata&DETAIL_FLAG)!=0){System.arraycopy(sourceCorners(),quad*CORNER_WORDS,target,to,CORNER_WORDS);return;}
         int color=source[offset+7];for(int c=0;c<4;c++)target[to+c]=color;
@@ -198,7 +251,8 @@ public final class QuadMesh {
      * Canonicalize detail bases just as decode/writeQuad did, including quantization boundary ties.
      */
     void copyTranslated(int quad,int[] target,int targetQuad,int material,int dx,int dy,int dz){
-        int at=offset(quad);int[] source=sourceWords();
+        int at=offset(quad);int[] source;
+        if(records!=null){source=TRANSLATION_WORDS.get();records.copyWords(quad,source,0);at=0;}else source=sourceWords();
         if(targetQuad<0||(long)targetQuad*8+8>target.length||material<0||material>65535)throw new IllegalArgumentException("Invalid translated quad target");
         int to=targetQuad*8,metadata=source[at+6];
         if((metadata&DETAIL_FLAG)!=0){
@@ -229,23 +283,21 @@ public final class QuadMesh {
     }
     public Bounds bounds() { return bounds; }
     public long contentHash() { return contentHash; }
-    public int materialId(int quad) { return sourceWords()[offset(quad) + 6] & 65535; }
-    public int light(int quad) { return (sourceWords()[offset(quad) + 6] >>> 16) & 255; }
-    public int face(int quad) { return (sourceWords()[offset(quad) + 6] >>> 24) & 7; }
-    public int layer(int quad) { return (sourceWords()[offset(quad) + 6] >>> 27) & 3; }
-    public boolean isDetail(int quad) { return (sourceWords()[offset(quad) + 6] & DETAIL_FLAG) != 0; }
-    public boolean hasCornerLights(int quad) { return (sourceWords()[offset(quad) + 6] & (DETAIL_FLAG|COARSE_LIGHT_FLAG)) != 0; }
-    public int color(int quad) { return sourceWords()[offset(quad) + 7]; }
+    public int materialId(int quad) { return metadata(quad) & 65535; }
+    public int light(int quad) { return (metadata(quad) >>> 16) & 255; }
+    public int face(int quad) { return (metadata(quad) >>> 24) & 7; }
+    public int layer(int quad) { return (metadata(quad) >>> 27) & 3; }
+    public boolean isDetail(int quad) { return (metadata(quad) & DETAIL_FLAG) != 0; }
+    public boolean hasCornerLights(int quad) { return (metadata(quad) & (DETAIL_FLAG|COARSE_LIGHT_FLAG)) != 0; }
+    public int color(int quad) { offset(quad);return records!=null?records.color(quad):sourceWords()[quad*8+7]; }
 
     /**
      * Keeps large transparent runs spatially local before fixed-size draw parts
-     * are planned. This is a stable counting sort over 4³ Morton cells, performed
+     * are planned. This is a stable counting sort over 4鲁 Morton cells, performed
      * once on the mesh worker. It does not add quads or require per-frame uploads;
      * format boundaries can still affect the exact number of draw parts.
      */
     public QuadMesh spatiallyOrderTranslucent() {
-        int[] words=sourceWords();
-        int[] cornerAttributes=sourceCorners();
         int translucent = 0;
         for (int quad = 0; quad < quadCount; quad++) if (layer(quad) == 2) translucent++;
         if (translucent <= TRANSLUCENT_SORT_THRESHOLD) return this;
@@ -277,6 +329,12 @@ public final class QuadMesh {
         int[] next = new int[counts.length];
         int cursor = opaque;
         for (int bucket = 0; bucket < counts.length; bucket++) { next[bucket] = cursor; cursor += counts[bucket]; }
+        if(records!=null){
+            int[] order=new int[quadCount];int nonTransparent=0;
+            for(int q=0;q<quadCount;q++){int bucket=buckets[q];order[bucket<0?nonTransparent++:next[bucket]++]=q;}
+            return new QuadMesh(records.reorder(order),materialKeys);
+        }
+        int[] words=sourceWords(),cornerAttributes=sourceCorners();
         int[] orderedWords = new int[words.length];
         int[] orderedAttributes = cornerAttributes.length == 0 ? new int[0] : new int[cornerAttributes.length];
         int nonTransparent = 0;
@@ -294,10 +352,17 @@ public final class QuadMesh {
         return max <= min ? 0 : Math.clamp((int) ((value - min) * 4.0f / (max - min)), 0, 3);
     }
 
+    /** Accumulates a quad's exact bounds, using its rectangle parameters when present. */
+    public void includeBounds(int quad,float[] target){
+        offset(quad);if(target.length!=6)throw new IllegalArgumentException("Six bounds values required");
+        if(records!=null){records.includeBounds(quad,target);return;}
+        for(int c=0;c<4;c++)for(int a=0;a<3;a++){float v=position(quad,c,a);target[a]=Math.min(target[a],v);target[a+3]=Math.max(target[a+3],v);}
+    }
+
     /** Reads exactly the quantized coordinate which either GPU mode must render. */
     public float position(int quad, int corner, int axis) {
         if (corner < 0 || corner > 3 || axis < 0 || axis > 2) throw new IndexOutOfBoundsException("Invalid quad corner/axis");
-        return coordinate(sourceWords(), offset(quad), corner, axis);
+        offset(quad);return records!=null?records.position(quad,corner,axis):coordinate(sourceWords(),quad*8,corner,axis);
     }
     private int offset(int quad) {
         if (quad < 0 || quad >= quadCount) throw new IndexOutOfBoundsException("Quad outside mesh");
@@ -374,7 +439,6 @@ public final class QuadMesh {
 
     /** Diagnostic expansion preserves supplied winding, color and quantized positions. */
     public LodMesh expand() {
-        int[] words=sourceWords();
         int vertices = vertexCount();
         float[] positions = new float[vertices * 3];
         int[] colors = new int[vertices];
@@ -382,7 +446,7 @@ public final class QuadMesh {
         for (int quad = 0; quad < quadCount; quad++) {
             int offset = quad * WORDS_PER_QUAD;
             for (int corner : TRIANGLE_CORNERS) {
-                for (int axis = 0; axis < 3; axis++) positions[vertex * 3 + axis] = coordinate(words, offset, corner, axis);
+                for (int axis = 0; axis < 3; axis++) positions[vertex * 3 + axis] = position(quad,corner,axis);
                 colors[vertex++] = cornerColor(quad, corner);
             }
         }

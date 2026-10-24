@@ -100,14 +100,9 @@ final class GeometryEncoder {
         return partCenter(mesh, part, null);
     }
     static float[] partCenter(QuadMesh mesh, PackedPart part, int[] order) {
-        float[] min={Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY};
-        float[] max={Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
-        for(int quad=part.sourceQuad();quad<part.sourceQuad()+part.quadCount();quad++)
-            for(int corner=0;corner<4;corner++)for(int axis=0;axis<3;axis++){
-                float value=mesh.position(order == null ? quad : order[quad],corner,axis);
-                min[axis]=Math.min(min[axis],value);max[axis]=Math.max(max[axis],value);
-            }
-        return new float[]{(min[0]+max[0])*.5f,(min[1]+max[1])*.5f,(min[2]+max[2])*.5f};
+        float[] bounds={Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
+        for(int q=part.sourceQuad();q<part.sourceQuad()+part.quadCount();q++)mesh.includeBounds(order==null?q:order[q],bounds);
+        return new float[]{(bounds[0]+bounds[3])*.5f,(bounds[1]+bounds[4])*.5f,(bounds[2]+bounds[5])*.5f};
     }
 
     static long encodedBytes(int[] words, GeometryMode mode) {
