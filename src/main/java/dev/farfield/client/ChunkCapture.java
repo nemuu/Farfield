@@ -67,7 +67,9 @@ public final class ChunkCapture {
                     if (entityProxy) solid.setEntityProxy(index, state, level, pos, light);
                     else if (visibleSolid) solid.set(index, state, level, pos, light);
                     if (hasFluid) fluid.set(index, state.getFluidState().createLegacyBlock(), level, pos, light);
-                    details.captureCell(x, localY, z, index);
+                    if(!ModelBakeMode.shared()||!state.getBlock().getClass().getName().startsWith("net.minecraft.world.level.block.")
+                            ||hasFluid&&!state.getFluidState().getType().getClass().getName().startsWith("net.minecraft.world.level.material."))
+                        details.captureCell(x, localY, z, index);
                 }
             }
         }

@@ -90,6 +90,7 @@ public final class TerrainRebaker {
     private static final long QUAD_WORK_BYTES=dev.farfield.client.ExecutionDefaults.enabled("farfield.calibratedBakeMemory")?128L:768L;
     /** Diagnostic nanoseconds per bake stage: setup, model scan, cell capture, native detail, tile assembly; and bake count. */
     private static final java.util.concurrent.atomic.AtomicLongArray BAKE_STAGE_NANOS=new java.util.concurrent.atomic.AtomicLongArray(6);
+    public static final java.util.concurrent.atomic.LongAdder SHARED_MODEL_BAKES=new java.util.concurrent.atomic.LongAdder();
     public static long[] bakeStageNanos(){var out=new long[6];for(int i=0;i<6;i++)out[i]=BAKE_STAGE_NANOS.get(i);return out;}
     private static final Class<?> WATER_TINT=FluidTintSources.water().getClass();
     private static final Class<?> CONSTANT_FLUID_TINT=FluidTintSources.constant(0).getClass();
@@ -241,10 +242,10 @@ public final class TerrainRebaker {
         }
         var biomes=new HashMap<String,Biome>();
         for(var key:facts.biomes()){if(biomes.containsKey(key))continue;var biome=r.biomes.get(key);if(biome==null)return null;biomes.put(key,biome);}
-        var sections=List.of(facts);boolean coarse=scale>1;
+        var sections=List.of(facts);boolean coarse=scale>1,skipNative=coarse||dev.farfield.client.ModelBakeMode.shared();
         return new PreparedBake(sections,r.generation,java.util.Collections.unmodifiableMap(resolvedStates),Map.copyOf(biomes),Map.copyOf(keys),
-                Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tints),new BlockStateModel[coarse?0:4096],true,cardinal,coarse?0:blend,fallback,
-                0,coarse?0:estimateQuads(sections,resolvedStates),ambientOcclusion,scale,coarse?null:r.models);
+                Map.copyOf(templates),Map.copyOf(fluidModels),new FrozenBlockColors(tints),new BlockStateModel[skipNative?0:4096],true,cardinal,coarse?0:blend,fallback,
+                0,skipNative?0:estimateQuads(sections,resolvedStates),ambientOcclusion,scale,skipNative?null:r.models);
     }
     public boolean preparationWaitingForModels() { return preparing!=null && preparing.modelsPending; }
     public void cancelPreparation() { requireClientThread(); preparing=null; }
@@ -313,7 +314,7 @@ public final class TerrainRebaker {
             resolvedStates.putIfAbsent("minecraft:air",Blocks.AIR.defaultBlockState());
             world=new FactsWorld(sections,resolvedStates,resolvedBiomes,cardinal,scale>1?0:blend,fallback,scale);
             originX=first.key().x()*16;originZ=first.key().z()*16;minY=first.key().originBlockY();
-            count=Math.multiplyExact(sections.size(),4096);nativeModels=new BlockStateModel[scale>1?0:count];
+            count=Math.multiplyExact(sections.size(),4096);nativeModels=new BlockStateModel[scale>1||dev.farfield.client.ModelBakeMode.shared()?0:count];
         }
         void add(BlockState state,String key) {
             if(keys.putIfAbsent(state,key)==null)needed.add(state);
@@ -358,7 +359,7 @@ public final class TerrainRebaker {
             if(modelCursor<needed.size()) {modelsPending=false;return false;}
             if(templates.size()<needed.size()) {modelCursor=0;modelsPending=true;return false;}
             modelsPending=false;
-            if(!backgroundSafe||scale>1)return true;
+            if(!dev.farfield.client.ModelBakeMode.needsNativeScan(backgroundSafe,scale))return true;
             if(deferScan){
                 // Resource state is read here; cells are scanned by the bake worker against this model set.
                 if(deferredModels==null){var set=Minecraft.getInstance().getModelManager().getBlockStateModelSet();deferredModels=set::get;potentialQuads=estimateQuads();}
@@ -461,16 +462,21 @@ public final class TerrainRebaker {
         public long generation() {return generation;}
         public long estimatedBytes() {return sections.stream().mapToLong(WorldSectionFacts::estimatedBytes).sum()+modelBytes+nativeModels.length*8L+templates.size()*256L;}
         /** Scheduling charge, not a JVM/native allocator hard limit. */
-        public long estimatedWorkBytes() {if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+(scale==1&&dev.farfield.client.material.NativeGeometryReuse.ENABLED?dev.farfield.client.material.NativeGeometryReuse.WORK_BYTES:0)+Math.min(65536,potentialQuads)*QUAD_WORK_BYTES+nativeModels.length*64L);}
-        public VoxelTile bake() {return bake(true);}
+        public long estimatedWorkBytes() {if(dev.farfield.client.ModelBakeMode.sharedFor(backgroundSafe))return Math.min(48L*1024*1024,estimatedBytes()+4L*1024*1024);if(!backgroundSafe)return 48L*1024*1024;return Math.min(48L*1024*1024,estimatedBytes()+2L*1024*1024+(scale==1&&dev.farfield.client.material.NativeGeometryReuse.ENABLED?dev.farfield.client.material.NativeGeometryReuse.WORK_BYTES:0)+Math.min(65536,potentialQuads)*QUAD_WORK_BYTES+nativeModels.length*64L);}
+        public VoxelTile bake() {
+            if(dev.farfield.client.ModelBakeMode.sharedFor(backgroundSafe)){
+                VoxelTile result=bake(false,false);SHARED_MODEL_BAKES.increment();return result;
+            }
+            return bake(true,false);
+        }
         /** The same cells, materials and light without native model detail: every block is its full-cell proxy. */
-        public VoxelTile bakePreview() {return bake(false);}
-        private VoxelTile bake(boolean detail) {
+        public VoxelTile bakePreview() {return bake(false,true);}
+        private VoxelTile bake(boolean detail,boolean preview) {
             if(!backgroundSafe)requireClientThread();
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
             long stage=System.nanoTime(),detailNanos=0;
             var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback,scale);
-            world.resolvePalettes();world.extrapolateUnknownLight=!detail;
+            world.resolvePalettes();world.extrapolateUnknownLight=preview;
             var first=sections.getFirst();int minY=first.key().originBlockY(),height=sections.size()*16;
             int originX=first.key().x()*16,originZ=first.key().z()*16;
             stage=bakeStage(0,stage);

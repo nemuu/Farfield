@@ -34,7 +34,7 @@ public final class ResourceCacheIdentity {
         return current+"-blend"+blend+"-el"+(lighting.enhancedLighting.getAsBoolean()?1:0)
                 +"-pa"+(lighting.handleAmbientOcclusionPerPart.getAsBoolean()?1:0)
                 +"-ao"+(options!=null && options.ambientOcclusion().get()?1:0)
-                +"-baker"+dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA;
+                +"-baker"+dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA+ModelBakeMode.cacheSuffix();
     }
     public static long reloads() { return reloads; }
 
