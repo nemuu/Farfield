@@ -23,6 +23,11 @@ public record RenderTile(LodNodeKey key, int minY, QuadMesh mesh, BuildArtifact 
     public boolean terminalEmpty(){return knownEmpty;}
     /** GPU residency needs the source identity and bounds, not another owner of CPU upload bytes. */
     public RenderTile withoutUploadArtifact(){return artifact==null?this:new RenderTile(key,minY,mesh,null,lodError,cacheStamp,knownEmpty);}
+    /** Node identity, bounds and LOD state survive independently of CPU geometry and upload bytes. */
+    public RenderTile withoutCpuPayload(){
+        var metadata=mesh.withoutCpuPayload();
+        return metadata==mesh&&artifact==null?this:new RenderTile(key,minY,metadata,null,lodError,cacheStamp,knownEmpty);
+    }
     public RenderTile withCacheStamp(long source,long derived){
         return new RenderTile(key,minY,mesh,artifact,lodError,new CacheStamp(source,derived),knownEmpty);
     }

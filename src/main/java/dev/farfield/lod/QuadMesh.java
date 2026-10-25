@@ -24,6 +24,8 @@ public final class QuadMesh {
     private static final int[] TRIANGLE_CORNERS = {0, 1, 2, 0, 2, 3};
     private static final QuadMesh EMPTY = new QuadMesh(new int[0], 0);
     private final int[] words;
+    private final Object sourceIdentity;
+    private final boolean metadataOnly;
     private CompactQuadSource records;
     public static final java.util.concurrent.atomic.LongAdder RECORD_MESHES=new java.util.concurrent.atomic.LongAdder();
     public static final java.util.concurrent.atomic.LongAdder SOURCE_EXPANSIONS=new java.util.concurrent.atomic.LongAdder();
@@ -48,7 +50,7 @@ public final class QuadMesh {
     public static boolean compactResidencyEnabled(){return !Boolean.getBoolean("farfield.disableCompactResidency")
             &&!Boolean.getBoolean("farfield.legacyGeometry")&&"compact".equals(System.getProperty("farfield.geometry","compact"));}
     public boolean compactSource(){return scopedSource;}
-    public long residentSourceBytes(){return records!=null?records.bytes():scopedSource?retainedEncodingBytes:(long)byteSize()+retainedEncodingBytes;}
+    public long residentSourceBytes(){return metadataOnly?0:records!=null?records.bytes():scopedSource?retainedEncodingBytes:(long)byteSize()+retainedEncodingBytes;}
     public long sourceWorkBytes(){return scopedSource?3L*byteSize()+65536:0;}
     /** An owned copy permits cache writeback without expanding an already packed source. */
     public byte[] compactEncoding(){return scopedSource?compactEncoding.clone():null;}
@@ -62,6 +64,7 @@ public final class QuadMesh {
     }
     /** Expansion is temporary and must be covered by a live work reservation, never by a draw callback. */
     public SourceScope openSource(dev.farfield.lod.selection.SnapshotLease work){
+        requireSource();
         if(!scopedSource)return new SourceScope(null);
         if(work==null||work.bytes()<sourceWorkBytes())throw new IllegalStateException("Compact source requires reserved expansion memory");
         var scopes=SOURCE_SCOPES.get();if(scopes!=null&&scopes.containsKey(this))return new SourceScope(scopes.get(this));
@@ -85,7 +88,7 @@ public final class QuadMesh {
     }
     /** Called by a budgeted build/cache worker after packed geometry has been produced. */
     public QuadMesh compactForResidency(){
-        if(records!=null||scopedSource||!compactResidencyEnabled()||byteSize()<16384||byteSize()>MAX_COMPACT_SOURCE)return this;
+        if(metadataOnly||records!=null||scopedSource||!compactResidencyEnabled()||byteSize()<16384||byteSize()>MAX_COMPACT_SOURCE)return this;
         var bytes=java.nio.ByteBuffer.allocate(byteSize());
         for(int word:sourceWords())bytes.putInt(word);for(int word:sourceCorners())bytes.putInt(word);
         byte[] encoded=com.github.luben.zstd.Zstd.compress(bytes.array(),1);
@@ -100,6 +103,7 @@ public final class QuadMesh {
                      java.util.function.Supplier<SourceArrays> loader) {
         if(count<0||count>MAX_QUADS||retainedEncodingBytes<0||(cornerWords!=0&&cornerWords!=count*CORNER_WORDS))
             throw new IllegalArgumentException("Invalid deferred mesh dimensions");
+        this.sourceIdentity=new Object();this.metadataOnly=false;
         this.quadCount=count;this.materialKeys=VoxelTile.checkedMaterialKeys(keys);this.cornerWordCount=cornerWords;
         this.words=null;this.cornerAttributes=null;
         this.retainedEncodingBytes=retainedEncodingBytes;
@@ -110,6 +114,17 @@ public final class QuadMesh {
                                                         java.util.function.Supplier<SourceArrays> loader) {
         return new QuadMesh(count,keys,cornerWords,bounds,hash,retainedEncodingBytes,loader);
     }
+    /** A token has no reference back to the source arrays or their mesh owner. */
+    public Object sourceIdentity(){return sourceIdentity;}
+    public boolean sourceAvailable(){return !metadataOnly;}
+    /** Immutable ownership handoff: existing workers keep their original source, never a mutated mesh. */
+    public QuadMesh withoutCpuPayload(){return metadataOnly?this:new QuadMesh(this);}
+    private QuadMesh(QuadMesh source){
+        sourceIdentity=source.sourceIdentity;metadataOnly=true;words=null;cornerAttributes=null;
+        quadCount=source.quadCount;bounds=source.bounds;contentHash=source.contentHash;
+        materialKeys=source.materialKeys;cornerWordCount=source.cornerWordCount;retainedEncodingBytes=0;
+    }
+    private void requireSource(){if(metadataOnly)throw new IllegalStateException("CPU geometry payload is not resident; reload it on the I/O worker before encoding");}
     public boolean sourceMaterialized(){return words!=null||decodedSource!=null;}
     /** Fixed conservative charge, including overlap if a CPU fallback later expands the source. */
     public int retainedEncodingBytes(){return retainedEncodingBytes;}
@@ -122,6 +137,7 @@ public final class QuadMesh {
         return cornerAttributes!=null?cornerAttributes:sourceArrays().corners;
     }
     private SourceArrays sourceArrays(){
+        requireSource();
         if(scopedSource){var scopes=SOURCE_SCOPES.get();var data=scopes==null?null:scopes.get(this);
             if(data==null)throw new IllegalStateException("Compact source accessed outside a budgeted worker scope");return data.data;}
         SourceArrays ready=decodedSource;if(ready!=null)return ready;
@@ -137,6 +153,7 @@ public final class QuadMesh {
     }
 
     private QuadMesh(CompactQuadSource source,String[] keys){
+        this.sourceIdentity=new Object();this.metadataOnly=false;
         records=source;words=null;cornerAttributes=null;quadCount=source.count();materialKeys=VoxelTile.checkedMaterialKeys(keys);
         cornerWordCount=source.hasCorners?quadCount*CORNER_WORDS:0;retainedEncodingBytes=0;
         bounds=measureRecords(source);contentHash=hashRecords(source,materialKeys);RECORD_MESHES.increment();
@@ -187,6 +204,7 @@ public final class QuadMesh {
     }
     private QuadMesh(int[] words, int quadCount, String[] materialKeys, int[] cornerAttributes,
                      boolean ownsArrays, Bounds cachedBounds, long cachedHash) {
+        this.sourceIdentity=new Object();this.metadataOnly=false;
         Objects.requireNonNull(words, "words");
         if (quadCount < 0 || quadCount > MAX_QUADS || (long) quadCount * WORDS_PER_QUAD != words.length)
             throw new IllegalArgumentException("Quad mesh requires eight words per quad within its size limit");

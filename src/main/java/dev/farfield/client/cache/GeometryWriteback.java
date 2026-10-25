@@ -11,7 +11,7 @@ public final class GeometryWriteback {
     private static final int MAX_PENDING=128;
     @FunctionalInterface public interface Current { boolean valid()throws IOException; }
     private record Write(GeometryPageStore store,LodNodeKey key,long source,long derived,
-                         GeometryPageStore.Encoded encoded,Current current,Runnable release) {}
+                         GeometryPageStore.Encoded encoded,Current current,Runnable release,Runnable saved) {}
     private final ArrayDeque<Write> pending=new ArrayDeque<>();
     private final Consumer<Exception> failure;
     private volatile int count;
@@ -21,8 +21,12 @@ public final class GeometryWriteback {
     /** Takes ownership, including when the bounded queue rejects this optional cache write. */
     public void enqueue(GeometryPageStore store,LodNodeKey key,long source,long derived,
                         GeometryPageStore.Encoded encoded,Current current,Runnable release){
+        enqueue(store,key,source,derived,encoded,current,release,()->{});
+    }
+    public void enqueue(GeometryPageStore store,LodNodeKey key,long source,long derived,
+                        GeometryPageStore.Encoded encoded,Current current,Runnable release,Runnable saved){
         if(pending.size()>=MAX_PENDING){discarded++;release.run();return;}
-        pending.addLast(new Write(store,key,source,derived,encoded,current,release));count=pending.size();
+        pending.addLast(new Write(store,key,source,derived,encoded,current,release,saved));count=pending.size();
     }
     /** At most one page scan per call. Ordinary reads can run between continuation steps. */
     public void step(){
@@ -31,7 +35,7 @@ public final class GeometryWriteback {
         try{
             if(!write.current.valid()){discarded++;return;}
             switch(write.store.saveStep(write.key,write.source,write.derived,write.encoded)){
-                case SAVED -> completed++;
+                case SAVED -> {completed++;write.saved.run();}
                 case RETRY -> {deferred++;done=false;}
                 case SKIPPED -> discarded++;
             }

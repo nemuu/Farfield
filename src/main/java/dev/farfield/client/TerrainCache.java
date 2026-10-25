@@ -166,6 +166,9 @@ final class TerrainCache {
     private final ResidentBudget residentBudget = new ResidentBudget(MAX_LEVEL);
     private Set<LodNodeKey> recentlyRendered=Set.of();
     private Set<LodNodeKey> geometryWorkingSet=Set.of();
+    private final Map<LodNodeKey,Object> cpuReleaseChecks=new HashMap<>();
+    private long cpuGeometryReleasedNodes,cpuGeometryReleasedBytes,cpuGeometryReloadRequests;
+    private static final boolean GPU_ONLY_RESIDENCY=!Boolean.getBoolean("farfield.disableGpuOnlyResidency");
     /** Last valid CPU meshes remain drawable while their new source revision is baking. */
     private final Set<LodNodeKey> refreshingResidents = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     private final Set<LodNodeKey> diskKeys = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
@@ -356,6 +359,7 @@ final class TerrainCache {
         this.renderer = renderer;
         memoryPressure=new JvmMemoryPressure(config.maxCpuMemoryMiB()*1048576L);
         renderer.setResolvedGeometrySink(this::retainResolvedGeometry);
+        renderer.setCpuGeometrySinks(this::uploadedCpuGeometry,this::requestCpuGeometry);
         renderer.setRenderDistanceBlocks(config.effectiveVisibleDistanceChunks(0) * 16);
         renderer.setSsao(config.ssaoEnabled(), config.ssaoStrength());
         renderer.setGpuBudgetMiB(config.gpuBudgetMiB());
@@ -535,7 +539,7 @@ final class TerrainCache {
             for(var key:feedback) {
                 // A completed resident already satisfies this GPU request. Do
                 // not promote duplicate readback into a fresh preload tick.
-                if(resident.containsKey(key)) {
+                if(cpuLoadSatisfied(key)) {
                     gpuRequests.remove(key);debugAwaitingFeedback.remove(key);gpuRequestsAlreadyResident++;continue;
                 }
                 // Actual screen demand can refine beyond the distance-based bootstrap cut.
@@ -1389,6 +1393,7 @@ final class TerrainCache {
         completedNodeLoads = 0;
         unchangedCaptures=earlyUnchangedCaptures=backgroundBakes=compatibilityBakes=knownAirRebuilds=emptyFastPublications=emptyMeshPublications=0;
         nextIncrementalPublication=incrementalPublications=incrementalPublishedNodes=0;
+        cpuReleaseChecks.clear();
         resident.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();dirtyRenderNodes.clear(); refreshingResidents.clear(); diskKeys.clear();diskBounds.clear(); failedLoads.clear();
         residentBytes = 0; residentNonEmpty = 0;
         desiredKeys = Set.of(); streamingKeys = Set.of();
@@ -2466,7 +2471,7 @@ final class TerrainCache {
         int scanned=0;
         for(var it=gpuRequests.iterator();it.hasNext()&&scanned<128;){
             var key=it.next();it.remove();scanned++;
-            if(resident.containsKey(key)&&!refreshingResidents.contains(key))continue;
+            if(cpuLoadSatisfied(key)&&!refreshingResidents.contains(key))continue;
             rotate.add(key);if(loadEligible(key,view))candidates.add(key);
             if(System.nanoTime()>=scanDeadline)break;
         }
@@ -2514,7 +2519,7 @@ final class TerrainCache {
                 &&Math.floor(a.x()/16)==Math.floor(b.x()/16)&&Math.floor(a.y()/16)==Math.floor(b.y()/16)&&Math.floor(a.z()/16)==Math.floor(b.z()/16);
     }
     private boolean loadEligible(LodNodeKey key,HierarchySelector.View view){
-        if(!inViewRoot(key,view)||resident.containsKey(key)&&!refreshingResidents.contains(key))return false;
+        if(!inViewRoot(key,view)||cpuLoadSatisfied(key)&&!refreshingResidents.contains(key))return false;
         if(refreshingResidents.contains(key)&&!diskKeys.contains(key))return false;
         return !pendingJobs.contains(key)&&!failedLoads.contains(key)&&!budgetDeferred.contains(key)
                 &&!debugAwaitingFeedback.contains(key)&&!session.versions.containsKey(key)&&!hasNativePending(key)
@@ -2717,6 +2722,7 @@ final class TerrainCache {
         if(tile.mesh().quadCount()==0||!GeometryPageStore.enabled()||current.cancelled||diskUsage.overBudget())return;
         long reservation=262144L+tile.mesh().quadCount()*256L+VoxelMemory.estimatedBytes(tile.mesh());
         var lease=SnapshotLease.tryAcquire(geometryCacheBytes,reservation);if(lease==null)return;
+        var cpuProof=dev.farfield.client.cache.CpuGeometryResidency.Proof.of(tile,current.materialGeneration);
         current.inFlight.incrementAndGet();
         Runnable release=()->{lease.close();current.inFlight.decrementAndGet();if(current.cancelled)submitEssential(()->{});};
         if(!TerrainWorkExecutor.tryExecuteCacheEncoding(()->{
@@ -2731,7 +2737,8 @@ final class TerrainCache {
                 submitEssential(()->geometryWriteback.enqueue(current.geometry,node,sourceStamp,derivedVersion,encoded,
                         ()->!current.cancelled&&!diskUsage.overBudget()&&current.facts.database().nodeStamp(node)==sourceStamp
                                 &&current.storage.contentVersion(node)==derivedVersion,
-                        ()->{release.run();recordStorageStats(current);}));
+                        ()->{release.run();recordStorageStats(current);},
+                        ()->complete(()->releaseCpuGeometry(current,cpuProof))));
                 transferred=true;
             }catch(IOException|RuntimeException error){FarField.LOGGER.debug("Geometry cache encoding skipped for {}",tile.key(),error);}
             finally{if(!transferred)release.run();}
@@ -2805,6 +2812,53 @@ final class TerrainCache {
     }
 
     private long cpuBudget() { return Math.min((long)config.maxCpuMemoryMiB()*1024*1024,memoryPressure.residentLimit()); }
+    /** The upload event carries metadata only. Never retain the source mesh in a completion receipt. */
+    private void uploadedCpuGeometry(RenderTile uploaded){
+        var tile=resident.get(uploaded.key());
+        if(tile!=null&&tile.mesh().sourceIdentity()==uploaded.mesh().sourceIdentity())checkCpuGeometryRelease(tile);
+    }
+    private void requestCpuGeometry(RenderTile descriptor){
+        var tile=resident.get(descriptor.key());
+        if(session==null||tile==null||tile.mesh().sourceAvailable()
+                ||tile.mesh().sourceIdentity()!=descriptor.mesh().sourceIdentity())return;
+        if(gpuRequests.size()<1024&&gpuRequests.add(tile.key()))cpuGeometryReloadRequests++;
+    }
+    private void checkCpuGeometryRelease(RenderTile tile){
+        if(!GPU_ONLY_RESIDENCY||!GeometryPageStore.enabled()||session==null||session.cancelled
+                ||tile.cacheStamp()==null||!tile.mesh().sourceAvailable()||tile.mesh().quadCount()==0
+                ||!renderer.geometryUploaded(tile)||cpuReleaseChecks.containsKey(tile.key()))return;
+        var current=session;var proof=dev.farfield.client.cache.CpuGeometryResidency.Proof.of(tile,current.materialGeneration);
+        cpuReleaseChecks.put(tile.key(),proof.identity());current.inFlight.incrementAndGet();
+        submitEssential(()->{
+            boolean durable=false;
+            try{durable=!current.cancelled&&proof.stamp().equals(cacheStamp(current,proof.key()))&&current.geometry.contains(proof.key(),proof.stamp());}
+            catch(IOException|RuntimeException error){FarField.LOGGER.debug("CPU geometry release deferred for {}",proof.key(),error);}
+            finally{
+                current.inFlight.decrementAndGet();boolean ready=durable;
+                complete(()->{if(session!=current)return;cpuReleaseChecks.remove(proof.key(),proof.identity());if(ready)releaseCpuGeometry(current,proof);});
+            }
+        });
+    }
+    private void releaseCpuGeometry(Session current,dev.farfield.client.cache.CpuGeometryResidency.Proof proof){
+        if(!GPU_ONLY_RESIDENCY||session!=current||current.cancelled||!GeometryPageStore.enabled()
+                ||current.materialGeneration!=MaterialResolver.generation())return;
+        var tile=resident.get(proof.key());
+        if(tile==null)return;
+        var next=dev.farfield.client.cache.CpuGeometryResidency.release(tile,proof,current.materialGeneration,renderer.geometryUploaded(tile));
+        if(next==tile)return;
+        long previous=meshBytes(tile),cost=meshBytes(next);
+        renderer.releaseCpuGeometry(tile);
+        resident.put(next.key(),next);residentPayloads.replace(tile,next,previous,cost);residentBytes=residentPayloads.totalBytes();
+        residentBudget.put(next.key(),cost,false,next.lodCode());preloadService.resident(next.key(),next.lodCode(),cost);
+        // Loading still reserves the actual source/output cost rather than the tiny metadata descriptor.
+        residentCostHints.put(next.key(),previous,false);
+        dirtyRenderNodes.add(next.key());residentContentRevision++;
+        cpuGeometryReleasedNodes++;cpuGeometryReleasedBytes+=Math.max(0,previous-cost);
+    }
+    private boolean cpuLoadSatisfied(LodNodeKey key){
+        var tile=resident.get(key);return dev.farfield.client.cache.CpuGeometryResidency.loadSatisfied(tile,tile!=null&&renderer.geometryUploaded(tile));
+    }
+
     /** Transfer a finished renderer encoding into the already charged immutable CPU artifact. */
     private RenderTile retainResolvedGeometry(RenderTile uploaded,PackedGeometry packed) {
         var current=resident.get(uploaded.key());
@@ -2860,6 +2914,7 @@ final class TerrainCache {
     private void removeResident(LodNodeKey key) {
         if(prefetchedResident.remove(key))prefetchCancelled++;
         refreshingResidents.remove(key);
+        cpuReleaseChecks.remove(key);
         var previous = resident.remove(key);
         residentPayloads.replace(previous,null,previous==null?0:meshBytes(previous),0);residentBytes=residentPayloads.totalBytes();
         if(previous!=null)desiredResidency.changed(key,true,false);
@@ -3171,15 +3226,19 @@ final class TerrainCache {
             result.put("nativeActive",nativeStats.active());result.put("nativeBytes",nativeStats.bytes());
             result.put("nativeFailures",nativeStats.failures());result.put("nativeSuperseded",nativeStats.superseded());}
         result.put("nativeUnacceptedOnUnload",captures.lostFirst());result.put("nativePendingOnUnload",nativeUnaccepted);
+        result.put("gpuOnlyResidencyEnabled",GPU_ONLY_RESIDENCY);result.put("cpuGeometryReleasedNodes",cpuGeometryReleasedNodes);
+        result.put("cpuGeometryReleasedBytes",cpuGeometryReleasedBytes);result.put("cpuGeometryReloadRequests",cpuGeometryReloadRequests);
+        result.put("cpuGeometryReleaseChecks",cpuReleaseChecks.size());
         result.put("residentNodes",resident.size());result.put("residentBytes",residentBytes);result.put("windowEpoch",windowEpoch);
-        long sourceLogical=0,sourceRetained=0,packedRetained=0;int compactMeshes=0;
+        long sourceLogical=0,sourceRetained=0,packedRetained=0;int compactMeshes=0,gpuOnlyMeshes=0,missingPayloads=0;
         for(var tile:resident.values()){
             sourceLogical+=tile.mesh().byteSize();sourceRetained+=tile.mesh().residentSourceBytes();
             if(tile.mesh().compactSource())compactMeshes++;
+            if(!tile.mesh().sourceAvailable()){missingPayloads++;if(renderer.geometryUploaded(tile))gpuOnlyMeshes++;}
             if(tile.artifact()!=null)packedRetained+=tile.artifact().estimatedBytes();
         }
         result.put("residentSourceLogicalBytes",sourceLogical);result.put("residentSourceRetainedBytes",sourceRetained);
-        result.put("residentPackedBytes",packedRetained);result.put("residentCompactMeshes",compactMeshes);
+        result.put("residentGpuOnlyNodes",gpuOnlyMeshes);result.put("residentCpuPayloadMissingNodes",missingPayloads);result.put("residentPackedBytes",packedRetained);result.put("residentCompactMeshes",compactMeshes);
         var payloads=residentPayloads.snapshot();
         result.put("residentUploadLogicalBytes",payloads.uploadLogical());result.put("residentUploadRetainedBytes",payloads.uploadRetained());
         result.put("residentMetadataEstimate",payloads.metadataEstimate());
