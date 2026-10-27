@@ -32,7 +32,8 @@ public final class HotTerrainSnapshot {
     private static final int MATERIAL_MAGIC = 0x46464d53, MATERIAL_VERSION = 1;
     private static final int RECENT_MAGIC = 0x46465248, RECENT_VERSION = 1;
     private static final long MAX_FILE_BYTES = 256L * 1024 * 1024;
-    private static final int MAX_NODES = StreamingWindow.MAX_KNOWN_NODES, MAX_MATERIALS = 65_536, MAX_STRING_BYTES = 4096;
+    // File validation/working-set bound, independent of live CPU residency and discovery hints.
+    private static final int MAX_NODES = 262144, MAX_MATERIALS = 65_536, MAX_STRING_BYTES = 4096;
     private static final long WRITE_BYTES = 192L * 1024 * 1024;
     private static final int MAX_PARTS = 65_536, MAX_PART_BYTES = 1024 * 1024;
     private static final String FILE = "hot-terrain-v10.bin";
@@ -54,7 +55,9 @@ public final class HotTerrainSnapshot {
             known = Set.copyOf(known);
             tiles = Map.copyOf(tiles);
             packed = Map.copyOf(packed);
-            if (known.size() > MAX_NODES || tiles.size() > MAX_NODES || !known.containsAll(tiles.keySet())
+            // In-memory input may exceed the file's bounded working-set capacity.
+            // File readers validate counts before allocating; bounded() limits writes.
+            if (!known.containsAll(tiles.keySet())
                     || !tiles.keySet().containsAll(packed.keySet()))
                 throw new IllegalArgumentException("Invalid hot terrain coverage");
         }
@@ -100,7 +103,7 @@ public final class HotTerrainSnapshot {
             if(geometry!=null&&tile.artifact()==null)tile=new RenderTile(key,tile.minY(),tile.mesh(),
                     new dev.farfield.client.render.BuildArtifact(tile.mesh(),geometry,generation,0,0),tile.lodError(),tile.cacheStamp(),tile.knownEmpty());
             boolean empty=tile.mesh().quadCount()==0;
-            long cost=dev.farfield.lod.VoxelMemory.estimatedBytes(tile.mesh())+(tile.artifact()==null?0:tile.artifact().estimatedBytes());
+            long cost=dev.farfield.client.render.CpuResidentCost.estimatedBytes(tile);
             if(cost>byteLimit-bytes||empty&&empties>=emptyLimit||!empty&&solids>=solidLimit)continue;
             bytes+=cost;if(empty)empties++;else solids++;
             tiles.put(key,tile);if(geometry!=null)packed.put(key,geometry);
@@ -111,7 +114,7 @@ public final class HotTerrainSnapshot {
         return bounded(data,limit,Set.of());
     }
     static Data bounded(Data data,long limit,Set<LodNodeKey> recent) {
-        long bytes=72L+16L*data.known().size();
+        long bytes=72L+16L*Math.min(MAX_NODES,data.known().size());
         if(bytes>limit)throw new IllegalArgumentException("Hot terrain metadata exceeds budget");
         var tiles=new HashMap<LodNodeKey,RenderTile>();
         var packed=new HashMap<LodNodeKey,PackedGeometry>();
@@ -146,14 +149,23 @@ public final class HotTerrainSnapshot {
         // Useful partial groups can still be streamed later, after complete recent groups.
         for(var key:ordered)groups.add(java.util.List.of(key));
         for(var group:groups){
-            long cost=0;for(var key:group)if(!tiles.containsKey(key))cost+=costs.get(key);
-            if(cost>limit-bytes)continue;bytes+=cost;
+            long cost=0;int added=0;
+            for(var key:group)if(!tiles.containsKey(key)){cost+=costs.get(key);added++;}
+            if(cost>limit-bytes||added>MAX_NODES-tiles.size())continue;bytes+=cost;
             for(var key:group){
                 tiles.put(key,data.tiles().get(key));
                 var geometry=geometries.get(key);if(geometry!=null)packed.put(key,geometry);
             }
         }
-        return new Data(data.window(),data.known(),tiles,packed,data.indexComplete());
+        Set<LodNodeKey> known=data.known();
+        if(known.size()>MAX_NODES){
+            // Keep every saved mesh address; fill the remaining hint directory by view priority.
+            var hints=new TreeSet<LodNodeKey>(w.priority());hints.addAll(known);
+            var kept=new HashSet<LodNodeKey>(tiles.keySet());
+            for(var key:hints){if(kept.size()==MAX_NODES)break;kept.add(key);}
+            known=kept;
+        }
+        return new Data(data.window(),known,tiles,packed,data.indexComplete()&&known.size()==data.known().size());
     }
 
     public static Path path(Path bakedDirectory) { return bakedDirectory.resolve(FILE); }

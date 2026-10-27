@@ -66,7 +66,7 @@ public final class CoarseOrder {
         double angle=Math.toRadians(yaw),fx=-Math.sin(angle),fz=Math.cos(angle);
         var ordered=new ArrayList<Ranked>(result.size());
         for(var key:result)ordered.add(new Ranked(key,priority(key,x,z,fx,fz)));
-        ordered.sort(Comparator.comparingDouble(Ranked::priority)
+        ordered.sort(Comparator.comparingLong((Ranked r)->CoarseSupplyPlan.nearest(r.key(),x,z)).thenComparingDouble(Ranked::priority)
                 .thenComparing(Comparator.comparingInt((Ranked r)->r.key.level()).reversed()).thenComparingInt(r->r.key.x()).thenComparingInt(r->r.key.z()));
         return ordered.stream().map(Ranked::key).toList();
     }

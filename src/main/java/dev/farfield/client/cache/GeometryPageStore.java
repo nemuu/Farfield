@@ -29,6 +29,29 @@ public final class GeometryPageStore {
     public record Encoded(byte[] bytes,int rawBytes,int sourceBytes) {}
     public enum SaveResult { SAVED, RETRY, SKIPPED }
     public record Loaded(RenderTile tile,SnapshotLease lease) implements AutoCloseable {public void close(){lease.close();}}
+    /** Immutable, budgeted input. Decoding it never accesses the database or owner state. */
+    public static final class Read implements AutoCloseable {
+        private final LodNodeKey node;
+        private final byte[] compressed;
+        private final int rawBytes,sourceBytes,crc;
+        private final long source,derived,generation,version,submitted;
+        private final SnapshotLease lease;
+        private Read(LodNodeKey node,byte[] compressed,int rawBytes,int sourceBytes,int crc,long source,long derived,
+                     long generation,long version,long submitted,SnapshotLease lease){
+            this.node=node;this.compressed=compressed;this.rawBytes=rawBytes;this.sourceBytes=sourceBytes;this.crc=crc;
+            this.source=source;this.derived=derived;this.generation=generation;this.version=version;this.submitted=submitted;this.lease=lease;
+        }
+        public Loaded decode()throws IOException{
+            long started=dev.farfield.diagnostics.PerformanceMetrics.start();
+            try{
+                byte[] bytes=Zstd.decompress(compressed,rawBytes);
+                if(checksum(bytes)!=crc)throw new IOException("Geometry checksum mismatch");
+                return new Loaded(GeometryPageStore.decode(node,bytes,sourceBytes,generation,version,submitted).withCacheStamp(source,derived),lease);
+            }catch(IllegalArgumentException error){throw new IOException("Invalid geometry cache payload",error);}
+            finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.GEOMETRY_CACHE_DECODE,started);}
+        }
+        public void close(){lease.close();}
+    }
     @FunctionalInterface public interface VersionLookup {long get()throws IOException;}
     public GeometryPageStore(WorldDatabase db,String resource){
         this(db,resource,LIMIT);
@@ -73,6 +96,12 @@ public final class GeometryPageStore {
     }
     /** A cold miss needs only the manifest lookup, without reading or creating derived version metadata. */
     public Loaded load(LodNodeKey node,VersionLookup stamp,VersionLookup revision,long generation,long version,long submitted,SnapshotBudget budget)throws IOException {
+        var read=read(node,stamp,revision,generation,version,submitted,budget);if(read==null)return null;
+        try{var loaded=read.decode();decoded(read,true);return loaded;}
+        catch(IOException|RuntimeException error){decoded(read,false);read.close();return null;}
+    }
+    /** Serial owner reads bytes and provenance only; ownership transfers to the caller. */
+    public Read read(LodNodeKey node,VersionLookup stamp,VersionLookup revision,long generation,long version,long submitted,SnapshotBudget budget)throws IOException {
         if(!enabled())return null;byte[] metadata=db.get(WorldDatabase.Family.META,manifestKey(node));
         if(metadata==null){misses++;return null;}
         if(metadata.length!=HEADER){corrupt++;return null;}
@@ -86,14 +115,14 @@ public final class GeometryPageStore {
         try{
             byte[] compressed=db.get(WorldDatabase.Family.DERIVED,key(node));
             if(compressed==null||compressed.length!=encodedBytes){corrupt++;return null;}
-            byte[] bytes;
-            try{bytes=Zstd.decompress(compressed,rawBytes);}catch(RuntimeException error){corrupt++;return null;}
-            if(checksum(bytes)!=crc){corrupt++;return null;}
-            RenderTile tile;
-            try{tile=decode(node,bytes,sourceBytes,generation,version,submitted).withCacheStamp(source,derived);}catch(IOException|IllegalArgumentException error){corrupt++;return null;}
-            recent.remove(node);recent.add(node);if(recent.size()>4096)recent.remove(recent.iterator().next());
-            hits++;bytesRead+=encodedBytes;success=true;return new Loaded(tile,lease);
+            success=true;return new Read(node,compressed,rawBytes,sourceBytes,crc,source,derived,generation,version,submitted,lease);
         }finally{if(!success)lease.close();}
+    }
+    /** Only the serial owner records completion; workers hold no mutable store state. */
+    public void decoded(Read read,boolean valid){
+        if(!valid){corrupt++;return;}
+        recent.remove(read.node);recent.add(read.node);if(recent.size()>4096)recent.remove(recent.iterator().next());
+        hits++;bytesRead+=read.compressed.length;
     }
     /** Called on the CPU worker while its input/output reservation is still owned. */
     public static Encoded encode(RenderTile tile)throws IOException{

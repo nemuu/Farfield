@@ -16,6 +16,8 @@ public final class FarFieldRemoteAccess {
     /** Optional v3 extension: null while indexing, empty for native-owned/complete columns,
      * otherwise the missing section Ys. Hints may be incomplete; use offerMissing to preserve existing data. */
     public static int[] missingColumnSections(RemoteSession session,int x,int z){return FarFieldClient.missingRemoteColumnSections(session,x,z);}
+    /** Visible repair hints may be conservative during indexing; offerMissing rechecks stored facts on the owner. */
+    public static int[] missingDetailColumnSections(RemoteSession session,int x,int z){return FarFieldClient.missingRemoteDetailColumnSections(session,x,z);}
     /** Recovery only: recheck on the database owner and never replace readable existing facts or receipts. */
     public static CompletableFuture<RemoteCommitResult> offerMissing(RemoteSession session,RemoteFactsBatch batch){return FarFieldClient.offerMissingRemote(session,batch);}
     /** Optional v3 scheduling hint: bounded missing native sections currently blocking visible child groups. */

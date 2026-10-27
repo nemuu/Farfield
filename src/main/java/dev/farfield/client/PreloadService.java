@@ -19,20 +19,35 @@ final class PreloadService implements AutoCloseable {
     private HierarchySelector.View view;
     private ScreenSpaceView screen;
     private Set<LodNodeKey> selected=Set.of();
+    private Map<Long,Integer> surfaceHints=Map.of();
+    private static final NativeCoverage NO_NATIVE=NativeCoverage.empty();
+    private NativeCoverage nativeCoverage=NO_NATIVE;
     private long epoch,requested,completed,revision;
     private boolean running,closed;
     private volatile Plan latest;
     private volatile Throwable failure;
 
     PreloadService(int maxLevel){this.maxLevel=maxLevel;}
+    /** Shared by planning and actual admission; a later batch must not undo visible refinement priority. */
+    static int readTier(LodNodeKey key,HierarchySelector.View view,ScreenSpaceView camera,boolean bootstrap,NativeCoverage nativeReady){
+        if(nativeReady.ready(key))return 4;
+        double nearRadius=Math.max(16,view.nearChunks()+4)*16.0;
+        if(bootstrap&&key.level()>0&&key.distanceSquaredTo(view.x(),view.y(),view.z())<=nearRadius*nearRadius)return 0;
+        if(camera!=null&&key.level()==0&&camera.visible(key)&&camera.refine(key.parent()))return 1;
+        return bootstrap?2:3;
+    }
     synchronized void disk(LodNodeKey key,boolean present){if(!closed)diskChanges.put(key,present);}
     synchronized void resident(LodNodeKey key,int code,long bytes){if(!closed)residentChanges.put(key,new Resident(code,bytes,false));}
     synchronized void refresh(LodNodeKey key){if(!closed)residentChanges.put(key,new Resident(0,0,true));}
     synchronized void missing(LodNodeKey key){if(!closed)residentChanges.put(key,null);}
     synchronized void request(HierarchySelector.View next,ScreenSpaceView camera,Set<LodNodeKey> cut){
+        request(next,camera,cut,Map.of(),NO_NATIVE);
+    }
+    synchronized void request(HierarchySelector.View next,ScreenSpaceView camera,Set<LodNodeKey> cut,
+                              Map<Long,Integer> surfaces,NativeCoverage nativeReady){
         if(closed)return;
-        if(next.equals(view)&&Objects.equals(camera,screen)&&selected==cut&&diskChanges.isEmpty()&&residentChanges.isEmpty())return;
-        view=next;screen=camera;selected=cut;requested++;
+        if(next.equals(view)&&Objects.equals(camera,screen)&&selected==cut&&surfaceHints==surfaces&&nativeCoverage==nativeReady&&diskChanges.isEmpty()&&residentChanges.isEmpty())return;
+        view=next;screen=camera;selected=cut;surfaceHints=surfaces;nativeCoverage=nativeReady;requested++;
         schedule();
     }
     /** Keep detached metadata current during capture-only use without planning a view. */
@@ -47,52 +62,84 @@ final class PreloadService implements AutoCloseable {
         try{
             for(;;){
                 Map<LodNodeKey,Boolean> disk;Map<LodNodeKey,Resident> changes;
-                HierarchySelector.View current;ScreenSpaceView camera;Set<LodNodeKey> cut;long workEpoch,version;
+                HierarchySelector.View current;ScreenSpaceView camera;Set<LodNodeKey> cut;Map<Long,Integer> surfaces;NativeCoverage nativeReady;long workEpoch,version;
                 synchronized(this){
                     if(closed||completed==requested){running=false;notifyAll();return;}
-                    workEpoch=epoch;version=requested;current=view;camera=screen;cut=selected;
+                    workEpoch=epoch;version=requested;current=view;camera=screen;cut=selected;surfaces=surfaceHints;nativeReady=nativeCoverage;
                     disk=diskChanges;diskChanges=new HashMap<>();changes=residentChanges;residentChanges=new HashMap<>();
                 }
                 if(ownerEpoch!=workEpoch){
-                    if(metadataEpoch!=workEpoch){knownMetadata.clear();residentMetadata.clear();cutCoverage.clear();index=new HierarchySelector.Index(Set.of(),maxLevel);metadataEpoch=workEpoch;previousDesired=previousStreaming=Set.of();}
+                    if(metadataEpoch!=workEpoch){knownMetadata.clear();residentMetadata.clear();refreshMetadata.clear();metadataCandidates.clear();bootstrapMetadata.clear();candidatesReset=true;cutCoverage.clear();coverageCut=Set.of();coarseMetadata=previousBootstrap=Set.of();index=new HierarchySelector.Index(Set.of(),maxLevel);metadataEpoch=workEpoch;previousDesired=previousStreaming=Set.of();}
                     known=knownMetadata;residents=residentMetadata;ownerEpoch=workEpoch;
                 }
                 long started=System.nanoTime();
-                for(var e:disk.entrySet())if(e.getValue()){if(known.add(e.getKey()))index.add(e.getKey());}
-                    else if(known.remove(e.getKey()))index.remove(e.getKey());
-                for(var e:changes.entrySet())if(e.getValue()==null)residents.remove(e.getKey());else residents.put(e.getKey(),e.getValue());
-                if(current==null){synchronized(this){if(epoch==workEpoch&&!closed)completed=version;}continue;}
-                Map<LodNodeKey,Resident> content=residents;
-                var desired=camera==null?HierarchySelector.selectSet(index,current):HierarchySelector.selectSet(index,current,
-                        key->{var value=content.get(key);return camera.refine(key,value==null?0:value.code());});
-                if(desired.equals(previousDesired))desired=previousDesired;
-                var stream=new HashSet<>(desired);index.addAvailableAncestors(desired,stream);
-                Set<LodNodeKey> streaming=stream.equals(previousStreaming)?previousStreaming:Set.copyOf(stream);
-                previousDesired=desired;previousStreaming=streaming;
-                cutCoverage.clear();java.util.function.ObjLongConsumer<LodNodeKey> addCoverage=cutCoverage::addTo;
-                for(var node:cut)index.forEachAncestor(node,node.volumeSections(),addCoverage);
-                var bootstrap=new HashSet<LodNodeKey>();
-                for(var coarse:HierarchySelector.coarsestCoverSet(index,current)){
-                    if(!index.coveredByAncestor(coarse,cut)&&cutCoverage.getLong(coarse)<coarse.volumeSections())bootstrap.add(coarse);
+                for(var e:disk.entrySet()){
+                    boolean changed=e.getValue()?known.add(e.getKey()):known.remove(e.getKey());
+                    if(!changed)continue;
+                    if(e.getValue())index.add(e.getKey());else index.remove(e.getKey());
                 }
-                var candidates=new HashSet<>(streaming);candidates.addAll(bootstrap);
+                for(var e:changes.entrySet()){
+                    var old=residents.get(e.getKey());var next=e.getValue();
+                    if((old==null?0:old.code())!=(next==null?0:next.code()))index.invalidateSelection(e.getKey());
+                    if(next==null)residents.remove(e.getKey());else residents.put(e.getKey(),next);
+                    if(next!=null&&next.refresh())refreshMetadata.add(e.getKey());else refreshMetadata.remove(e.getKey());
+                }
+                if(current==null){candidatesReset=true;synchronized(this){if(epoch==workEpoch&&!closed)completed=version;}continue;}
+                Map<LodNodeKey,Resident> content=residents;
+                var cuts=index.selectIncremental(current,camera,key->{var value=content.get(key);return value==null?0:value.code();});
+                var desired=cuts.desired();var streaming=cuts.streaming();var coarse=cuts.coarse();
+                if(desired!=previousDesired||streaming!=previousStreaming||coarse!=coarseMetadata)selectionBuilds++;
+                var coverageChanged=new HashSet<LodNodeKey>();
+                var oldCut=coverageCut;boolean cutChanged=!cut.equals(oldCut);
+                if(cutChanged){
+                    HierarchySelector.changes(coverageCut,cut,(node,present)->{
+                        long amount=node.volumeSections()*(present?1:-1);
+                        for(var ancestor=node;ancestor.level()<maxLevel;){ancestor=ancestor.parent();long value=cutCoverage.addTo(ancestor,amount)+amount;
+                            if(value==0)cutCoverage.removeLong(ancestor);coverageChanged.add(ancestor);}
+                    });
+                    coverageCut=Set.copyOf(cut);
+                }
+                var bootstrapChanged=new HashSet<LodNodeKey>();
+                HierarchySelector.changes(coarseMetadata,coarse,(key,present)->updateBootstrap(key,coarse,cut,bootstrapChanged));
+                for(var key:coverageChanged)if(coarse.contains(key))updateBootstrap(key,coarse,cut,bootstrapChanged);
+                // A direct cut ancestor can cover a coarse node without changing its descendant-volume counter.
+                if(cutChanged){
+                    HierarchySelector.changes(oldCut,cut,(key,present)->{
+                        if(coarse.contains(key))updateBootstrap(key,coarse,cut,bootstrapChanged);
+                        // Coarse roots below a retained cut ancestor are uncommon, but must all be discharged.
+                        if(key.level()>0)HierarchySelector.forEachUnder(coarse,key,node->updateBootstrap(node,coarse,cut,bootstrapChanged));
+                    });
+                }
+                Set<LodNodeKey> bootstrap=bootstrapChanged.isEmpty()?previousBootstrap:Set.copyOf(bootstrapMetadata);
+                if(candidatesReset){
+                    metadataCandidates.clear();metadataCandidates.addAll(streaming);metadataCandidates.addAll(bootstrap);
+                    metadataCandidates.removeIf(key->{var value=content.get(key);return value!=null&&!value.refresh();});
+                    for(var key:refreshMetadata)if(known.contains(key))metadataCandidates.add(key);
+                    candidatesReset=false;
+                }else{
+                    HierarchySelector.changes(previousStreaming,streaming,(key,present)->reconcileCandidate(key,streaming,bootstrap));
+                    var changedKeys=new HashSet<>(changes.keySet());changedKeys.addAll(disk.keySet());changedKeys.addAll(bootstrapChanged);
+                    for(var key:changedKeys)reconcileCandidate(key,streaming,bootstrap);
+                }
+                previousDesired=desired;previousStreaming=streaming;coarseMetadata=coarse;previousBootstrap=bootstrap;
                 // An intact old mesh may be outside the current desired cut while
                 // its replacement is baking. Keep that refresh alive once saved.
-                for(var entry:residents.entrySet())if(entry.getValue().refresh()){
-                    if(known.contains(entry.getKey()))candidates.add(entry.getKey());
-                }else candidates.remove(entry.getKey());
+                var candidates=metadataCandidates;
                 var ranks=new HashMap<LodNodeKey,Double>();
-                // On-screen nodes (and, by the conservative bounds test, their ancestors) precede off-screen work.
-                var ordered=LoadCandidates.select(candidates,candidates.size(),maxLevel,key->bootstrap.contains(key)?0:camera!=null&&camera.visible(key)?1:2,key->{
+                // Complete nearby coverage rings before spending reads on distant detail.
+                var ordered=LoadCandidates.select(candidates,candidates.size(),maxLevel,
+                        key->readTier(key,current,camera,bootstrap.contains(key),nativeReady),key->{
+                    if(camera!=null&&key.level()==0&&camera.visible(key)&&!nativeReady.ready(key)
+                            &&SourceSurfaceHints.preferred(surfaces,key,(int)Math.floor(current.y()/16)))return -3e8+camera.sourcePriority(key);
                     var parent=key.level()<maxLevel?key.parent():key;
                     return ranks.computeIfAbsent(parent,p->{
                         long bytes=0;for(var child:p.children()){var hint=content.get(child);bytes+=hint==null?65536:hint.bytes();}
-                        var hint=content.get(p);return camera==null?p.distanceSquaredTo(current.x(),current.y(),current.z()):camera.workPriority(p,hint==null?0:hint.code(),bytes);
+                        var hint=content.get(p);return camera==null?p.distanceSquaredTo(current.x(),current.y(),current.z()):camera.streamingPriority(p,hint==null?0:hint.code(),bytes);
                     });
                 });
                 // Freeze large collections before taking the producer lock. A client
                 // metadata update must never wait for a whole-world set conversion.
-                Set<LodNodeKey> frozenBootstrap=Set.copyOf(bootstrap);
+                Set<LodNodeKey> frozenBootstrap=bootstrap;
                 long nanos=System.nanoTime()-started;
                 synchronized(this){if(epoch==workEpoch&&!closed){if(view!=null)latest=new Plan(++revision,current,camera,desired,streaming,frozenBootstrap,ordered,nanos);completed=version;}}
             }
@@ -102,6 +149,19 @@ final class PreloadService implements AutoCloseable {
     private long metadataEpoch=-1;
     private final HashSet<LodNodeKey> knownMetadata=new HashSet<>();
     private final HashMap<LodNodeKey,Resident> residentMetadata=new HashMap<>();
+    private final HashSet<LodNodeKey> refreshMetadata=new HashSet<>(),metadataCandidates=new HashSet<>(),bootstrapMetadata=new HashSet<>();
+    private Set<LodNodeKey> coverageCut=Set.of(),coarseMetadata=Set.of(),previousBootstrap=Set.of();
+    private boolean candidatesReset=true;
+    private long selectionBuilds;
+    long selectionBuilds(){return selectionBuilds;}
+    private void updateBootstrap(LodNodeKey key,Set<LodNodeKey> coarse,Set<LodNodeKey> cut,Set<LodNodeKey> changed){
+        boolean needed=coarse.contains(key)&&!index.coveredByAncestor(key,cut)&&cutCoverage.getLong(key)<key.volumeSections();
+        if(needed?bootstrapMetadata.add(key):bootstrapMetadata.remove(key))changed.add(key);
+    }
+    private void reconcileCandidate(LodNodeKey key,Set<LodNodeKey> streaming,Set<LodNodeKey> bootstrap){
+        var value=residentMetadata.get(key);boolean wanted=knownMetadata.contains(key)&&(value!=null&&value.refresh()||value==null&&(streaming.contains(key)||bootstrap.contains(key)));
+        if(wanted)metadataCandidates.add(key);else metadataCandidates.remove(key);
+    }
     private final it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<LodNodeKey> cutCoverage=new it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<>();
     private HierarchySelector.Index index;
     private Set<LodNodeKey> previousDesired=Set.of(),previousStreaming=Set.of();
@@ -109,7 +169,7 @@ final class PreloadService implements AutoCloseable {
     Throwable failure(){return failure;}
     synchronized void clear(){
         if(closed)return;
-        epoch++;requested=1;completed=0;diskChanges.clear();residentChanges.clear();view=null;screen=null;selected=Set.of();latest=null;failure=null;
+        epoch++;requested=1;completed=0;diskChanges.clear();residentChanges.clear();view=null;screen=null;selected=Set.of();surfaceHints=Map.of();nativeCoverage=NO_NATIVE;latest=null;failure=null;
         schedule(); // Release the previous world's metadata even if the user stays at the menu.
     }
     synchronized void awaitIdle(long millis)throws InterruptedException{

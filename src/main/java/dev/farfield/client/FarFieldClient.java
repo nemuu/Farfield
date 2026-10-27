@@ -29,7 +29,7 @@ public final class FarFieldClient {
     public static dev.farfield.client.monitor.MonitorSnapshot monitorSnapshot() {
         var config=currentConfig();
         var terrain=activeTerrain==null?new dev.farfield.client.monitor.MonitorSnapshot.Terrain(false,config.enabled(),false,0,
-                config.maxCpuMemoryMiB()*1048576L,0,config.maxResidentTiles(),0,0,0,0,0,0,0,0,0):activeTerrain.monitorSnapshot();
+                config.maxCpuMemoryMiB()*1048576L,0,config.residentNodeLimit(),0,0,0,0,0,0,0,0,0):activeTerrain.monitorSnapshot();
         var geometry=activeRenderer==null?new dev.farfield.client.monitor.MonitorSnapshot.Geometry(0,0,0,0,
                 config.gpuBudgetMiB()*1048576L,0,0,0,0):activeRenderer.monitorSnapshot();
         return new dev.farfield.client.monitor.MonitorSnapshot(System.nanoTime(),activeTerrain==null?0:activeTerrain.monitorEpoch(),terrain,geometry,
@@ -68,6 +68,9 @@ public final class FarFieldClient {
     }
     public static int[] missingRemoteColumnSections(dev.farfield.api.remote.RemoteSession session,int x,int z){
         return activeTerrain==null?null:activeTerrain.missingRemoteColumnSections(session,x,z);
+    }
+    public static int[] missingRemoteDetailColumnSections(dev.farfield.api.remote.RemoteSession session,int x,int z){
+        return activeTerrain==null?null:activeTerrain.missingRemoteDetailColumnSections(session,x,z);
     }
     public static java.util.List<dev.farfield.lod.hierarchy.LodNodeKey> remoteDetailSections(dev.farfield.api.remote.RemoteSession session){
         return activeTerrain==null?java.util.List.of():activeTerrain.remoteDetailSections(session);

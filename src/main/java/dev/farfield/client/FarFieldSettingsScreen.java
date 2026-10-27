@@ -55,8 +55,10 @@ public final class FarFieldSettingsScreen extends Screen {
                 FarFieldConfig.MIN_DISTANCE_CHUNKS,FarFieldConfig.MAX_DISTANCE_CHUNKS,visibleDistance,value->visibleDistance=value);
         visibleSlider.setTooltip(Tooltip.create(Component.translatable("farfield.sodium.visible_distance.tooltip")));
         addRenderableWidget(visibleSlider);
-        addRenderableWidget(new IntSlider(x, y + 44, panelWidth, "nodes", 64, FarFieldConfig.MAX_RESIDENT_TILES, nodes, value -> nodes = value));
-        addRenderableWidget(new IntSlider(x, y + 66, panelWidth, "memory", 32, FarFieldConfig.MAX_CPU_MEMORY_MIB, memory, value -> memory = value));
+        var nodesSlider=new IntSlider(x,y+44,panelWidth,"nodes",0,FarFieldConfig.MAX_RESIDENT_TILES,nodes,value->nodes=value);
+        nodesSlider.setTooltip(Tooltip.create(Component.translatable("farfield.sodium.nodes.tooltip")));addRenderableWidget(nodesSlider);
+        var memorySlider=new IntSlider(x,y+66,panelWidth,"memory",32,FarFieldConfig.MAX_CPU_MEMORY_MIB,memory,value->memory=value);
+        memorySlider.setTooltip(Tooltip.create(Component.translatable("farfield.sodium.memory.tooltip")));addRenderableWidget(memorySlider);
         addRenderableWidget(new IntSlider(x, y + 88, halfWidth, "sections", 4, 16, sections, value -> sections = value));
         addRenderableWidget(new IntSlider(x + halfWidth + gap, y + 88, panelWidth - halfWidth - gap, "refresh", 5, 600, refresh, value -> refresh = value));
         addRenderableWidget(Button.builder(Component.translatable("farfield.settings.appearance"),
@@ -173,8 +175,9 @@ public final class FarFieldSettingsScreen extends Screen {
             this.key = key; this.min = min; this.max = max; this.changed = changed;
             updateMessage();
         }
-        private int number() { return Math.clamp(min + (int) Math.round(value * (max - min)), min, max); }
-        @Override protected void updateMessage() { setMessage(Component.translatable("farfield.settings." + key, number())); }
+        private int number() { int n=Math.clamp(min + (int) Math.round(value * (max - min)), min, max);return key.equals("nodes")&&n>0?Math.max(64,n):n; }
+        @Override protected void updateMessage() { setMessage(key.equals("nodes")&&number()==0?Component.translatable("farfield.settings.nodes.auto")
+                :Component.translatable("farfield.settings." + key, number())); }
         @Override protected void applyValue() { changed.accept(number()); }
     }
 }

@@ -26,6 +26,7 @@ public final class ClientReceiver {
     }
     private static final java.lang.reflect.Method CACHED_COLUMN_STATE=cachedColumnStateMethod();
     private static final java.lang.reflect.Method MISSING_SECTIONS=optionalMethod("missingColumnSections",RemoteSession.class,int.class,int.class);
+    private static final java.lang.reflect.Method DETAIL_MISSING_SECTIONS=optionalMethod("missingDetailColumnSections",RemoteSession.class,int.class,int.class);
     private static final java.lang.reflect.Method OFFER_MISSING=optionalMethod("offerMissing",RemoteSession.class,RemoteFactsBatch.class);
     private static final java.lang.reflect.Method DETAIL_SECTIONS=optionalMethod("detailSourceSections",RemoteSession.class);
     private static java.lang.reflect.Method optionalMethod(String name,Class<?>... parameters){
@@ -179,7 +180,8 @@ public final class ClientReceiver {
                 int x=ChunkPos.getX(key),z=ChunkPos.getZ(key);boolean ready=true;
                 for(int dz=-1;dz<=1&&ready;dz++)for(int dx=-1;dx<=1;dx++)if(!s.cachedNative.contains(ChunkPos.pack(x+dx,z+dz))){ready=false;break;}
                 if(!ready)continue;
-                int[] missing=(int[])MISSING_SECTIONS.invoke(null,s.token,x,z);
+                var method=DETAIL_MISSING_SECTIONS==null?MISSING_SECTIONS:DETAIL_MISSING_SECTIONS;
+                int[] missing=(int[])method.invoke(null,s.token,x,z);
                 if(missing!=null&&missing.length>0){s.recoverySections.put(key,missing);s.pending.add(key);}
             }
         }catch(ReflectiveOperationException error){throw new IllegalStateException("Detail recovery API failed",error);}

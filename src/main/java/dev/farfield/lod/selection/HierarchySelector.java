@@ -13,12 +13,89 @@ public final class HierarchySelector {
                 throw new IllegalArgumentException("Invalid hierarchy selection view");
         }
     }
+    public record Cuts(Set<LodNodeKey> desired,Set<LodNodeKey> streaming,Set<LodNodeKey> coarse) {}
+    /** Immutable spatial membership tree. Snapshots share every unchanged branch. */
+    private static final class CutNode {
+        final LodNodeKey key;final boolean selected;final CutNode[] children;final int size;
+        CutNode(LodNodeKey key,boolean selected,CutNode[] children){
+            this.key=key;this.selected=selected;this.children=children;int count=selected?1:0;
+            if(children!=null)for(var child:children)if(child!=null)count+=child.size;size=count;
+        }
+    }
+    private static CutNode cut(LodNodeKey key,boolean selected,CutNode[] children,CutNode... previous){
+        boolean any=selected;if(children!=null)for(var child:children)any|=child!=null;
+        if(!any)return null;
+        for(var node:previous)if(node!=null&&node.selected==selected&&Arrays.equals(node.children,children))return node;
+        return new CutNode(key,selected,children);
+    }
+    private static final class CutSet extends AbstractSet<LodNodeKey> implements IncrementalSet<LodNodeKey> {
+        final Map<LodNodeKey,CutNode> roots;final int maxLevel,size;
+        CutSet(Map<LodNodeKey,CutNode> roots,int maxLevel){this.roots=Map.copyOf(roots);this.maxLevel=maxLevel;int count=0;for(var root:roots.values())count+=root.size;size=count;}
+        @Override public int size(){return size;}
+        @Override public void changesFrom(Set<LodNodeKey> previous,java.util.function.BiConsumer<LodNodeKey,Boolean> change){HierarchySelector.changes(previous,this,change);}
+        @Override public boolean contains(Object value){
+            if(!(value instanceof LodNodeKey key))return false;var node=node(key);return node!=null&&node.selected;
+        }
+        private CutNode node(LodNodeKey key){
+            if(key.level()>maxLevel)return null;
+            int shift=maxLevel-key.level();var node=roots.get(new LodNodeKey(maxLevel,key.x()>>shift,key.y()>>shift,key.z()>>shift));
+            for(int level=maxLevel;node!=null;level--){
+                if(level==key.level())return node;
+                int bits=level-key.level()-1,octant=((key.x()>>bits)&1)|(((key.z()>>bits)&1)<<1)|(((key.y()>>bits)&1)<<2);
+                node=node.children==null?null:node.children[octant];
+            }
+            return null;
+        }
+        @Override public Iterator<LodNodeKey> iterator(){
+            return new Iterator<>(){
+                final ArrayDeque<CutNode> pending=new ArrayDeque<>(roots.values());LodNodeKey next;
+                {advance();}
+                private void advance(){next=null;while(!pending.isEmpty()){
+                    var node=pending.pop();if(node.children!=null)for(int i=7;i>=0;i--)if(node.children[i]!=null)pending.push(node.children[i]);
+                    if(node.selected){next=node.key;return;}
+                }}
+                public boolean hasNext(){return next!=null;}
+                public LodNodeKey next(){if(next==null)throw new NoSuchElementException();var result=next;advance();return result;}
+            };
+        }
+    }
+    public static void forEachUnder(Set<LodNodeKey> source,LodNodeKey parent,java.util.function.Consumer<LodNodeKey> visitor){
+        if(source instanceof CutSet tree){
+            if(parent.level()<=tree.maxLevel)walkCut(tree.node(parent),visitor);
+            else for(var root:tree.roots.values())if(under(parent,root.key))walkCut(root,visitor);
+        }else for(var key:source)if(under(parent,key))visitor.accept(key);
+    }
+    private static boolean under(LodNodeKey parent,LodNodeKey child){if(parent.level()<child.level())return false;int shift=parent.level()-child.level();return parent.x()==(child.x()>>shift)&&parent.y()==(child.y()>>shift)&&parent.z()==(child.z()>>shift);}
+    private static void walkCut(CutNode node,java.util.function.Consumer<LodNodeKey> visitor){
+        if(node==null)return;if(node.selected)visitor.accept(node.key);if(node.children!=null)for(var child:node.children)walkCut(child,visitor);
+    }
+    /** Delta enumeration stays proportional to changed branches for spatial snapshots. */
+    public static void changes(Set<LodNodeKey> before,Set<LodNodeKey> after,java.util.function.BiConsumer<LodNodeKey,Boolean> change){
+        if(before==after)return;
+        if(before instanceof CutSet a&&after instanceof CutSet b&&a.maxLevel==b.maxLevel){
+            var roots=new HashSet<>(a.roots.keySet());roots.addAll(b.roots.keySet());
+            for(var key:roots)cutChanges(a.roots.get(key),b.roots.get(key),change);return;
+        }
+        for(var key:before)if(!after.contains(key))change.accept(key,false);
+        for(var key:after)if(!before.contains(key))change.accept(key,true);
+    }
+    private static void cutChanges(CutNode before,CutNode after,java.util.function.BiConsumer<LodNodeKey,Boolean> change){
+        if(before==after)return;
+        boolean old=before!=null&&before.selected,now=after!=null&&after.selected;
+        if(old!=now)change.accept(now?after.key:before.key,now);
+        for(int i=0;i<8;i++){
+            var a=before==null||before.children==null?null:before.children[i];var b=after==null||after.children==null?null:after.children[i];
+            if(a!=null||b!=null)cutChanges(a,b,change);
+        }
+    }
     /** Persistent sparse tree. Selection follows links without constructing or hashing child keys. */
     public static final class Index {
         private final Map<LodNodeKey, Entry> entries = new HashMap<>();
         private final Set<Entry> roots = new HashSet<>();
         private final int maxLevel;
         private long revision;
+        private View selectionView;private ScreenSpaceView selectionScreen;private long selectionEpoch,selectionNodes;
+        private CutSet desiredSnapshot,streamSnapshot,coarseSnapshot;
         public Index(Set<LodNodeKey> nodes, int maxLevel) {
             if (maxLevel < 0 || maxLevel > LodNodeKey.MAX_LEVEL) throw new IllegalArgumentException("Invalid root level");
             this.maxLevel = maxLevel;
@@ -26,6 +103,69 @@ public final class HierarchySelector {
             revision = 0;
         }
         public long revision() { return revision; }
+        public long selectionNodes(){return selectionNodes;}
+        public void invalidateSelection(LodNodeKey key){touch(entries.get(key));}
+        private static void touch(Entry entry){for(;entry!=null;entry=entry.parent)entry.change++;}
+        public Cuts selectIncremental(View view,ScreenSpaceView screen,java.util.function.ToIntFunction<LodNodeKey> code){
+            if(view.maxLevel()!=maxLevel)throw new IllegalArgumentException("Index/view root levels differ");
+            if(!view.equals(selectionView)||!(screen==selectionScreen||screen!=null&&screen.similar(selectionScreen))){selectionEpoch++;selectionView=view;selectionScreen=screen;}
+            var wanted=new HashMap<LodNodeKey,CutNode>();var stream=new HashMap<LodNodeKey,CutNode>();var coarse=new HashMap<LodNodeKey,CutNode>();
+            double radius=view.distanceChunks()*16.0;
+            for(var root:roots)if(distance(root.key,view)<=radius*radius){
+                var value=selection(root,view,screen,code);
+                if(value.wanted!=null)wanted.put(root.key,value.wanted);
+                if(value.stream!=null)stream.put(root.key,value.stream);
+                if(value.coarse!=null)coarse.put(root.key,value.coarse);
+            }
+            desiredSnapshot=snapshot(desiredSnapshot,wanted);streamSnapshot=snapshot(streamSnapshot,stream);coarseSnapshot=snapshot(coarseSnapshot,coarse);
+            return new Cuts(desiredSnapshot,streamSnapshot,coarseSnapshot);
+        }
+        private CutSet snapshot(CutSet previous,Map<LodNodeKey,CutNode> roots){return previous!=null&&previous.roots.equals(roots)?previous:new CutSet(roots,maxLevel);}
+        private record Selection(CutNode wanted,CutNode closure,CutNode visible,CutNode stream,CutNode coarse,boolean complete) {}
+        private Selection selection(Entry entry,View view,ScreenSpaceView screen,java.util.function.ToIntFunction<LodNodeKey> code){
+            if(entry.selection!=null&&entry.selectionChange==entry.change&&entry.selectionEpoch==selectionEpoch)return entry.selection;
+            selectionNodes++;var previous=entry.selection;var key=entry.key;
+            boolean refine=screen==null?!prefersCoarse(key,view):screen.refine(key,code.applyAsInt(key));
+            boolean visible=screen!=null&&screen.visible(key);
+            var self=entry.available?cut(key,true,null,previous==null?null:previous.wanted,previous==null?null:previous.coarse):null;
+            Selection result;
+            if(entry.available&&(key.level()==0||!refine))result=new Selection(self,self,visible?self:null,self,self,true);
+            else{
+                CutNode[] wanted=key.level()==0?null:new CutNode[8],closure=key.level()==0?null:new CutNode[8],shown=key.level()==0?null:new CutNode[8],coarse=key.level()==0?null:new CutNode[8];
+                boolean complete=key.level()>0;
+                if(entry.children!=null)for(int i=0;i<8;i++){
+                    var child=entry.children[i];if(child==null){complete=false;continue;}
+                    var value=selection(child,view,screen,code);wanted[i]=value.wanted;closure[i]=value.closure;coarse[i]=value.coarse;
+                    if(visible&&refine)shown[i]=value.visible;complete&=value.complete;
+                }
+                var desired=!complete&&entry.available?self:cut(key,false,wanted,previous==null?null:previous.wanted);
+                var ancestors=!complete&&entry.available?self:cut(key,entry.available&&desired!=null,closure,desired,previous==null?null:previous.closure);
+                var shownCut=visible?cut(key,entry.available,refine?shown:null,ancestors,desired,previous==null?null:previous.visible):null;
+                var coarseCut=entry.available?self:cut(key,false,coarse,desired,ancestors,previous==null?null:previous.coarse);
+                var streaming=merge(entry,ancestors,shownCut);
+                result=new Selection(desired,ancestors,shownCut,streaming,coarseCut,entry.available||complete);
+            }
+            entry.selection=result;entry.selectionChange=entry.change;entry.selectionEpoch=selectionEpoch;return result;
+        }
+        private CutNode merge(Entry entry,CutNode a,CutNode b){
+            if(a==null)return b;if(b==null||a==b)return a;
+            if(entry.mergeLeft==a&&entry.mergeRight==b)return entry.mergeResult;
+            CutNode[] children=entry.key.level()==0?null:new CutNode[8];
+            if(children!=null)for(int i=0;i<8;i++){
+                var left=a.children==null?null:a.children[i];var right=b.children==null?null:b.children[i];
+                if(left==null)children[i]=right;else if(right==null)children[i]=left;else children[i]=merge(entry.children[i],left,right);
+            }
+            var result=cut(entry.key,a.selected||b.selected,children,a,b,entry.mergeResult);
+            entry.mergeLeft=a;entry.mergeRight=b;entry.mergeResult=result;return result;
+        }
+        /** Visit one changed branch without enumerating unrelated available nodes. */
+        public void forEachAvailableUnder(LodNodeKey key,java.util.function.Consumer<LodNodeKey> visitor){
+            availableUnder(entries.get(key),visitor);
+        }
+        private static void availableUnder(Entry entry,java.util.function.Consumer<LodNodeKey> visitor){
+            if(entry==null)return;if(entry.available)visitor.accept(entry.key);
+            if(entry.children!=null)for(var child:entry.children)availableUnder(child,visitor);
+        }
         /** Reuse canonical parent keys already owned by this index. Missing source
          * entries may still have an indexed ancestor (e.g. a retained old GPU cut). */
         public void forEachAncestor(LodNodeKey key,long value,java.util.function.ObjLongConsumer<LodNodeKey> visitor){
@@ -49,12 +189,14 @@ public final class HierarchySelector {
             Entry entry = entry(key);
             if (entry.available) return;
             entry.available = true;
+            touch(entry);
             revision++;
         }
         public void remove(LodNodeKey key) {
             Entry entry = entries.get(key);
             if (entry == null || !entry.available) return;
             entry.available = false;
+            touch(entry);
             revision++;
             while (entry != null && !entry.available && entry.childCount == 0) {
                 entries.remove(entry.key);
@@ -87,6 +229,8 @@ public final class HierarchySelector {
             final Entry[] children;
             int childCount;
             boolean available;
+            long change,selectionChange,selectionEpoch;Selection selection;
+            CutNode mergeLeft,mergeRight,mergeResult;
             Entry(LodNodeKey key, Entry parent) {
                 this.key = key; this.parent = parent;
                 children = key.level() == 0 ? null : new Entry[8];
@@ -103,6 +247,19 @@ public final class HierarchySelector {
         return Set.copyOf(select(index,view,false,false,Objects.requireNonNull(refine)));
     }
     public static Set<LodNodeKey> coarsestCoverSet(Index index, View view) { return Set.copyOf(select(index, view, true, false)); }
+    /** Available refinements can load before sibling closure; this never asserts complete coverage. */
+    public static void addVisibleRefinements(Index index,View view,java.util.function.Predicate<LodNodeKey> refine,
+                                             java.util.function.Predicate<LodNodeKey> visible,Set<LodNodeKey> into){
+        if(index.maxLevel!=view.maxLevel())throw new IllegalArgumentException("Index/view root levels differ");
+        double radius=view.distanceChunks()*16.0;
+        for(var root:index.roots)if(distance(root.key,view)<=radius*radius)addVisible(root,refine,visible,into);
+    }
+    private static void addVisible(Index.Entry entry,java.util.function.Predicate<LodNodeKey> refine,
+                                   java.util.function.Predicate<LodNodeKey> visible,Set<LodNodeKey> into){
+        if(entry==null||!visible.test(entry.key))return;
+        if(entry.available)into.add(entry.key);
+        if(entry.key.level()>0&&refine.test(entry.key))for(var child:entry.children)addVisible(child,refine,visible,into);
+    }
     public static List<LodNodeKey> coarsestCover(Index index, View view) { return select(index, view, true); }
     private static List<LodNodeKey> select(Index index, View view, boolean coarsest) {
         return List.copyOf(select(index, view, coarsest, true));

@@ -8,8 +8,28 @@ public final class RecentDraws {
     private final LinkedHashMap<LodNodeKey,Long> times=new LinkedHashMap<>(256,.75f,true);
     private final int maxLevel,limit;
     private final long keepMillis;
-    private Set<LodNodeKey> snapshot=Set.of();
-    private boolean dirty;
+    private final Set<LodNodeKey> changed=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
+    private Object lifetime=new Object();
+    private long version;
+    private Snapshot snapshot=new Snapshot(lifetime,0,-1,Set.of(),Set.of());
+    /** One bounded membership delta; no chain retaining older snapshots. */
+    private static final class Snapshot extends AbstractSet<LodNodeKey> {
+        final Object lifetime;final long version,previous;final Set<LodNodeKey> keys,changed;
+        Snapshot(Object lifetime,long version,long previous,Set<LodNodeKey> keys,Set<LodNodeKey> changed){
+            this.lifetime=lifetime;this.version=version;this.previous=previous;this.keys=keys;this.changed=changed;
+        }
+        @Override public int size(){return keys.size();}
+        @Override public boolean contains(Object key){return keys.contains(key);}
+        @Override public Iterator<LodNodeKey> iterator(){return keys.iterator();}
+    }
+    private void changed(LodNodeKey key){if(!changed.add(key))changed.remove(key);}
+    /** False means a consumer skipped a snapshot and must reconcile membership itself. */
+    static boolean changes(Set<LodNodeKey> before,Set<LodNodeKey> after,java.util.function.Consumer<LodNodeKey> action){
+        if(after instanceof Snapshot next&&before instanceof Snapshot old&&next.lifetime==old.lifetime&&next.previous==old.version){
+            next.changed.forEach(action);return true;
+        }
+        return false;
+    }
     public RecentDraws(int maxLevel,int limit,long keepMillis){
         if(maxLevel<0||limit<1||keepMillis<1)throw new IllegalArgumentException();
         this.maxLevel=maxLevel;this.limit=limit;this.keepMillis=keepMillis;
@@ -17,8 +37,9 @@ public final class RecentDraws {
     public void observe(Collection<LodNodeKey> keys,long now){
         for(var key:keys)for(var current=key;;current=current.parent()){
             if(current.level()>maxLevel)throw new IllegalArgumentException("Level exceeds history tree");
-            Long previous=times.put(current,now);dirty|=previous==null;
-            if(times.size()>limit){times.pollFirstEntry();dirty=true;}
+            Long previous=times.put(current,now);
+            if(previous==null)changed(current);
+            if(times.size()>limit)changed(times.pollFirstEntry().getKey());
             // Siblings share ancestors. This timestamp already refreshed the
             // rest of this path; it need not repeat up to seven map writes.
             if(previous!=null&&previous==now)break;
@@ -26,10 +47,18 @@ public final class RecentDraws {
         }
     }
     public Set<LodNodeKey> snapshot(long now){
-        while(!times.isEmpty()&&now-times.firstEntry().getValue()>=keepMillis){times.pollFirstEntry();dirty=true;}
-        if(dirty){snapshot=Set.copyOf(times.keySet());dirty=false;}return snapshot;
+        while(!times.isEmpty()&&now-times.firstEntry().getValue()>=keepMillis)
+            changed(times.pollFirstEntry().getKey());
+        if(!changed.isEmpty()){
+            // Bulk copies allocate one hash table rather than a path of trie
+            // nodes for every newly restored mesh in a large startup batch.
+            var keys=Collections.unmodifiableSet(new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>(times.keySet()));
+            var delta=Collections.unmodifiableSet(new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>(changed));
+            snapshot=new Snapshot(lifetime,++version,version-1,keys,delta);changed.clear();
+        }
+        return snapshot;
     }
-    public void clear(){times.clear();snapshot=Set.of();dirty=false;}
+    public void clear(){times.clear();changed.clear();lifetime=new Object();version=0;snapshot=new Snapshot(lifetime,0,-1,Set.of(),Set.of());}
     public static double priority(ScreenSpaceView view,LodNodeKey key,Set<LodNodeKey> recent){
         return priority(view,key,0,recent);
     }

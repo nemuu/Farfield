@@ -65,7 +65,7 @@ final class CoarseStream implements AutoCloseable {
     private final LinkedHashSet<CoarseOrder.Key> order=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> coverage=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> fastDelivered=new LinkedHashSet<>();
-    private long nextFastPlanTick;private int fastPlanPhase;
+    private long nextFastPlanTick;private int fastPlanDistance;
     private final LinkedHashSet<CoarseOrder.Key> fastCoverage=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> bootstrap=new LinkedHashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> partial=new LinkedHashSet<>();
@@ -103,7 +103,7 @@ final class CoarseStream implements AutoCloseable {
         cancelPending(k->k.contains(cx,cz));
         for(var t:transfers.values())if(t.key.contains(cx,cz))t.invalidated=true;
     }
-    void invalidateAll(){sent.clear();fastDelivered.clear();previewSent.clear();previewTargets.clear();refresh.clear();retry.clear();ready.clear();cancelPending(k->true);for(var t:transfers.values())t.invalidated=true;}
+    void invalidateAll(){sent.clear();fastDelivered.clear();fastCoverage.clear();fastPlanDistance=0;nextFastPlanTick=tick;previewSent.clear();previewTargets.clear();refresh.clear();retry.clear();ready.clear();cancelPending(k->true);for(var t:transfers.values())t.invalidated=true;}
     void demand(SourceDemand next){
         if(!next.equals(demand)){
             if(demand==null||demand.preview()!=next.preview()){
@@ -129,8 +129,9 @@ final class CoarseStream implements AutoCloseable {
         int heading=ColumnOrder.direction(player.getYRot());
         int near=Math.clamp(Math.min(player.level().getServer().getPlayerList().getViewDistance(),player.requestedViewDistance())-2,0,64);
         if(x!=pos.x()||z!=pos.z()||direction!=heading||nativeRadius!=near||demandChanged&&tick-lastDemandTick>=4){
+            if(x!=pos.x()||z!=pos.z()||nativeRadius!=near)fastPlanDistance=0;
             x=pos.x();z=pos.z();direction=heading;nativeRadius=near;demandChanged=false;lastDemandTick=tick;
-            fastCoverage.clear();if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=1&&FAST_COARSE_MIN_LEVEL<=2)fastCoverage.addAll(fastPlan(fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
+            fastCoverage.clear();if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=1&&FAST_COARSE_MIN_LEVEL<=2)fastCoverage.addAll(fastPlan(fastPlanDistance));fastCoverage.removeIf(k->!estimated(k));
             order.clear();order.addAll(CoarseOrder.around(x,z,radius,near,player.getYRot(),demand));
             coverage.clear();coverage.addAll(CoarseOrder.coverage(x,z,radius,near,player.getYRot()));
             bootstrap.clear();bootstrap.addAll(CoarseOrder.bootstrap(x,z,radius,near,player.getYRot()));
@@ -148,7 +149,11 @@ final class CoarseStream implements AutoCloseable {
         retireTransfers(t->t.key.outside(x,z,radius)||t.preview&&!demanded(t.key)||tick-t.started>1200);
         if(paused)return;
         if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=1&&FAST_COARSE_MIN_LEVEL<=2&&tick>=nextFastPlanTick&&fastCoverage.stream().allMatch(sent::contains)){
-            nextFastPlanTick=tick+100;fastDelivered.removeIf(k->k.outside(x,z,radius));fastCoverage.clear();fastCoverage.addAll(fastPlan(++fastPlanPhase));fastCoverage.removeIf(k->!estimated(k));
+            // Retire fully acknowledged inner rings. A bounded delivered history
+            // must not make a large view restart at the player after 32768 tiles.
+            for(var key:fastCoverage)fastPlanDistance=Math.max(fastPlanDistance,(int)nearest(key));
+            fastDelivered.removeIf(k->k.outside(x,z,radius));fastCoverage.clear();fastCoverage.addAll(fastPlan(fastPlanDistance));fastCoverage.removeIf(k->!estimated(k));
+            nextFastPlanTick=tick+(fastCoverage.isEmpty()?100:1);
         }
         for(var t:transfers.values()){
             if(!t.requested)continue;
@@ -219,11 +224,11 @@ final class CoarseStream implements AutoCloseable {
         long dx=Math.max(0,Math.max(minX-x,x-(minX+span-1))),dz=Math.max(0,Math.max(minZ-z,z-(minZ+span-1)));
         return Math.max(dx,dz);
     }
-    private List<CoarseOrder.Key> fastPlan(int phase){
+    private List<CoarseOrder.Key> fastPlan(int minimumDistance){
         int requested=Math.min(radius,FAST_COARSE_RADIUS);
         return NEAR_COARSE&&FAST_COARSE_MIN_LEVEL<=1
-                ?CoarseSupplyPlan.withNear(x,z,requested,Math.min(64,nativeRadius+2),NATIVE_LIMIT,player.getYRot(),fastDelivered,phase)
-                :CoarseSupplyPlan.around(x,z,requested,NATIVE_LIMIT,player.getYRot(),fastDelivered,phase);
+                ?CoarseSupplyPlan.withNear(x,z,requested,Math.min(64,nativeRadius+2),NATIVE_LIMIT,player.getYRot(),fastDelivered,minimumDistance)
+                :CoarseSupplyPlan.around(x,z,requested,NATIVE_LIMIT,player.getYRot(),fastDelivered,minimumDistance);
     }
     private boolean estimated(CoarseOrder.Key key){
         if(!GenerationService.FAST_TERRAIN||key.level()>FAST_COARSE_LEVEL||key.level()<FAST_COARSE_MIN_LEVEL)return false;
@@ -317,6 +322,7 @@ final class CoarseStream implements AutoCloseable {
     int sentNodes(){return sent.size();}
     int pendingSources(){return pending.size();}
     int activeTransfers(){return transfers.size();}
+    long wireBytes(){return window.bytes();}
     long unknownProbes(){return unknown;}
     int unknownNodes(){int count=0;for(var entry:retry.values())if(entry.unknown)count++;return count;}
     public void close(){closed=true;ready.clear();cancelPending(k->true);for(var t:transfers.values())t.lease.close();transfers.clear();}

@@ -28,6 +28,11 @@ public final class ColumnRecovery {
         }
         public java.util.List<LodNodeKey> demanded(java.util.Collection<LodNodeKey> gaps,int minY,int height,
                 Predicate<LodNodeKey> includes,Predicate<LodNodeKey> present,java.util.function.ToDoubleFunction<LodNodeKey> priority){
+            return demanded(gaps,minY,height,includes,present,priority,key->{});
+        }
+        public java.util.List<LodNodeKey> demanded(java.util.Collection<LodNodeKey> gaps,int minY,int height,
+                Predicate<LodNodeKey> includes,Predicate<LodNodeKey> present,java.util.function.ToDoubleFunction<LodNodeKey> priority,
+                java.util.function.Consumer<LodNodeKey> availableSource){
             var ranks=new java.util.HashMap<LodNodeKey,Double>();
             java.util.Comparator<LodNodeKey> order=java.util.Comparator.comparingDouble((LodNodeKey key)->ranks.computeIfAbsent(key,priority::applyAsDouble))
                     .thenComparing(java.util.Comparator.comparingInt(LodNodeKey::level).reversed())
@@ -59,7 +64,7 @@ public final class ColumnRecovery {
                     while(!walk.isEmpty()){
                         var key=walk.removeFirst();visited++;
                         if(!includes.test(key)||dev.farfield.lod.hierarchy.HierarchyStorage.exterior(key,minY,height))continue;
-                        if(key.level()==0){if(!present.test(key))missing.add(key);continue;}
+                        if(key.level()==0){if(!present.test(key))missing.add(key);else availableSource.accept(key);continue;}
                         var children=new java.util.ArrayList<>(key.children());children.sort(order);for(int i=7;i>=0;i--)walk.addFirst(children.get(i));
                     }
                     var added=new java.util.HashSet<Long>();for(var key:missing){long column=((long)key.x()<<32)|(key.z()&0xffffffffL);if(!columns.contains(column))added.add(column);}
@@ -76,8 +81,8 @@ public final class ColumnRecovery {
         for(var key=group;;key=key.parent()){if(gaps.contains(key))return true;if(key.level()==dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL)return false;}
     }
     public static java.util.Set<LodNodeKey> rebuildGroups(java.util.Collection<LodNodeKey> gaps){
-        var result=new java.util.HashSet<LodNodeKey>();
+        var result=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>();
         for(var key:gaps){while(key.level()<2)key=key.parent();result.add(key);}
-        return java.util.Set.copyOf(result);
+        return java.util.Collections.unmodifiableSet(result);
     }
 }

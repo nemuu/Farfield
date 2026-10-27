@@ -43,7 +43,7 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
                 FarFieldConfig.MIN_DISTANCE_CHUNKS, FarFieldConfig.MAX_DISTANCE_CHUNKS));
         display.addOption(integer(builder, storage, "visible_distance", FarFieldConfig::visibleDistanceChunks, defaults.visibleDistanceChunks(),
                 FarFieldConfig.MIN_DISTANCE_CHUNKS, FarFieldConfig.MAX_DISTANCE_CHUNKS));
-        display.addOption(integer(builder, storage, "nodes", FarFieldConfig::maxResidentTiles, defaults.maxResidentTiles(), 64, FarFieldConfig.MAX_RESIDENT_TILES));
+        display.addOption(integer(builder, storage, "nodes", FarFieldConfig::maxResidentTiles, defaults.maxResidentTiles(), 0, FarFieldConfig.MAX_RESIDENT_TILES));
         display.addOption(integer(builder, storage, "memory", FarFieldConfig::maxCpuMemoryMiB, defaults.maxCpuMemoryMiB(), 32, FarFieldConfig.MAX_CPU_MEMORY_MIB));
         page.addOptionGroup(display);
         var capture = builder.createOptionGroup().setName(text("capture_group"));
@@ -119,8 +119,9 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
     private static IntegerOptionBuilder integer(ConfigBuilder builder, SettingsStorage storage, String name,
                                                 Function<FarFieldConfig, Integer> read, int defaultValue, int min, int max) {
         return builder.createIntegerOption(optionId(name)).setName(text(name)).setTooltip(text(name + ".tooltip"))
-                .setRange(min, max, 1).setDefaultValue(defaultValue).setStorageHandler(storage)
-                .setValueFormatter(value -> Component.translatable("farfield.sodium." + name + ".value", value))
+                .setRange(min, max, name.equals("nodes")?64:1).setDefaultValue(defaultValue).setStorageHandler(storage)
+                .setValueFormatter(value -> name.equals("nodes")&&value==0?Component.translatable("farfield.settings.nodes.auto")
+                        :Component.translatable("farfield.sodium." + name + ".value", value))
                 .setBinding(value -> storage.staged.put(name, value), () -> read.apply(FarFieldClient.currentConfig()));
     }
 

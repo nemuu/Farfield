@@ -2,6 +2,7 @@ package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Set;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -14,6 +15,7 @@ final class GeometryRetirement {
     private boolean dirty, protectedCoverage, passProtected;
     private int remaining, visited;
     private long deadline;
+    private Object scanOrder;
     private final dev.farfield.lod.selection.SubtreeCoverage coverage=new dev.farfield.lod.selection.SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
     private SceneSet<LodNodeKey> observed=SceneSet.empty();
 
@@ -27,12 +29,18 @@ final class GeometryRetirement {
 
     long drain(SceneSet<LodNodeKey> snapshot, Set<LodNodeKey> targets,
                Predicate<LodNodeKey> resident, ToLongFunction<LodNodeKey> retire) {
+        return drain(snapshot,targets,resident,retire,null,Long.MAX_VALUE);
+    }
+    /** An actual upload/allocation shortage may reclaim a bounded cold prefix. */
+    long drain(SceneSet<LodNodeKey> snapshot, Set<LodNodeKey> targets,
+               Predicate<LodNodeKey> resident, ToLongFunction<LodNodeKey> retire,List<LodNodeKey> cold,long needed) {
         snapshot.changesFrom(observed,coverage::set);observed=snapshot;
+        if(scanOrder!=cold){scan=null;dirty=true;scanOrder=cold;protectedCoverage=passProtected=false;}
         long freed = 0;
-        while (remaining > 0 && clock.getAsLong() < deadline) {
+        while (freed<needed && remaining > 0 && clock.getAsLong() < deadline) {
             if (scan == null) {
                 if (!dirty) break;
-                scan = snapshot.iterator(); dirty = false; passProtected = false;
+                scan = cold==null?snapshot.iterator():cold.iterator(); dirty = false; passProtected = false;
             }
             if (!scan.hasNext()) {
                 scan = null; protectedCoverage = passProtected;
@@ -55,5 +63,5 @@ final class GeometryRetirement {
         return freed;
     }
 
-    void clear() { scan = null; dirty = protectedCoverage = passProtected = false; remaining = visited = 0;coverage.clear();observed=SceneSet.empty(); }
+    void clear() { scan = null;scanOrder=null; dirty = protectedCoverage = passProtected = false; remaining = visited = 0;coverage.clear();observed=SceneSet.empty(); }
 }

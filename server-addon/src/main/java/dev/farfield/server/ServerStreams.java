@@ -35,7 +35,7 @@ public final class ServerStreams {
     private final ByteBudget global;
     private final TransferBudget.Pool wirePool=new TransferBudget.Pool(TransferBudget.GLOBAL_BYTES);
     private long tick,transfers,bytes,cacheHits,received,changes,unchangedRefreshes;
-    private long detailStarts,detailReadFailures,detailOffers,detailReceipts,detailByteDeferrals;
+    private long detailStarts,detailReadFailures,detailOffers,detailReceipts,detailByteDeferrals,detailOuterStarts,detailOuterReceipts;
     private int cursor;
     public ServerStreams(MinecraftServer server,GenerationService generation){this.server=server;this.generation=generation;coarse=new dev.farfield.server.generation.CoarseService(server,generation);preview=new dev.farfield.server.generation.SeedPreviewService(server,generation);global=new ByteBudget(generation.settings().globalBytes(),System.nanoTime());}
     public void changed(ServerLevel level,int x,int z){
@@ -99,8 +99,9 @@ public final class ServerStreams {
         if(receipt.result()==0){if(!t.requested){t.requested=true;t.started=tick;}return;}
         if(receipt.result()==1){
             if(t.requested&&t.offset<t.column.data().wireBytes())return;
-            s.sent.put(t.key,t.column.revision());if(t.invalidated)s.refresh.add(t.key);else s.refresh.remove(t.key);received++;if(!t.requested)cacheHits++;
-            if(t.detail){detailReceipts++;s.detailSources.completed(t.key);}
+            if(s.sent.put(t.key,t.column.revision())==null&&!outside(s,t.key))s.sentOrdinary++;
+            if(t.invalidated)s.refresh.add(t.key);else s.refresh.remove(t.key);received++;if(!t.requested)cacheHits++;
+            if(t.detail){detailReceipts++;if(outside(s,t.key))detailOuterReceipts++;s.detailSources.completed(t.key);}
             if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField stream ack nonce={} x={} z={} revision={} cached={} transferTicks={}",
                     s.nonce,ChunkPos.getX(t.key),ChunkPos.getZ(t.key),t.column.revision(),!t.requested,tick-t.created);
         }else {s.retry.put(t.key,tick+100);if(s.sent.containsKey(t.key))s.refresh.add(t.key);if(s.v2)send(s,new Packets.Retire(s.nonce,t.id,false));}
@@ -113,7 +114,7 @@ public final class ServerStreams {
         if(overflow.getAndSet(false)){
             generation.invalidateAll();
             coarse.invalidateAll();sessions.values().forEach(s->{if(s.coarse!=null)s.coarse.invalidateAll();});
-            sessions.values().forEach(s->{s.sent.clear();s.pending.values().forEach(p->p.invalidated=true);s.active.values().forEach(t->t.invalidated=true);});
+            sessions.values().forEach(s->{s.sent.clear();s.sentOrdinary=0;s.pending.values().forEach(p->p.invalidated=true);s.active.values().forEach(t->t.invalidated=true);});
             deferred.clear();
         }
         int count=0;
@@ -127,7 +128,7 @@ public final class ServerStreams {
                 var pending=s.pending.get(key);if(pending!=null)pending.invalidated=true;
             }
         }
-        if(deferred.size()>8192){deferred.clear();sessions.values().forEach(s->s.sent.clear());}
+        if(deferred.size()>8192){deferred.clear();sessions.values().forEach(s->{s.sent.clear();s.sentOrdinary=0;});}
         for(var it=deferred.entrySet().iterator();it.hasNext();){var entry=it.next();if(entry.getValue().due()>tick)continue;
             Change c=entry.getKey();long key=ChunkPos.pack(c.x,c.z);for(var s:sessions.values())if(s.level==c.level){if(s.sent.containsKey(key))s.refresh.add(key);s.retry.remove(key);}changes++;it.remove();}
         sessions.values().removeIf(s->{boolean gone=server.getPlayerList().getPlayer(s.player.getUUID())!=s.player||s.player.level()!=s.level;if(gone)retire(s);return gone;});
@@ -149,11 +150,12 @@ public final class ServerStreams {
         if(s.x!=px||s.z!=pz||s.direction!=direction||s.nativeRadius!=nativeRadius){
             s.x=px;s.z=pz;s.direction=direction;s.nativeRadius=nativeRadius;
             s.order=ColumnOrder.around(px,pz,Math.min(NATIVE_LIMIT,s.radius)+1,nativeRadius,s.player.getYRot());
-            s.sent.keySet().removeIf(k->outside(s,k));s.retry.keySet().removeIf(k->outside(s,k));s.refresh.removeIf(k->outside(s,k));s.known.removeIf(k->outside(s,k));
+            s.sent.keySet().removeIf(k->outside(s,k,true));s.retry.keySet().removeIf(k->outside(s,k,true));s.refresh.removeIf(k->outside(s,k,true));s.known.removeIf(k->outside(s,k));
+            s.sentOrdinary=(int)s.sent.keySet().stream().filter(k->!outside(s,k)).count();
         }
         // The callback only publishes into its own slot. It can complete inline on a verified cache hit.
         for(var it=s.pending.values().iterator();it.hasNext();){var p=it.next();
-            boolean outside=outside(s,p.key);
+            boolean outside=outside(s,p.key,p.detail);
             if(outside||p.done&&(p.error!=null||p.invalidated)){
                 it.remove();p.subscription.close();if(p.lease!=null)p.lease.close();if(p.refresh&&!outside)s.refresh.add(p.key);
                 if(p.error!=null&&!outside)s.retry.put(p.key,tick+200);
@@ -165,7 +167,7 @@ public final class ServerStreams {
         var sending=new ArrayList<>(s.active.values());
         for(int index=0;index<sending.size();index++){
             var t=sending.get(Math.floorMod(index+s.sendCursor,sending.size()));
-            if(tick-t.started>1200||outside(s,t.key)){
+            if(tick-t.started>1200||outside(s,t.key,t.detail)){
                 s.retry.put(t.key,tick+100);if(s.sent.containsKey(t.key))s.refresh.add(t.key);s.active.remove(t.id);t.lease.close();
                 if(s.v2)send(s,new Packets.Retire(s.nonce,t.id,false));
             }else if(t.requested)for(int fragment=0;fragment<(s.v2?1:4)&&fragments<FRAGMENTS_PER_TICK&&t.offset<t.column.data().wireBytes();fragment++){
@@ -190,7 +192,7 @@ public final class ServerStreams {
         fillRequests(s);
     }
     private void fillRequests(Session s){
-        if(s.sent.size()>=s.order.size()&&s.refresh.isEmpty()&&s.detailSources.size()==0)return;
+        if(s.sentOrdinary>=s.order.size()&&s.refresh.isEmpty()&&s.detailSources.size()==0)return;
         int limit=CoarseStream.FAST&&s.v2?NATIVE_SLOTS:s.v2?(s.coarse!=null&&s.coarse.waitingForSlot()?3:4):2,sources=CoarseStream.FAST&&s.v2?NATIVE_SLOTS:s.v2?4:2;
         // An inline verified hit may fail byte admission and remove its pending slot immediately.
         // Bound attempts as well as retained slots so a large blocked column cannot spin this tick.
@@ -199,15 +201,15 @@ public final class ServerStreams {
             int turn=(int)(s.admissions%4),preferred=s.hintsEnabled?(turn<2?0:turn==2?1:2):(turn==3?0:1);
             // One of four starts can finish a visible group's missing source halo.
             // The other starts retain coverage, edits and old-cache validation fairness.
-            Long key=turn==0?s.detailSources.next(tick,k->!outside(s,k)&&eligible(s,k)):null;boolean detail=key!=null;
+            Long key=turn==0?s.detailSources.next(tick,k->!outside(s,k,true)&&eligible(s,k)):null;boolean detail=key!=null;
             if(key==null)key=next(s,preferred);if(key==null)key=next(s,0);if(key==null)key=next(s,1);if(key==null)key=next(s,2);
             // With no ordinary work left, a non-hint lane must not pin the
             // admission counter forever and strand a later cache repair.
-            if(key==null){key=s.detailSources.next(tick,k->!outside(s,k)&&eligible(s,k));detail=key!=null;}
+            if(key==null){key=s.detailSources.next(tick,k->!outside(s,k,true)&&eligible(s,k));detail=key!=null;}
             if(key==null)return;
             boolean refresh=s.sent.containsKey(key);s.refresh.remove(key);s.admissions++;
             var pending=new Pending(key,refresh,tick);s.pending.put(key,pending);
-            pending.detail=detail;if(detail)detailStarts++;
+            pending.detail=detail;if(detail){detailStarts++;if(outside(s,key))detailOuterStarts++;}
             pending.subscription=generation.subscribe(s.level,ChunkPos.getX(key),ChunkPos.getZ(key));
             pending.subscription.future().whenComplete((column,error)->{
                 if(sessions.get(s.player.getUUID())!=s||s.pending.get(pending.key)!=pending)return;
@@ -225,6 +227,7 @@ public final class ServerStreams {
     private Long next(Session s,int lane){
         boolean refresh=lane==1;
         for(long key:refresh?s.refresh:s.order){
+            if(outside(s,key))continue;
             if(!refresh&&s.known.contains(key)!=(lane==2))continue;
             if(s.sent.containsKey(key)!=refresh||!eligible(s,key))continue;
             return key;
@@ -234,7 +237,8 @@ public final class ServerStreams {
     private boolean eligible(Session s,long key){return !s.pending.containsKey(key)&&!transferring(s,key)
             &&s.retry.getOrDefault(key,0L)<=tick&&!deferred.containsKey(new Change(s.level,ChunkPos.getX(key),ChunkPos.getZ(key)));}
     private static boolean transferring(Session s,long key){for(var t:s.active.values())if(t.key==key)return true;return false;}
-    private static boolean outside(Session s,long key){return Math.abs((long)ChunkPos.getX(key)-s.x)>Math.min(NATIVE_LIMIT,s.radius)+1||Math.abs((long)ChunkPos.getZ(key)-s.z)>Math.min(NATIVE_LIMIT,s.radius)+1;}
+    private static boolean outside(Session s,long key){return outside(s,key,false);}
+    private static boolean outside(Session s,long key,boolean detail){return SourceWindow.outside(ChunkPos.getX(key),ChunkPos.getZ(key),s.x,s.z,s.radius,NATIVE_LIMIT,detail);}
     private static void send(Session s,net.minecraft.network.protocol.common.custom.CustomPacketPayload payload){PacketDistributor.sendToPlayer(s.player,payload);}
     public Map<String,Object> status(){
         long[] samples=Arrays.stream(server.getTickTimesNanos()).filter(n->n>0).sorted().toArray();
@@ -243,7 +247,7 @@ public final class ServerStreams {
                 "coarse",Map.of("preview",preview.status(),"service",coarse.status(),"players",sessions.values().stream().filter(s->s.coarse!=null).map(s->s.coarse.status()).toList())));
         result.put("unchangedRefreshes",unchangedRefreshes);result.put("hintedColumns",sessions.values().stream().mapToInt(s->s.known.size()).sum());
         result.put("detailSourceHints",sessions.values().stream().mapToInt(s->s.detailSources.size()).sum());
-        result.put("detailSourceProgress",Map.of("starts",detailStarts,"readFailures",detailReadFailures,"offers",detailOffers,"receipts",detailReceipts,
+        result.put("detailSourceProgress",Map.of("starts",detailStarts,"outerStarts",detailOuterStarts,"outerReceipts",detailOuterReceipts,"readFailures",detailReadFailures,"offers",detailOffers,"receipts",detailReceipts,
                 "byteDeferrals",detailByteDeferrals,"requests",sessions.values().stream().map(s->s.detailSources.status()).toList()));
         result.put("wireInFlightBytes",wirePool.used());result.put("wirePeakBytes",wirePool.peak());
         result.put("windowSlots",sessions.values().stream().mapToInt(s->s.window.count()).sum());result.put("windowPeakSlots",sessions.values().stream().mapToInt(s->s.window.peakCount()).max().orElse(0));return result;
@@ -257,7 +261,7 @@ public final class ServerStreams {
     public dev.farfield.monitor.Pregeneration.Supply supply(ServerPlayer player){
         var s=sessions.get(player.getUUID());if(s==null||s.level!=player.level())return null;
         var c=s.coarse;return new dev.farfield.monitor.Pregeneration.Supply(s.nonce,s.level.dimension().identifier().toString(),s.radius,s.sent.size(),c==null?0:c.sentNodes(),
-                s.pending.size()+(c==null?0:c.pendingSources()),s.active.size()+(c==null?0:c.activeTransfers()),s.window.bytes(),c==null?0:c.unknownProbes(),c==null?0:c.unknownNodes(),generation.paused());
+                s.pending.size()+(c==null?0:c.pendingSources()),s.active.size()+(c==null?0:c.activeTransfers()),s.window.bytes()+(c!=null&&CoarseStream.FAST?c.wireBytes():0),c==null?0:c.unknownProbes(),c==null?0:c.unknownNodes(),generation.paused());
     }
     private static void retire(Session session){if(session!=null){if(session.coarse!=null)session.coarse.close();for(var pending:session.pending.values()){pending.subscription.close();if(pending.lease!=null)pending.lease.close();}session.pending.clear();session.active.values().forEach(t->t.lease.close());session.active.clear();}}
     public void close(){sessions.values().forEach(ServerStreams::retire);sessions.clear();coarse.close();preview.close();dirty.clear();deferred.clear();}
@@ -269,7 +273,7 @@ public final class ServerStreams {
         final DetailSourceRequests detailSources=new DetailSourceRequests();
         final LinkedHashMap<Long,Pending> pending=new LinkedHashMap<>();
         final LinkedHashMap<Long,Transfer> active=new LinkedHashMap<>();final TransferBudget window;final boolean v2;
-        int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1,sendCursor;List<Long> order=List.of();CoarseStream coarse;
+        int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1,sendCursor,sentOrdinary;List<Long> order=List.of();CoarseStream coarse;
         Session(ServerPlayer p,int radius,long tick,int rate,boolean v2,TransferBudget.Pool pool){player=p;level=p.level();this.radius=radius;started=tick;budget=new ByteBudget(rate,System.nanoTime());this.v2=v2;window=new TransferBudget(pool,v2?NATIVE_SLOTS:3,TransferBudget.PLAYER_BYTES);}
     }
     private static final class Pending {

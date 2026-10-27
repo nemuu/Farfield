@@ -9,6 +9,7 @@ public final class ScreenSpaceView {
     private static final ThreadLocal<double[]> PROJECTED_CORNERS=ThreadLocal.withInitial(()->new double[16]);
     private final double x,y,z;
     private final Matrix4f clip;
+    private final Matrix4f projection;
     private final float pixels, scale;
     private final int width,height;
 
@@ -18,12 +19,33 @@ public final class ScreenSpaceView {
     public ScreenSpaceView(double x,double y,double z,Matrix4fc rotation,Matrix4fc projection,int width,int height,float pixels) {
         this.x=x;this.y=y;this.z=z;this.width=Math.max(1,width);this.height=Math.max(1,height);
         clip=new Matrix4f(projection).mul(rotation);
+        this.projection=new Matrix4f(projection);
         this.pixels=Math.max(1,pixels);scale=Math.abs(projection.m11())*height*.5f;
     }
     public boolean similar(ScreenSpaceView other) {
         return other!=null && Math.abs(x-other.x)<2 && Math.abs(y-other.y)<2 && Math.abs(z-other.z)<2
                 && pixels==other.pixels && width==other.width && height==other.height && Math.abs(scale-other.scale)<Math.max(1,scale*.01)
                 && clip.equals(other.clip,.01f);
+    }
+    /** A completed admission plan remains usable through rotation at the same
+     * location and projection. Actual drawing still culls with this frame's camera. */
+    public boolean compatiblePlan(ScreenSpaceView other){
+        return other!=null&&Math.abs(x-other.x)<2&&Math.abs(y-other.y)<2&&Math.abs(z-other.z)<2
+                &&pixels==other.pixels&&width==other.width&&height==other.height
+                &&projection.equals(other.projection,.01f);
+    }
+    /** Exact projection reused by a worker while this immutable view and the node's error code stay current. */
+    public record Demand(boolean visible,boolean refine,double projectedDemand,double band,double outside,double sourcePriority){
+        public double streamingPriority(long bytes){
+            double work=visible?Math.min(1e6,(1+Math.max(0,bytes)/65536.0)/Math.max(.01,projectedDemand-1)):outside;
+            return band+(visible?0:.5)+.5*work/(1+work);
+        }
+    }
+    public Demand classify(LodNodeKey key,int errorCode){
+        boolean visible=visible(key);double demand=errorCode==ContentLod.EMPTY_CODE?0:visible?demand(key,errorCode):0;
+        boolean refine=key.level()>0&&errorCode!=ContentLod.EMPTY_CODE&&visible
+                &&(ContentLod.FORCED_LEVEL>=0?key.level()>ContentLod.FORCED_LEVEL:demand>1);
+        return new Demand(visible,refine,demand,distanceBand(key),outsidePriority(key),sourcePriority(key));
     }
     public boolean visible(LodNodeKey key) {
         double span=key.spanBlocks(),cx=key.originChunkX()*16.0+span*.5-x;
@@ -59,13 +81,11 @@ public final class ScreenSpaceView {
     }
     /** Near coverage bands guide work only; screen-space quality and visibility stay unchanged. */
     public double streamingPriority(LodNodeKey key,int errorCode,long bytes){
-        if(!visible(key))return outsidePriority(key);
         double work=workPriority(key,errorCode,bytes);
-        return distanceBand(key)+work/(1+work);
+        return distanceBand(key)+(visible(key)?0:.5)+.5*work/(1+work);
     }
     /** Cheap source ordering: avoid projection-area work while expanding a bounded request frontier. */
     public double sourcePriority(LodNodeKey key){
-        if(!visible(key))return outsidePriority(key);
         double distance=key.distanceSquaredTo(x,y,z);
         return distanceBand(key)+distance/(1+distance);
     }

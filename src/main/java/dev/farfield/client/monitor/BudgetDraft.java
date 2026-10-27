@@ -7,7 +7,7 @@ import java.util.Map;
 /** Only edited fields are overlaid onto the latest config; unrelated options are preserved. */
 public final class BudgetDraft {
     public enum Field {
-        CPU(32,4096,128), GPU(8,FarFieldConfig.MAX_GPU_MEMORY_MIB,64), NODES(64,65536,1024), DISTANCE(8,2048,16), PIXELS(8,512,1), VISIBLE_DISTANCE(8,2048,1);
+        CPU(32,4096,128), GPU(8,FarFieldConfig.MAX_GPU_MEMORY_MIB,64), NODES(0,FarFieldConfig.MAX_RESIDENT_TILES,1024), DISTANCE(8,2048,16), PIXELS(8,512,1), VISIBLE_DISTANCE(8,2048,1);
         public final int min, max, step;
         Field(int min,int max,int step) { this.min=min;this.max=max;this.step=step; }
         int read(FarFieldConfig config) { return switch(this) {
@@ -24,7 +24,7 @@ public final class BudgetDraft {
     public String text(Field field) { return values.get(field); }
     public int originalValue(Field field) { return field.read(original); }
     public int value(Field field) { try { return Integer.parseInt(text(field)); } catch(NumberFormatException error) { return -1; } }
-    public boolean valid(Field field) { int n=value(field);return n>=field.min&&n<=field.max; }
+    public boolean valid(Field field) { int n=value(field);return n>=field.min&&n<=field.max&&(field!=Field.NODES||n==0||n>=64); }
     public boolean valid() { for(var field:Field.values())if(!valid(field))return false;return true; }
     public boolean changed(Field field) { return !valid(field)||value(field)!=field.read(original); }
     public boolean dirty() { for(var field:Field.values())if(changed(field))return true;return false; }
@@ -33,7 +33,7 @@ public final class BudgetDraft {
         set(field,Integer.toString(Math.clamp(n+direction*field.step,field.min,field.max)));
     }
     public void preset(boolean maximum) {
-        set(Field.CPU,maximum?"4096":"2048");set(Field.GPU,maximum?"2048":"1024");set(Field.NODES,maximum?"65536":"32768");
+        set(Field.CPU,maximum?"4096":"2048");set(Field.GPU,maximum?"2048":"1024");set(Field.NODES,"0");
     }
     private int merge(Field field,FarFieldConfig latest) { return changed(field)?value(field):field.read(latest); }
     public FarFieldConfig applyTo(FarFieldConfig latest) {

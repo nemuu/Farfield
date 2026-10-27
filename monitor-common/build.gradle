@@ -1,6 +1,6 @@
 plugins { id 'java-library' }
 group = 'dev.farfield'
-version = '0.3.1'
+version = '0.3.2'
 base.archivesName = 'farfield-monitor-common'
 java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 repositories { mavenCentral() }

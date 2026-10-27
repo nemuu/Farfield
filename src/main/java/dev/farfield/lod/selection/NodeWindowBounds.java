@@ -4,24 +4,29 @@ import dev.farfield.lod.hierarchy.LodNodeKey;
 
 /** Conservative origin bounds. Removal may leave them too large, never too small. */
 public final class NodeWindowBounds {
-    private double minX,minY,minZ,maxX,maxY,maxZ;
-    private int maxLevel=-1;
-    public void clear(){maxLevel=-1;}
+    // A coarse brick can contain the window even when its origin is far away.
+    // Keep separate spans so one such origin does not force a full catalogue scan.
+    private final double[][] bounds=new double[LodNodeKey.MAX_LEVEL+1][6];
+    private int levels;
+    public void clear(){levels=0;}
     public void add(LodNodeKey key){
         double x=key.originChunkX()*16.0,y=key.originBlockY(),z=key.originChunkZ()*16.0;
-        if(maxLevel<0){minX=maxX=x;minY=maxY=y;minZ=maxZ=z;}
-        else{minX=Math.min(minX,x);minY=Math.min(minY,y);minZ=Math.min(minZ,z);
-            maxX=Math.max(maxX,x);maxY=Math.max(maxY,y);maxZ=Math.max(maxZ,z);}
-        maxLevel=Math.max(maxLevel,key.level());
+        int bit=1<<key.level();var b=bounds[key.level()];
+        if((levels&bit)==0){b[0]=b[3]=x;b[1]=b[4]=y;b[2]=b[5]=z;levels|=bit;}
+        else{b[0]=Math.min(b[0],x);b[1]=Math.min(b[1],y);b[2]=Math.min(b[2],z);
+            b[3]=Math.max(b[3],x);b[4]=Math.max(b[4],y);b[5]=Math.max(b[5],z);}
     }
-    /** Every origin inside the sphere implies every node intersects it; false requires normal filtering. */
+    /** Worst interval distances by level conservatively bound every node's distance. */
     public boolean allIncluded(StreamingWindow window){
-        if(maxLevel<0)return true;
-        if(maxLevel>window.maxLevel())return false;
-        double x=Math.max(Math.abs(minX-window.x()),Math.abs(maxX-window.x()));
-        double y=Math.max(Math.abs(minY-window.y()),Math.abs(maxY-window.y()));
-        double z=Math.max(Math.abs(minZ-window.z()),Math.abs(maxZ-window.z()));
         double radius=(window.distanceChunks()+16)*16.0;
-        return x*x+z*z+y*y<=radius*radius;
+        for(int bits=levels;bits!=0;bits&=bits-1){
+            int level=Integer.numberOfTrailingZeros(bits);if(level>window.maxLevel())return false;
+            var b=bounds[level];double span=16L<<level;
+            double x=Math.max(0,Math.max(window.x()-b[0]-span,b[3]-window.x()));
+            double y=Math.max(0,Math.max(window.y()-b[1]-span,b[4]-window.y()));
+            double z=Math.max(0,Math.max(window.z()-b[2]-span,b[5]-window.z()));
+            if(x*x+z*z+y*y>radius*radius)return false;
+        }
+        return true;
     }
 }

@@ -11,7 +11,7 @@ import java.util.*;
 
 /** Resource-specific derived records in the world's shared database. All calls have one I/O owner. */
 public final class RocksDerivedStorage implements AutoCloseable {
-    public static final int BAKER_SCHEMA = 8;
+    public static final int BAKER_SCHEMA = 9;
     private static final int MAGIC = 0x46464442, HEADER = 16, MAX_PAYLOAD = 32 * 1024 * 1024;
     private final Path ownedRoot;
     private final byte[] prefix;
@@ -102,6 +102,10 @@ public final class RocksDerivedStorage implements AutoCloseable {
         if(value!=null)return WorldDatabase.decodeCounter(value,"derived node version");
         // Lazily pin old-format nodes once; unrelated future commits must not invalidate their geometry.
         long version=revision();try(var batch=db().newBatch()){batch.put(WorldDatabase.Family.META,contentKey(key),ByteBuffer.allocate(8).putLong(version).array());batch.commit(false);}return version;
+    }
+    /** Conflict proof for actual records. An unknown node neither pins a global revision nor writes metadata. */
+    long existingVersion(LodNodeKey key)throws IOException{
+        return db().get(WorldDatabase.Family.META,stampKey(key))==null?-1:contentVersion(key);
     }
     private byte[] revisionKey() { return ByteBuffer.allocate(prefix.length+1).put((byte)'r').put(prefix).array(); }
     private byte[] remoteKey(LodNodeKey key){return ByteBuffer.allocate(prefix.length+14).put((byte)'h').put(key(key)).array();}
@@ -205,10 +209,24 @@ public final class RocksDerivedStorage implements AutoCloseable {
     public void commit(Map<LodNodeKey,VoxelTile> updates, Set<LodNodeKey> deletions) throws IOException {
         commit(updates,deletions,null);
     }
+    static final class EncodedUpdate {
+        final Map<LodNodeKey,VoxelTile> updates;
+        final Map<LodNodeKey,byte[]> payloads;
+        EncodedUpdate(Map<LodNodeKey,VoxelTile> updates,Map<LodNodeKey,byte[]> payloads){this.updates=updates;this.payloads=payloads;}
+        long bytes(){long bytes=0;for(var payload:payloads.values())bytes+=payload.length;return bytes;}
+    }
+    /** Pure work on immutable tiles; no database, revisions or owner caches are accessed. */
+    static EncodedUpdate encodeUpdate(Map<LodNodeKey,VoxelTile> updates)throws IOException{
+        var snapshot=Map.copyOf(updates);return new EncodedUpdate(snapshot,encode(snapshot));
+    }
     void commit(Map<LodNodeKey,VoxelTile> updates,Set<LodNodeKey> deletions,RemoteReceipt remote)throws IOException{
+        commitEncoded(encodeUpdate(updates),deletions,remote);
+    }
+    void commitEncoded(EncodedUpdate encoded,Set<LodNodeKey> deletions,RemoteReceipt remote)throws IOException{
+        var updates=encoded.updates;
         if (updates.isEmpty() && deletions.isEmpty()) return;
         long nextRevision=Math.addExact(revision(),1);
-        var payloads=encode(updates);
+        var payloads=encoded.payloads;
         try (var batch = db().newBatch()) {
             for (var entry : updates.entrySet()) {
                 byte[] payload=payloads.get(entry.getKey());

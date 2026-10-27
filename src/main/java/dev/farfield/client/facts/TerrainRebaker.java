@@ -45,6 +45,9 @@ import net.neoforged.neoforge.client.fluid.FluidTintSources;
 
 /** Resource-owner preparation followed by bounded, independent snapshot tessellation. */
 public final class TerrainRebaker {
+    /** Stratified 1/64 non-air cell observations; disabled in normal play. Samples are not whole-bake totals. */
+    private static final boolean PROFILE_CELLS=Boolean.getBoolean("farfield.profileBakeCells");
+    public static Map<String,Long> lightSampleStats(){return NumericBakeInput.lightSamples();}
     private final Map<String,BlockState> states=new HashMap<>();
     private final Map<String,Biome> biomes=new HashMap<>();
     private final CardinalLighting cardinal;
@@ -563,8 +566,13 @@ public final class TerrainRebaker {
                 boolean hasFluid=state!=null && !state.getFluidState().isEmpty();
                 if(!visible && !hasFluid)continue;
                 boolean dark=ENCLOSED_DARK&&backgroundSafe&&state!=null&&!entityProxy&&!hasFluid&&enclosed(world,state,pos,neighbour);
+                int index=x+z*16+y*256;
+                boolean observe=PROFILE_CELLS&&(index&63)==((first.key().x()*31+first.key().y()*7+first.key().z())&63);
+                long lightStarted=observe?dev.farfield.diagnostics.PerformanceMetrics.start():0;
                 long sampled=!dark&&numeric&&state!=null&&!entityProxy?world.numeric.combinedLight(numericIndex,state.getLightEmission(world,pos),state.isCollisionShapeFullBlock(world,pos)):0;
-                int index=x+z*16+y*256,light=dark?0:numeric&&state!=null&&!entityProxy?(int)(sampled>>>48):ChunkCapture.captureLight(world,pos);
+                int light=dark?0:numeric&&state!=null&&!entityProxy?(int)(sampled>>>48):ChunkCapture.captureLight(world,pos);
+                if(observe)dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.CELL_LIGHT_SAMPLE,lightStarted);
+                long materialStarted=observe?dev.farfield.diagnostics.PerformanceMetrics.start():0;
                 if(state==null)solid.setMissing(index,key,light);
                 else {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
@@ -578,6 +586,7 @@ public final class TerrainRebaker {
                     }
                     if(details!=null){long detailStarted=System.nanoTime();details.captureCell(x,y,z,index);detailNanos+=System.nanoTime()-detailStarted;}
                 }
+                if(observe)dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.CELL_MATERIAL_SAMPLE,materialStarted);
             }
             long cells=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(2,cells-stage-detailNanos);BAKE_STAGE_NANOS.addAndGet(3,detailNanos);stage=cells;
             var tile=solid.tile(first.key().x(),first.key().z(),minY,height,details);

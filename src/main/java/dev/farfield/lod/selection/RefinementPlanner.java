@@ -124,15 +124,24 @@ public final class RefinementPlanner {
         // Growth reserve applies to optional refinements. Required coverage may use
         // the full budget, otherwise a smaller child group can displace an untouched base node.
         for(Node n:base)if(n.bytes<=budget-bytes){selected.add(n.key);bytes+=n.bytes;pending.add(n);}else {deferred++;budgetGroups++;}
-        // Admit the coarsest available descendants across a missing intermediate while retaining base coverage.
-        var below=new ArrayDeque<Node>();var partial=new ArrayList<Node>();
-        for(Node n:base)if(selected.contains(n.key)&&underlay.test(n.key)&&refine.test(n.key)&&hasMissingGeometry(n)){
-            for(Node child:n.children)if(child!=null)below.push(child);
+        // Admit available descendants while retaining base coverage. Progressive
+        // demand must continue through present intermediates too: their incomplete
+        // children still contain useful finer geometry.
+        var below=new ArrayDeque<Node>();var descendants=new ArrayDeque<Node>();var partial=new ArrayList<Node>();
+        for(Node n:base)if(selected.contains(n.key)&&underlay.test(n.key)&&refine.test(n.key)){
+            below.push(n);
             while(!below.isEmpty()){
-                Node child=below.pop();
-                if(child.bytes<0){for(Node next:child.children)if(next!=null)below.push(next);continue;}
-                if(estimate.test(child.key)&&!estimate.test(n.key)||selected.contains(child.key))continue;
-                rank(child,priority,work);partial.add(child);
+                Node parent=below.pop();boolean incomplete=hasMissingGeometry(parent);
+                for(Node child:parent.children)if(child!=null)descendants.push(child);
+                while(!descendants.isEmpty()){
+                    Node child=descendants.pop();
+                    if(child.bytes<0){if(refine.test(child.key))for(Node next:child.children)if(next!=null)descendants.push(next);continue;}
+                    if(estimate.test(child.key)&&!estimate.test(n.key)||selected.contains(child.key))continue;
+                    // Complete groups keep their growth-reserve admission rule.
+                    // Only incomplete groups need individual descendant admission.
+                    if(incomplete){rank(child,priority,work);partial.add(child);}
+                    if(child.key.level()>0&&underlay.test(child.key)&&refine.test(child.key))below.push(child);
+                }
             }
         }
         // Budget competition is global, independent of base/hash membership and child traversal order.

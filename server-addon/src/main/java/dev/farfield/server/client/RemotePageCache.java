@@ -24,7 +24,7 @@ final class RemotePageCache implements AutoCloseable {
     private final SnapshotBudget budget;
     private final int maxEntries;
     private boolean closed;
-    private long hits,misses;
+    private volatile long hits,misses,retainedBytes;
     RemotePageCache(SnapshotBudget parent){this(parent,8L*1024*1024,2048);}
     RemotePageCache(SnapshotBudget parent,long bytes,int maxEntries){
         if(maxEntries<1)throw new IllegalArgumentException("Positive page limit required");
@@ -55,12 +55,14 @@ final class RemotePageCache implements AutoCloseable {
             var existing=pages.get(key);if(existing!=null)return existing.page();
             while(pages.size()>=maxEntries)evict();
             while(!budget.tryAcquire(bytes))if(pages.isEmpty())return page;else evict();
-            pages.put(key,new Entry(page,bytes));return page;
+            pages.put(key,new Entry(page,bytes));retainedBytes+=bytes;return page;
         }
     }
-    private void evict(){var it=pages.values().iterator();var entry=it.next();it.remove();budget.release(entry.bytes());}
-    synchronized long hits(){return hits;}
-    synchronized long misses(){return misses;}
-    synchronized long bytes(){return budget.used();}
+    private void evict(){var it=pages.values().iterator();var entry=it.next();it.remove();budget.release(entry.bytes());retainedBytes-=entry.bytes();}
+    // Diagnostics run on the client thread. They must never wait for a page
+    // eviction or the assembly budget's lock held by background sampling.
+    long hits(){return hits;}
+    long misses(){return misses;}
+    long bytes(){return retainedBytes;}
     @Override public synchronized void close(){closed=true;while(!pages.isEmpty())evict();}
 }

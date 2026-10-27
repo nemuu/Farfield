@@ -4,7 +4,7 @@
   "farfield.settings.capture": "采集地形：%s",
   "farfield.settings.distance": "加载：%s 区块",
   "farfield.settings.visible_distance": "可视：%s 区块",
-  "farfield.settings.nodes": "常驻节点上限：%s",
+  "farfield.settings.nodes": "手动节点配额：%s",
   "farfield.settings.memory": "CPU 几何预算：%s MiB",
   "farfield.settings.refresh": "刷新：%s 秒",
   "farfield.settings.defaults": "恢复默认",
@@ -37,10 +37,10 @@
   "farfield.sodium.visible_distance.value": "%s 区块",
   "farfield.sodium.distance.value": "%s 区块",
   "farfield.sodium.nodes": "常驻节点上限",
-  "farfield.sodium.nodes.tooltip": "CPU 中保留的非空地形节点数量上限，同时受内存预算限制。",
+  "farfield.sodium.nodes.tooltip": "0 表示按 CPU 字节预算自动管理，包含网格、上传载荷与节点管理状态；不额外限制节点数量。非零时增加手动非空 CPU 节点配额。GPU 驻留由独立显存和节点表容量控制。",
   "farfield.sodium.nodes.value": "%s 个节点",
   "farfield.sodium.memory": "CPU 几何预算",
-  "farfield.sodium.memory.tooltip": "CPU 常驻几何数据的内存预算，不控制 GPU 或整个游戏的内存。",
+  "farfield.sodium.memory.tooltip": "CPU 常驻网格、上传载荷及节点管理状态的估计字节预算。GPU 独占节点的轻量 CPU 状态仍计费；不代表整个游戏的堆内存或 GPU 显存。",
   "farfield.sodium.memory.value": "%s MiB",
   "farfield.sodium.sections": "采集强度",
   "farfield.sodium.sections.tooltip": "控制接收原版地形和准备远景重建的工作量。提高可加快缓存建立，实际仍受主线程时间与内存预算限制。",
@@ -330,5 +330,8 @@
   "farfield.monitor.native.progress": "本次快照接纳 %s 节次 · 核心保存完成 %s 节次",
   "farfield.monitor.native.wait": "待保存 %s 节（含执行中）· 执行中 %s 节 · 核心缓冲 %s / %s MiB",
   "farfield.monitor.native.gaps": "卸载前未接纳 %s 节次 · 排队受限 %s 次 · 编码/保存失败 %s 次",
-  "farfield.monitor.native.saved": "核心库已保存 %s 节 · 完整列 %s（不含旧格式来源，非显示数量）"
+  "farfield.monitor.native.saved": "核心库已保存 %s 节 · 完整列 %s（不含旧格式来源，非显示数量）",
+  "farfield.settings.nodes.auto": "节点上限：自动（按内存预算）",
+  "farfield.monitor.nodes_auto": "%s · 自动",
+  "farfield.monitor.nodes_auto_scope": "按 CPU 字节预算（含节点状态），无额外计数配额；GPU 常驻另计"
 }

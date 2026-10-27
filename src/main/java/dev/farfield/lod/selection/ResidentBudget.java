@@ -13,7 +13,7 @@ public final class ResidentBudget {
         Group(LodNodeKey key,double rank){this.key=key;this.rank=rank;}
     }
     private static final class Entry {
-        final LodNodeKey key;final Group group;long bytes;boolean empty;int ancestors;
+        final LodNodeKey key;final Group group;long bytes,retainedBytes;boolean empty,gpuBacked;int ancestors;
         Entry(LodNodeKey key,Group group){this.key=key;this.group=group;}
     }
     private final LodNodeIndex<Entry> entries;
@@ -25,21 +25,27 @@ public final class ResidentBudget {
     private final Object2IntOpenHashMap<LodNodeKey> errors=new Object2IntOpenHashMap<>();
     private final Object2DoubleOpenHashMap<LodNodeKey> incomingPriorities=new Object2DoubleOpenHashMap<>();
     private final int maxLevel;
-    private long bytes;
+    private long bytes,externalBytes;
     private int lastPlanExamined;
     private int empty,nonEmpty;
     private double x=8,y=8,z=8;
     private ScreenSpaceView screen;
     private Set<LodNodeKey> recent=Set.of();
+    private boolean orderDirty;
 
     public ResidentBudget(int maxLevel){this.maxLevel=maxLevel;entries=new LodNodeIndex<>(maxLevel);incomingPriorities.defaultReturnValue(Double.NaN);}
     public void view(double x,double y,double z){
         x=center(x);y=center(y);z=center(z);
         if(x==this.x&&y==this.y&&z==this.z)return;
-        this.x=x;this.y=y;this.z=z;if(screen==null)reorder();
+        this.x=x;this.y=y;this.z=z;if(screen==null)invalidateOrder();
     }
     public void put(LodNodeKey key,long bytes,boolean empty){put(key,bytes,empty,0);}
     public void put(LodNodeKey key,long bytes,boolean empty,int errorCode){
+        put(key,bytes,empty,errorCode,0);
+    }
+    /** retainedBytes is CPU metadata that can survive a cache eviction while its GPU mesh remains. */
+    public void put(LodNodeKey key,long bytes,boolean empty,int errorCode,long retainedBytes){
+        if(bytes<0||retainedBytes<0||retainedBytes>bytes)throw new IllegalArgumentException("Invalid resident cost");
         error(key,errorCode);
         var entry=entries.get(key);
         if(entry!=null){subtract(entry);}else{
@@ -48,9 +54,9 @@ public final class ResidentBudget {
             entry=new Entry(key,group);entries.put(key,entry);group.members.add(entry);order.add(entry);
             entry.ancestors=entries.ancestors(key);
             if(entry.ancestors>0)coveredOrder.add(entry);
-            entries.under(key,false,(ignored,child)->{if(child.ancestors++==0)coveredOrder.add(child);});
+            entries.under(key,false,(ignored,child)->{if(child.ancestors++==0&&!child.gpuBacked)coveredOrder.add(child);});
         }
-        entry.bytes=bytes;entry.empty=empty;
+        entry.bytes=bytes;entry.empty=empty;entry.retainedBytes=retainedBytes;
         this.bytes+=bytes;if(empty)this.empty++;else nonEmpty++;
     }
     public void remove(LodNodeKey key){
@@ -58,12 +64,20 @@ public final class ResidentBudget {
         var entry=entries.remove(key);if(entry==null)return;
         subtract(entry);order.remove(entry);coveredOrder.remove(entry);entry.group.members.remove(entry);
         if(entry.group.members.isEmpty())groups.remove(entry.group.key);
-        entries.under(key,false,(ignored,child)->{if(--child.ancestors==0)coveredOrder.remove(child);});
+        entries.under(key,false,(ignored,child)->{if(--child.ancestors==0&&!child.gpuBacked)coveredOrder.remove(child);});
     }
     private void subtract(Entry entry){bytes-=entry.bytes;if(entry.empty)empty--;else nonEmpty--;}
     public void clear(){
         entries.clear();groups.clear();order.clear();coveredOrder.clear();incomingPriorities.clear();errors.clear();lastPlanExamined=0;
-        screen=null;recent=Set.of();bytes=0;empty=nonEmpty=0;
+        screen=null;recent=Set.of();orderDirty=false;bytes=externalBytes=0;empty=nonEmpty=0;
+    }
+    /** Owner-accounted GPU-only demand state, which is outside the evictable CPU source cache. */
+    public void externalBytes(long bytes){if(bytes<0)throw new IllegalArgumentException("Negative external state");externalBytes=bytes;}
+    /** A matching GPU copy protects draw coverage independently of CPU ancestor presence. */
+    public void gpuBacked(LodNodeKey key,boolean present){
+        var entry=entries.get(key);if(entry==null||entry.gpuBacked==present)return;
+        entry.gpuBacked=present;
+        if(entry.ancestors==0){if(present)coveredOrder.add(entry);else coveredOrder.remove(entry);}
     }
     private void error(LodNodeKey key,int code){
         if(errors.getInt(key)==code)return;
@@ -73,29 +87,36 @@ public final class ResidentBudget {
         if(code==0)errors.removeInt(key);else errors.put(key,code);incomingPriorities.removeDouble(key);
         if(group!=null){group.rank=rank(key);addOrder(group);}
     }
-    public void screen(ScreenSpaceView next){if(next!=screen){screen=next;reorder();}}
+    public void screen(ScreenSpaceView next){if(next!=screen){screen=next;invalidateOrder();}}
     public void recent(Set<LodNodeKey> next){
         if(next==recent)return;
+        if(orderDirty){recent=next;incomingPriorities.clear();return;}
         var affected=new ArrayList<Group>();
-        for(var group:groups.values())if(recent.contains(group.key)!=next.contains(group.key)){
+        // Consecutive GPU-use snapshots carry their membership delta. Skipped
+        // snapshots or arbitrary sets keep the immediate reconciliation path.
+        if(!RecentDraws.changes(recent,next,key->{
+                var group=groups.get(key);if(group!=null){removeOrder(group);affected.add(group);}
+            }))for(var group:groups.values())if(recent.contains(group.key)!=next.contains(group.key)){
             removeOrder(group);affected.add(group);
         }
         recent=next;incomingPriorities.clear();
         for(var group:affected){group.rank=rank(group.key);addOrder(group);}
     }
     private void removeOrder(Group group){for(var entry:group.members){order.remove(entry);coveredOrder.remove(entry);}}
-    private void addOrder(Group group){for(var entry:group.members){order.add(entry);if(entry.ancestors>0)coveredOrder.add(entry);}}
+    private void addOrder(Group group){for(var entry:group.members){order.add(entry);if(entry.ancestors>0||entry.gpuBacked)coveredOrder.add(entry);}}
     private void reorder(){
         incomingPriorities.clear();
         for(var group:groups.values())group.rank=rank(group.key);
         order.reorder();coveredOrder.reorder();
+        orderDirty=false;
     }
+    private void invalidateOrder(){orderDirty=true;incomingPriorities.clear();}
     private LodNodeKey groupKey(LodNodeKey key){return key.level()<maxLevel?key.parent():key;}
     public double priority(LodNodeKey key){
-        var entry=entries.get(key);return entry==null?groupRank(groupKey(key)):entry.group.rank;
+        var entry=entries.get(key);return entry==null?groupRank(groupKey(key)):orderDirty?rank(entry.group.key):entry.group.rank;
     }
     private double groupRank(LodNodeKey key){
-        var group=groups.get(key);if(group!=null)return group.rank;
+        var group=groups.get(key);if(group!=null)return orderDirty?rank(key):group.rank;
         double cached=incomingPriorities.getDouble(key);if(!Double.isNaN(cached))return cached;
         double value=rank(key);incomingPriorities.put(key,value);return value;
     }
@@ -109,9 +130,14 @@ public final class ResidentBudget {
 
     /** Null rejects the entire replacement, leaving the current resident and all other nodes intact. */
     public List<LodNodeKey> admit(LodNodeKey key,long bytes,boolean empty,long byteLimit,int solidLimit,int emptyLimit){
+        return admit(key,bytes,empty,byteLimit,solidLimit,emptyLimit,0);
+    }
+    /** Rehydrating a GPU-only key atomically replaces, rather than duplicates, its external state. */
+    public List<LodNodeKey> admit(LodNodeKey key,long bytes,boolean empty,long byteLimit,int solidLimit,int emptyLimit,long externalCredit){
+        if(bytes<0||externalCredit<0||externalCredit>externalBytes)throw new IllegalArgumentException("Invalid admission cost");
         var old=entries.get(key);
-        if(old==null||this.bytes+bytes-old.bytes>byteLimit)byteLimit=ResidencyAdmission.fillLimit(byteLimit);
-        return plan(key,new Cost(bytes,empty),byteLimit,solidLimit,emptyLimit,false);
+        if(old==null||this.bytes+externalBytes-externalCredit+bytes-old.bytes>byteLimit)byteLimit=ResidencyAdmission.fillLimit(byteLimit);
+        return plan(key,new Cost(bytes,empty),byteLimit,solidLimit,emptyLimit,false,false,externalCredit);
     }
     /** Explicit budget reduction must fit the new cap; discard detail before coarse coverage. */
     public List<LodNodeKey> trim(long byteLimit,int solidLimit,int emptyLimit){return plan(null,null,byteLimit,solidLimit,emptyLimit,true);}
@@ -120,14 +146,21 @@ public final class ResidentBudget {
         return plan(requested,incoming,byteLimit,solidLimit,emptyLimit,force,false);
     }
     private List<LodNodeKey> plan(LodNodeKey requested,Cost incoming,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve){
+        return plan(requested,incoming,byteLimit,solidLimit,emptyLimit,force,preserve,0);
+    }
+    private List<LodNodeKey> plan(LodNodeKey requested,Cost incoming,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve,long externalCredit){
         lastPlanExamined=0;
-        long total=bytes;int solids=nonEmpty,empties=empty;
+        long total=bytes+externalBytes-externalCredit;int solids=nonEmpty,empties=empty;
         if(incoming!=null){
             var old=entries.get(requested);
             if(old!=null){total-=old.bytes;if(old.empty)empties--;else solids--;}
             total+=incoming.bytes();if(incoming.empty())empties++;else solids++;
         }
         if(total<=byteLimit&&solids<=solidLimit&&empties<=emptyLimit)return List.of();
+        // Orientation changes affect eviction order, not free capacity. Rebuild
+        // only when an actual admission/trim needs victims, using the latest
+        // complete view. Heap scores stay untouched until this atomic rebuild.
+        if(orderDirty)reorder();
         var victims=new ArrayList<LodNodeKey>();var removed=new HashSet<Entry>();var examined=new HashSet<LodNodeKey>();
         var requestedGroup=requested==null?null:groupKey(requested);
         double requestedRank=requested==null?0:groupRank(requestedGroup);
@@ -138,8 +171,8 @@ public final class ResidentBudget {
             if(!force&&!coverage&&compare(entry,requested,requestedGroup,requestedRank)<=0)break;
             if(key.equals(requested)||removed.contains(entry))continue;
             if(!ResidencyAdmission.relieves(entry.empty,solids>solidLimit,empties>emptyLimit,total>byteLimit))continue;
-            if(!force&&!requested.contains(key)&&entry.ancestors==0)continue;
-            if(preserve&&entry.ancestors==0)continue;
+            if(!force&&!requested.contains(key)&&entry.ancestors==0&&!entry.gpuBacked)continue;
+            if(preserve&&entry.ancestors==0&&!entry.gpuBacked)continue;
             Iterable<Entry> branch;
             var parent=key.level()<maxLevel?entry.group.key:null;
             if(parent!=null&&entries.containsKey(parent)){
@@ -154,7 +187,7 @@ public final class ResidentBudget {
             if(!force)for(var victim:branch)if(victim.key.equals(requested)||!coverage&&compare(victim,requested,requestedGroup,requestedRank)<=0){protectsIncoming=true;break;}
             if(protectsIncoming)continue;
             for(var victim:branch)if(removed.add(victim)){
-                victims.add(victim.key);total-=victim.bytes;if(victim.empty)empties--;else solids--;
+                victims.add(victim.key);total-=victim.bytes-victim.retainedBytes;if(victim.empty)empties--;else solids--;
             }
             if(total<=byteLimit&&solids<=solidLimit&&empties<=emptyLimit)return List.copyOf(victims);
         }
@@ -166,7 +199,7 @@ public final class ResidentBudget {
         // An incoming coarse ancestor can replace its own formerly unique children.
         // Merge only that exceptional subtree with the already covered global set.
         var extra=new TreeSet<Entry>(ResidentBudget::compare);
-        entries.under(requested,false,(ignored,entry)->{if(entry.ancestors==0)extra.add(entry);});
+        entries.under(requested,false,(ignored,entry)->{if(entry.ancestors==0&&!entry.gpuBacked)extra.add(entry);});
         var a=coveredOrder.descendingIterator();if(extra.isEmpty())return a;
         var b=extra.descendingIterator();
         return new Iterator<>(){

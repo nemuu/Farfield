@@ -16,11 +16,12 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
                              boolean ssaoEnabled, int ssaoStrength, int gpuBudgetMiB, int lodPixels, boolean preferOit,
                              int visibleDistanceChunks,boolean seedPreview) {
     public static final int MIN_DISTANCE_CHUNKS = 8, MAX_DISTANCE_CHUNKS = 2048;
-    public static final int MAX_RESIDENT_TILES=65536, MAX_CPU_MEMORY_MIB=4096, MAX_GPU_MEMORY_MIB=4096;
+    // Optional user quota, independent of discovery caches and renderer ID capacity.
+    public static final int MAX_RESIDENT_TILES=262144, MAX_CPU_MEMORY_MIB=4096, MAX_GPU_MEMORY_MIB=4096;
     public FarFieldConfig {
         distanceChunks = Math.clamp(distanceChunks, MIN_DISTANCE_CHUNKS, MAX_DISTANCE_CHUNKS);
         visibleDistanceChunks = Math.clamp(visibleDistanceChunks, MIN_DISTANCE_CHUNKS, MAX_DISTANCE_CHUNKS);
-        maxResidentTiles = Math.clamp(maxResidentTiles, 64, MAX_RESIDENT_TILES);
+        maxResidentTiles = maxResidentTiles==0?0:Math.clamp(maxResidentTiles, 64, MAX_RESIDENT_TILES);
         maxCpuMemoryMiB = Math.clamp(maxCpuMemoryMiB, 32, MAX_CPU_MEMORY_MIB);
         sectionsPerTick = Math.clamp(sectionsPerTick, 4, 16);
         refreshSeconds = Math.clamp(refreshSeconds, 5, 600);
@@ -67,7 +68,17 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
         this(distanceChunks, maxResidentTiles, maxCpuMemoryMiB, sectionsPerTick, refreshSeconds, enabled, enabled);
     }
 
-    public static FarFieldConfig defaults() { return new FarFieldConfig(64, 4096, 128, 4, 30, true, true); }
+    public static FarFieldConfig defaults() { return new FarFieldConfig(64, 0, 128, 4, 30, true, true); }
+    /** Automatic mode uses charged bytes, including node state; no implicit node-count quota. */
+    public int residentNodeLimit(){return maxResidentTiles==0?Integer.MAX_VALUE:maxResidentTiles;}
+    private static int nodeLimit(Properties values){
+        int saved=integer(values,"maxResidentTiles",0,0,MAX_RESIDENT_TILES);
+        String policy=values.getProperty("residentNodePolicy","");
+        if(policy.equals("memory"))return 0;
+        // The former slider ceiling was commonly selected just to permit larger views.
+        // A newly saved explicit count policy can still request exactly 65,536.
+        return policy.isEmpty()&&saved==65536?0:saved;
+    }
 
     /** The far limit is an outer bound; always leave at least one LOD chunk beyond native view distance. */
     public int effectiveDistanceChunks(int nativeRenderDistance) {
@@ -105,7 +116,7 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
         boolean enabled = bool(values, "enabled", true);
         int distance = integer(values, "distanceChunks", 64, MIN_DISTANCE_CHUNKS, MAX_DISTANCE_CHUNKS);
         return new FarFieldConfig(distance,
-                integer(values, "maxResidentTiles", 4096, 64, MAX_RESIDENT_TILES),
+                nodeLimit(values),
                 integer(values, "maxCpuMemoryMiB", 128, 32, MAX_CPU_MEMORY_MIB),
                 integer(values, "sectionsPerTick", 4, 4, 16),
                 integer(values, "refreshSeconds", 30, 5, 600), enabled,
@@ -124,6 +135,7 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
         values.setProperty("visibleDistanceChunks", Integer.toString(visibleDistanceChunks));
         values.setProperty("seedPreview",Boolean.toString(seedPreview));
         values.setProperty("maxResidentTiles", Integer.toString(maxResidentTiles));
+        values.setProperty("residentNodePolicy",maxResidentTiles==0?"memory":"count");
         values.setProperty("maxCpuMemoryMiB", Integer.toString(maxCpuMemoryMiB));
         values.setProperty("sectionsPerTick", Integer.toString(sectionsPerTick));
         values.setProperty("refreshSeconds", Integer.toString(refreshSeconds));

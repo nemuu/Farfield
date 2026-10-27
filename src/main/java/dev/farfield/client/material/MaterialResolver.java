@@ -28,9 +28,11 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.data.AtlasIds;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -59,18 +61,23 @@ public final class MaterialResolver {
     }
     private static final class ProjectionWork {
         final long generation; final StateMaterial base; final List<ProjectedModel.Surface> input;
-        final List<List<ProjectedModel.Surface>> animated; final boolean fluid;
+        final List<List<ProjectedModel.Surface>> animated; final boolean fluid,foliage;
         volatile ProjectedModel.Face[] result; volatile boolean done;
         volatile Throwable failure; volatile boolean cancelled; boolean submitted;
         private final java.util.concurrent.atomic.AtomicBoolean released=new java.util.concurrent.atomic.AtomicBoolean();
         ProjectionWork(StateMaterial base, List<ProjectedModel.Surface> input,
                        List<List<ProjectedModel.Surface>> animated, boolean fluid) {
             this.generation=MaterialResolver.generation; this.base=base; this.input=input; this.animated=animated; this.fluid=fluid;
+            // Menu resource warmup may precede server tag binding; vanilla and
+            // ordinary mod leaf blocks still get the same proxy when warmed early.
+            foliage=!fluid&&FoliageProjection.supported(base.state()!=null
+                            &&(base.state().getBlock() instanceof LeavesBlock||base.state().is(BlockTags.LEAVES)),
+                    animated.stream().anyMatch(face->!face.isEmpty()),input);
         }
         void execute() {
             try {
                 if(this.generation!=MaterialResolver.generation)return;
-                var faces=ProjectedModel.bake(input);
+                var faces=ProjectedModel.bake(foliage?FoliageProjection.solid(input):input);
                 for(int face=0;face<6;face++) {
                     if(fluid) faces[face]=faces[face].geometryOnlyCopy();
                     else if(!animated.get(face).isEmpty() && animated.get(face).getFirst()!=ANIMATED_FALLBACK)
@@ -103,12 +110,12 @@ public final class MaterialResolver {
             try {
             if(work.generation!=generation)continue;
             if(work.failure!=null) { bakeFallbacks++; if(bakeFallbacks<=4)FarField.LOGGER.warn("Shared model projection failed; keeping textured proxy",work.failure); continue; }
-            FaceMaterial[] faces=work.base.faces().clone(); int layer=work.base.layer();
+            FaceMaterial[] faces=work.base.faces().clone(); int layer=work.foliage?0:work.base.layer();
             for(int face=0;face<6;face++) {
                 var original=faces[face];
                 // Complex animated faces intentionally retain their live-atlas proxy.
                 if(!work.animated.get(face).isEmpty() && work.animated.get(face).getFirst()==ANIMATED_FALLBACK)continue;
-                var projection=work.result[face]; int projectedLayer=projection.empty()?original.layer():projection.layer();
+                var projection=work.result[face]; int projectedLayer=projection.empty()?(work.foliage?0:original.layer()):projection.layer();
                 layer=Math.max(layer,projectedLayer);
                 faces[face]=new FaceMaterial(original.base(),original.overlay(),projectedLayer,original.shade(),
                         original.missing(),share(projection),original.lighting(),original.explicitTint(),

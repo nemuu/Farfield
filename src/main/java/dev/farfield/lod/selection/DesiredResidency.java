@@ -10,6 +10,11 @@ public final class DesiredResidency<K> {
     /** The caller publishes an immutable desired set and current membership. */
     public void desire(Set<K> next,Predicate<K> resident) {
         if(next==desired)return;
+        if(next instanceof IncrementalSet<K> snapshot){
+            int[] count={missing};snapshot.changesFrom(desired,(key,present)->{if(!resident.test(key))count[0]+=present?1:-1;});
+            if(count[0]<0||count[0]>next.size())throw new IllegalStateException("Unbalanced desired delta");
+            desired=next;missing=count[0];return;
+        }
         int absent=0;for(K key:next)if(!resident.test(key))absent++;
         desired=next;missing=absent;
     }

@@ -26,7 +26,7 @@ public final class Pregeneration {
     /** Counts belong to this player/session/current demand, never to the whole saved world. */
     public record Supply(java.util.UUID nonce,String dimension,int radius,int nativeColumns,int coarseNodes,int sourcePending,int transfers,long bytes,long unknownProbes,int unknownNodes,boolean paused) {
         public Supply{if(nonce==null||dimension==null||dimension.length()>128||dimension.chars().anyMatch(Character::isISOControl)||radius<2||radius>2048
-            ||nativeColumns<0||nativeColumns>17161||coarseNodes<0||coarseNodes>65536||sourcePending<0||sourcePending>32||transfers<0||transfers>4||bytes<0||bytes>8*1024*1024||unknownProbes<0||unknownNodes<0||unknownNodes>65536)throw new IllegalArgumentException("Invalid supply details");}
+            ||nativeColumns<0||nativeColumns>17161||coarseNodes<0||coarseNodes>65536||sourcePending<0||sourcePending>32||transfers<0||transfers>24||bytes<0||bytes>16*1024*1024||unknownProbes<0||unknownNodes<0||unknownNodes>65536)throw new IllegalArgumentException("Invalid supply details");}
     }
     /** Unique columns; active is a subset, not another queue. Completion events include refreshes. */
     public record Assembly(int first,int continuing,int refreshing,int active,long completedColumns,long completedSections) {

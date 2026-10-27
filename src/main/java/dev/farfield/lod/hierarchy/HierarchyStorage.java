@@ -25,7 +25,9 @@ public final class HierarchyStorage implements AutoCloseable {
     // Display coverage is distinct from current facts. Only fallbacks validated in this
     // session may survive later local fact arrivals; stale disk entries never activate themselves.
     private final Set<LodNodeKey> remoteCoverage=new HashSet<>(),refreshCoverage=new HashSet<>();
-    private long cacheBytes,patchedOctants;
+    private long cacheBytes,patchedOctants,epoch;
+    private Set<LodNodeKey> dependencyReads;
+    private void dependency(LodNodeKey key){if(dependencyReads!=null)dependencyReads.add(key);}
 
     /** Standalone fixtures own their database and must close before reopening its path. */
     public HierarchyStorage(Path root){this(new RocksDerivedStorage(root),DEFAULT_MAX_LEVEL,null,null);}
@@ -54,6 +56,7 @@ public final class HierarchyStorage implements AutoCloseable {
     }
     public long revision()throws IOException{return records.revision();}
     private boolean isKnown(LodNodeKey key)throws IOException{
+        dependency(key);
         if(exterior(key))return true;
         if(blockedKeys.contains(key))return false;
         Cached cached=decoded.get(key);
@@ -92,6 +95,7 @@ public final class HierarchyStorage implements AutoCloseable {
     public Set<LodNodeKey> previewKeys(){return previews==null?Set.of():previews.keys();}
     public void clearPreviews()throws IOException{
         if(previews==null)return;var old=previews;previews=null;
+        epoch++;
         invalidatedKeys.addAll(old.keys());discardedKeys.addAll(old.keys());old.close();
     }
     public Map<LodNodeKey,dev.farfield.api.remote.RemoteCommitResult.SectionStatus> importPreview(String source,dev.farfield.api.remote.RemoteCoarseBatch batch)throws IOException{
@@ -130,6 +134,7 @@ public final class HierarchyStorage implements AutoCloseable {
         records.commit(Map.of(),removed);blockedKeys.removeAll(removed);
     }
     public void clearResource()throws IOException{
+        epoch++;
         clearPreviews();
         records.clearResource();decoded.clear();cacheBytes=0;invalidatedKeys.clear();discardedKeys.clear();blockedKeys.clear();upperRepairs.clear();repairedKeys.clear();remoteCoverage.clear();refreshCoverage.clear();
     }
@@ -145,6 +150,7 @@ public final class HierarchyStorage implements AutoCloseable {
         try{return previews.load(key);}catch(RocksDerivedStorage.CorruptRecordException corrupt){removeOverlappingPreviews(List.of(key));return Optional.empty();}
     }
     private Optional<VoxelTile> loadReal(LodNodeKey key)throws IOException{
+        dependency(key);
         if(exterior(key)){checkLevel(key);return Optional.of(VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),1<<key.level()));}
         checkLevel(key);if(blockedKeys.contains(key))return Optional.empty();
         Cached cached=decoded.get(key);
@@ -226,7 +232,7 @@ public final class HierarchyStorage implements AutoCloseable {
         }
         return updateLeaves(leaves,false);
     }
-    /** Publish certified empty leaves first; ancestor synthesis is bounded background maintenance. */
+    /** Empty groups propagate by certificates; mixed or unknown groups retain bounded background synthesis. */
     public Map<LodNodeKey,VoxelTile> updateEmptyBricks(Collection<VoxelTile> bricks)throws IOException{
         var changed=new LinkedHashMap<LodNodeKey,VoxelTile>();
         for(var tile:bricks){
@@ -235,14 +241,27 @@ public final class HierarchyStorage implements AutoCloseable {
                 throw new IllegalArgumentException("Invalid empty source certificate");
             var old=loadReal(key);if(old.isEmpty()||!old.get().isKnownEmpty())changed.put(key,tile);
         }
-        if(changed.isEmpty()){
-            for(var tile:bricks){var key=new LodNodeKey(0,tile.chunkX(),tile.minY()>>4,tile.chunkZ());
-                if(key.level()<maxLevel&&!locallyKnown(key.parent()))upperRepairs.add(key.parent());}
-            return Map.of();
+        var parents=new HashSet<LodNodeKey>();
+        for(var tile:bricks)if(maxLevel>0)parents.add(new LodNodeKey(0,tile.chunkX(),tile.minY()>>4,tile.chunkZ()).parent());
+        for(int level=1;level<=maxLevel&&!parents.isEmpty();level++){
+            var next=new HashSet<LodNodeKey>();
+            for(var parent:parents){
+                boolean empty=true;
+                for(var child:parent.children()){
+                    var pending=changed.get(child);
+                    if(pending!=null){if(!pending.isKnownEmpty()){empty=false;break;}}
+                    else if(!locallyKnown(child)||!isKnownEmpty(child)){empty=false;break;}
+                }
+                if(!empty){upperRepairs.add(parent);continue;}
+                upperRepairs.remove(parent);
+                if(!locallyKnown(parent)||!isKnownEmpty(parent))changed.put(parent,VoxelTile.emptyBrick(parent.originChunkX(),parent.originChunkZ(),parent.originBlockY(),1<<parent.level()));
+                if(level<maxLevel)next.add(parent.parent());
+            }
+            parents=next;
         }
+        if(changed.isEmpty())return Map.of();
         if(previews!=null){records.claimReal(changed.keySet());removeOverlappingPreviews(changed.keySet());}
         records.commit(changed,Set.of());publish(changed,Set.of());
-        for(var key:changed.keySet())if(key.level()<maxLevel)upperRepairs.add(key.parent());
         return Collections.unmodifiableMap(changed);
     }
     public Map<LodNodeKey,VoxelTile> importMissing(VoxelTile column)throws IOException{return updateLeaves(new LinkedHashMap<>(splitColumn(column)),true);}
@@ -253,44 +272,191 @@ public final class HierarchyStorage implements AutoCloseable {
     }
     private Map<LodNodeKey,VoxelTile> updateLeavesMeasured(Map<LodNodeKey,VoxelTile> leaves,boolean missingOnly)throws IOException{
         if(previews!=null){records.claimReal(leaves.keySet());removeOverlappingPreviews(leaves.keySet());}
+        var plan=planLeaves(leaves,missingOnly);
+        records.commit(plan.changed,plan.deletions);refreshCoverage.addAll(plan.refresh);publish(plan.changed,plan.deletions);
+        patchedOctants+=plan.patches;
+        return Collections.unmodifiableMap(plan.changed);
+    }
+    private record LeafChanges(Map<LodNodeKey,VoxelTile> changed,Set<LodNodeKey> deletions,Set<LodNodeKey> refresh,long patches) {}
+    private interface LeafView {
+        Optional<VoxelTile> load(LodNodeKey key)throws IOException;
+        boolean known(LodNodeKey key)throws IOException;
+        boolean repair(LodNodeKey key)throws IOException;
+        boolean remote(LodNodeKey key)throws IOException;
+        boolean stored(LodNodeKey key)throws IOException;
+        boolean retained(LodNodeKey key)throws IOException;
+    }
+    private final LeafView ownerView=new LeafView(){
+        public Optional<VoxelTile> load(LodNodeKey key)throws IOException{return loadReal(key);}
+        public boolean known(LodNodeKey key)throws IOException{return locallyKnown(key);}
+        public boolean repair(LodNodeKey key)throws IOException{return needsRepair(key);}
+        public boolean remote(LodNodeKey key)throws IOException{return records.remoteReceipt(key)!=null;}
+        public boolean stored(LodNodeKey key)throws IOException{dependency(key);return records.contains(key);}
+        public boolean retained(LodNodeKey key){return remoteCoverage.contains(key);}
+    };
+    private LeafChanges planLeaves(Map<LodNodeKey,VoxelTile> leaves,boolean missingOnly)throws IOException{
+        return planLeaves(leaves,missingOnly,ownerView);
+    }
+    /** Pure when supplied a detached view. No database, decoded-cache or published state is accessed. */
+    private LeafChanges planLeaves(Map<LodNodeKey,VoxelTile> leaves,boolean missingOnly,LeafView view)throws IOException{
+        long patches=0;
         var changed=new LinkedHashMap<LodNodeKey,VoxelTile>();var deletions=new HashSet<LodNodeKey>();
         var affected=new LinkedHashMap<LodNodeKey,Map<LodNodeKey,VoxelTile>>();
         for(var entry:leaves.entrySet()){
-            var key=entry.getKey();var tile=entry.getValue();var old=loadReal(key);
+            var key=entry.getKey();var tile=entry.getValue();var old=view.load(key);
             boolean same=old.isPresent()&&(missingOnly||same(old.get(),tile));
             if(!same)changed.put(key,tile);
-            if(maxLevel>0&&(!same||needsRepair(key)))affected.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,same?old.orElseThrow():tile);
+            if(maxLevel>0&&(!same||view.repair(key)))affected.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,same?old.orElseThrow():tile);
         }
         for(int level=1;level<=maxLevel&&!affected.isEmpty();level++){
             var next=new LinkedHashMap<LodNodeKey,Map<LodNodeKey,VoxelTile>>();
             for(var entry:affected.entrySet()){
                 var key=entry.getKey();boolean complete=true;
-                for(var child:key.children())if(deletions.contains(child)||!changed.containsKey(child)&&!locallyKnown(child)){complete=false;break;}
+                for(var child:key.children())if(deletions.contains(child)||!changed.containsKey(child)&&!view.known(child)){complete=false;break;}
                 if(!complete){deletions.add(key);addAncestors(key,deletions);continue;}
-                var previous=records.remoteReceipt(key)==null?loadReal(key):Optional.<VoxelTile>empty();VoxelTile parent;
+                var previous=!view.remote(key)?view.load(key):Optional.<VoxelTile>empty();VoxelTile parent;
                 if(previous.isPresent()){
-                    parent=RegionPyramid.patch(key,previous.get(),entry.getValue());patchedOctants+=entry.getValue().size();
+                    parent=RegionPyramid.patch(key,previous.get(),entry.getValue());patches+=entry.getValue().size();
                 }else{
                     var children=new ArrayList<VoxelTile>(8);
-                    for(var child:key.children())children.add(changed.containsKey(child)?changed.get(child):loadReal(child).orElseThrow(()->new IOException("Missing known child "+child)));
-                    parent=RegionPyramid.combine(key,children);patchedOctants+=8;
+                    for(var child:key.children())children.add(changed.containsKey(child)?changed.get(child):view.load(child).orElseThrow(()->new IOException("Missing known child "+child)));
+                    parent=RegionPyramid.combine(key,children);patches+=8;
                 }
                 deletions.remove(key);
                 if(previous.isEmpty()||!same(previous.get(),parent)){
                     changed.put(key,parent);
                     if(level<maxLevel)next.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,parent);
-                }else if(level<maxLevel&&needsRepair(key))next.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,parent);
+                }else if(level<maxLevel&&view.repair(key))next.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,parent);
             }
             affected=next;
         }
         deletions.removeAll(changed.keySet());
         // A partial local tree cannot revoke independently verified remote coverage.
         // It remains a fallback (never a complete local child) until a current replacement exists.
-        retainRemoteCoverage(deletions);
+        var refresh=new HashSet<LodNodeKey>();for(var key:List.copyOf(deletions))if(view.retained(key)){refresh.add(key);deletions.remove(key);}
         // Absent or stamp-stale ancestors cannot render; avoid rewriting their tombstones on unchanged captures.
-        for(var iterator=deletions.iterator();iterator.hasNext();)if(!records.contains(iterator.next()))iterator.remove();
-        records.commit(changed,deletions);publish(changed,deletions);
-        return Collections.unmodifiableMap(changed);
+        for(var iterator=deletions.iterator();iterator.hasNext();){var key=iterator.next();if(!view.stored(key))iterator.remove();}
+        return new LeafChanges(changed,deletions,refresh,patches);
+    }
+    /** Overlay imports use the existing synchronous transaction until their claims can be planned together. */
+    public boolean supportsPreparedUpdates(){return previews==null;}
+    public static final class PreparedUpdate {
+        private final HierarchyStorage owner;
+        private final long epoch;
+        private final Map<LodNodeKey,VoxelTile> leaves;
+        private final Map<LodNodeKey,SnapshotNode> input;
+        private final Map<LodNodeKey,Dependency> stamps;
+        private PreparedUpdate(HierarchyStorage owner,Map<LodNodeKey,VoxelTile> leaves,Map<LodNodeKey,SnapshotNode> input,Map<LodNodeKey,Dependency> stamps){
+            this.owner=owner;this.epoch=owner.epoch;this.leaves=Map.copyOf(leaves);this.input=Map.copyOf(input);this.stamps=Map.copyOf(stamps);
+        }
+        /** Reduction, equality checks and encoding operate only on this immutable input. */
+        public EncodedUpdate encode()throws IOException{
+            var view=new SnapshotView(input,owner.maxLevel);var changes=owner.planLeaves(leaves,false,view);
+            var dependencies=new HashMap<LodNodeKey,Dependency>();var keys=new HashSet<>(view.used);
+            keys.addAll(leaves.keySet());keys.addAll(changes.changed.keySet());keys.addAll(changes.deletions);keys.addAll(changes.refresh);
+            for(var key:keys){var proof=stamps.get(key);if(proof==null)throw new IOException("Uncaptured hierarchy dependency: "+key);
+                dependencies.put(key,new Dependency(proof.content,proof.source,proof.checkSource||leaves.containsKey(key)||changes.changed.containsKey(key),proof.blocked));}
+            return new EncodedUpdate(this,RocksDerivedStorage.encodeUpdate(changes.changed),changes,Map.copyOf(dependencies));
+        }
+        public long retainedBytes(){long bytes=512L*input.size();for(var tile:leaves.values())bytes+=dev.farfield.lod.VoxelMemory.estimatedBytes(tile);
+            for(var node:input.values())if(node.tile!=null)bytes+=dev.farfield.lod.VoxelMemory.estimatedBytes(node.tile);return bytes;}
+    }
+    private record SnapshotNode(VoxelTile tile,boolean known,boolean remote,boolean stored,boolean retained,boolean loaded) {}
+    private static final class SnapshotView implements LeafView {
+        private final Map<LodNodeKey,SnapshotNode> nodes;private final Set<LodNodeKey> used=new HashSet<>();private final int maxLevel;
+        SnapshotView(Map<LodNodeKey,SnapshotNode> nodes,int maxLevel){this.nodes=nodes;this.maxLevel=maxLevel;}
+        private SnapshotNode node(LodNodeKey key)throws IOException{used.add(key);var value=nodes.get(key);if(value==null)throw new IOException("Missing hierarchy snapshot: "+key);return value;}
+        public Optional<VoxelTile> load(LodNodeKey key)throws IOException{var value=node(key);if(!value.loaded)throw new IOException("Missing captured hierarchy payload: "+key);return Optional.ofNullable(value.tile);}
+        public boolean known(LodNodeKey key)throws IOException{return node(key).known;}
+        public boolean remote(LodNodeKey key)throws IOException{return node(key).remote;}
+        public boolean stored(LodNodeKey key)throws IOException{return node(key).stored;}
+        public boolean retained(LodNodeKey key)throws IOException{return node(key).retained;}
+        public boolean repair(LodNodeKey key)throws IOException{
+            while(key.level()<maxLevel){key=key.parent();if(!known(key))return true;}return false;
+        }
+    }
+    private record Dependency(long content,long source,boolean checkSource,boolean blocked) {}
+    /** Serial reads only. Payloads are immutable; all reduction stays in PreparedUpdate.encode(). */
+    private final class SnapshotCapture {
+        final Map<LodNodeKey,SnapshotNode> input=new HashMap<>();
+        final Map<LodNodeKey,Dependency> stamps=new HashMap<>();
+        final java.util.function.LongPredicate reserve;long retained;
+        SnapshotCapture(long retained,java.util.function.LongPredicate reserve)throws SnapshotPressure{this.retained=retained;this.reserve=reserve;charge(0);}
+        void charge(long added)throws SnapshotPressure{retained=Math.addExact(retained,added);if(!reserve.test(retained))throw new SnapshotPressure();}
+        SnapshotNode metadata(LodNodeKey key)throws IOException{
+            var previous=input.get(key);if(previous!=null)return previous;
+            charge(512);
+            long content=records.existingVersion(key);
+            stamps.put(key,new Dependency(content,records.nodeStamp(key),content>=0,blockedKeys.contains(key)));
+            var value=new SnapshotNode(null,locallyKnown(key),records.remoteReceipt(key)!=null,records.contains(key),remoteCoverage.contains(key),false);
+            input.put(key,value);return value;
+        }
+        void load(LodNodeKey key)throws IOException{
+            var value=metadata(key);if(value.loaded)return;
+            var tile=loadReal(key).orElse(null);
+            if(tile!=null)charge(dev.farfield.lod.VoxelMemory.estimatedBytes(tile));
+            input.put(key,new SnapshotNode(tile,value.known,value.remote,value.stored,value.retained,true));
+        }
+        void ancestors(LodNodeKey key)throws IOException{while(key.level()<maxLevel){key=key.parent();metadata(key);}}
+    }
+    private static final class SnapshotPressure extends IOException {}
+    public static final class EncodedUpdate {
+        private final PreparedUpdate prepared;
+        private final RocksDerivedStorage.EncodedUpdate encoded;
+        private final LeafChanges changes;private final Map<LodNodeKey,Dependency> stamps;
+        private EncodedUpdate(PreparedUpdate prepared,RocksDerivedStorage.EncodedUpdate encoded,LeafChanges changes,Map<LodNodeKey,Dependency> stamps){this.prepared=prepared;this.encoded=encoded;this.changes=changes;this.stamps=stamps;}
+        public long bytes(){return encoded.bytes();}
+    }
+    /** Serial owner captures all conflict proofs. No new tree state is published by preparation. */
+    public PreparedUpdate prepareBricks(Collection<VoxelTile> bricks)throws IOException{
+        return captureBricks(bricks,bytes->true);
+    }
+    public Optional<PreparedUpdate> tryPrepareBricks(Collection<VoxelTile> bricks,java.util.function.LongPredicate reserve)throws IOException{
+        try{return Optional.of(captureBricks(bricks,reserve));}catch(SnapshotPressure pressure){return Optional.empty();}
+    }
+    private PreparedUpdate captureBricks(Collection<VoxelTile> bricks,java.util.function.LongPredicate reserve)throws IOException{
+        if(!supportsPreparedUpdates())throw new IllegalStateException("Preview claims require synchronous update");
+        long started=dev.farfield.diagnostics.PerformanceMetrics.start();
+        try{
+            var leaves=new LinkedHashMap<LodNodeKey,VoxelTile>();
+            for(var tile:bricks){var key=new LodNodeKey(0,tile.chunkX(),Math.floorDiv(tile.minY(),16),tile.chunkZ());RegionPyramid.validate(key,tile);
+                if(dimensionMinY!=null&&(tile.minY()<dimensionMinY||tile.minY()+16>dimensionMinY+dimensionHeight))throw new IllegalArgumentException("Captured section outside dimension");
+                leaves.put(key,tile);}
+            long retained=0;for(var tile:leaves.values())retained=Math.addExact(retained,dev.farfield.lod.VoxelMemory.estimatedBytes(tile));
+            var capture=new SnapshotCapture(retained,reserve);
+            for(var key:leaves.keySet()){capture.load(key);capture.ancestors(key);}
+            Set<LodNodeKey> potential=leaves.keySet();
+            for(int level=1;level<=maxLevel&&!potential.isEmpty();level++){
+                var parents=new HashSet<LodNodeKey>();for(var key:potential)parents.add(key.parent());
+                var next=new HashSet<LodNodeKey>();
+                for(var parent:parents){
+                    capture.metadata(parent);boolean complete=true;
+                    for(var child:parent.children())if(!capture.metadata(child).known&&!potential.contains(child))complete=false;
+                    if(!complete){capture.ancestors(parent);continue;}
+                    for(var child:parent.children())if(!potential.contains(child))capture.load(child);
+                    if(!capture.metadata(parent).remote)capture.load(parent);
+                    capture.ancestors(parent);next.add(parent);
+                }
+                potential=next;
+            }
+            return new PreparedUpdate(this,leaves,capture.input,capture.stamps);
+        }finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.DERIVED_PREPARE,started);}
+    }
+    /** False leaves both storage and published coverage unchanged; the caller may replan current inputs. */
+    public Optional<Map<LodNodeKey,VoxelTile>> commitPrepared(EncodedUpdate encoded)throws IOException{
+        long started=dev.farfield.diagnostics.PerformanceMetrics.start();
+        try{
+            var plan=encoded.prepared;if(plan.owner!=this)throw new IllegalArgumentException("Wrong storage owner");
+            if(epoch!=plan.epoch||!supportsPreparedUpdates())return Optional.empty();
+            for(var entry:encoded.stamps.entrySet()){
+                var key=entry.getKey();var expected=entry.getValue();
+                if(records.existingVersion(key)!=expected.content||blockedKeys.contains(key)!=expected.blocked
+                        ||expected.checkSource&&records.nodeStamp(key)!=expected.source)return Optional.empty();
+            }
+            var changes=encoded.changes;
+            records.commitEncoded(encoded.encoded,changes.deletions,null);refreshCoverage.addAll(changes.refresh);publish(changes.changed,changes.deletions);patchedOctants+=changes.patches;
+            return Optional.of(Map.copyOf(changes.changed));
+        }finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.DERIVED_COMMIT,started);}
     }
     private void retainRemoteCoverage(Set<LodNodeKey> removed){
         for(var key:removed)if(remoteCoverage.contains(key))refreshCoverage.add(key);
@@ -454,8 +620,10 @@ public final class HierarchyStorage implements AutoCloseable {
             }
             for(var repaired:withExteriorChildren(repairedKeys))if(window.includes(repaired)){keys.add(repaired);batch.add(repaired);}
             while(keys.size()>StreamingWindow.MAX_KNOWN_NODES){var removed=keys.pollLast();batch.remove(removed);omitted++;}
-            return done&&upperRepairs.isEmpty()&&!previewScan.hasNext();
+            return enumerationComplete()&&upperRepairs.isEmpty();
         }
+        /** Existing keys are indexed even while live updates keep adding parent repairs. */
+        public boolean enumerationComplete(){return done&&!previewScan.hasNext();}
         public void forget(Set<LodNodeKey> removed){keys.removeAll(removed);batch.removeAll(removed);}
         private Set<LodNodeKey> current(Collection<LodNodeKey> source)throws IOException{
             var result=new HashSet<LodNodeKey>();for(var key:source)if(contains(key))result.add(key);return Set.copyOf(result);

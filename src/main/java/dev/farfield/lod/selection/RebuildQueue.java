@@ -32,11 +32,19 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
     private final NavigableSet<Entry> delayed=new TreeSet<>(Comparator.comparingLong((Entry e)->e.until).thenComparingLong(e->e.sequence));
     private final NavigableSet<Entry> ordered=new TreeSet<>(RANK);
     private ToDoubleFunction<LodNodeKey> priority=key->0;
+    private List<Entry> priorityPass=List.of();
+    private int priorityCursor;
+    private ToDoubleFunction<LodNodeKey> passPriority,nextPriority;
     private long tick,sequence;
     public void tick(long value){tick=value;while(!delayed.isEmpty()&&delayed.first().until<=tick){var e=delayed.pollFirst();e.until=0;ordered.add(e);readyAged.add(e);}}
     /** Delayed work owns metadata/age, but never consumes the per-frame ready scan. */
     public void defer(LodNodeKey key,long until){var e=entries.get(key);if(e==null)return;ordered.remove(e);readyAged.remove(e);delayed.remove(e);e.until=until>tick?until:0;if(e.until==0){ordered.add(e);readyAged.add(e);}else delayed.add(e);}
-    public void wake(LodNodeKey key){defer(key,tick);}
+    public void wake(LodNodeKey key){
+        var entry=entries.get(key);if(entry==null)return;
+        // Explicit native-loss/source-repair demand must not wait behind the tail
+        // of an incremental view pass with its old native-covered/offscreen rank.
+        ordered.remove(entry);entry.priority=priority.applyAsDouble(key);defer(key,tick);
+    }
     public int delayedCount(){return delayed.size();}
     @Override public int size(){return entries.size();}
     @Override public boolean contains(Object key){return entries.containsKey(key);}
@@ -71,7 +79,8 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
         entries.put(key,entry);ordered.add(entry);aged.add(entry);readyAged.add(entry);return previous==null;
     }
     @Override public boolean remove(Object key){var entry=entries.remove(key);if(entry==null)return false;ordered.remove(entry);aged.remove(entry);readyAged.remove(entry);delayed.remove(entry);return true;}
-    @Override public void clear(){entries.clear();ordered.clear();aged.clear();readyAged.clear();delayed.clear();priority=key->0;sequence=0;}
+    @Override public void clear(){entries.clear();ordered.clear();aged.clear();readyAged.clear();delayed.clear();priority=key->0;sequence=0;
+        priorityPass=List.of();priorityCursor=0;passPriority=nextPriority=null;}
     @Override public Iterator<LodNodeKey> iterator(){
         var iterator=entries.values().iterator();
         return new Iterator<>(){
@@ -84,10 +93,33 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
     /** The client thread re-ranks the whole queue: entries whose rank moved are reinserted,
      * and a broad change is one sort with a linear rebuild of the ranked set. */
     public void prioritize(ToDoubleFunction<LodNodeKey> next){
+        priorityPass=List.of();priorityCursor=0;passPriority=nextPriority=null;
         priority=Objects.requireNonNull(next);ordered.clear();var ranked=new ArrayList<Entry>();
         for(var entry:entries.values()){entry.priority=next.applyAsDouble(entry.key);if(entry.until==0)ranked.add(entry);}
         ranked.sort(RANK);ordered.addAll(new Sorted(ranked));
     }
+    /** Coalesces view changes without restarting an in-progress pass and starving its tail. */
+    public void beginPrioritize(ToDoubleFunction<LodNodeKey> next){
+        priority=Objects.requireNonNull(next);
+        if(priorityCursor<priorityPass.size()){nextPriority=next;return;}
+        priorityPass=new ArrayList<>(entries.values());priorityCursor=0;passPriority=next;
+    }
+    /** Current order stays usable while a bounded rotating pass updates ranks in place. */
+    public int prioritizeStep(int limit,long nanos){
+        if(limit<1||nanos<1)throw new IllegalArgumentException("Positive ranking bounds required");
+        long started=System.nanoTime();int visited=0;
+        while(priorityCursor<priorityPass.size()&&visited<limit&&(visited==0||System.nanoTime()-started<nanos)){
+            var entry=priorityPass.get(priorityCursor++);visited++;
+            if(entries.get(entry.key)!=entry)continue;
+            ordered.remove(entry);entry.priority=passPriority.applyAsDouble(entry.key);if(entry.until==0)ordered.add(entry);
+        }
+        if(priorityCursor==priorityPass.size()){
+            priorityPass=List.of();priorityCursor=0;passPriority=null;
+            if(nextPriority!=null){var next=nextPriority;nextPriority=null;beginPrioritize(next);}
+        }
+        return visited;
+    }
+    public boolean prioritizing(){return priorityCursor<priorityPass.size();}
     /** TreeSet builds from a SortedSet with its own comparator in linear time; only size and iteration are read. */
     private static final class Sorted extends AbstractSet<Entry> implements SortedSet<Entry> {
         private final List<Entry> entries;

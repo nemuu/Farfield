@@ -4,6 +4,7 @@ import dev.farfield.FarField;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.UUID;
+import java.util.Map;
 import java.util.stream.Collectors;
 import net.minecraft.client.Minecraft;
 import net.neoforged.fml.ModList;
@@ -45,6 +46,11 @@ public final class ResourceCacheIdentity {
             default -> reportedVersion;
         };
     }
+    /** Transport and diagnostics contribute no model interpretation; actual assets are always hashed separately. */
+    static String modelMods(Map<String,String> mods){
+        return mods.entrySet().stream().filter(mod->!mod.getKey().equals("farfield_smoke")&&!mod.getKey().equals("farfield_server"))
+                .map(mod->mod.getKey()+"="+modelVersion(mod.getKey(),mod.getValue())).sorted().collect(Collectors.joining("\n"));
+    }
 
     /** Called once after each model bake, before the next world tick can publish cached geometry. */
     public static void resourcesReloaded() {
@@ -75,12 +81,7 @@ public final class ResourceCacheIdentity {
                             }
                         });
             }
-            String mods = ModList.get().getMods().stream()
-                    // The isolated diagnostic has no resource inputs of its own;
-                    // omitting it lets a copied user cache be profiled unchanged.
-                    .filter(mod -> !mod.getModId().equals("farfield_smoke"))
-                    .map(mod -> mod.getModId() + "=" + modelVersion(mod.getModId(),mod.getVersion().toString()))
-                    .sorted().collect(Collectors.joining("\n"));
+            String mods = modelMods(ModList.get().getMods().stream().collect(Collectors.toMap(mod->mod.getModId(),mod->mod.getVersion().toString())));
             current = ResourceFingerprint.compute("farfield-model-cache-0.7\n" + mods, inputs, 512L * 1024 * 1024);
         } catch (IOException | RuntimeException error) {
             // Never reuse an unverified geometry cache after an incomplete read.

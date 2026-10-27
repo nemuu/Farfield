@@ -7,7 +7,7 @@ import java.util.concurrent.*;
 
 /** Coalesced, bounded ownership of the budget tree; planning never runs on the render thread. */
 final class RefinementService implements AutoCloseable {
-    record Result(long revision, long budget, RefinementPlanner.Plan plan, GeometryCachePlan.Retention residency, List<LodNodeKey> uploadOrder,
+    record Result(long revision, long budget, RefinementPlanner.Plan plan, GeometryCachePlan.Retention residency, List<LodNodeKey> uploadOrder, List<LodNodeKey> retirementOrder, Set<LodNodeKey> ready,
                   ScreenSpaceView view, long nanos) {}
     private final ExecutorService worker=Executors.newSingleThreadExecutor(task->{var t=new Thread(task,"FarField refinement planning");t.setDaemon(true);return t;});
     private final RefinementPlanner planner=new RefinementPlanner(GpuHierarchy.ROOT_LEVEL);
@@ -26,6 +26,19 @@ final class RefinementService implements AutoCloseable {
     private Set<LodNodeKey> uploadReady=Set.of();
     private Set<LodNodeKey> directlyDrawn=Set.of();
     private final SubtreeCoverage readyCoverage=new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
+    private final GeometryUseHistory geometryUse=new GeometryUseHistory();
+    private final ReadyGeometryLedger readyGeometry=new ReadyGeometryLedger();
+    private boolean retirementRequested;
+    private RefinementPlanner.Plan corePlan;
+    private ScreenSpaceView coreView;
+    private Set<LodNodeKey> coreRecent=Set.of(),coreDrawn=Set.of();
+    private long coreBudget,coreEstimateRevision,planBuilds,planReuses;
+    private final java.util.concurrent.atomic.AtomicLong estimateRevision=new java.util.concurrent.atomic.AtomicLong();
+    private final Map<LodNodeKey,ScreenSpaceView.Demand> demandCache=new HashMap<>();
+    private ScreenSpaceView demandView;
+    private ScreenSpaceView.Demand demand(LodNodeKey key,ScreenSpaceView current){
+        var value=demandCache.get(key);if(value==null){value=current.classify(key,errors.getOrDefault(key,0));demandCache.put(key,value);}return value;
+    }
     private Set<LodNodeKey> observedReady=Set.of();
     private static final boolean COMPACT_FALLBACKS=!"false".equals(System.getProperty("farfield.compactFallbacks"));
     private Set<LodNodeKey> restoredTargets;
@@ -50,7 +63,19 @@ final class RefinementService implements AutoCloseable {
     static final int UNDERLAY_MAX_LEVEL=GpuHierarchy.ROOT_LEVEL;
     static boolean underlay(LodNodeKey key,boolean estimate){return key.level()>0&&(PROGRESSIVE||ESTIMATE_UNDERLAY&&estimate&&key.level()<=3);}
     private final Set<LodNodeKey> estimates=java.util.concurrent.ConcurrentHashMap.newKeySet();
-    void estimate(LodNodeKey key,boolean estimate){if(estimate)estimates.add(key);else estimates.remove(key);}
+    void estimate(LodNodeKey key,boolean estimate){
+        boolean changed=estimate?estimates.add(key):estimates.remove(key);if(!changed)return;estimateRevision.incrementAndGet();
+        synchronized(this){if(!closed&&view!=null){requested++;if(!running){running=true;worker.execute(this::drain);}}}
+    }
+    long plansBuilt(){return planBuilds;}
+    long plansReused(){return planReuses;}
+    private boolean hiddenAdmission(LodNodeKey key,ScreenSpaceView current){
+        if(corePlan==null||corePlan.targets().contains(key))return false;
+        for(var parent=key;parent.level()<GpuHierarchy.ROOT_LEVEL;){parent=parent.parent();
+            if(corePlan.targets().contains(parent)&&!demand(parent,current).refine())return true;
+        }
+        return false;
+    }
     synchronized void sourceAvailable(Collection<LodNodeKey> keys,boolean available){
         if(!closed)for(var key:keys)availabilityChanges.put(key,available);
     }
@@ -73,11 +98,16 @@ final class RefinementService implements AutoCloseable {
     }
     /** Seed only a verified compatible resource transition; exact new costs still enforce the cap. */
     synchronized void restoreTargets(Set<LodNodeKey> targets){if(!closed)restoredTargets=Set.copyOf(targets);}
+    /** Actual allocation pressure requests an order; ample capacity needs no cold-node sort. */
+    synchronized void requestRetirement(){
+        if(closed||view==null||retirementRequested)return;retirementRequested=true;requested++;
+        if(!running){running=true;worker.execute(this::drain);}
+    }
     private void drain(){
         var previous=latest;Set<LodNodeKey> retained=previous==null?Set.of():previous.plan().targets();
         try {
             for(;;){
-                Map<LodNodeKey,Long> batch;Map<LodNodeKey,Integer> errorBatch;Map<LodNodeKey,Boolean> availableBatch;boolean resetSources;ScreenSpaceView current;long cap,version,workEpoch;Set<LodNodeKey> used,restored,ready,drawn;
+                Map<LodNodeKey,Long> batch;Map<LodNodeKey,Integer> errorBatch;Map<LodNodeKey,Boolean> availableBatch;boolean resetSources,needRetirement;ScreenSpaceView current;long cap,version,workEpoch;Set<LodNodeKey> used,restored,ready,drawn;
                 synchronized(this){
                     if(closed||completed==requested){running=false;notifyAll();return;}
                     workEpoch=epoch;version=requested;cap=budget;current=view;used=recent;batch=changes;changes=new HashMap<>();
@@ -86,19 +116,34 @@ final class RefinementService implements AutoCloseable {
                     availableBatch=availabilityChanges;availabilityChanges=new HashMap<>();
                     resetSources=resetAvailability;resetAvailability=false;
                     restored=restoredTargets;restoredTargets=null;
+                    needRetirement=retirementRequested;retirementRequested=false;
                 }
                 // Clear only on a world/resource epoch, never on ordinary worker rescheduling.
                 if(plannerEpoch!=workEpoch){planner.clear();errors.clear();costs.clear();unavailable.clear();plannerEpoch=workEpoch;retained=Set.of();restoring=Set.of();restoringView=null;
-                    readyCoverage.clear();observedReady=Set.of();}
+                    readyCoverage.clear();observedReady=Set.of();geometryUse.clear();readyGeometry.clear();corePlan=null;coreView=null;demandCache.clear();demandView=null;}
+                if(demandView!=current){demandCache.clear();demandView=current;}
+                long estimateVersion=estimateRevision.get();
+                boolean coreDirty=corePlan==null||coreView!=current||coreBudget!=cap||!coreRecent.equals(used)||!coreDrawn.equals(drawn)
+                        ||coreEstimateRevision!=estimateVersion||restored!=null||!restoring.isEmpty()||resetSources;
+                if(!coreDirty){
+                    var changedKeys=new HashSet<>(batch.keySet());changedKeys.addAll(errorBatch.keySet());changedKeys.addAll(availableBatch.keySet());
+                    for(var key:changedKeys)if(!hiddenAdmission(key,current)){coreDirty=true;break;}
+                }
                 if(resetSources)unavailable.clear();
                 availableBatch.forEach((key,available)->{if(available)unavailable.remove(key);else unavailable.add(key);});
                 if(restored!=null){restoring=restored;restoringView=restored.isEmpty()?null:current;restoringBudget=cap;}
                 else if(!restoring.isEmpty()&&(cap!=restoringBudget||!current.similar(restoringView))){restoring=Set.of();restoringView=null;}
+                // A hot checkpoint may name a record already absent from storage.
+                // Waiting for that cost forever would keep progressive admission disabled.
+                boolean missingRestoration=restored!=null?restoring.stream().anyMatch(unavailable::contains)
+                        :availableBatch.entrySet().stream().anyMatch(e->!e.getValue()&&restoring.contains(e.getKey()));
+                if(missingRestoration){restoring=Set.of();restoringView=null;}
                 // A source removal cancels the old working-set hint. It must not make
                 // newly arriving data bypass fresh admission after an edit or eviction.
                 if(!restoring.isEmpty())for(var e:batch.entrySet())if(e.getValue()<0&&restoring.contains(e.getKey())){restoring=Set.of();restoringView=null;break;}
+                for(var e:errorBatch.entrySet())if(errors.getOrDefault(e.getKey(),0).intValue()!=e.getValue())demandCache.remove(e.getKey());
                 errors.putAll(errorBatch);
-                for(var e:batch.entrySet())if(e.getValue()<0){planner.remove(e.getKey());errors.remove(e.getKey());costs.remove(e.getKey());}
+                for(var e:batch.entrySet())if(e.getValue()<0){planner.remove(e.getKey());errors.remove(e.getKey());costs.remove(e.getKey());demandCache.remove(e.getKey());}
                     else {planner.put(e.getKey(),e.getValue());costs.put(e.getKey(),e.getValue());
                         // Costs can arrive after the immutable ready snapshot was
                         // observed. Reconcile new/recreated nodes even without a set diff.
@@ -112,36 +157,52 @@ final class RefinementService implements AutoCloseable {
                 if(!restoring.isEmpty())retained=restoring;
                 boolean restorationReady=!restoring.isEmpty()&&errors.keySet().containsAll(restoring);
                 if(ready!=observedReady){
+                    var changedReady=new HashSet<LodNodeKey>();
                     if(ready instanceof SceneSet<LodNodeKey> snapshot)snapshot.changesFrom(SceneSet.copyOf(observedReady),(key,present)->{
-                        readyCoverage.set(key,present);planner.ready(key,present);
+                        readyCoverage.set(key,present);planner.ready(key,present);changedReady.add(key);
                     });
                     else {
-                        for(var key:observedReady)if(!ready.contains(key))planner.ready(key,false);
-                        for(var key:ready)if(!observedReady.contains(key))planner.ready(key,true);
+                        for(var key:observedReady)if(!ready.contains(key)){planner.ready(key,false);changedReady.add(key);}
+                        for(var key:ready)if(!observedReady.contains(key)){planner.ready(key,true);changedReady.add(key);}
                         readyCoverage.replace(ready);
                     }
+                    if(!coreDirty)for(var key:changedReady)if(!hiddenAdmission(key,current)){coreDirty=true;break;}
                     observedReady=ready;
                 }
-                long start=System.nanoTime();var plan=planner.plan(ResidencyAdmission.fillLimit(cap),cap,retained,
-                        key->RecentDraws.priority(current,key,errors.getOrDefault(key,0),used),
-                        key->current.refine(key,errors.getOrDefault(key,0)),
-                        (key,cost)->RecentDraws.retain(current.streamingPriority(key,errors.getOrDefault(key,0),cost),used.contains(key)),
+                long start=System.nanoTime();var plan=corePlan;
+                if(coreDirty){plan=planner.plan(ResidencyAdmission.fillLimit(cap),cap,retained,
+                        key->demand(key,current).sourcePriority(),
+                        key->demand(key,current).refine(),
+                        (key,cost)->RecentDraws.retain(demand(key,current).streamingPriority(cost),used.contains(key)),
                         key->!unavailable.contains(key),
                         key->COMPACT_FALLBACKS&&!drawn.contains(key)&&readyCoverage.descendantsCover(key),
-                        key->(PROGRESSIVE||ESTIMATE_BASE)&&estimates.contains(key),key->restoring.isEmpty()&&underlay(key,estimates.contains(key)));
+                        key->(PROGRESSIVE||ESTIMATE_BASE)&&estimates.contains(key),key->underlay(key,estimates.contains(key)));
                 // Visibility governs new work; real current-source GPU residency
                 // can occupy remaining capacity without an offscreen expiry timer.
                 var requests=new LinkedHashSet<LodNodeKey>();
-                for(var key:plan.sourceRequests())if(current.visible(key.parent()))requests.add(key);
+                for(var key:plan.sourceRequests())if(demand(key.parent(),current).visible())requests.add(key);
                 if(requests.size()!=plan.sourceRequests().size())plan=new RefinementPlanner.Plan(plan.targets(),plan.bytes(),plan.completeGroups(),plan.deferredGroups(),Set.copyOf(requests),plan.coverageBytes(),plan.sourceGaps(),plan.status());
-                var residency=GeometryCachePlan.retain(plan,cap,ready,costs,errors,readyCoverage,current,used);
+                corePlan=plan;coreView=current;coreBudget=cap;coreRecent=used;coreDrawn=drawn;coreEstimateRevision=estimateVersion;planBuilds++;
+                }else planReuses++;
+                var codeChanges=new HashSet<>(errorBatch.keySet());codeChanges.addAll(batch.keySet());
+                readyGeometry.update(ready,costs,errors,batch.keySet(),codeChanges);
+                var residency=readyGeometry.retain(plan.targets(),cap);
+                if(residency==null)residency=GeometryCachePlan.retain(plan,cap,ready,costs,errors,readyCoverage,current,used);
+                geometryUse.observe(ready,drawn);
+                var activeTargets=plan.targets();
+                var cold=needRetirement||readyGeometry.needsSpace(plan,cap)?geometryUse.coldOrder(ready,activeTargets,current,key->{
+                    if(readyCoverage.descendantsCover(key))return true;
+                    for(var parent=key;parent.level()<GpuHierarchy.ROOT_LEVEL;){parent=parent.parent();if(activeTargets.contains(parent)&&ready.contains(parent))return true;}
+                    return false;
+                },512):List.<LodNodeKey>of();
                 // Rank only immutable keys/costs here. Scene meshes and GPU ownership stay on the render thread.
                 var order=uploadOrder(plan.targets(),current,used,ready);
                 var published=latest;
                 List<LodNodeKey> uploads=published!=null&&published.uploadOrder().equals(order)?published.uploadOrder():List.copyOf(order);
+                List<LodNodeKey> retirement=published!=null&&published.retirementOrder().equals(cold)?published.retirementOrder():cold;
                 long nanos=System.nanoTime()-start;
                 synchronized(this){
-                    if(workEpoch==epoch&&!closed){latest=new Result(++revision,cap,plan,residency,uploads,current,nanos);retained=plan.targets();completed=version;
+                    if(workEpoch==epoch&&!closed){latest=new Result(++revision,cap,plan,residency,uploads,retirement,ready,current,nanos);retained=plan.targets();completed=version;
                         if(restorationReady){restoring=Set.of();restoringView=null;}}
                 }
             }
@@ -159,7 +220,8 @@ final class RefinementService implements AutoCloseable {
                 return RecentDraws.retain(current.workPriority(parent,errors.getOrDefault(parent,0),bytes),used.contains(parent));
             });
         }
-        order.sort(Comparator.comparingInt(LodNodeKey::level).reversed()
+        order.sort(Comparator.comparingDouble(current::sourcePriority)
+                .thenComparing(Comparator.comparingInt(LodNodeKey::level).reversed())
                 .thenComparingDouble(key->ranks.get(key.level()<GpuHierarchy.ROOT_LEVEL?key.parent():key))
                 .thenComparingInt(key->key.x()>>1).thenComparingInt(key->key.y()>>1).thenComparingInt(key->key.z()>>1)
                 .thenComparingInt(LodNodeKey::x).thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z));
@@ -167,7 +229,7 @@ final class RefinementService implements AutoCloseable {
     }
     Result latest(){return latest;}
     Throwable failure(){return failure;}
-    synchronized void clear(){epoch++;changes.clear();errorChanges.clear();availabilityChanges.clear();resetAvailability=false;view=null;recent=uploadReady=directlyDrawn=Set.of();restoredTargets=null;latest=null;failure=null;requested=completed=0;}
+    synchronized void clear(){epoch++;changes.clear();errorChanges.clear();availabilityChanges.clear();resetAvailability=retirementRequested=false;view=null;recent=uploadReady=directlyDrawn=Set.of();estimates.clear();estimateRevision.incrementAndGet();restoredTargets=null;latest=null;failure=null;requested=completed=0;}
     synchronized boolean idle(){return !running;}
     synchronized void awaitIdle(long millis)throws InterruptedException{
         long end=System.nanoTime()+millis*1_000_000L;while(running&&System.nanoTime()<end)wait(Math.max(1,(end-System.nanoTime())/1_000_000L));

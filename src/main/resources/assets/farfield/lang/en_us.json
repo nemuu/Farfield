@@ -4,7 +4,7 @@
   "farfield.settings.capture": "Capture terrain: %s",
   "farfield.settings.distance": "Load: %s chunks",
   "farfield.settings.visible_distance": "View: %s chunks",
-  "farfield.settings.nodes": "Cached nodes: %s",
+  "farfield.settings.nodes": "Manual node quota: %s",
   "farfield.settings.memory": "CPU geometry budget: %s MiB",
   "farfield.settings.refresh": "Refresh: %s s",
   "farfield.settings.defaults": "Defaults",
@@ -37,10 +37,10 @@
   "farfield.sodium.visible_distance.value": "%s chunks",
   "farfield.sodium.distance.value": "%s chunks",
   "farfield.sodium.nodes": "Resident node limit",
-  "farfield.sodium.nodes.tooltip": "Maximum number of non-empty terrain nodes kept ready on the CPU. Memory limits also apply.",
+  "farfield.sodium.nodes.tooltip": "Zero uses charged CPU bytes for meshes, upload payloads and node state, with no additional node-count quota. A nonzero value adds a manual non-empty CPU node quota. GPU residency has separate memory and node-table capacities.",
   "farfield.sodium.nodes.value": "%s nodes",
   "farfield.sodium.memory": "CPU geometry budget",
-  "farfield.sodium.memory.tooltip": "Memory budget for resident CPU geometry. This does not set the GPU or the whole game's memory budget.",
+  "farfield.sodium.memory.tooltip": "Estimated byte budget for resident CPU meshes, upload payloads and node state. Lightweight CPU state for GPU-only nodes is still charged. This is not the whole game heap or GPU memory.",
   "farfield.sodium.memory.value": "%s MiB",
   "farfield.sodium.sections": "Capture effort",
   "farfield.sodium.sections.tooltip": "Controls native terrain intake and preparation of LOD rebuilds. Higher values can fill the cache faster; client-thread time and memory budgets still apply.",
@@ -330,5 +330,8 @@
   "farfield.monitor.native.progress": "This session: %s core observations accepted · %s core saves completed",
   "farfield.monitor.native.wait": "Awaiting save (including active) %s · active %s sections · core buffer %s / %s MiB",
   "farfield.monitor.native.gaps": "Unaccepted before unload %s · queue refusals %s · encoding/persistence failures %s",
-  "farfield.monitor.native.saved": "Core store: %s sections · %s complete columns (excludes legacy; not displayed coverage)"
+  "farfield.monitor.native.saved": "Core store: %s sections · %s complete columns (excludes legacy; not displayed coverage)",
+  "farfield.settings.nodes.auto": "Node limit: Auto (memory budget)",
+  "farfield.monitor.nodes_auto": "%s · Auto",
+  "farfield.monitor.nodes_auto_scope": "CPU byte budget including node state; no extra count quota; GPU residency is separate"
 }

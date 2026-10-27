@@ -108,9 +108,55 @@ public final class WorldFactsStorage implements AutoCloseable {
     public Optional<SourceNeighborhood> loadNeighborhood(LodNodeKey key)throws IOException {return loadNeighborhood(key,false);}
     /** Rebuild-only snapshot: a proven empty center needs no halo. Never use it to export source facts. */
     public Optional<SourceNeighborhood> loadRebuildNeighborhood(LodNodeKey key)throws IOException {return loadNeighborhood(key,true);}
+    private record HashCheck(LodNodeKey key,long revision,String hash,WorldSectionFacts facts) {}
+    private record VerifiedSource(LodNodeKey key,long revision,String hash) {}
+    public static final class ValidationReceipt {
+        private final List<VerifiedSource> sources;
+        private ValidationReceipt(List<VerifiedSource> sources){this.sources=List.copyOf(sources);}
+    }
+    public static final class ValidationFailure extends IOException {
+        private final LodNodeKey key;private final long revision;
+        private ValidationFailure(HashCheck check){super("Facts content mismatch: "+check.key);key=check.key;revision=check.revision;}
+    }
+    /** Detached input: CRC, bounds and identity were checked by the owner. Canonical hashing is pure worker work. */
+    public static final class RebuildRead {
+        private final SourceNeighborhood source;private final List<HashCheck> checks;
+        private volatile boolean verified;
+        private RebuildRead(SourceNeighborhood source,List<HashCheck> checks){this.source=source;this.checks=List.copyOf(checks);verified=checks.isEmpty();}
+        public long revision(){return source.revision();}
+        public long estimatedBytes(){return source.estimatedBytes()+128L*checks.size();}
+        public boolean verified(){return verified;}
+        public SourceNeighborhood source(){if(!verified)throw new IllegalStateException("Source content has not been verified");return source;}
+        public ValidationReceipt receipt(){
+            if(!verified)throw new IllegalStateException("Source content has not been verified");
+            return new ValidationReceipt(checks.stream().map(check->new VerifiedSource(check.key,check.revision,check.hash)).toList());
+        }
+        public SourceNeighborhood verify()throws IOException{
+            for(var check:checks)if(!check.facts.contentHash().equals(check.hash))throw new ValidationFailure(check);
+            verified=true;return source;
+        }
+    }
+    public Optional<RebuildRead> snapshotRebuildNeighborhood(LodNodeKey key)throws IOException{
+        var checks=new ArrayList<HashCheck>();return loadNeighborhood(key,true,checks).map(source->new RebuildRead(source,checks));
+    }
+    /** Owner only: a worker cannot certify a later source revision. */
+    public void acceptVerified(RebuildRead read)throws IOException{
+        ensureOpen();if(!read.verified())throw new IllegalArgumentException("Unverified read");
+        acceptVerified(read.receipt());
+    }
+    public void acceptVerified(ValidationReceipt receipt)throws IOException{
+        ensureOpen();if(HASH_MEMO)for(var check:receipt.sources){var now=metadata(check.key);
+            if(now!=null&&now.revision==check.revision&&now.hash.equals(check.hash))verifiedRevisions.put(check.key,check.revision);}
+    }
+    public void rejectValidation(ValidationFailure failure)throws IOException{
+        ensureOpen();var now=metadata(failure.key);if(now!=null&&now.revision==failure.revision)reject(failure.key);
+    }
     private Optional<SourceNeighborhood> loadNeighborhood(LodNodeKey key,boolean emptyShortcut)throws IOException {
+        return loadNeighborhood(key,emptyShortcut,null);
+    }
+    private Optional<SourceNeighborhood> loadNeighborhood(LodNodeKey key,boolean emptyShortcut,List<HashCheck> checks)throws IOException {
         ensureOpen();validateKey(key);
-        var center=readSource(key);if(center==null)return Optional.empty();
+        var center=readSource(key,checks);if(center==null)return Optional.empty();
         var cores=new LinkedHashMap<LodNodeKey,CoreSectionSource>();var old=new LinkedHashMap<LodNodeKey,WorldSectionFacts>();
         if(center.core!=null)cores.put(key,center.core);else old.put(key,center.facts);
         if(emptyShortcut&&(center.core!=null?center.core.hasKnownAirCore():center.facts.hasKnownAirCore())){
@@ -126,13 +172,13 @@ public final class WorldFactsStorage implements AutoCloseable {
                 if(at.originBlockY()<minY||(long)at.originBlockY()+16>(long)minY+height)continue;
                 var meta=metadata(at);if(meta==null)continue;
                 if(!meta.core){legacyKeys.add(at);continue;}
-                var item=readSource(at);if(item==null)continue;
+                var item=readSource(at,checks);if(item==null)continue;
                 owned=Math.addExact(owned,item.core!=null?item.core.estimatedBytes():item.facts.estimatedBytes());
                 if(owned>32L*1024*1024)throw new IOException("Source neighborhood exceeds work bound");
                 if(item.core!=null)cores.put(at,item.core);else old.put(at,item.facts);
             }
             if(!cores.isEmpty())for(var at:legacyKeys){
-                var item=readSource(at);if(item==null)continue;
+                var item=readSource(at,checks);if(item==null)continue;
                 owned=Math.addExact(owned,item.facts.estimatedBytes());
                 if(owned>32L*1024*1024)throw new IOException("Source neighborhood exceeds work bound");
                 old.put(at,item.facts);
@@ -141,9 +187,12 @@ public final class WorldFactsStorage implements AutoCloseable {
         return Optional.of(new SourceNeighborhood(key,database.nodeStamp(key),cores,old));
     }
     private StoredSource readSource(LodNodeKey key)throws IOException {
-        try{return readSourceRecord(key);}catch(IOException failure){reject(key);throw failure;}
+        return readSource(key,null);
     }
-    private StoredSource readSourceRecord(LodNodeKey key)throws IOException {
+    private StoredSource readSource(LodNodeKey key,List<HashCheck> checks)throws IOException {
+        try{return readSourceRecord(key,checks);}catch(IOException failure){reject(key);throw failure;}
+    }
+    private StoredSource readSourceRecord(LodNodeKey key,List<HashCheck> checks)throws IOException {
         SourceMeta meta=metadata(key);
         if(meta!=null&&meta.core&&!rejectedKeys.contains(key)){
             var cached=coreCache.get(key);if(cached!=null&&cached.revision==meta.revision){coreReadHits++;return cached;}
@@ -172,9 +221,13 @@ public final class WorldFactsStorage implements AutoCloseable {
             if(input.read()!=-1)throw new IOException("Trailing facts data");
             boolean verified=HASH_MEMO&&Objects.equals(verifiedRevisions.get(key),meta.revision);
             if(verified)facts.assumeContentHash(meta.hash);
-            if(!key.equals(facts.key())||facts.dimensionMinY()!=minY||facts.dimensionHeight()!=height||!verified&&!facts.contentHash().equals(meta.hash))
+            if(!key.equals(facts.key())||facts.dimensionMinY()!=minY||facts.dimensionHeight()!=height)
                 throw new IOException("Facts identity/content mismatch");
-            if(HASH_MEMO)verifiedRevisions.put(key,meta.revision);
+            if(!verified){
+                if(checks!=null)checks.add(new HashCheck(key,meta.revision,meta.hash,facts));
+                else if(!facts.contentHash().equals(meta.hash))throw new IOException("Facts identity/content mismatch");
+            }
+            if(HASH_MEMO&&(verified||checks==null))verifiedRevisions.put(key,meta.revision);
             return new StoredSource(meta.revision,null,facts);
         }catch(IllegalArgumentException invalid){throw new IOException("Invalid facts data",invalid);}
     }

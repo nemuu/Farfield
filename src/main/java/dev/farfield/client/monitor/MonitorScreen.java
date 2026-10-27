@@ -247,7 +247,7 @@ public final class MonitorScreen extends Screen {
         draftStatus=!draft.valid()?MonitorPaint.t("invalid"):changes==0?MonitorPaint.t("unchanged"):MonitorPaint.t("changes",changes);
         if(draft.valid()&&session.snapshot()!=null){var s=session.snapshot();
             if(draft.value(BudgetDraft.Field.CPU)*1048576L<s.terrain().bytes()||draft.value(BudgetDraft.Field.GPU)*1048576L<s.geometry().bytes()
-                    ||draft.value(BudgetDraft.Field.NODES)<s.terrain().nonEmpty())draftStatus=MonitorPaint.t("lower_budget");
+                    ||draft.value(BudgetDraft.Field.NODES)>0&&draft.value(BudgetDraft.Field.NODES)<s.terrain().nonEmpty())draftStatus=MonitorPaint.t("lower_budget");
             if(s.memory().heapMax()>0&&draft.value(BudgetDraft.Field.CPU)*1048576L>s.memory().baseLimit())
                 draftStatus=MonitorPaint.t("heap.draft",MonitorPaint.mib(s.memory().heapMax()),MonitorPaint.mib(s.memory().baseLimit()));
         }
@@ -379,8 +379,10 @@ public final class MonitorScreen extends Screen {
         if(executingButton!=null)executingButton.setMessage(MonitorPaint.executing(s));
         metricValues[0]=Component.literal(MonitorPaint.memory(s.terrain().bytes(),s.terrain().budget()));
         metricValues[1]=Component.literal(MonitorPaint.memory(s.geometry().bytes(),s.geometry().budget()));
-        metricValues[2]=Component.literal(s.terrain().nonEmpty()+" / "+s.terrain().nodeLimit());
         var config=FarFieldClient.currentConfig();
+        metricValues[2]=config.maxResidentTiles()==0?MonitorPaint.t("nodes_auto",s.terrain().nonEmpty())
+                :Component.literal(s.terrain().nonEmpty()+" / "+s.terrain().nodeLimit());
+        metricNotes[2]=config.maxResidentTiles()==0?MonitorPaint.t("nodes_auto_scope"):MonitorPaint.t("nodes_scope");
         heading=brand.copy().append(" · ").append(MonitorPaint.visibleDistance(false));
         var supply=pregeneration.snapshot().supply();if(supply!=null&&innerWidth>=430)heading=heading.copy().append(" · ").append(MonitorPaint.t("supply.distance",supply.radius()));
         context=MonitorPaint.loaded(s);
@@ -434,7 +436,8 @@ public final class MonitorScreen extends Screen {
             if(wide)MonitorPaint.text(g,font,metricNotes[i],cx+6,cy+31,MonitorPaint.SUB,cardWidth-12);
             long used=s==null?0:i==0?s.terrain().bytes():i==1?s.geometry().bytes():s.terrain().nonEmpty();
             long budget=s==null?1:i==0?s.terrain().budget():i==1?s.geometry().budget():s.terrain().nodeLimit();
-            MonitorPaint.meter(g,cx+6,cy+(wide?43:17),cardWidth-12,used,budget,i==1?MonitorPaint.GPU:MonitorPaint.ACCENT);
+            if(i!=2||s==null||s.terrain().nodeLimit()>0)
+                MonitorPaint.meter(g,cx+6,cy+(wide?43:17),cardWidth-12,used,budget,i==1?MonitorPaint.GPU:MonitorPaint.ACCENT);
         }
         int chartY=y+(wide?69:100),chartHeight=bodyY+bodyHeight-chartY-23;
         if(chartHeight>=50){

@@ -7,6 +7,9 @@ import java.util.function.BiPredicate;
 
 /** Worker-local palette IDs and light, including the one-cell face-sampling border. */
 final class NumericBakeInput implements AutoCloseable {
+    private static final boolean PROFILE_LIGHT=Boolean.getBoolean("farfield.profileBakeCells");
+    private static final java.util.concurrent.atomic.LongAdder LIGHT_SAMPLES=new java.util.concurrent.atomic.LongAdder(),UNIFORM_SAMPLES=new java.util.concurrent.atomic.LongAdder();
+    static java.util.Map<String,Long> lightSamples(){return java.util.Map.of("cellLightSamples",LIGHT_SAMPLES.sum(),"cellUniformLightSamples",UNIFORM_SAMPLES.sum());}
     static final int UNKNOWN=-1, OUTSIDE=-2, WIDTH=18, PLANE=WIDTH*WIDTH;
     private final int x,z,y,height;
     private final long[] cells;
@@ -85,6 +88,11 @@ final class NumericBakeInput implements AutoCloseable {
     }
     static int coreIndex(int x,int y,int z){return x+1+(z+1)*WIDTH+(y+1)*PLANE;}
     long combinedLight(int index,int emission,boolean full){
+        if(PROFILE_LIGHT&&(index&63)==0){
+            LIGHT_SAMPLES.increment();int center=light(cells[index]);
+            if(((center^light(cells[index-1]))|(center^light(cells[index+1]))|(center^light(cells[index-PLANE]))
+                    |(center^light(cells[index+PLANE]))|(center^light(cells[index-WIDTH]))|(center^light(cells[index+WIDTH])))==0)UNIFORM_SAMPLES.increment();
+        }
         return CellLight.combine(light(cells[index]),light(cells[index-1]),light(cells[index+1]),
                 light(cells[index-PLANE]),light(cells[index+PLANE]),light(cells[index-WIDTH]),light(cells[index+WIDTH]),emission,full);
     }
