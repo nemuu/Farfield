@@ -36,10 +36,14 @@ final class RefinementService implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLong estimateRevision=new java.util.concurrent.atomic.AtomicLong();
     private final Map<LodNodeKey,ScreenSpaceView.Demand> demandCache=new HashMap<>();
     private ScreenSpaceView demandView;
+    private long selectionEpoch;
+    private Set<LodNodeKey> selectionDrawn=Set.of();
     private ScreenSpaceView.Demand demand(LodNodeKey key,ScreenSpaceView current){
         var value=demandCache.get(key);if(value==null){value=current.classify(key,errors.getOrDefault(key,0));demandCache.put(key,value);}return value;
     }
     private Set<LodNodeKey> observedReady=Set.of();
+    private Set<LodNodeKey> uploadTargets=Set.of();
+    private SceneSet<LodNodeKey> uploadObservedReady=SceneSet.empty(),pendingUploads=SceneSet.empty();
     private static final boolean COMPACT_FALLBACKS=!"false".equals(System.getProperty("farfield.compactFallbacks"));
     private Set<LodNodeKey> restoredTargets;
     private long budget,epoch,requested,completed,revision;
@@ -69,6 +73,10 @@ final class RefinementService implements AutoCloseable {
     }
     long plansBuilt(){return planBuilds;}
     long plansReused(){return planReuses;}
+    long incrementalPlans(){return planner.incrementalPlans();}
+    long globalPlans(){return planner.globalPlans();}
+    long selectionNodes(){return planner.visitedNodes();}
+    long sourceCompetitionPlans(){return planner.sourceCompetitionPlans();}
     private boolean hiddenAdmission(LodNodeKey key,ScreenSpaceView current){
         if(corePlan==null||corePlan.targets().contains(key))return false;
         for(var parent=key;parent.level()<GpuHierarchy.ROOT_LEVEL;){parent=parent.parent();
@@ -120,9 +128,10 @@ final class RefinementService implements AutoCloseable {
                 }
                 // Clear only on a world/resource epoch, never on ordinary worker rescheduling.
                 if(plannerEpoch!=workEpoch){planner.clear();errors.clear();costs.clear();unavailable.clear();plannerEpoch=workEpoch;retained=Set.of();restoring=Set.of();restoringView=null;
-                    readyCoverage.clear();observedReady=Set.of();geometryUse.clear();readyGeometry.clear();corePlan=null;coreView=null;demandCache.clear();demandView=null;}
-                if(demandView!=current){demandCache.clear();demandView=current;}
+                    readyCoverage.clear();observedReady=Set.of();geometryUse.clear();readyGeometry.clear();corePlan=null;coreView=null;demandCache.clear();demandView=null;selectionDrawn=Set.of();uploadTargets=Set.of();uploadObservedReady=pendingUploads=SceneSet.empty();}
+                if(demandView!=current){demandCache.clear();demandView=current;selectionEpoch++;}
                 long estimateVersion=estimateRevision.get();
+                if(estimateVersion!=coreEstimateRevision||resetSources)selectionEpoch++;
                 boolean coreDirty=corePlan==null||coreView!=current||coreBudget!=cap||!coreRecent.equals(used)||!coreDrawn.equals(drawn)
                         ||coreEstimateRevision!=estimateVersion||restored!=null||!restoring.isEmpty()||resetSources;
                 if(!coreDirty){
@@ -131,6 +140,16 @@ final class RefinementService implements AutoCloseable {
                 }
                 if(resetSources)unavailable.clear();
                 availableBatch.forEach((key,available)->{if(available)unavailable.remove(key);else unavailable.add(key);});
+                for(var key:availableBatch.keySet())planner.invalidate(key);
+                if(drawn!=selectionDrawn){
+                    java.util.function.BiConsumer<LodNodeKey,Boolean> changed=(key,present)->{if(key.level()>0)planner.invalidate(key);};
+                    if(drawn instanceof SceneSet<LodNodeKey> snapshot)snapshot.changesFrom(SceneSet.copyOf(selectionDrawn),changed);
+                    else {
+                        for(var key:selectionDrawn)if(!drawn.contains(key))changed.accept(key,false);
+                        for(var key:drawn)if(!selectionDrawn.contains(key))changed.accept(key,true);
+                    }
+                    selectionDrawn=drawn;
+                }
                 if(restored!=null){restoring=restored;restoringView=restored.isEmpty()?null:current;restoringBudget=cap;}
                 else if(!restoring.isEmpty()&&(cap!=restoringBudget||!current.similar(restoringView))){restoring=Set.of();restoringView=null;}
                 // A hot checkpoint may name a record already absent from storage.
@@ -141,7 +160,7 @@ final class RefinementService implements AutoCloseable {
                 // A source removal cancels the old working-set hint. It must not make
                 // newly arriving data bypass fresh admission after an edit or eviction.
                 if(!restoring.isEmpty())for(var e:batch.entrySet())if(e.getValue()<0&&restoring.contains(e.getKey())){restoring=Set.of();restoringView=null;break;}
-                for(var e:errorBatch.entrySet())if(errors.getOrDefault(e.getKey(),0).intValue()!=e.getValue())demandCache.remove(e.getKey());
+                for(var e:errorBatch.entrySet())if(errors.getOrDefault(e.getKey(),0).intValue()!=e.getValue()){demandCache.remove(e.getKey());planner.invalidate(e.getKey());}
                 errors.putAll(errorBatch);
                 for(var e:batch.entrySet())if(e.getValue()<0){planner.remove(e.getKey());errors.remove(e.getKey());costs.remove(e.getKey());demandCache.remove(e.getKey());}
                     else {planner.put(e.getKey(),e.getValue());costs.put(e.getKey(),e.getValue());
@@ -159,18 +178,18 @@ final class RefinementService implements AutoCloseable {
                 if(ready!=observedReady){
                     var changedReady=new HashSet<LodNodeKey>();
                     if(ready instanceof SceneSet<LodNodeKey> snapshot)snapshot.changesFrom(SceneSet.copyOf(observedReady),(key,present)->{
-                        readyCoverage.set(key,present);planner.ready(key,present);changedReady.add(key);
+                        readyCoverage.set(key,present);planner.ready(key,present);planner.invalidate(key);changedReady.add(key);
                     });
                     else {
-                        for(var key:observedReady)if(!ready.contains(key)){planner.ready(key,false);changedReady.add(key);}
-                        for(var key:ready)if(!observedReady.contains(key)){planner.ready(key,true);changedReady.add(key);}
+                        for(var key:observedReady)if(!ready.contains(key)){planner.ready(key,false);planner.invalidate(key);changedReady.add(key);}
+                        for(var key:ready)if(!observedReady.contains(key)){planner.ready(key,true);planner.invalidate(key);changedReady.add(key);}
                         readyCoverage.replace(ready);
                     }
                     if(!coreDirty)for(var key:changedReady)if(!hiddenAdmission(key,current)){coreDirty=true;break;}
                     observedReady=ready;
                 }
                 long start=System.nanoTime();var plan=corePlan;
-                if(coreDirty){plan=planner.plan(ResidencyAdmission.fillLimit(cap),cap,retained,
+                if(coreDirty){plan=planner.planIncremental(selectionEpoch,ResidencyAdmission.fillLimit(cap),cap,retained,
                         key->demand(key,current).sourcePriority(),
                         key->demand(key,current).refine(),
                         (key,cost)->RecentDraws.retain(demand(key,current).streamingPriority(cost),used.contains(key)),
@@ -209,10 +228,25 @@ final class RefinementService implements AutoCloseable {
         }catch(Throwable error){failure=error;synchronized(this){running=false;notifyAll();}}
     }
     private List<LodNodeKey> uploadOrder(Set<LodNodeKey> targets,ScreenSpaceView current,Set<LodNodeKey> used,Set<LodNodeKey> ready){
+        if(targets!=uploadTargets){
+            java.util.function.BiConsumer<LodNodeKey,Boolean> change=(key,present)->{
+                if(present&&!ready.contains(key))pendingUploads=pendingUploads.with(key);else if(!present)pendingUploads=pendingUploads.without(key);
+            };
+            if(targets instanceof IncrementalSet<LodNodeKey> snapshot)snapshot.changesFrom(uploadTargets,change);
+            else{
+                for(var key:uploadTargets)if(!targets.contains(key))change.accept(key,false);
+                for(var key:targets)if(!uploadTargets.contains(key))change.accept(key,true);
+            }
+            uploadTargets=targets;
+        }
+        var nextReady=SceneSet.copyOf(ready);
+        nextReady.changesFrom(uploadObservedReady,(key,present)->{
+            if(present)pendingUploads=pendingUploads.without(key);else if(targets.contains(key))pendingUploads=pendingUploads.with(key);
+        });
+        uploadObservedReady=nextReady;
         var ranks=new HashMap<LodNodeKey,Double>();
         var order=new ArrayList<LodNodeKey>();
-        for(var key:targets){
-            if(ready.contains(key))continue;
+        for(var key:pendingUploads){
             order.add(key);
             var group=key.level()<GpuHierarchy.ROOT_LEVEL?key.parent():key;
             ranks.computeIfAbsent(group,parent->{

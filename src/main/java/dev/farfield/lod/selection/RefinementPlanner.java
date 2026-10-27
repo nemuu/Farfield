@@ -24,7 +24,8 @@ public final class RefinementPlanner {
     private final Set<Node> roots=new HashSet<>();
     private static final class Node {
         final LodNodeKey key;final Node parent;final Node[] children=new Node[8];
-        long bytes=-1;int links,readyDescendants;boolean ready;double rank,workRank;
+        long bytes=-1;int links,readyDescendants,retainedDescendants;boolean ready,retained;double rank,workRank;
+        long change,wideChange,wideEpoch;int wideFlags;Wide wide;
         Node(LodNodeKey key,Node parent){this.key=key;this.parent=parent;}
     }
     public RefinementPlanner(int maxLevel){this.maxLevel=maxLevel;}
@@ -36,19 +37,127 @@ public final class RefinementPlanner {
         return n;
     }
     private static int octant(LodNodeKey k){return (k.x()&1)|((k.z()&1)<<1)|((k.y()&1)<<2);}
-    public void put(LodNodeKey key,long bytes){if(bytes<0)throw new IllegalArgumentException("Negative cost");node(key).bytes=bytes;}
+    public void put(LodNodeKey key,long bytes){
+        if(bytes<0)throw new IllegalArgumentException("Negative cost");var n=node(key);if(n.bytes==bytes)return;
+        n.bytes=bytes;if(wideRetained.contains(key))retained(n,true);touch(n);
+    }
     /** Current-source GPU membership changes incrementally, independently of the last view plan. */
     public void ready(LodNodeKey key,boolean present){
         Node n=nodes.get(key);if(n==null)return;
         if(n.ready==present)return;n.ready=present;
-        for(Node parent=n.parent;parent!=null;parent=parent.parent)parent.readyDescendants+=present?1:-1;
+        for(Node parent=n.parent;parent!=null;parent=parent.parent)parent.readyDescendants+=present?1:-1;touch(n);
     }
     public void remove(LodNodeKey key) {
-        Node n=nodes.get(key);if(n==null)return;ready(key,false);n.bytes=-1;
+        Node n=nodes.get(key);if(n==null)return;ready(key,false);retained(n,false);n.bytes=-1;touch(n);
         while(n.bytes<0&&n.links==0){nodes.remove(n.key);if(n.parent==null){roots.remove(n);break;}
             Node p=n.parent;p.children[octant(n.key)]=null;p.links--;n=p;}
     }
-    public void clear(){nodes.clear();roots.clear();}
+    public void clear(){nodes.clear();roots.clear();wideRetained=Set.of();wideTargets=null;widePlan=null;}
+    private static void touch(Node n){for(;n!=null;n=n.parent)n.change++;}
+    /** A predicate changed at this key (or a missing child's source availability changed). */
+    public void invalidate(LodNodeKey key){
+        for(;;){var n=nodes.get(key);if(n!=null){touch(n);return;}if(key.level()>=maxLevel)return;key=key.parent();}
+    }
+    private Set<LodNodeKey> wideRetained=Set.of();
+    private RefinementSnapshot wideTargets;
+    private Plan widePlan;
+    private long incrementalPlans,globalPlans,visitedNodes,sourceCompetitionPlans;
+    public long incrementalPlans(){return incrementalPlans;}
+    public long globalPlans(){return globalPlans;}
+    public long visitedNodes(){return visitedNodes;}
+    public long sourceCompetitionPlans(){return sourceCompetitionPlans;}
+    private static void retained(Node n,boolean present){
+        present&=n.bytes>=0;if(n.retained==present)return;n.retained=present;
+        for(var p=n.parent;p!=null;p=p.parent)p.retainedDescendants+=present?1:-1;touch(n);
+    }
+    private void retain(Set<LodNodeKey> next){
+        if(next==wideRetained)return;
+        java.util.function.BiConsumer<LodNodeKey,Boolean> change=(key,present)->{var n=nodes.get(key);if(n!=null)retained(n,present);};
+        if(next instanceof IncrementalSet<LodNodeKey> snapshot)snapshot.changesFrom(wideRetained,change);
+        else {
+            for(var key:wideRetained)if(!next.contains(key))change.accept(key,false);
+            for(var key:next)if(!wideRetained.contains(key))change.accept(key,true);
+        }
+        wideRetained=next;
+    }
+    private record Inputs(long epoch,Predicate<LodNodeKey> refine,
+                          Predicate<LodNodeKey> replaceable,
+                          Predicate<LodNodeKey> estimate,Predicate<LodNodeKey> underlay) {}
+    private record Wide(RefinementSnapshot.Branch targets,long bytes,long bound,long coverage,long fallback,
+                        int complete,int deferred,int sourceGroups,int missing) {}
+    private static final int SEEK=1,GROUP=2,SCAN=4,INCOMPLETE=8,BASE_ESTIMATE=16,CANDIDATE=32;
+    private static long add(long a,long b){return b>Long.MAX_VALUE-a?Long.MAX_VALUE:a+b;}
+    /**
+     * The unopposed frontier is independent of global score order. Its bound charges every admitted node (including
+     * intermediate backups) and every known child inspected by a refining group. If that union fits the fresh fill
+     * budget, every intermediate step of the ordinary greedy planner fits too. Otherwise use that planner unchanged.
+     * Epoch changes invalidate view-wide predicates; local predicate changes must call invalidate(key).
+     */
+    public Plan planIncremental(long contextEpoch,long fillBudget,long budget,Set<LodNodeKey> retained,
+                     ToDoubleFunction<LodNodeKey> priority,Predicate<LodNodeKey> refine,GroupPriority work,
+                     Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable,
+                     Predicate<LodNodeKey> estimate,Predicate<LodNodeKey> underlay){
+        retain(retained);var inputs=new Inputs(contextEpoch,refine,replaceable,estimate,underlay);
+        var targets=new HashMap<LodNodeKey,RefinementSnapshot.Branch>();
+        long bytes=0,bound=0,coverage=0,fallback=0;int complete=0,deferred=0,sourceGroups=0,missing=0;
+        for(var root:roots){
+            var value=wide(root,SEEK,inputs);
+            if(value.targets!=null)targets.put(root.key,value.targets);
+            bytes=add(bytes,value.bytes);bound=add(bound,value.bound);coverage=add(coverage,value.coverage);fallback=add(fallback,value.fallback);
+            complete+=value.complete;deferred+=value.deferred;sourceGroups+=value.sourceGroups;missing+=value.missing;
+        }
+        // Source supply has its own bounded queues, so even a short request batch competes with existing reads.
+        // Preserve the original traversal/whole-group order whenever there are source gaps. The incremental path
+        // handles known-data residency; it must not trade visible recovery for a cheaper source ordering policy.
+        boolean sourceCompetition=sourceGroups!=0;
+        if(bound==Long.MAX_VALUE||bound>fillBudget||coverage>budget||sourceCompetition){
+            if(sourceCompetition)sourceCompetitionPlans++;
+            globalPlans++;return plan(fillBudget,budget,retained,priority,refine,work,requestable,replaceable,estimate,underlay);
+        }
+        incrementalPlans++;
+        wideTargets=RefinementSnapshot.snapshot(wideTargets,targets,maxLevel);
+        var status=new Status(0,0,0,0,fallback,bytes-fallback);
+        if(widePlan!=null&&widePlan.targets()==wideTargets
+                &&widePlan.bytes()==bytes&&widePlan.coverageBytes()==coverage&&widePlan.completeGroups()==complete&&widePlan.deferredGroups()==deferred&&widePlan.status().equals(status))return widePlan;
+        return widePlan=new Plan(wideTargets,bytes,complete,deferred,Set.of(),coverage,Set.of(),status);
+    }
+    private Wide wide(Node n,int flags,Inputs in){
+        if(n.wide!=null&&n.wideChange==n.change&&n.wideEpoch==in.epoch&&n.wideFlags==flags)return n.wide;
+        visitedNodes++;var previous=n.wide;boolean known=n.bytes>=0,seeking=(flags&SEEK)!=0;
+        boolean refining=n.key.level()>0&&in.refine.test(n.key),estimate=known&&in.estimate.test(n.key);
+        boolean base=seeking&&known&&(n.retained||(n.retainedDescendants==0&&n.readyDescendants==0)||!refining||in.replaceable.test(n.key)||estimate);
+        boolean scan=(flags&SCAN)!=0,baseEstimate=(flags&BASE_ESTIMATE)!=0;
+        if(scan&&known&&estimate&&!baseEstimate)scan=false;
+        boolean admitted=known&&(base||(flags&GROUP)!=0||scan&&(flags&INCOMPLETE)!=0);
+        int missing=0;boolean inspect=known&&n.key.level()>0;
+        if(inspect)for(int i=0;i<8;i++)if(n.children[i]==null||n.children[i].bytes<0){
+            missing++;
+        }
+        boolean group=admitted&&refining&&missing==0;
+        boolean selected=admitted&&!(group&&!base&&in.replaceable.test(n.key));
+        boolean delayed=seeking&&known&&!base&&missing>0,waiting=admitted&&refining&&missing>0;
+        long bytes=selected?n.bytes:0,bound=known&&(admitted||(flags&CANDIDATE)!=0)?n.bytes:0,coverage=base?n.bytes:0;
+        long fallback=group&&selected?n.bytes:0;int complete=group?1:0,deferred=(delayed?1:0)+(waiting?1:0),sourceGroups=deferred;
+        int totalMissing=delayed||waiting?missing:0;
+        boolean nextScan=base?refining&&in.underlay.test(n.key):scan&&(known?refining&&in.underlay.test(n.key):in.refine.test(n.key));
+        boolean nextIncomplete=base||known?missing>0:(flags&INCOMPLETE)!=0;
+        boolean nextBaseEstimate=base?estimate:baseEstimate;
+        int childFlags=(seeking&&!base?SEEK:0)|(group?GROUP:0)|(nextScan?SCAN:0)|(nextIncomplete?INCOMPLETE:0)
+                |(nextBaseEstimate?BASE_ESTIMATE:0)|(admitted&&refining?CANDIDATE:0);
+        var childTargets=n.key.level()==0?null:new RefinementSnapshot.Branch[8];
+        for(int i=0;i<8&&n.key.level()>0;i++){
+            var child=n.children[i];
+            // CANDIDATE alone charges the immediate child but must not admit or traverse its descendants.
+            if(child!=null&&(childFlags&(SEEK|GROUP|SCAN|CANDIDATE))!=0){
+                var value=wide(child,childFlags,in);childTargets[i]=value.targets;
+                bytes=add(bytes,value.bytes);bound=add(bound,value.bound);coverage=add(coverage,value.coverage);fallback=add(fallback,value.fallback);
+                complete+=value.complete;deferred+=value.deferred;sourceGroups+=value.sourceGroups;totalMissing+=value.missing;
+            }
+        }
+        var result=new Wide(RefinementSnapshot.branch(n.key,selected,childTargets,previous==null?null:previous.targets),
+                bytes,bound,coverage,fallback,complete,deferred,sourceGroups,totalMissing);
+        n.wide=result;n.wideEpoch=in.epoch;n.wideFlags=flags;n.wideChange=n.change;return result;
+    }
     public Plan plan(long budget,ToDoubleFunction<LodNodeKey> priority,Predicate<LodNodeKey> refine) {
         return plan(budget,budget,Set.of(),priority,refine);
     }
