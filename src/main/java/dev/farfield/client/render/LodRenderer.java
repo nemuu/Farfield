@@ -921,6 +921,8 @@ public final class LodRenderer implements AutoCloseable {
         result.put("refinementIncrementalPlans",refinementService.incrementalPlans());result.put("refinementGlobalPlans",refinementService.globalPlans());
         result.put("refinementSelectionNodes",refinementService.selectionNodes());
         result.put("refinementSourceCompetitionPlans",refinementService.sourceCompetitionPlans());
+        result.put("refinementIncrementalSourcePlans",refinementService.incrementalSourcePlans());
+        result.put("refinementSourceTraversalNodes",refinementService.sourceTraversalNodes());result.put("refinementSourceResultReuses",refinementService.sourceResultReuses());
         result.put("geometryUploadPlanPending",geometryUploadCursor.pending());
         result.put("minimumCoverageBudgetShortfall",Math.max(0,refinementCoverageBytes-residentBudgetBytes));
         result.put("gpuLiveParts",stableSlots==null?0:stableSlots.liveParts());

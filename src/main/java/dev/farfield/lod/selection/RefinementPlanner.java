@@ -61,11 +61,14 @@ public final class RefinementPlanner {
     private Set<LodNodeKey> wideRetained=Set.of();
     private RefinementSnapshot wideTargets;
     private Plan widePlan;
-    private long incrementalPlans,globalPlans,visitedNodes,sourceCompetitionPlans;
+    private long incrementalPlans,globalPlans,visitedNodes,sourceCompetitionPlans,incrementalSourcePlans,sourceTraversalNodes,sourceResultReuses;
     public long incrementalPlans(){return incrementalPlans;}
     public long globalPlans(){return globalPlans;}
     public long visitedNodes(){return visitedNodes;}
     public long sourceCompetitionPlans(){return sourceCompetitionPlans;}
+    public long incrementalSourcePlans(){return incrementalSourcePlans;}
+    public long sourceTraversalNodes(){return sourceTraversalNodes;}
+    public long sourceResultReuses(){return sourceResultReuses;}
     private static void retained(Node n,boolean present){
         present&=n.bytes>=0;if(n.retained==present)return;n.retained=present;
         for(var p=n.parent;p!=null;p=p.parent)p.retainedDescendants+=present?1:-1;touch(n);
@@ -81,10 +84,11 @@ public final class RefinementPlanner {
         wideRetained=next;
     }
     private record Inputs(long epoch,Predicate<LodNodeKey> refine,
-                          Predicate<LodNodeKey> replaceable,
+                          Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable,
                           Predicate<LodNodeKey> estimate,Predicate<LodNodeKey> underlay) {}
     private record Wide(RefinementSnapshot.Branch targets,long bytes,long bound,long coverage,long fallback,
-                        int complete,int deferred,int sourceGroups,int missing) {}
+                        int complete,int deferred,int sourceGroups,int missing,int unavailable,
+                        int delayedGroups,int waitingGroups,int childFlags,boolean initial,boolean group,boolean delayed,boolean waiting) {}
     private static final int SEEK=1,GROUP=2,SCAN=4,INCOMPLETE=8,BASE_ESTIMATE=16,CANDIDATE=32;
     private static long add(long a,long b){return b>Long.MAX_VALUE-a?Long.MAX_VALUE:a+b;}
     /**
@@ -97,29 +101,31 @@ public final class RefinementPlanner {
                      ToDoubleFunction<LodNodeKey> priority,Predicate<LodNodeKey> refine,GroupPriority work,
                      Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable,
                      Predicate<LodNodeKey> estimate,Predicate<LodNodeKey> underlay){
-        retain(retained);var inputs=new Inputs(contextEpoch,refine,replaceable,estimate,underlay);
+        retain(retained);var inputs=new Inputs(contextEpoch,refine,requestable,replaceable,estimate,underlay);
         var targets=new HashMap<LodNodeKey,RefinementSnapshot.Branch>();
-        long bytes=0,bound=0,coverage=0,fallback=0;int complete=0,deferred=0,sourceGroups=0,missing=0;
+        long bytes=0,bound=0,coverage=0,fallback=0;int complete=0,deferred=0,sourceGroups=0,missing=0,unavailable=0;
         for(var root:roots){
             var value=wide(root,SEEK,inputs);
             if(value.targets!=null)targets.put(root.key,value.targets);
             bytes=add(bytes,value.bytes);bound=add(bound,value.bound);coverage=add(coverage,value.coverage);fallback=add(fallback,value.fallback);
-            complete+=value.complete;deferred+=value.deferred;sourceGroups+=value.sourceGroups;missing+=value.missing;
+            complete+=value.complete;deferred+=value.deferred;sourceGroups+=value.sourceGroups;missing+=value.missing;unavailable+=value.unavailable;
         }
-        // Source supply has its own bounded queues, so even a short request batch competes with existing reads.
-        // Preserve the original traversal/whole-group order whenever there are source gaps. The incremental path
-        // handles known-data residency; it must not trade visible recovery for a cheaper source ordering policy.
-        boolean sourceCompetition=sourceGroups!=0;
-        if(bound==Long.MAX_VALUE||bound>fillBudget||coverage>budget||sourceCompetition){
-            if(sourceCompetition)sourceCompetitionPlans++;
+        if(bound==Long.MAX_VALUE||bound>fillBudget||coverage>budget){
+            if(sourceGroups!=0)sourceCompetitionPlans++;
             globalPlans++;return plan(fillBudget,budget,retained,priority,refine,work,requestable,replaceable,estimate,underlay);
         }
         incrementalPlans++;
         wideTargets=RefinementSnapshot.snapshot(wideTargets,targets,maxLevel);
-        var status=new Status(0,0,0,0,fallback,bytes-fallback);
+        var status=new Status(sourceGroups,0,missing,unavailable,fallback,bytes-fallback);
+        var sources=sourceGroups==0?Sources.EMPTY:sourceOrder(priority,work,requestable);
+        if(sourceGroups!=0)incrementalSourcePlans++;
+        Set<LodNodeKey> requests=sources.requests,gaps=sources.gaps;
+        if(widePlan!=null&&sameOrder(widePlan.sourceRequests(),requests)&&sameOrder(widePlan.sourceGaps(),gaps)){
+            requests=widePlan.sourceRequests();gaps=widePlan.sourceGaps();if(sourceGroups!=0)sourceResultReuses++;
+        }
         if(widePlan!=null&&widePlan.targets()==wideTargets
-                &&widePlan.bytes()==bytes&&widePlan.coverageBytes()==coverage&&widePlan.completeGroups()==complete&&widePlan.deferredGroups()==deferred&&widePlan.status().equals(status))return widePlan;
-        return widePlan=new Plan(wideTargets,bytes,complete,deferred,Set.of(),coverage,Set.of(),status);
+                &&widePlan.sourceRequests()==requests&&widePlan.sourceGaps()==gaps&&widePlan.bytes()==bytes&&widePlan.coverageBytes()==coverage&&widePlan.completeGroups()==complete&&widePlan.deferredGroups()==deferred&&widePlan.status().equals(status))return widePlan;
+        return widePlan=new Plan(wideTargets,bytes,complete,deferred,requests,coverage,gaps,status);
     }
     private Wide wide(Node n,int flags,Inputs in){
         if(n.wide!=null&&n.wideChange==n.change&&n.wideEpoch==in.epoch&&n.wideFlags==flags)return n.wide;
@@ -138,7 +144,11 @@ public final class RefinementPlanner {
         boolean delayed=seeking&&known&&!base&&missing>0,waiting=admitted&&refining&&missing>0;
         long bytes=selected?n.bytes:0,bound=known&&(admitted||(flags&CANDIDATE)!=0)?n.bytes:0,coverage=base?n.bytes:0;
         long fallback=group&&selected?n.bytes:0;int complete=group?1:0,deferred=(delayed?1:0)+(waiting?1:0),sourceGroups=deferred;
-        int totalMissing=delayed||waiting?missing:0;
+        int totalMissing=delayed||waiting?missing:0,unavailable=0;
+        if(totalMissing>0)for(var key:n.key.children()){
+            var child=nodes.get(key);if((child==null||child.bytes<0)&&!in.requestable.test(key))unavailable++;
+        }
+        int delayedGroups=delayed?1:0,waitingGroups=waiting?1:0;
         boolean nextScan=base?refining&&in.underlay.test(n.key):scan&&(known?refining&&in.underlay.test(n.key):in.refine.test(n.key));
         boolean nextIncomplete=base||known?missing>0:(flags&INCOMPLETE)!=0;
         boolean nextBaseEstimate=base?estimate:baseEstimate;
@@ -151,12 +161,55 @@ public final class RefinementPlanner {
             if(child!=null&&(childFlags&(SEEK|GROUP|SCAN|CANDIDATE))!=0){
                 var value=wide(child,childFlags,in);childTargets[i]=value.targets;
                 bytes=add(bytes,value.bytes);bound=add(bound,value.bound);coverage=add(coverage,value.coverage);fallback=add(fallback,value.fallback);
-                complete+=value.complete;deferred+=value.deferred;sourceGroups+=value.sourceGroups;totalMissing+=value.missing;
+                complete+=value.complete;deferred+=value.deferred;sourceGroups+=value.sourceGroups;totalMissing+=value.missing;unavailable+=value.unavailable;
+                delayedGroups+=value.delayedGroups;waitingGroups+=value.waitingGroups;
             }
         }
         var result=new Wide(RefinementSnapshot.branch(n.key,selected,childTargets,previous==null?null:previous.targets),
-                bytes,bound,coverage,fallback,complete,deferred,sourceGroups,totalMissing);
+                bytes,bound,coverage,fallback,complete,deferred,sourceGroups,totalMissing,unavailable,
+                delayedGroups,waitingGroups,childFlags,base||known&&scan&&(flags&INCOMPLETE)!=0,group,delayed,waiting);
         n.wide=result;n.wideEpoch=in.epoch;n.wideFlags=flags;n.wideChange=n.change;return result;
+    }
+    private record Sources(Set<LodNodeKey> requests,Set<LodNodeKey> gaps){
+        static final Sources EMPTY=new Sources(Set.of(),Set.of());
+    }
+    private static boolean sameOrder(Set<LodNodeKey> before,Set<LodNodeKey> after){
+        if(before==after)return true;if(before.size()!=after.size())return false;
+        var a=before.iterator();var b=after.iterator();while(a.hasNext())if(!a.next().equals(b.next()))return false;return true;
+    }
+    private static boolean sourceRoom(Set<LodNodeKey> requests,Set<LodNodeKey> gaps){return requests.size()<=1016||gaps.size()<=1016;}
+    /** Replays the original request order, omitting only nodes that cannot emit or unlock a source request. */
+    private Sources sourceOrder(ToDoubleFunction<LodNodeKey> priority,GroupPriority work,Predicate<LodNodeKey> requestable){
+        var requests=new LinkedHashSet<LodNodeKey>();var gaps=new LinkedHashSet<LodNodeKey>();
+        // coarse() records delayed ancestors in root/child preorder before it starts the expansion queue.
+        for(var root:roots){delayedSources(root,requests,gaps,requestable);if(!sourceRoom(requests,gaps))break;}
+        if(sourceRoom(requests,gaps)){
+            Comparator<Node> order=Comparator.comparingDouble((Node n)->n.rank)
+                    .thenComparing(Comparator.comparingInt((Node n)->n.key.level()).reversed())
+                    .thenComparingInt(n->n.key.x()).thenComparingInt(n->n.key.y()).thenComparingInt(n->n.key.z());
+            var pending=new PriorityQueue<Node>(Comparator.comparingDouble((Node n)->n.workRank).thenComparing(order));
+            var queued=Collections.newSetFromMap(new IdentityHashMap<Node,Boolean>());
+            for(var root:roots)initialSources(root,pending,queued,priority,work);
+            while(!pending.isEmpty()&&sourceRoom(requests,gaps)){
+                var n=pending.remove();sourceTraversalNodes++;var value=n.wide;
+                if(value.waiting)requestMissing(n,requests,gaps,requestable);
+                // Already-initial partial nodes must not be enqueued a second time when a complete ancestor expands.
+                if(value.group)for(var child:n.children)if(child!=null&&child.wide.waitingGroups>0&&queued.add(child)){
+                    rank(child,priority,work);pending.add(child);
+                }
+            }
+        }
+        return new Sources(Collections.unmodifiableSet(requests),Collections.unmodifiableSet(gaps));
+    }
+    private void delayedSources(Node n,Set<LodNodeKey> requests,Set<LodNodeKey> gaps,Predicate<LodNodeKey> requestable){
+        var value=n.wide;if(value.delayedGroups==0||!sourceRoom(requests,gaps))return;sourceTraversalNodes++;
+        if(value.delayed)requestMissing(n,requests,gaps,requestable);
+        if((value.childFlags&SEEK)!=0)for(var child:n.children)if(child!=null)delayedSources(child,requests,gaps,requestable);
+    }
+    private void initialSources(Node n,PriorityQueue<Node> pending,Set<Node> queued,ToDoubleFunction<LodNodeKey> priority,GroupPriority work){
+        var value=n.wide;if(value.waitingGroups==0)return;sourceTraversalNodes++;
+        if(value.initial&&queued.add(n)){rank(n,priority,work);pending.add(n);}
+        if((value.childFlags&(SEEK|GROUP|SCAN|CANDIDATE))!=0)for(var child:n.children)if(child!=null)initialSources(child,pending,queued,priority,work);
     }
     public Plan plan(long budget,ToDoubleFunction<LodNodeKey> priority,Predicate<LodNodeKey> refine) {
         return plan(budget,budget,Set.of(),priority,refine);

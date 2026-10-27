@@ -77,6 +77,9 @@ final class RefinementService implements AutoCloseable {
     long globalPlans(){return planner.globalPlans();}
     long selectionNodes(){return planner.visitedNodes();}
     long sourceCompetitionPlans(){return planner.sourceCompetitionPlans();}
+    long incrementalSourcePlans(){return planner.incrementalSourcePlans();}
+    long sourceTraversalNodes(){return planner.sourceTraversalNodes();}
+    long sourceResultReuses(){return planner.sourceResultReuses();}
     private boolean hiddenAdmission(LodNodeKey key,ScreenSpaceView current){
         if(corePlan==null||corePlan.targets().contains(key))return false;
         for(var parent=key;parent.level()<GpuHierarchy.ROOT_LEVEL;){parent=parent.parent();
