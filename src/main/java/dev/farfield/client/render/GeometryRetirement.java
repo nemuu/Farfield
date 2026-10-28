@@ -16,7 +16,7 @@ final class GeometryRetirement {
     private int remaining, visited;
     private long deadline;
     private Object scanOrder;
-    private final dev.farfield.lod.selection.SubtreeCoverage coverage=new dev.farfield.lod.selection.SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
+    private final dev.farfield.lod.selection.SubtreeCoverage coverage=new dev.farfield.lod.selection.SubtreeCoverage(GpuHierarchy.ROOT_LEVEL,dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES);
     private SceneSet<LodNodeKey> observed=SceneSet.empty();
 
     GeometryRetirement() { this(System::nanoTime); }

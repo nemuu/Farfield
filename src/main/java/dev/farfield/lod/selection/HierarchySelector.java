@@ -100,14 +100,17 @@ public final class HierarchySelector {
     }
     /** Persistent sparse tree. Selection follows links without constructing or hashing child keys. */
     public static final class Index {
-        private final Map<LodNodeKey, Entry> entries = new HashMap<>();
+        private final Map<LodNodeKey, Entry> entries;
         private final Set<Entry> roots = new HashSet<>();
         private final int maxLevel;
         private long revision;
         private View selectionView;private ScreenSpaceView selectionScreen;private long selectionEpoch,selectionNodes;
         private CutSet desiredSnapshot,streamSnapshot,coarseSnapshot;
-        public Index(Set<LodNodeKey> nodes, int maxLevel) {
+        public Index(Set<LodNodeKey> nodes, int maxLevel) { this(nodes, maxLevel, 0); }
+        /** {@code expectedEntries} (nodes plus their ancestors) sizes the entry table once for a large owner. */
+        public Index(Set<LodNodeKey> nodes, int maxLevel, int expectedEntries) {
             if (maxLevel < 0 || maxLevel > LodNodeKey.MAX_LEVEL) throw new IllegalArgumentException("Invalid root level");
+            entries = new HashMap<>(Math.max(16, (int) Math.min(1 << 30, Math.max(expectedEntries, nodes.size() * 2L) * 4L / 3 + 1)));
             this.maxLevel = maxLevel;
             for (var key : nodes) add(key);
             revision = 0;

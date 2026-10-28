@@ -21,7 +21,7 @@ final class DescendantMasks {
         void clear(){ready=SceneSet.empty();}
     }
     private Set<LodNodeKey> ready=Set.of();
-    private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>();
+    private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
     void replace(Set<LodNodeKey> next){
         if(next==ready)return;
         if(next instanceof SceneSet<LodNodeKey> n&&ready instanceof SceneSet<LodNodeKey> old)n.changesFrom(old,this::set);

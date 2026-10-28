@@ -6,7 +6,10 @@ import java.util.function.BiConsumer;
 
 /** Mutable owner-thread octree index; subtree queries never scan unrelated resident nodes. */
 final class SceneNodeIndex<T> {
-    private final LodNodeIndex<T> nodes=new LodNodeIndex<>(GpuHierarchy.ROOT_LEVEL);
+    private final LodNodeIndex<T> nodes;
+    SceneNodeIndex(){this(0);}
+    /** {@code expected} nodes (ancestors included) size the key table once for a large owner. */
+    SceneNodeIndex(int expected){nodes=new LodNodeIndex<>(GpuHierarchy.ROOT_LEVEL,expected);}
     T get(LodNodeKey key){return nodes.get(key);}
     T ancestor(LodNodeKey key){return nodes.ancestor(key);}
     void put(LodNodeKey key,T value){nodes.put(key,value);}

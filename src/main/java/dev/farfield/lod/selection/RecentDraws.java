@@ -7,8 +7,7 @@ import java.util.*;
 public final class RecentDraws {
     // Most recently observed last; primitive timestamps (no boxed Long per observation).
     private static final long ABSENT=Long.MIN_VALUE;
-    private final it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap<LodNodeKey> times=new it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap<>(256,.75f);
-    {times.defaultReturnValue(ABSENT);}
+    private final it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap<LodNodeKey> times;
     private final int maxLevel,limit;
     private final long keepMillis;
     private final Set<LodNodeKey> changed=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
@@ -36,6 +35,8 @@ public final class RecentDraws {
     public RecentDraws(int maxLevel,int limit,long keepMillis){
         if(maxLevel<0||limit<1||keepMillis<1)throw new IllegalArgumentException();
         this.maxLevel=maxLevel;this.limit=limit;this.keepMillis=keepMillis;
+        // Sized for the bound once; growing the linked table rehashed tens of thousands of keys mid-frame.
+        times=new it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap<>(limit+1,.75f);times.defaultReturnValue(ABSENT);
     }
     public void observe(Collection<LodNodeKey> keys,long now){
         for(var key:keys)for(var current=key;;current=current.parent()){

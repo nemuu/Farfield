@@ -54,7 +54,7 @@ final class GpuHierarchy {
         private int[] parts = new int[64];
         private int partSpan;
         private Set<LodNodeKey> ready=Set.of(), known=Set.of();
-        private final dev.farfield.lod.selection.SubtreeCoverage coverageProof=new dev.farfield.lod.selection.SubtreeCoverage(ROOT_LEVEL);
+        private final dev.farfield.lod.selection.SubtreeCoverage coverageProof=new dev.farfield.lod.selection.SubtreeCoverage(ROOT_LEVEL,dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES);
         private Set<LodNodeKey> partOwners=Set.of();
         private SceneMap<LodNodeKey,List<Integer>> sceneOwners=SceneMap.empty();
         private SceneSet<LodNodeKey> terminalEmpty=SceneSet.empty(), underlayKeys=SceneSet.empty();

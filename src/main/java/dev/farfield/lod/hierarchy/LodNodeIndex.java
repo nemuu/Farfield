@@ -19,13 +19,17 @@ public final class LodNodeIndex<T> {
         int highWater,free=-1,live;
     }
     // Zero is absent; the full LodNodeKey remains the lookup key, without coordinate truncation.
-    private final Object2IntOpenHashMap<LodNodeKey> ids=new Object2IntOpenHashMap<>();
+    private final Object2IntOpenHashMap<LodNodeKey> ids;
+    private final int expected;
     private final ArrayList<Page> pages=new ArrayList<>();
     private final IntAVLTreeSet available=new IntAVLTreeSet();
     private final int maxLevel;
     private int revision;
-    public LodNodeIndex(int maxLevel){
+    public LodNodeIndex(int maxLevel){this(maxLevel,0);}
+    /** {@code expected} sizes the key table once, so a large owner never rehashes it on the render thread. */
+    public LodNodeIndex(int maxLevel,int expected){
         if(maxLevel<0||maxLevel>20)throw new IllegalArgumentException("Invalid index level");
+        this.expected=Math.max(0,expected);ids=new Object2IntOpenHashMap<>(Math.max(16,expected));
         this.maxLevel=maxLevel;
     }
     private Page page(int id){return pages.get((id-1)>>>PAGE_BITS);}
@@ -152,7 +156,8 @@ public final class LodNodeIndex<T> {
             public T next(){if(!hasNext())throw new NoSuchElementException();T result=value(current);current=find(nextNode(current));return result;}
         };};
     }
-    public void clear(){revision++;ids.clear();ids.trim();pages.clear();pages.trimToSize();available.clear();}
+    // Shrink only to the expected size: a presized owner is cleared on world load and must not regrow mid-frame.
+    public void clear(){revision++;ids.clear();if(expected>0)ids.trim(expected);else ids.trim();pages.clear();pages.trimToSize();available.clear();}
     int allocatedSlots(){return pages.size()*PAGE_SIZE;}
     int metadataNodes(){return ids.size();}
     private static int octant(LodNodeKey key){return (key.x()&1)|((key.z()&1)<<1)|((key.y()&1)<<2);}

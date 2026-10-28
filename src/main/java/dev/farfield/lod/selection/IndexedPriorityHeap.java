@@ -14,7 +14,8 @@ import java.util.function.ToDoubleFunction;
 /** Owner-thread max heap with O(log N) arbitrary removal and allocation-free O(N) reprioritization. */
 public final class IndexedPriorityHeap<E> {
     // Stable slot IDs avoid an Entry and a HashMap node for every member. Key range is unchanged.
-    private final Object2IntOpenHashMap<E> members=new Object2IntOpenHashMap<>();
+    private final Object2IntOpenHashMap<E> members;
+    private final int expected;
     private Object[] keys=new Object[0];
     private int[] heap=new int[0],positions=new int[0];
     private int size,allocatedIds,freeHead=-1;
@@ -25,10 +26,15 @@ public final class IndexedPriorityHeap<E> {
     private int[] tiers=new int[0];
     private double[] costs=new double[0];
 
-    public IndexedPriorityHeap(Comparator<? super E> priority){this.priority=Objects.requireNonNull(priority);members.defaultReturnValue(-1);}
+    public IndexedPriorityHeap(Comparator<? super E> priority){this(priority,0);}
+    /** {@code expected} sizes the member table once; growing it rehashed every member while loading. */
+    public IndexedPriorityHeap(Comparator<? super E> priority,int expected){
+        this.priority=Objects.requireNonNull(priority);this.expected=Math.max(0,expected);
+        members=new Object2IntOpenHashMap<>(Math.max(16,expected));members.defaultReturnValue(-1);
+    }
     public int size(){return size;}
     public boolean contains(E key){return members.containsKey(key);}
-    public void clear(){members.clear();members.trim();keys=new Object[0];heap=new int[0];positions=new int[0];tiers=new int[0];costs=new double[0];size=allocatedIds=0;freeHead=-1;version++;}
+    public void clear(){members.clear();if(expected>0)members.trim(expected);else members.trim();keys=new Object[0];heap=new int[0];positions=new int[0];tiers=new int[0];costs=new double[0];size=allocatedIds=0;freeHead=-1;version++;}
     public E last(){if(size==0)throw new NoSuchElementException();return key(heap[0]);}
     public boolean add(E key){
         Objects.requireNonNull(key);

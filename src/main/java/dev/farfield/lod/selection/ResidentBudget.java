@@ -18,11 +18,11 @@ public final class ResidentBudget {
     }
     private final LodNodeIndex<Entry> entries;
     private final Map<LodNodeKey,Group> groups=new Object2ObjectOpenHashMap<>();
-    private final IndexedPriorityHeap<Entry> order=new IndexedPriorityHeap<>(ResidentBudget::compare);
+    private final IndexedPriorityHeap<Entry> order;
     // Most sparse-world entries are unique coverage and cannot be retired. Keep
     // the legal subset indexed rather than scanning those entries on every admission.
-    private final IndexedPriorityHeap<Entry> coveredOrder=new IndexedPriorityHeap<>(ResidentBudget::compare);
-    private final Object2IntOpenHashMap<LodNodeKey> errors=new Object2IntOpenHashMap<>();
+    private final IndexedPriorityHeap<Entry> coveredOrder;
+    private final Object2IntOpenHashMap<LodNodeKey> errors;
     private final Object2DoubleOpenHashMap<LodNodeKey> incomingPriorities=new Object2DoubleOpenHashMap<>();
     private final int maxLevel;
     private long bytes,externalBytes;
@@ -33,7 +33,14 @@ public final class ResidentBudget {
     private Set<LodNodeKey> recent=Set.of();
     private boolean orderDirty;
 
-    public ResidentBudget(int maxLevel){this.maxLevel=maxLevel;entries=new LodNodeIndex<>(maxLevel);incomingPriorities.defaultReturnValue(Double.NaN);}
+    public ResidentBudget(int maxLevel){this(maxLevel,0);}
+    /** {@code expectedNodes} sizes the index, heaps and error table once for an owner of that many residents. */
+    public ResidentBudget(int maxLevel,int expectedNodes){
+        this.maxLevel=maxLevel;entries=new LodNodeIndex<>(maxLevel,expectedNodes);incomingPriorities.defaultReturnValue(Double.NaN);
+        order=new IndexedPriorityHeap<>(ResidentBudget::compare,expectedNodes);
+        coveredOrder=new IndexedPriorityHeap<>(ResidentBudget::compare,expectedNodes);
+        errors=new Object2IntOpenHashMap<>(Math.max(16,expectedNodes));
+    }
     public void view(double x,double y,double z){
         x=center(x);y=center(y);z=center(z);
         if(x==this.x&&y==this.y&&z==this.z)return;

@@ -234,8 +234,9 @@ public final class LodRenderer implements AutoCloseable {
         }
     }
 
-    private final Map<LodNodeKey, ResidentMesh> residents = new HashMap<>();
-    private final SceneNodeIndex<ResidentMesh> residentIndex = new SceneNodeIndex<>();
+    // Node-keyed tables sized once for the known-node bound: growth rehashed 100k+ keys mid-frame while loading.
+    private final Map<LodNodeKey, ResidentMesh> residents = new HashMap<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 4 / 3 + 1);
+    private final SceneNodeIndex<ResidentMesh> residentIndex = new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
     private SceneSet<LodNodeKey> residentKeys = SceneSet.empty();
     private SceneSet<LodNodeKey> uploadReadyKeys = SceneSet.empty();
     private final SceneInputService sceneInputs = new SceneInputService();
@@ -245,7 +246,7 @@ public final class LodRenderer implements AutoCloseable {
      * three keyed alike: one lookup per update, and one resize instead of three in the same frame.
      */
     private record RefinementState(GeometryCost recorded,long submittedCost,int submittedCode) {}
-    private final Map<LodNodeKey,RefinementState> refinementStates=new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(1<<17);
+    private final Map<LodNodeKey,RefinementState> refinementStates=new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES);
     private Set<LodNodeKey> geometryTargets=Set.of();
     private Set<LodNodeKey> geometryDemandTargets=Set.of();
     private int geometryCachedNodes;

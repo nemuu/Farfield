@@ -8,9 +8,14 @@ import it.unimi.dsi.fastutil.objects.Object2ByteOpenHashMap;
 /** Exact full-volume proof. A missing octant never counts as known empty space. */
 public final class SubtreeCoverage {
     private final int maxLevel;
-    private final Set<LodNodeKey> direct=new ObjectOpenHashSet<>();
-    private final Object2ByteOpenHashMap<LodNodeKey> masks=new Object2ByteOpenHashMap<>();
-    public SubtreeCoverage(int maxLevel){if(maxLevel<0||maxLevel>30)throw new IllegalArgumentException();this.maxLevel=maxLevel;}
+    private final Set<LodNodeKey> direct;
+    private final Object2ByteOpenHashMap<LodNodeKey> masks;
+    public SubtreeCoverage(int maxLevel){this(maxLevel,0);}
+    /** {@code expected} covered nodes size both tables once, so a large owner never rehashes them mid-frame. */
+    public SubtreeCoverage(int maxLevel,int expected){
+        if(maxLevel<0||maxLevel>30)throw new IllegalArgumentException();this.maxLevel=maxLevel;
+        direct=new ObjectOpenHashSet<>(Math.max(16,expected));masks=new Object2ByteOpenHashMap<>(Math.max(16,expected));
+    }
     public boolean covers(LodNodeKey key){return direct.contains(key)||descendantsCover(key);}
     public boolean descendantsCover(LodNodeKey key){return key.level()>0&&(masks.getByte(key)&255)==255;}
     public void set(LodNodeKey key,boolean present){

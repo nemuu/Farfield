@@ -165,8 +165,11 @@ final class TerrainCache {
             gpuRequestsOutsideDesired, preloadNoWorkSkips;
     private final Set<LodNodeKey> pendingJobs = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     private final it.unimi.dsi.fastutil.longs.LongSet pendingColumns = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
-    private final Map<LodNodeKey, RenderTile> resident = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>();
-    private final ResidentBudget residentBudget = new ResidentBudget(MAX_LEVEL);
+    // Tables keyed by known nodes are sized for StreamingWindow.MAX_KNOWN_NODES once: each doubling while a
+    // large world loaded rehashed 100k+ keys on the render thread (77-89 ms frames).
+    private static final int KNOWN_NODES = StreamingWindow.MAX_KNOWN_NODES;
+    private final Map<LodNodeKey, RenderTile> resident = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(KNOWN_NODES);
+    private final ResidentBudget residentBudget = new ResidentBudget(MAX_LEVEL, KNOWN_NODES);
     private Set<LodNodeKey> recentlyRendered=Set.of();
     private Set<LodNodeKey> geometryWorkingSet=Set.of();
     /** GPU descriptors satisfy demand without occupying CPU payload/node budgets. */
@@ -190,7 +193,7 @@ final class TerrainCache {
     private static final boolean GPU_ONLY_RESIDENCY=!Boolean.getBoolean("farfield.disableGpuOnlyResidency");
     /** Last valid CPU meshes remain drawable while their new source revision is baking. */
     private final Set<LodNodeKey> refreshingResidents = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
-    private final Set<LodNodeKey> diskKeys = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
+    private final Set<LodNodeKey> diskKeys = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>(KNOWN_NODES);
     private final Set<LodNodeKey> failedLoads = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     private final Set<LodNodeKey> missingDerived=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     private final dev.farfield.lod.selection.LoadRetry loadRetries=new dev.farfield.lod.selection.LoadRetry();
@@ -3297,8 +3300,8 @@ final class TerrainCache {
     private boolean withinCpuBudget() {
         return nonEmptyResidentCount() <= config.residentNodeLimit() && residentBytes <= cpuBudget();
     }
-    private HierarchySelector.Index diskIndex() { if (diskIndex == null) diskIndex = new HierarchySelector.Index(diskKeys, MAX_LEVEL); return diskIndex; }
-    private HierarchySelector.Index residentIndex() { if (residentIndex == null) residentIndex = new HierarchySelector.Index(resident.keySet(), MAX_LEVEL); return residentIndex; }
+    private HierarchySelector.Index diskIndex() { if (diskIndex == null) diskIndex = new HierarchySelector.Index(diskKeys, MAX_LEVEL, KNOWN_NODES * 2); return diskIndex; }
+    private HierarchySelector.Index residentIndex() { if (residentIndex == null) residentIndex = new HierarchySelector.Index(resident.keySet(), MAX_LEVEL, KNOWN_NODES * 2); return residentIndex; }
     private boolean allDesiredResident() {
         return refreshingResidents.isEmpty()&&desiredResidency.complete();
     }
