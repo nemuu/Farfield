@@ -323,8 +323,9 @@ public final class TileMesher {
     /**
      * farfield.fluidSeams: a fluid body continues across the sides and the floor of its tile, so those translucent
      * faces would stack inside it; its top edge is a surface unless the bake marked the same fluid above.
+     * Default on: under classic transparency the stacked walls show as a dark grid at grazing angles.
      */
-    private static final boolean FLUID_SEAMS = Boolean.getBoolean("farfield.fluidSeams");
+    private static final boolean FLUID_SEAMS = Boolean.parseBoolean(System.getProperty("farfield.fluidSeams","true"));
     private static boolean boundaryExposed(VoxelTile tile, VoxelTile detailOwner, int index, int face) {
         return tile == detailOwner || !FLUID_SEAMS || face == 3 && (tile.occlusionAt(index) & 8) == 0;
     }

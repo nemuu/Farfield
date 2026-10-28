@@ -28,7 +28,8 @@ import java.util.zip.CheckedInputStream;
 
 /** Bounded completed geometry with per-node provenance and compact CPU source records. */
 public final class HotTerrainSnapshot {
-    private static final int MAGIC = 0x46464853, VERSION = 10;
+    // VERSION 11: meshes no longer keep fluid walls on tile sides and floors (farfield.fluidSeams default on).
+    private static final int MAGIC = 0x46464853, VERSION = 11;
     private static final int MATERIAL_MAGIC = 0x46464d53, MATERIAL_VERSION = 1;
     private static final int RECENT_MAGIC = 0x46465248, RECENT_VERSION = 1;
     private static final long MAX_FILE_BYTES = 256L * 1024 * 1024;
@@ -36,7 +37,7 @@ public final class HotTerrainSnapshot {
     private static final int MAX_NODES = 262144, MAX_MATERIALS = 65_536, MAX_STRING_BYTES = 4096;
     private static final long WRITE_BYTES = 192L * 1024 * 1024;
     private static final int MAX_PARTS = 65_536, MAX_PART_BYTES = 1024 * 1024;
-    private static final String FILE = "hot-terrain-v10.bin";
+    private static final String FILE = "hot-terrain-v11.bin";
     private static final String MATERIAL_FILE = "hot-materials-v1.bin";
     private static final String RECENT_FILE = "recent-hot-terrain-v1.bin";
 

@@ -88,8 +88,8 @@ public final class TerrainRebaker {
      * filled directly (default off): every cell would capture the same material with light 0.
      */
     private static final boolean UNIFORM_SOLID=Boolean.getBoolean("farfield.uniformSolid");
-    /** A fluid cell on the tile's top row marks the same fluid above it, so the mesher keeps no surface there (default off). */
-    private static final boolean FLUID_SEAMS=Boolean.getBoolean("farfield.fluidSeams");
+    /** A fluid cell on the tile's top row marks the same fluid above it, so the mesher keeps no surface there (default on). */
+    private static final boolean FLUID_SEAMS=Boolean.parseBoolean(System.getProperty("farfield.fluidSeams","true"));
     public static final java.util.concurrent.atomic.AtomicLong UNIFORM_SOLID_BAKES=new java.util.concurrent.atomic.AtomicLong();
     /** The worker scan exceeded the snapshot limit; prepare again on the client to take the compatibility path. */
     public static final class ClientPreparationRequired extends RuntimeException {
