@@ -43,7 +43,7 @@ final class VulkanVisibility implements AutoCloseable {
         final int serial,timeMillis;
         final long sceneEpoch;
         final VulkanGpuTimings.Ticket timing;
-        boolean dispatched, finalStage, cached, shadowTimed, postTimed,orderedIndexed,progressiveRefresh,feedbackWritten;
+        boolean dispatched, finalStage, cached, shadowTimed, postTimed,orderedIndexed,orderedCompacted,progressiveRefresh,feedbackWritten;
         NativeBuffer indexedCommands;
         Frame(Slot slot, int count, int nodeCount, int batches, double x, double y, double z,
               boolean transitionsEnabled,boolean orderedCommandsRequired,int serial,int timeMillis,
@@ -64,12 +64,12 @@ final class VulkanVisibility implements AutoCloseable {
     }
     private static final int REQUEST_CAPACITY=16384, STAT_BYTES=80, QUEUE_LEVELS=GpuHierarchy.ROOT_LEVEL+2;
     private Set<LodNodeKey> recentlyDrawn=Set.of();
-    private long drawFeedbackTotal;
+    private long drawFeedbackTotal,firstStageQuads,finalStageQuads;
     private long lastDrawFeedback;
     Set<LodNodeKey> recentlyDrawn(){return recentlyDrawn;}
     private final VulkanDevice device;
     private final VulkanCommandEncoder encoder;
-    private final ComputePipeline hizPipeline, traversalPipeline, orderedGatherPipeline;
+    private final ComputePipeline hizPipeline, traversalPipeline, orderedGatherPipeline, orderedCompactPipeline;
     private final VulkanGpuTimings timings;
     private final VulkanSubmission submissions;
     private VulkanQuadIndexing quadIndexing;
@@ -106,7 +106,7 @@ final class VulkanVisibility implements AutoCloseable {
     private long slotStarvations,reentrantFallbacks;
     private long lastFullDispatchNanos,cachedFrames,streamingActiveUntil,progressiveRefreshes,cachedCutRefinements;
     private long reuseMissSlot,reuseMissHandoff,reuseMissRefresh,reuseMissViewport;
-    private long orderedGatherDispatches, orderedGatherCopyCalls, orderedIndexUploads, orderedIndexBytes,orderedGatherReuses;
+    private long orderedCompactions, orderedGatherDispatches, orderedGatherCopyCalls, orderedIndexUploads, orderedIndexBytes,orderedGatherReuses;
     private Counts counts=new Counts(0,0,0,0,0,0,0,0);
     private String preparationFailure="";
     private boolean failedNodeStructure;
@@ -140,7 +140,7 @@ final class VulkanVisibility implements AutoCloseable {
         int drawLimit=device.getDeviceInfo().limits().maxDrawIndirectDrawCount();
         maxDrawsPerBatch=maxDrawsPerBatch(drawLimit);
         indirectCount=drawLimit!=0 && ((VulkanDeviceAccessor)device).farfield$enabledFeatures().contains(VulkanIndirectCount.FEATURE);
-        ComputePipeline hi=null,traverse=null,gather=null;
+        ComputePipeline hi=null,traverse=null,gather=null,compact=null;
         long createdSampler=0;
         try {
             hi=new ComputePipeline(device,fusedHiZ?"hiz_fused.comp":"hiz.comp",new int[]{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},32);
@@ -149,6 +149,8 @@ final class VulkanVisibility implements AutoCloseable {
             traverse=new ComputePipeline(device,"traverse.comp",types,96);
             gather=new ComputePipeline(device,"gather_ordered.comp",new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},8);
+            int[] compactTypes=new int[5];Arrays.fill(compactTypes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            compact=new ComputePipeline(device,"compact_ordered.comp",compactTypes,16);
             try(MemoryStack stack=MemoryStack.stackPush()) {
                 var info=VkSamplerCreateInfo.calloc(stack).sType$Default().magFilter(VK_FILTER_NEAREST).minFilter(VK_FILTER_NEAREST)
                         .mipmapMode(VK_SAMPLER_MIPMAP_MODE_NEAREST).addressModeU(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
@@ -157,11 +159,11 @@ final class VulkanVisibility implements AutoCloseable {
                 check(vkCreateSampler(device.vkDevice(),info,null,output),"create depth sampler"); createdSampler=output.get(0);
             }
         } catch(RuntimeException|Error failure) {
-            if(hi!=null) hi.destroy(); if(traverse!=null) traverse.destroy(); if(gather!=null) gather.destroy();
+            if(hi!=null) hi.destroy(); if(traverse!=null) traverse.destroy(); if(gather!=null) gather.destroy(); if(compact!=null) compact.destroy();
             if(createdSampler!=0) vkDestroySampler(device.vkDevice(),createdSampler,null);
             throw failure;
         }
-        hizPipeline=hi; traversalPipeline=traverse; orderedGatherPipeline=gather; sampler=createdSampler;
+        hizPipeline=hi; traversalPipeline=traverse; orderedGatherPipeline=gather; orderedCompactPipeline=compact; sampler=createdSampler;
         timings=VulkanGpuTimings.create(device,slots.length);
         submissions=VulkanSubmission.create(device,indirectCount,maxDrawsPerBatch);
         FarField.LOGGER.info("FarField persistent GPU tree attached to native queue {}: indirectCount={}, screenPixels={}",
@@ -347,14 +349,25 @@ final class VulkanVisibility implements AutoCloseable {
         return gatherOrdered(frame,instances,compute,false);
     }
     boolean gatherOrdered(Frame frame,int[] instances,boolean compute,boolean indexed) {
+        return gatherOrdered(frame,instances,compute,indexed,null);
+    }
+    /**
+     * With {@code ranges} (first,end pairs that cover the order in sequence, one per bound bank), only
+     * visible commands are kept, compacted to the front of each range for {@link #drawOrderedCount}.
+     * Without indirect-count support the full ordered list is gathered as before.
+     */
+    boolean gatherOrdered(Frame frame,int[] instances,boolean compute,boolean indexed,int[] ranges) {
         if (closed || frame == null || frame != currentFrame || !frame.dispatched
                 || !frame.orderedCommandsRequired || instances.length == 0 || frame.slot.fence != null) return false;
         if (instances.length > frame.count) throw new IllegalArgumentException("Sorted draw list exceeds candidate count");
         indexed=indexed&&compute&&frame.indexedCommands!=null;
+        if(ranges!=null&&!(compute&&indirectCount&&instances.length<=maxDrawsPerBatch&&!DISABLE_COMPACTION
+                &&validRanges(ranges,instances.length)))ranges=null;
         frame.slot.ensureSorted(instances.length,indexed);
+        if(ranges!=null)frame.slot.ensureCompaction(ranges.length/2,instances.length);
         if(!Boolean.getBoolean("farfield.disableOrderedReuse")
-                &&frame.slot.orderedCache.matches(frame.cached,frame.sceneEpoch,instances,instances.length,indexed)){
-            frame.orderedIndexed=indexed;orderedGatherReuses++;return true;
+                &&frame.slot.orderedCache.matches(frame.cached,frame.sceneEpoch,instances,instances.length,indexed,ranges)){
+            frame.orderedIndexed=indexed;frame.orderedCompacted=ranges!=null;orderedGatherReuses++;return true;
         }
         if (frame.slot.submittedOrder != instances || frame.slot.submittedOrderCount != frame.count) {
             for (int instance : instances) if (instance < 0 || instance >= frame.count)
@@ -371,9 +384,65 @@ final class VulkanVisibility implements AutoCloseable {
                 orderedIndexBytes += instances.length * 4L;
             }
         }
-        boolean result=compute?gatherOrderedCompute(frame,instances.length,indexed):gatherOrderedCopy(frame,instances);
-        if(result){frame.orderedIndexed=indexed;frame.slot.orderedCache.publish(frame.sceneEpoch,instances,instances.length,indexed);}
+        boolean result=ranges!=null?gatherOrderedCompacted(frame,instances.length,indexed,ranges)
+                :compute?gatherOrderedCompute(frame,instances.length,indexed):gatherOrderedCopy(frame,instances);
+        if(result){frame.orderedIndexed=indexed;frame.orderedCompacted=ranges!=null;
+            frame.slot.orderedCache.publish(frame.sceneEpoch,instances,instances.length,indexed,ranges);}
         return result;
+    }
+    private static final boolean DISABLE_COMPACTION=Boolean.getBoolean("farfield.disableOrderedCompaction");
+    /** Ranges are first,end pairs: non-empty, contiguous and covering [0,count). Anything else is gathered uncompacted. */
+    static boolean validRanges(int[] ranges,int count) {
+        if(ranges.length==0||ranges.length%2!=0)return false;
+        int expected=0;
+        for(int i=0;i<ranges.length;i+=2) {
+            if(ranges[i]!=expected||ranges[i+1]<=ranges[i])return false;
+            expected=ranges[i+1];
+        }
+        return expected==count;
+    }
+    private boolean gatherOrderedCompacted(Frame frame,int count,boolean indexed,int[] ranges) {
+        int rangeCount=ranges.length/2;
+        try(var mapped=frame.slot.ranges.map(0,ranges.length*4L,false,true)) {
+            mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(ranges);
+        }
+        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        try(MemoryStack stack=MemoryStack.stackPush()) {
+            barrier(command,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                    VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
+            if(frame.timing()!=null)frame.timing().beginCompute(command,VulkanGpuTimings.Stage.ORDERED_GATHER);
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,orderedCompactPipeline.pipeline);
+            var writes=VkWriteDescriptorSet.calloc(5,stack);
+            bufferDescriptor(writes.get(0),0,frame.slot.ordered,0,frame.slot.ordered.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            bufferDescriptor(writes.get(1),1,frame.slot.sortedIndices,0,count*4L,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            bufferDescriptor(writes.get(2),2,frame.slot.sorted,0,count*(indexed?20L:16L),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            bufferDescriptor(writes.get(3),3,frame.slot.ranges,0,ranges.length*4L,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            bufferDescriptor(writes.get(4),4,frame.slot.compaction,0,frame.slot.compaction.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,orderedCompactPipeline.layout,0,writes);
+            int groups=(count+255)/256,groupsX=Math.min(65535,groups);
+            for(int stage=0;stage<3;stage++) {
+                vkCmdPushConstants(command,orderedCompactPipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,stack.ints(count,indexed?1:0,rangeCount,stage));
+                if(stage==1)vkCmdDispatch(command,1,1,1);
+                else vkCmdDispatch(command,groupsX,(groups+groupsX-1)/groupsX,1);
+                if(stage<2)barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
+            }
+            barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
+            if(frame.timing()!=null)frame.timing().endCompute(command,VulkanGpuTimings.Stage.ORDERED_GATHER);
+            check(vkEndCommandBuffer(command),"finish compacted ordered command gather");
+        }
+        encoder.execute(command);
+        orderedGatherDispatches++;orderedCompactions++;
+        return true;
+    }
+    /** Draws one range of a compacted gather; its GPU-written count leaves out hidden parts. */
+    void drawOrderedCount(Frame frame,RenderPass pass,int range,int first,int maximum,boolean indexed) {
+        if(!frame.orderedCompacted||indexed!=frame.orderedIndexed)throw new IllegalStateException("Ordered commands were not compacted in this layout");
+        if(indexed)VulkanIndirectCount.drawIndexed(pass,frame.slot.sorted.slice(first*20L,maximum*20L),maximum,frame.slot.compaction,range*4L);
+        else VulkanIndirectCount.draw(pass,frame.slot.sorted.slice(first*16L,maximum*16L),maximum,frame.slot.compaction,range*4L);
+        indirectCountDraws++;
     }
     private boolean gatherOrderedCompute(Frame frame,int count,boolean indexed) {
         VkCommandBuffer command = encoder.allocateAndBeginTransientCommandBuffer();
@@ -643,6 +712,7 @@ final class VulkanVisibility implements AutoCloseable {
             if(slot.requestsReady){handoffsStarted+=Integer.toUnsignedLong(b.getInt(52));
                 hysteresisHolds=Integer.toUnsignedLong(b.getInt(56));throttledRequests+=Integer.toUnsignedLong(b.getInt(60));}
             drawFeedbackTotal=Integer.toUnsignedLong(b.getInt(64));
+            if(diagnosticsEnabled){firstStageQuads=Integer.toUnsignedLong(b.getInt(68));finalStageQuads=Integer.toUnsignedLong(b.getInt(72));}
             drawn=(int)Math.min(drawFeedbackTotal,slot.nodeCapacity);
         }
         if(requested>0&&slot.requestsReady)streamingActiveUntil=System.nanoTime()+2_000_000_000L;
@@ -686,7 +756,7 @@ final class VulkanVisibility implements AutoCloseable {
         long now=System.nanoTime();
         if(now-lastMemorySample<1_000_000_000L)return memorySample;
         long tables=0;for(Slot slot:slots)if(slot!=null)for(NativeBuffer b:new NativeBuffer[]{slot.nodes,slot.candidates,slot.parts,
-                slot.queue,slot.control,slot.commands,slot.ordered,slot.sorted,slot.sortedIndices,slot.stats,slot.requests,slot.transitions})
+                slot.queue,slot.control,slot.commands,slot.ordered,slot.sorted,slot.sortedIndices,slot.stats,slot.requests,slot.transitions,slot.ranges,slot.compaction})
             if(b!=null&&!b.isClosed())tables+=b.size();
         if(quadIndexing!=null)tables+=quadIndexing.bytes();
         long allocations=0,blocks=0,deviceUsage=0,deviceBudget=0;
@@ -718,7 +788,7 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("lodHizRejected",lodHizRejected),
                 Map.entry("twoStageDepthFrames",twoStageFrames),Map.entry("nodeTableSize",topology==null?0:topology.nodeCount()),
                 Map.entry("cachedFrames",cachedFrames),
-                Map.entry("recentlyDrawnNodes",recentlyDrawn.size()),Map.entry("drawFeedbackTotal",drawFeedbackTotal),
+                Map.entry("recentlyDrawnNodes",recentlyDrawn.size()),Map.entry("firstStageQuads",firstStageQuads),Map.entry("finalStageQuads",finalStageQuads),Map.entry("drawFeedbackTotal",drawFeedbackTotal),
                 Map.entry("drawFeedbackTruncated",topology!=null&&drawFeedbackTotal>topology.nodeSpan()),Map.entry("contentLod",false),
                 Map.entry("queuedStreamingRequests",feedback.size()),Map.entry("requestCapacity",REQUEST_CAPACITY),
                 Map.entry("progressiveRefreshes",progressiveRefreshes),Map.entry("cachedCutRefinements",cachedCutRefinements),
@@ -726,7 +796,7 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("reuseMissSlot",reuseMissSlot),Map.entry("reuseMissHandoff",reuseMissHandoff),
                 Map.entry("reuseMissRefresh",reuseMissRefresh),
                 Map.entry("reuseMissViewport",reuseMissViewport),
-                Map.entry("orderedGatherDispatches",orderedGatherDispatches),Map.entry("orderedGatherCopyCalls",orderedGatherCopyCalls),Map.entry("orderedGatherReuses",orderedGatherReuses),
+                Map.entry("orderedGatherDispatches",orderedGatherDispatches),Map.entry("orderedCompactions",orderedCompactions),Map.entry("orderedGatherCopyCalls",orderedGatherCopyCalls),Map.entry("orderedGatherReuses",orderedGatherReuses),
                 Map.entry("orderedIndexUploads",orderedIndexUploads),Map.entry("orderedIndexBytes",orderedIndexBytes),
                 Map.entry("nodeTableSlots",topology==null?0:topology.nodeSpan()),Map.entry("tableVersions",tableVersion),
                 Map.entry("fullTableUploads",fullTableUploads),Map.entry("partialTableUploads",partialTableUploads),
@@ -789,11 +859,11 @@ final class VulkanVisibility implements AutoCloseable {
         if(submissions!=null)submissions.close();
         if(pyramid!=null) pyramid.close();
         if(history!=null)history.close();
-        encoder.queueForDestroy(()->{hizPipeline.destroy();traversalPipeline.destroy();orderedGatherPipeline.destroy();vkDestroySampler(device.vkDevice(),sampler,null);});
+        encoder.queueForDestroy(()->{hizPipeline.destroy();traversalPipeline.destroy();orderedGatherPipeline.destroy();orderedCompactPipeline.destroy();vkDestroySampler(device.vkDevice(),sampler,null);});
     }
     private final class Slot implements AutoCloseable {
         VulkanSubmission.Slot submission;
-        NativeBuffer nodes,candidates,parts,queue,control,commands,ordered,sorted,sortedIndices,stats,requests,transitions;
+        NativeBuffer nodes,candidates,parts,queue,control,commands,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction;
         int[] submittedOrder;
         int submittedOrderCount;
         final OrderedDrawCache orderedCache=new OrderedDrawCache();
@@ -849,6 +919,15 @@ final class VulkanVisibility implements AutoCloseable {
             if(sorted.size()<bytes){sorted.close();sorted=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);orderedCache.clear();}
             if(sortedIndices.size()<capacity*4){sortedIndices.close();sortedIndices=NativeBuffer.create(device,capacity*4,GpuBuffer.USAGE_MAP_WRITE,true);submittedOrder=null;orderedCache.clear();}
         }
+        /** Host range table and device counts/bases/group sums for compact_ordered.comp. */
+        void ensureCompaction(int rangeCount,int count){
+            long rangeBytes=Math.max(64,Long.highestOneBit(Math.max(1,rangeCount*8L-1))<<1);
+            if(ranges==null||ranges.size()<rangeBytes){if(ranges!=null)ranges.close();ranges=NativeBuffer.create(device,rangeBytes,GpuBuffer.USAGE_MAP_WRITE,true);orderedCache.clear();}
+            long words=2L*rangeCount+(count+255)/256;
+            long bytes=Math.max(64,Long.highestOneBit(Math.max(1,words*4-1))<<1);
+            if(compaction==null||compaction.size()<bytes){if(compaction!=null)compaction.close();
+                compaction=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);orderedCache.clear();}
+        }
         void upload(GpuHierarchy.Persistent data,List<Candidate> draws) {
             if(fence!=null) throw new IllegalStateException("Cannot upload an in-flight GPU table slot");
             if(fullUpload) {
@@ -895,7 +974,8 @@ final class VulkanVisibility implements AutoCloseable {
             submittedOrder=null;
             orderedCache.clear();
             if(submission!=null){submission.close();submission=null;}
-            for(NativeBuffer b:new NativeBuffer[]{nodes,candidates,parts,queue,control,commands,ordered,sorted,sortedIndices,stats,requests,transitions}) if(b!=null)b.close();
+            for(NativeBuffer b:new NativeBuffer[]{nodes,candidates,parts,queue,control,commands,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
+            ranges=compaction=null;
         }
         @Override public void close(){if(fence!=null){fence.close();fence=null;}closeBuffers();}
     }

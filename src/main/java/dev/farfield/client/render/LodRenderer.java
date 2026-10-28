@@ -2166,7 +2166,13 @@ public final class LodRenderer implements AutoCloseable {
         var plan=sortedOnGpu(frame);if(plan!=null)return plan;
         plan=orderedTranslucency(frame);
         return gpuVisibility.gatherOrdered(frame.gpuFrame(),plan.instances(),orderedTranslucencyOptimizations,
-                indexed&&!Boolean.getBoolean("farfield.disableClassicIndexed"))?plan:null;
+                indexed&&!Boolean.getBoolean("farfield.disableClassicIndexed"),drawRanges(plan.batches()))?plan:null;
+    }
+    /** first,end pairs of each bank batch, in draw order. */
+    private static int[] drawRanges(List<Batch> batches) {
+        int[] ranges=new int[batches.size()*2];
+        for(int i=0;i<batches.size();i++){ranges[2*i]=batches.get(i).first();ranges[2*i+1]=batches.get(i).first()+batches.get(i).count();}
+        return ranges;
     }
 
     private void drawFrame(LevelRenderState state, RenderPass pass, SurfacePass surface) {
@@ -2256,10 +2262,18 @@ public final class LodRenderer implements AutoCloseable {
                 // OIT handles intersecting faces without this ordering limit.
                 List<ClassicDraw> ordered = compactedTranslucency?List.of():classicDraws(frame,fallbackFrustum);
                 if (compactedTranslucency) {
-                    for (Batch batch : sortedTranslucency.batches()) {
+                    var batches=sortedTranslucency.batches();
+                    for (int range=0;range<batches.size();range++) {
+                        Batch batch=batches.get(range);
                         bindGeometry(pass, batch.vertices());
                         if(sortedTranslucency.gpuSorted()) {
                             drawCalls+=gpuVisibility.drawSorted(frame.gpuFrame(),pass,batch.count());
+                            continue;
+                        }
+                        if(frame.gpuFrame().orderedCompacted) {
+                            // Hidden parts were dropped on the GPU; the tail of each range is stale.
+                            gpuVisibility.drawOrderedCount(frame.gpuFrame(),pass,range,batch.first(),batch.count(),indexedQuads);
+                            drawCalls++;
                             continue;
                         }
                         int end = batch.first() + batch.count();

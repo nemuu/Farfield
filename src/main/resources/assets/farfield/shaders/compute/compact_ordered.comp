@@ -1,0 +1,96 @@
+#version 450
+// Order-preserving gather of the visible ordered commands. Each range (one bound geometry bank)
+// is compacted to the front of its own region and its visible count is written for an
+// indirect-count draw, so hidden parts cost no draw-processing work.
+// Stage 0 counts visible commands per workgroup, stage 1 (one workgroup) scans those counts and
+// writes each range's count and base, stage 2 writes each visible command at its compacted slot.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer SourceCommands { uvec4 sourceCommands[]; };
+layout(std430, binding = 1) readonly buffer DrawOrder { uint drawOrder[]; };
+layout(std430, binding = 2) writeonly buffer SortedCommands { uint sortedCommands[]; };
+layout(std430, binding = 3) readonly buffer Ranges { uvec2 ranges[]; };   // first, end
+layout(std430, binding = 4) coherent buffer Compaction { uint compaction[]; }; // counts[R], bases[R], groups[G]
+layout(push_constant) uniform Parameters { uint count; uint indexed; uint rangeCount; uint stage; };
+
+shared uint scan[256];
+shared uint carry;
+
+bool shown(uint index) { return index < count && sourceCommands[drawOrder[index]].x != 0u; }
+uint groupIndex() { return gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x; }
+uint groupAt(uint group) { return compaction[2u * rangeCount + group]; }
+
+// Inclusive Hillis-Steele scan of scan[] across the workgroup.
+void scanShared(uint lane) {
+    for (uint step = 1u; step < 256u; step <<= 1u) {
+        uint add = lane >= step ? scan[lane - step] : 0u;
+        barrier();
+        scan[lane] += add;
+        barrier();
+    }
+}
+// Number of visible commands before index; group offsets must already be scanned.
+uint position(uint index) {
+    uint group = index / 256u, result = groupAt(group);
+    for (uint i = group * 256u; i < index; i++) if (shown(i)) result++;
+    return result;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x, groups = (count + 255u) / 256u;
+    if (stage == 0u) {
+        uint group = groupIndex();
+        if (group >= groups) return;
+        scan[lane] = shown(group * 256u + lane) ? 1u : 0u;
+        barrier();
+        scanShared(lane);
+        if (lane == 255u) compaction[2u * rangeCount + group] = scan[255];
+    } else if (stage == 1u) {
+        if (lane == 0u) carry = 0u;
+        barrier();
+        for (uint base = 0u; base < groups; base += 256u) {
+            uint value = base + lane < groups ? groupAt(base + lane) : 0u;
+            scan[lane] = value;
+            barrier();
+            scanShared(lane);
+            if (base + lane < groups) compaction[2u * rangeCount + base + lane] = carry + scan[lane] - value;
+            barrier();
+            if (lane == 255u) carry += scan[255];
+            barrier();
+        }
+        memoryBarrierBuffer();
+        barrier();
+        uint total = carry;
+        for (uint r = lane; r < rangeCount; r += 256u) {
+            uvec2 range = ranges[r];
+            uint first = range.x >= count ? total : position(range.x);
+            uint end = range.y >= count ? total : position(range.y);
+            compaction[r] = end - first;
+            compaction[rangeCount + r] = first;
+        }
+    } else {
+        uint group = groupIndex(), index = group * 256u + lane;
+        if (group >= groups) return;
+        bool visible = shown(index);
+        scan[lane] = visible ? 1u : 0u;
+        barrier();
+        scanShared(lane);
+        if (!visible) return;
+        uint at = groupAt(group) + scan[lane] - 1u;
+        // Ranges are ascending and contiguous: the last one starting at or before index owns it.
+        uint low = 0u, high = rangeCount;
+        while (high - low > 1u) { uint middle = (low + high) / 2u; if (ranges[middle].x <= index) low = middle; else high = middle; }
+        uvec2 range = ranges[low];
+        if (index < range.x || index >= range.y) return;
+        uint slot = range.x + at - compaction[rangeCount + low];
+        uvec4 source = sourceCommands[drawOrder[index]];
+        if (indexed != 0u) {
+            uint word = slot * 5u;
+            sortedCommands[word] = source.x; sortedCommands[word + 1u] = source.y;
+            sortedCommands[word + 2u] = 0u; sortedCommands[word + 3u] = 0u; sortedCommands[word + 4u] = source.w;
+        } else {
+            uint word = slot * 4u;
+            sortedCommands[word] = source.x; sortedCommands[word + 1u] = source.y;
+            sortedCommands[word + 2u] = source.z; sortedCommands[word + 3u] = source.w;
+        }
+    }
+}

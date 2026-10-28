@@ -167,6 +167,8 @@ void emit(uint id,Node node,uint blend) {
         uint local=atomicAdd(control[(p.options.x>>8u)*4u+c.batch.x],1u);
         // Each part is emitted at most once per stage; batch capacity is exact.
         if(local<c.batch.z) commands[c.batch.y+local]=draw;
+        // Diagnostic submitted quads per stage (first, final).
+        if((p.options.x&1u)!=0u) atomicAdd(stats[17u+min(p.options.y,1u)],draw.x/6u);
         if((p.options.x&2u)!=0u) ordered[index]=draw;
         transitions[c.draw.w]=transition;
         diagnostic(10u);
