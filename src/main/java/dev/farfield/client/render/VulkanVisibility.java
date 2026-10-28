@@ -390,6 +390,8 @@ final class VulkanVisibility implements AutoCloseable {
             frame.slot.orderedCache.publish(frame.sceneEpoch,instances,instances.length,indexed,ranges);}
         return result;
     }
+    /** farfield.alwaysDescendUnderlay restores drawing every ready descendant below an underlay regardless of its screen size. */
+    private static final boolean ALWAYS_DESCEND_UNDERLAY=Boolean.getBoolean("farfield.alwaysDescendUnderlay");
     private static final boolean DISABLE_COMPACTION=Boolean.getBoolean("farfield.disableOrderedCompaction");
     /** Ranges are first,end pairs: non-empty, contiguous and covering [0,count). Anything else is gathered uncompacted. */
     static boolean validRanges(int[] ranges,int count) {
@@ -581,7 +583,7 @@ final class VulkanVisibility implements AutoCloseable {
                         .putFloat((float)(frame.cameraX-cx)).putFloat((float)(frame.cameraY-cy)).putFloat((float)(frame.cameraZ-cz))
                         .putFloat(screenPixels*screenPixels/((float)w*h))
                         .putInt((diagnosticsEnabled?1:0)|(frame.orderedCommandsRequired?2:0)
-                                |(Boolean.getBoolean("farfield.disableOpaqueFacing")?4:0)|(QUEUE_LEVELS<<8))
+                                |(Boolean.getBoolean("farfield.disableOpaqueFacing")?4:0)|(ALWAYS_DESCEND_UNDERLAY?8:0)|(QUEUE_LEVELS<<8))
                         .putInt(second?1:0).putInt(frame.timeMillis).putInt(frame.serial)
                         .putFloat(frame.transitionsEnabled?LodHandoff.SPLIT_AREA_FACTOR:1)
                         .putFloat(frame.transitionsEnabled?LodHandoff.MERGE_AREA_FACTOR:1)

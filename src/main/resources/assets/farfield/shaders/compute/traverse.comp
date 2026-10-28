@@ -31,6 +31,8 @@ layout(push_constant) uniform Params {
 } p;
 
 const uint NODE_MASK=2097151u,ACTIVE=256u,FINE=512u,FREEZE=1u<<31u;
+// Without ACTIVE the alpha bits are unused: bit 0 marks an underlay drawn without its descendants, so unclipped.
+const uint WHOLE=1u;
 void diagnostic(uint index) { if((p.options.x&1u)!=0u) atomicAdd(stats[index],1u); }
 uint queued(uint id,uint blend) { return id|(blend<<21u); }
 History history(uint id) {
@@ -273,5 +275,9 @@ void main() {
         visitChildren(node,level,ACTIVE|FINE|alpha,true);
     } else if(progress>=1.0 && complete) {
         diagnostic(6u);visitChildren(node,level,0u,freeze||settling);
+    } else if(underlay && !split && (p.options.x&8u)==0u) {
+        // Fine enough for its screen size: the underlay replaces its ready subtree instead of
+        // drawing it beneath, which would keep the finest resident level at every distance.
+        selectNode(id,node,WHOLE);
     } else {selectNode(id,node,0u);if(underlay)visitChildren(node,level,0u,freeze||settling);}
 }

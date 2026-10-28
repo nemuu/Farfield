@@ -180,7 +180,8 @@ bool nativeTerrainCovers() {
 // Progressive coverage uses a separate 128-bit plane for current ready descendants at every stored level. A face on a section boundary belongs to the cell behind it, so an
 // estimate's ground over a section real terrain owns is clipped, while its walls next to uncovered sections stay.
 bool underlayCovers() {
-    if (maskInfo.x == 0u) return false;
+    // Traversal selected this underlay without its descendants (bit 0 without the fade bit): draw it whole.
+    if (maskInfo.x == 0u || (lodTransition & 257u) == 1u) return false;
     uint face = materialInfo.y;
     vec3 inward = face == 0u ? vec3(0.01, 0.0, 0.0) : face == 1u ? vec3(-0.01, 0.0, 0.0)
                 : face == 2u ? vec3(0.0, 0.01, 0.0) : face == 3u ? vec3(0.0, -0.01, 0.0)
