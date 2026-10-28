@@ -301,6 +301,7 @@ public final class LodRenderer implements AutoCloseable {
     private final dev.farfield.lod.selection.SnapshotBudget encodingBytes = new dev.farfield.lod.selection.SnapshotBudget(
             PackedGeometry.MAX_UPLOAD_WORK_BYTES,dev.farfield.client.TerrainWorkExecutor.memoryBudget());
     private long encodingSequence;
+    private long encodedEvictions,encodedDiscards,encodeRequestsFull,encodeRequestsNoLease,encodeRequestsRejected;
     private record EncodedResult(RenderTile tile,PackedGeometry packed,long generation,long materials,long request,
                                  dev.farfield.lod.selection.SnapshotLease lease,Throwable failure) {}
     private final Object encodingLock=new Object();
@@ -988,7 +989,8 @@ public final class LodRenderer implements AutoCloseable {
         result.put("geometryArenaCount", pagedGeometry==null?arenas.size():pagedGeometry.bankCount());
         result.put("geometryAbi",PAGED?2:1);
         result.put("backgroundEncodedTiles",backgroundEncodedTiles);result.put("backgroundEncodingFailures",backgroundEncodingFailures);
-        result.put("backgroundEncodingBytes",encodingBytes.used());result.put("backgroundEncodingQueued",encodingRequests.size());
+        result.put("backgroundEncodingBytes",encodingBytes.used());result.put("encodedEvictions",encodedEvictions);result.put("encodedDiscards",encodedDiscards);
+        result.put("encodeRequestsFull",encodeRequestsFull);result.put("encodeRequestsNoLease",encodeRequestsNoLease);result.put("encodeRequestsRejected",encodeRequestsRejected);result.put("backgroundEncodingQueued",encodingRequests.size());
         if(pagedGeometry!=null){
             result.put("geometryAllocatedBytes",pagedGeometry.allocatedBytes());
             result.put("geometryTransitionBytes",pagedGeometry.transitionBytes());
@@ -2771,14 +2773,15 @@ public final class LodRenderer implements AutoCloseable {
     private void requestEncoding(RenderTile tile,int[] layers) {
         if(!tile.mesh().sourceAvailable()){missingCpuGeometrySink.accept(tile);return;}
         QuadMesh mesh=tile.mesh();long epoch=generation.get(),resource=MaterialResolver.generation();
-        if(encodingRequests.containsKey(mesh)||encodingRequests.size()>=8)return;
+        if(encodingRequests.containsKey(mesh))return;
+        if(encodingRequests.size()>=dev.farfield.client.TerrainWorkExecutor.ENCODE_IN_FLIGHT){encodeRequestsFull++;return;}
         PackedGeometry resident=layers==null?prepackedGeometry.get(mesh):null;
         if(resident==null&&layers==null&&tile.artifact()!=null&&tile.artifact().resourceGeneration()==resource)
             resident=tile.artifact().geometry();
         final PackedGeometry compact=resident!=null&&!resident.uploadReady()?resident:null;
         long bytes=compact!=null?compact.expansionWorkBytes():1L*1024*1024+Math.max(dev.farfield.lod.VoxelMemory.estimatedBytes(mesh)*5,mesh.byteSize()*5L);
         var lease=dev.farfield.lod.selection.SnapshotLease.tryAcquire(encodingBytes,bytes);
-        if(lease==null)return;
+        if(lease==null){encodeRequestsNoLease++;return;}
         long request=++encodingSequence;
         encodingRequests.put(mesh,request);
         boolean accepted=dev.farfield.client.TerrainWorkExecutor.tryExecuteEncoding(()->{
@@ -2798,7 +2801,7 @@ public final class LodRenderer implements AutoCloseable {
                 encodedResults.addLast(new EncodedResult(tile,packed,epoch,resource,request,lease,failure));
             }
         });
-        if(!accepted){encodingRequests.remove(mesh);lease.close();}
+        if(!accepted){encodingRequests.remove(mesh);lease.close();encodeRequestsRejected++;}
     }
     private void drainEncodedResults() {
         for(;;) {
@@ -2813,7 +2816,7 @@ public final class LodRenderer implements AutoCloseable {
                     ||(source==null?!(hotRestoreUploads&&prepackedGeometry.containsKey(mesh)):source.mesh()!=mesh)||result.packed()==null
                     ||refinementAppliedRevision>=0&&!preparedScene.tileMap().isEmpty()&&!geometryDemandTargets.contains(result.tile().key())
                     ||residents.containsKey(result.tile().key())&&residents.get(result.tile().key()).sameSource(mesh)) {
-                result.lease().close();
+                result.lease().close();encodedDiscards++;
                 if(result.failure()!=null){backgroundEncodingFailures++;FarField.LOGGER.warn("Background geometry encoding failed",result.failure());}
                 continue;
             }
@@ -3394,7 +3397,7 @@ public final class LodRenderer implements AutoCloseable {
         // Return the temporary expansion lease immediately; the compressed artifact can be reused later.
         for(var iterator=encodedOwners.entrySet().iterator();iterator.hasNext();){
             var encoded=iterator.next();if(geometryDemandTargets.contains(encoded.getValue()))continue;
-            prepackedGeometry.remove(encoded.getKey());var lease=encodedLeases.remove(encoded.getKey());
+            prepackedGeometry.remove(encoded.getKey());var lease=encodedLeases.remove(encoded.getKey());encodedEvictions++;
             if(lease!=null)lease.close();iterator.remove();
         }
         refinementSourceRequests=plan.sourceRequests();

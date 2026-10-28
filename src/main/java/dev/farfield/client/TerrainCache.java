@@ -140,6 +140,7 @@ final class TerrainCache {
     private long prefetchRequested,prefetchUsed,prefetchCancelled;
     private final SnapshotBudget prefetchBytes=new SnapshotBudget(8L*1024*1024,TerrainWorkExecutor.memoryBudget());
     private final SnapshotBudget geometryCacheBytes=new SnapshotBudget(32L*1024*1024,TerrainWorkExecutor.memoryBudget());
+    private final java.util.concurrent.atomic.AtomicLong geometrySaveNoBudget=new java.util.concurrent.atomic.AtomicLong(),geometrySaveLaneFull=new java.util.concurrent.atomic.AtomicLong();
     private final dev.farfield.client.cache.GeometryWriteback geometryWriteback=new dev.farfield.client.cache.GeometryWriteback(
             error->FarField.LOGGER.warn("Cannot complete rebuildable geometry writeback",error));
     private final dev.farfield.client.cache.CheckpointWriteback checkpointWrites=new dev.farfield.client.cache.CheckpointWriteback(
@@ -3028,7 +3029,7 @@ final class TerrainCache {
     private void queueGeometrySave(Session current,RenderTile tile,long sourceStamp,long derivedVersion){
         if(tile.mesh().quadCount()==0||!GeometryPageStore.enabled()||current.cancelled||diskUsage.overBudget())return;
         long reservation=262144L+tile.mesh().quadCount()*256L+VoxelMemory.estimatedBytes(tile.mesh());
-        var lease=SnapshotLease.tryAcquire(geometryCacheBytes,reservation);if(lease==null)return;
+        var lease=SnapshotLease.tryAcquire(geometryCacheBytes,reservation);if(lease==null){geometrySaveNoBudget.incrementAndGet();return;}
         var cpuProof=dev.farfield.client.cache.CpuGeometryResidency.Proof.of(tile,current.materialGeneration);
         current.inFlight.incrementAndGet();
         Runnable release=()->{lease.close();current.inFlight.decrementAndGet();if(current.cancelled)submitEssential(()->{});};
@@ -3049,7 +3050,7 @@ final class TerrainCache {
                 transferred=true;
             }catch(IOException|RuntimeException error){FarField.LOGGER.debug("Geometry cache encoding skipped for {}",tile.key(),error);}
             finally{if(!transferred)release.run();}
-        }))release.run();
+        })){geometrySaveLaneFull.incrementAndGet();release.run();}
     }
 
     /** Includes transient growth/copies, packed output and retained scratch, before work is queued. */
@@ -3545,7 +3546,7 @@ final class TerrainCache {
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
         result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
         if(session!=null)result.putAll(session.sourcePages.stats());
-        result.putAll(sharedFacts.stats());result.putAll(geometryWriteback.stats());result.put("geometryCacheWorkBytes",geometryCacheBytes.used());result.put("prefetchWorkBytes",prefetchBytes.used());result.put("prefetchRequested",prefetchRequested);result.put("prefetchUsed",prefetchUsed);result.put("prefetchCancelled",prefetchCancelled);
+        result.putAll(sharedFacts.stats());result.putAll(geometryWriteback.stats());result.put("geometrySaveNoBudget",geometrySaveNoBudget.get());result.put("geometrySaveLaneFull",geometrySaveLaneFull.get());result.put("geometryCacheWorkBytes",geometryCacheBytes.used());result.put("prefetchWorkBytes",prefetchBytes.used());result.put("prefetchRequested",prefetchRequested);result.put("prefetchUsed",prefetchUsed);result.put("prefetchCancelled",prefetchCancelled);
         result.put("buildWorkBytes",TerrainWorkExecutor.memoryBudget().used());result.put("buildWorkers",TerrainWorkExecutor.workers());
         result.put("buildPeakWorkBytes",TerrainWorkExecutor.memoryBudget().peak());
         result.put("buildWorkByteLimit",TerrainWorkExecutor.memoryBudget().limit());

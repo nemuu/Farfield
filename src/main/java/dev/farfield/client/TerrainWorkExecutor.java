@@ -15,8 +15,15 @@ public final class TerrainWorkExecutor {
     static {if(!MEMORY.tryAcquire(SCRATCH_RESERVATION))throw new ExceptionInInitializerError("Scratch exceeds work budget");}
     // Live rebuilding (farfield.liveRebuild) scales terrain assembly/bake concurrency with the worker count.
     private static final int TERRAIN_WORKERS=ExecutionDefaults.terrainWorkers(WORKERS);
+    /**
+     * Upload encodes the renderer keeps in flight (farfield.encodeInFlight). Results are adopted once per frame,
+     * so this bound caps encodes per frame: at 8 it held cache-warm loads to ~8 per frame while encode workers idled.
+     * The renderer's byte lease still bounds expansion memory.
+     */
+    public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
-            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,2,2},new int[]{16,32,64,8},250_000_000L);
+            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,2,2},
+            new int[]{16,32,64,Math.max(8,ENCODE_IN_FLIGHT)},250_000_000L);
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}
     public static boolean tryExecute(Runnable task){return POOL.tryExecute(TERRAIN,1,task);}
