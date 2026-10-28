@@ -343,6 +343,8 @@ public final class LodRenderer implements AutoCloseable {
     private boolean ssaoHookWarning;
     private boolean gpuCullingEnabled = !Boolean.getBoolean("farfield.disableGpuCulling");
     private boolean secondPassOcclusionEnabled = !Boolean.getBoolean("farfield.disableSecondPassOcclusion");
+    /** farfield.motionPrepass keeps the depth prepass and second cull on every frame that misses the reuse cache. */
+    private static final boolean MOTION_PREPASS = Boolean.getBoolean("farfield.motionPrepass");
     private boolean staticReuseEnabled = true;
     private boolean framePayloadCacheEnabled = !Boolean.getBoolean("farfield.disableFramePayloadCache");
     private String gpuFallbackReason = "not initialized";
@@ -1803,9 +1805,15 @@ public final class LodRenderer implements AutoCloseable {
                 && VulkanPassHooks.afterClose(event.getRenderPass(), descriptor -> {
                     if (closed || frame.generation() != generation.get() || frame.revision() != input.revision()) return;
                     long start = System.nanoTime();
+                    // A frame that misses the reuse cache (moving camera, changed scene) skips the depth
+                    // prepass and second cull, which cost more than the ~15% of parts that cull removes, and
+                    // draws its first-stage cut. SSAO needs this frame's depth before opaque, so with SSAO on
+                    // the prepass stays: AO computed from the previous frame's depth flickered while turning.
+                    boolean singleStage = !MOTION_PREPASS && !computeAo;
+                    if (frame.gpuFrame() != null) frame.gpuFrame().singleStage = singleStage;
                     boolean dispatched = frame.gpuFrame() != null && gpuVisibility != null
                             && gpuVisibility.dispatch(frame.gpuFrame(), descriptor.depthAttachment().textureView(), projection, frame.transform());
-                    if(dispatched&&frame.gpuFrame().progressiveRefresh) {
+                    if(dispatched&&(frame.gpuFrame().progressiveRefresh||singleStage)) {
                         // The unchanged scene can first render its conservative
                         // native-depth cut. Its next reuse refines that same cut
                         // against the depth it actually wrote, without a second draw.

@@ -44,6 +44,8 @@ final class VulkanVisibility implements AutoCloseable {
         final long sceneEpoch;
         final VulkanGpuTimings.Ticket timing;
         boolean dispatched, finalStage, cached, shadowTimed, postTimed,orderedIndexed,orderedCompacted,progressiveRefresh,feedbackWritten;
+        /** Set by the renderer before dispatch: this frame draws its first-stage cut without a prepass. */
+        boolean singleStage;
         NativeBuffer indexedCommands;
         Frame(Slot slot, int count, int nodeCount, int batches, double x, double y, double z,
               boolean transitionsEnabled,boolean orderedCommandsRequired,int serial,int timeMillis,
@@ -396,6 +398,7 @@ final class VulkanVisibility implements AutoCloseable {
     }
     /** farfield.alwaysDescendUnderlay restores drawing every ready descendant below an underlay regardless of its screen size. */
     private static final boolean ALWAYS_DESCEND_UNDERLAY=Boolean.getBoolean("farfield.alwaysDescendUnderlay");
+    private long singleStageFrames;
     private static final boolean DISABLE_COMPACTION=Boolean.getBoolean("farfield.disableOrderedCompaction");
     /** Ranges are first,end pairs: non-empty, contiguous and covering [0,count). Anything else is gathered uncompacted. */
     static boolean validRanges(int[] ranges,int count) {
@@ -616,9 +619,12 @@ final class VulkanVisibility implements AutoCloseable {
         frame.dispatched=true; frame.finalStage=second;frame.feedbackWritten=true;
         if(!second)frame.slot.requestsReady=true;
         dispatches+=(fusedHiZ?(levels+3)/4:levels)+(second?1:GpuHierarchy.ROOT_LEVEL+1);
-        if(second||frame.progressiveRefresh) {
+        // A single-stage frame is drawn from this cut. Publish it (cachedFinal=false) so a still camera reuses
+        // it and refines it once against its own depth; otherwise every such frame missed the cache.
+        if(second||frame.progressiveRefresh||frame.singleStage) {
             if(second){twoStageFrames++;if(frame.cached)cachedCutRefinements++;}
-            else progressiveRefreshes++;
+            else if(frame.progressiveRefresh)progressiveRefreshes++;
+            else singleStageFrames++;
             frame.slot.cachedSceneEpoch=frame.sceneEpoch;
             frame.slot.cachedOrdered=frame.orderedCommandsRequired;
             frame.slot.cachedIndexed=frame.indexedCommands!=null;
@@ -798,7 +804,7 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("recentlyDrawnNodes",recentlyDrawn.size()),Map.entry("firstStageQuads",firstStageQuads),Map.entry("finalStageQuads",finalStageQuads),Map.entry("drawFeedbackTotal",drawFeedbackTotal),
                 Map.entry("drawFeedbackTruncated",topology!=null&&drawFeedbackTotal>topology.nodeSpan()),Map.entry("contentLod",false),
                 Map.entry("queuedStreamingRequests",feedback.size()),Map.entry("requestCapacity",REQUEST_CAPACITY),
-                Map.entry("progressiveRefreshes",progressiveRefreshes),Map.entry("cachedCutRefinements",cachedCutRefinements),
+                Map.entry("progressiveRefreshes",progressiveRefreshes),Map.entry("singleStageFrames",singleStageFrames),Map.entry("cachedCutRefinements",cachedCutRefinements),
                 Map.entry("refinementMetric","projected-node-area"),
                 Map.entry("reuseMissSlot",reuseMissSlot),Map.entry("reuseMissHandoff",reuseMissHandoff),
                 Map.entry("reuseMissRefresh",reuseMissRefresh),
