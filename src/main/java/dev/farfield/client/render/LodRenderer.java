@@ -385,6 +385,13 @@ public final class LodRenderer implements AutoCloseable {
     private SparseDepthOrder alphaOrder=new SparseDepthOrder();
     private List<LayoutBatch> indexedAlphaLayout=List.of();
     private boolean sparseAlphaValid;
+    /** Camera position the alpha keys are measured from; a background sort moves it after the camera does. */
+    private double alphaOriginX,alphaOriginY,alphaOriginZ;
+    private java.util.concurrent.CompletableFuture<AlphaSort> alphaSortJob;
+    private java.util.concurrent.ExecutorService alphaSorter;
+    private long alphaBackgroundSorts;
+    private static final double ALPHA_RESORT_SQUARED=Math.pow(Math.max(0.0,
+            Double.parseDouble(System.getProperty("farfield.alphaResortBlocks","1"))),2);
     private List<LayoutBatch> legacyAlphaLayout;
     private Set<LodNodeKey> legacyAlphaCut;
     private GpuTranslucencyPlan gpuTranslucencyPlan;
@@ -692,6 +699,7 @@ public final class LodRenderer implements AutoCloseable {
         clear();
         sceneInputs.close();
         refinementService.close();
+        if(alphaSorter!=null){alphaSorter.shutdownNow();alphaSorter=null;alphaSortJob=null;}
     }
 
     public int residentTileCount() { return residentTileCount; }
@@ -919,6 +927,7 @@ public final class LodRenderer implements AutoCloseable {
         result.put("framePreparationCacheHits", framePreparationCacheHits);
         result.put("translucentPlanBuilds", translucentPlanBuilds);
         result.put("translucentPlanHits", translucentPlanHits);
+        result.put("alphaBackgroundSorts", alphaBackgroundSorts);
         if(gpuVisibility!=null)result.putAll(gpuVisibility.submissionDiagnostics());
         result.put("orderedTranslucencyOptimizations", orderedTranslucencyOptimizations);
         result.put("indirectDrawLimit", Integer.toUnsignedLong(
@@ -2369,17 +2378,45 @@ public final class LodRenderer implements AutoCloseable {
         return draws;
     }
 
+    /**
+     * Far-to-near by squared distance from an origin near the camera. The key ignores rotation, so
+     * turning in place keeps the order. Once the camera is farther than farfield.alphaResortBlocks
+     * from the origin, a worker sorts an immutable layout snapshot; until it lands, layout edits
+     * stay incremental against the old origin. Only the first frame after a reset sorts here.
+     */
     private TranslucencyPlan orderedTranslucency(PreparedFrame frame) {
         if(Boolean.getBoolean("farfield.disableSparseAlpha"))return legacyOrderedTranslucency(frame);
-        boolean sameView=translucentPlan!=null&&translucentPlan.matches(frame);
-        boolean reset=!sameView||!sparseAlphaValid||!orderedTranslucencyOptimizations;
-        if(reset) {
-            alphaOrder.clear();indexedAlphaLayout=List.of();sparseAlphaValid=true;
-        } else if(indexedAlphaLayout==frame.layout()) {
-            translucentPlanHits++;return translucentPlan;
-        }
-        boolean[] changed={reset};
         int capacity=stableSlots.bucketCapacity();
+        boolean adopted=false;
+        if(alphaSortJob!=null&&alphaSortJob.isDone()) {
+            AlphaSort sorted=null;
+            try{sorted=alphaSortJob.join();}
+            catch(RuntimeException error){FarField.LOGGER.warn("FarField background alpha order failed; keeping the previous order",error);}
+            alphaSortJob=null;
+            // A reset replaces alphaOrder, so a result for an older index or slot layout is dropped.
+            if(sorted!=null&&sorted.target()==alphaOrder&&sorted.capacity()==capacity&&sparseAlphaValid&&orderedTranslucencyOptimizations) {
+                alphaOrder.adopt(sorted.order());indexedAlphaLayout=sorted.layout();
+                alphaOriginX=sorted.x();alphaOriginY=sorted.y();alphaOriginZ=sorted.z();adopted=true;alphaBackgroundSorts++;
+            }
+        }
+        double mx=frame.cameraX()-alphaOriginX,my=frame.cameraY()-alphaOriginY,mz=frame.cameraZ()-alphaOriginZ;
+        boolean moved=mx*mx+my*my+mz*mz>=ALPHA_RESORT_SQUARED;
+        boolean snapshots=frame.layout() instanceof SceneList<LayoutBatch>&&frame.frameNodes() instanceof SceneList<FrameNode>;
+        if(!sparseAlphaValid||!orderedTranslucencyOptimizations||moved&&!snapshots) {
+            var sorted=sortAlpha(alphaOrder,frame.layout(),frame.frameNodes(),frame.cameraX(),frame.cameraY(),frame.cameraZ(),capacity);
+            indexedAlphaLayout=frame.layout();sparseAlphaValid=true;alphaSortJob=null;
+            alphaOriginX=sorted.x();alphaOriginY=sorted.y();alphaOriginZ=sorted.z();
+            return alphaPlan(frame,alphaOrder.adopt(sorted.order()),capacity);
+        }
+        if(alphaSortJob==null&&moved) {
+            var target=alphaOrder;var layout=frame.layout();var nodes=frame.frameNodes();
+            double x=frame.cameraX(),y=frame.cameraY(),z=frame.cameraZ();
+            if(alphaSorter==null)alphaSorter=java.util.concurrent.Executors.newSingleThreadExecutor(task->{
+                var thread=new Thread(task,"FarField alpha order");thread.setDaemon(true);return thread;});
+            alphaSortJob=java.util.concurrent.CompletableFuture.supplyAsync(()->sortAlpha(target,layout,nodes,x,y,z,capacity),alphaSorter);
+        }
+        if(!adopted&&indexedAlphaLayout==frame.layout()&&translucentPlan!=null){translucentPlanHits++;return translucentPlan;}
+        boolean[] changed={adopted};
         for(int i=0;i<Math.max(indexedAlphaLayout.size(),frame.layout().size());i++) {
             LayoutBatch before=i<indexedAlphaLayout.size()?indexedAlphaLayout.get(i):null;
             LayoutBatch now=i<frame.layout().size()?frame.layout().get(i):null;
@@ -2394,16 +2431,40 @@ public final class LodRenderer implements AutoCloseable {
                 forChangedParts(parts,oldParts,local->{
                     LayoutPart part=local<parts.size()?parts.get(local):null;
                     if(part==null||(part.part().layerMask()&2)==0){changed[0]|=alphaOrder.remove(first+local);return;}
-                    FrameNode node=frame.frameNodes().get(part.nodeIndex());MeshPart mesh=part.part();
-                    double x=node.x()-frame.cameraX()+mesh.centerX(),y=node.y()-frame.cameraY()+mesh.centerY(),z=node.z()-frame.cameraZ()+mesh.centerZ();
-                    Matrix4f view=frame.view();double depth=-(view.m02()*x+view.m12()*y+view.m22()*z+view.m32());
-                    changed[0]|=alphaOrder.put(first+local,depth);
+                    changed[0]|=alphaOrder.put(first+local,alphaKey(frame.frameNodes().get(part.nodeIndex()),part.part(),alphaOriginX,alphaOriginY,alphaOriginZ));
                 });
             }
         }
         indexedAlphaLayout=frame.layout();
         if(!changed[0]&&translucentPlan!=null){translucentPlanHits++;return translucentPlan;}
-        int[] instances=alphaOrder.instances();var batches=new ArrayList<Batch>();
+        return alphaPlan(frame,alphaOrder.instances(),capacity);
+    }
+    private static double alphaKey(FrameNode node,MeshPart mesh,double x,double y,double z) {
+        double dx=node.x()-x+mesh.centerX(),dy=node.y()-y+mesh.centerY(),dz=node.z()-z+mesh.centerZ();
+        return dx*dx+dy*dy+dz*dz;
+    }
+    /** Reads only immutable layout and node snapshots, so it may run on the alpha order worker. */
+    private static AlphaSort sortAlpha(SparseDepthOrder target,List<LayoutBatch> layout,List<FrameNode> nodes,
+                                       double x,double y,double z,int capacity) {
+        int[] count={0};
+        for(var group:layout)if(alphaBatch(group))forPresentParts(group.parts(),(part,local)->{if((part.part().layerMask()&2)!=0)count[0]++;});
+        int[] slots=new int[count[0]];double[] keys=new double[count[0]];int[] cursor={0};
+        for(int i=0;i<layout.size();i++) {
+            LayoutBatch group=layout.get(i);if(!alphaBatch(group))continue;
+            int first=i*capacity;
+            forPresentParts(group.parts(),(part,local)->{
+                if((part.part().layerMask()&2)==0)return;
+                slots[cursor[0]]=first+local;keys[cursor[0]++]=alphaKey(nodes.get(part.nodeIndex()),part.part(),x,y,z);
+            });
+        }
+        return new AlphaSort(target,layout,capacity,x,y,z,SparseDepthOrder.sort(slots,keys,count[0]));
+    }
+    private static void forPresentParts(List<LayoutPart> parts,java.util.function.ObjIntConsumer<LayoutPart> action) {
+        if(parts instanceof SceneList<LayoutPart> scene){scene.forEachPresent(action);return;}
+        for(int i=0;i<parts.size();i++){var part=parts.get(i);if(part!=null)action.accept(part,i);}
+    }
+    private TranslucencyPlan alphaPlan(PreparedFrame frame,int[] instances,int capacity) {
+        var batches=new ArrayList<Batch>();
         GpuBuffer[] banks=new GpuBuffer[frame.layout().size()];
         for(int i=0;i<banks.length;i++)if(alphaBatch(frame.layout().get(i)))banks[i]=frame.layout().get(i).key().vertices();
         for(int first=0;first<instances.length;) {
@@ -2468,6 +2529,9 @@ public final class LodRenderer implements AutoCloseable {
 
     private TranslucencyPlan sortedOnGpu(PreparedFrame frame) {
         if(!GPU_SORT||!orderedTranslucencyOptimizations||!gpuVisibility.supportsSubmissions())return null;
+        // The default CPU order is by distance and survives turning; alternating it with this
+        // view-depth order would make overlapping water pop when the camera stops.
+        if(!Boolean.getBoolean("farfield.disableSparseAlpha"))return null;
         // A stationary camera amortizes the CPU order once; the cheap existing gather
         // still consumes this frame's visibility. Moving/turning cameras use GPU keys.
         boolean stationary=previousTransparencyView!=null&&previousTransparencyView.equals(frame.view())
@@ -3645,6 +3709,7 @@ public final class LodRenderer implements AutoCloseable {
                     && view.equals(frame.view());
         }
     }
+    private record AlphaSort(SparseDepthOrder target,List<LayoutBatch> layout,int capacity,double x,double y,double z,SparseDepthOrder.Sorted order) {}
     private record GpuTranslucencyPlan(List<LayoutBatch> layout,byte[] centers,int count,TranslucencyPlan plan) {}
     private record GpuShadowPlan(SceneList<LayoutPart> instances,SceneSet<LodNodeKey> cut,SceneList<VulkanSubmission.Caster> casters) {}
     private record FrameNode(ResidentMesh resident, int x, int y, int z,

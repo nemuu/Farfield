@@ -59,6 +59,22 @@ final class SceneList<T> extends AbstractList<T> implements RandomAccess {
         diff(grow(root, shift, depth), grow(old.root, old.shift, depth), depth, 0, changed);
     }
 
+    /** Visits non-null slots in ascending index order, skipping empty subtrees. */
+    @SuppressWarnings("unchecked")
+    void forEachPresent(java.util.function.ObjIntConsumer<? super T> action) {
+        present(root, shift, 0, (java.util.function.ObjIntConsumer<Object>) action);
+    }
+
+    private void present(Object[] node, int level, int base, java.util.function.ObjIntConsumer<Object> action) {
+        for (int i = 0; i < 32; i++) {
+            Object child = node[i];
+            if (child == null) continue;
+            int index = base | (i << level);
+            if (level == 0) { if (index < size) action.accept(child, index); }
+            else present((Object[]) child, level - 5, index, action);
+        }
+    }
+
     private static Object[] grow(Object[] node, int from, int to) {
         while (from < to) { Object[] top = new Object[32]; top[0] = node; node = top; from += 5; }
         return node;
