@@ -99,6 +99,8 @@ public final class PackedGeometry {
         public int format(){return format;}
         private void requireExpanded(){if(compressed)throw new IllegalStateException("Expand packed geometry on a budgeted worker before uploading");}
         void copyTo(ByteBuffer target){requireExpanded();target.put(data);}
+        /** Cache encoder workers may serialize either form without cloning an expanded part. */
+        public void serializeTo(ByteBuffer target){target.put(compressed?com.github.luben.zstd.Zstd.decompress(data,bytes):data);}
         ByteBuffer readOnlyData(){requireExpanded();return ByteBuffer.wrap(data).asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);}
         public int metadataOffset() { return PagedGeometryCodec.metadataOffset(format); }
         public int stride() { return PagedGeometryCodec.stride(format); }

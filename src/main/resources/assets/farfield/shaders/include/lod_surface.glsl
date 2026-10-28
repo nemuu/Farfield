@@ -28,6 +28,7 @@ uniform usamplerBuffer ExtraLayers;
 uniform usamplerBuffer LodAo;
 uniform sampler2D BlockAtlas;
 uniform sampler2D Lightmap;
+#include <farfield:lod_camera.glsl>
 uniform sampler2D ModelBakeAtlas;
 
 bool transitionRejects() {
@@ -91,7 +92,7 @@ vec4 sampleLayerData(vec4 first, vec4 second, vec2 coordinates, vec2 dx, vec2 dy
     vec2 pixelSize = 1.0 / vec2(textureSize(BlockAtlas, 0));
     vec2 screenSize = max(sqrt(du * du + dv * dv), vec2(1e-12));
     vec4 nearest = sampleNearest(BlockAtlas, uv, pixelSize, du, dv, screenSize);
-    if ((texelFetch(SectionReadiness, 1).w & 1u) == 0u) return nearest;
+    if ((lodCameraOptions().w & 1u) == 0u) return nearest;
     // Native RGSS, using unwrapped derivatives also across greedy repeats.
     float mip = max(0.0, log2(sqrt(length(du) * length(dv)) / min(pixelSize.x, pixelSize.y)));
     vec2 offsets[4] = vec2[](vec2(.125,.375),vec2(-.125,-.375),vec2(.375,-.125),vec2(-.375,.125));
@@ -157,9 +158,9 @@ bool columnIsReady(ivec2 chunk, ivec3 cameraInteger, vec3 cameraFraction, float 
 
 bool nativeTerrainCovers() {
     if (maskInfo.x == 0u) return false;
-    uvec4 cameraBits = texelFetch(SectionReadiness, 0);
+    uvec4 cameraBits = lodCameraBits();
     ivec3 cameraInteger = ivec3(cameraBits.xyz);
-    vec3 cameraFraction = uintBitsToFloat(texelFetch(SectionReadiness, 1).xyz);
+    vec3 cameraFraction = uintBitsToFloat(lodCameraOptions().xyz);
     float radius = uintBitsToFloat(cameraBits.w);
     vec2 position = lodLocalPosition.xz / 16.0;
     ivec2 chunk = ivec2(floor(position));
@@ -197,7 +198,7 @@ void main() {
     // Large parent quads may cross the boundary with all corners outside it.
     // Evaluate position per fragment, never interpolate vertex distances for clipping.
 #ifndef LOD_PACK_SHADOW
-    uvec4 viewCamera = texelFetch(SectionReadiness, 0), viewOptions = texelFetch(SectionReadiness, 1);
+    uvec4 viewCamera = lodCameraBits(), viewOptions = lodCameraOptions();
     vec3 viewRelative = lodLocalPosition + vec3(lodTileOrigin - ivec3(viewCamera.xyz)) - uintBitsToFloat(viewOptions.xyz);
     float visibleRadius = float(viewOptions.w >> 1u);
     if (dot(viewRelative.xz,viewRelative.xz) > visibleRadius*visibleRadius || abs(viewRelative.y) > visibleRadius) discard;
@@ -346,8 +347,8 @@ void main() {
     if (!detail) color.rgb *= ambientVisibility();
 #endif
 #ifdef FARFIELD_PACK_SHADE
-    uvec4 camera = texelFetch(SectionReadiness, 0);
-    vec3 cameraFraction = uintBitsToFloat(texelFetch(SectionReadiness, 1).xyz);
+    uvec4 camera = lodCameraBits();
+    vec3 cameraFraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relative = lodLocalPosition + vec3(lodTileOrigin - ivec3(camera.xyz)) - cameraFraction;
     vec3 normal = materialInfo.y == 0u ? vec3(-1,0,0) : materialInfo.y == 1u ? vec3(1,0,0)
                 : materialInfo.y == 2u ? vec3(0,-1,0) : materialInfo.y == 3u ? vec3(0,1,0)

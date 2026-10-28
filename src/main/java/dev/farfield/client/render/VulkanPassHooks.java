@@ -6,6 +6,8 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import com.mojang.blaze3d.systems.RenderSystem;
 
 /** Render-thread bridge: compute is inserted only after the engine has ended dynamic rendering. */
 public final class VulkanPassHooks {
@@ -20,7 +22,7 @@ public final class VulkanPassHooks {
     }
     public static boolean afterClose(RenderPass pass, Consumer<RenderPassDescriptor> action) {
         if (!DESCRIPTORS.containsKey(pass) || DESCRIPTORS.get(pass).depthAttachment() == null) return false;
-        AFTER_CLOSE.put(pass, action);
+        AFTER_CLOSE.merge(pass,action,Consumer::andThen);
         return true;
     }
     public static void closed(RenderPass pass) {
@@ -29,10 +31,30 @@ public final class VulkanPassHooks {
         if (action != null && descriptor != null) action.accept(descriptor);
     }
 
+    /** End the solid phase before native alpha, then hand alpha a fresh LOAD pass. */
+    public static void beforeClassic(RenderPass solid,Consumer<RenderPass> draw) {
+        beforeClassic(solid,descriptor->RenderSystem.getDevice().createCommandEncoder().createRenderPass(descriptor),
+                RenderSystem::bindDefaultUniforms,draw);
+    }
+    static void beforeClassic(RenderPass solid,Function<RenderPassDescriptor,RenderPass> open,
+                              Consumer<RenderPass> restore,Consumer<RenderPass> draw) {
+        RenderPassDescriptor descriptor=AFTER_CLOSE.containsKey(solid)?DESCRIPTORS.get(solid):null;
+        if(descriptor==null){draw.accept(solid);return;}
+        // FrontendRenderPass.close is idempotent. The caller's original try-with-
+        // resources keeps owning solid, and every remaining draw uses resumed.
+        solid.close();
+        try(RenderPass resumed=open.apply(continuation(descriptor,"FarField native classic transparency"))) {
+            restore.accept(resumed);draw.accept(resumed);
+        }
+    }
+
 
     /** Retain exact original attachments and viewport, loading their existing contents. */
     public static RenderPassDescriptor continuation(RenderPassDescriptor original) {
-        var builder = RenderPassDescriptor.builder(() -> "FarField GPU-culled opaque terrain");
+        return continuation(original,"FarField GPU-culled opaque terrain");
+    }
+    public static RenderPassDescriptor continuation(RenderPassDescriptor original,String label) {
+        var builder = RenderPassDescriptor.builder(() -> label);
         for (var attachment : original.colorAttachments()) {
             if (attachment == null) builder.withUnusedColorAttachment();
             else builder.withColorAttachment(attachment.textureView());

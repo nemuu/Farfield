@@ -10,7 +10,10 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 final class StableSceneSlots<K,P,B> {
     /** A page bank shares all geometry bindings, so it can amortize more draws. */
     static int drawBucketCapacity(boolean paged,int deviceMaximum) {
-        return Math.min(paged?1024:128,Math.max(1,deviceMaximum));
+        // Stable CPU addresses do not require a small native indirect-count range.
+        // A bounded larger range avoids thousands of calls sharing identical bindings.
+        int capacity=paged?Math.clamp(Integer.getInteger("farfield.pagedDrawBucketCapacity",16384),1,65536):128;
+        return Math.min(capacity,Math.max(1,deviceMaximum));
     }
     record Part<P>(int node, P value) {}
     record Bucket<B>(B key, int used) {}

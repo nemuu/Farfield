@@ -48,7 +48,7 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
                           int refreshSeconds, boolean enabled, boolean captureEnabled,
                           boolean ssaoEnabled, int ssaoStrength, int gpuBudgetMiB, int lodPixels) {
         this(distanceChunks,maxResidentTiles,maxCpuMemoryMiB,sectionsPerTick,refreshSeconds,
-                enabled,captureEnabled,ssaoEnabled,ssaoStrength,gpuBudgetMiB,lodPixels,true);
+                enabled,captureEnabled,ssaoEnabled,ssaoStrength,gpuBudgetMiB,lodPixels,false);
     }
 
     public FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCpuMemoryMiB, int sectionsPerTick,
@@ -123,7 +123,7 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
                 bool(values, "captureEnabled", enabled), bool(values, "ssaoEnabled", true),
                 integer(values, "ssaoStrength", 50, 0, 100),
                 integer(values, "gpuBudgetMiB", 128, 8, MAX_GPU_MEMORY_MIB), integer(values, "lodPixels", 32, 8, 512),
-                bool(values,"preferOit",true),
+                bool(values,"preferOit",false),
                 integer(values,"visibleDistanceChunks",distance,MIN_DISTANCE_CHUNKS,MAX_DISTANCE_CHUNKS),bool(values,"seedPreview",false));
     }
 

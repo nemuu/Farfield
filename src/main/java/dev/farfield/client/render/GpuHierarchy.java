@@ -7,6 +7,7 @@ import java.util.*;
 final class GpuHierarchy {
     static final int ROOT_LEVEL = dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL;
     static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4, TERMINAL_EMPTY = 8, UNDERLAY = 16;
+    private static final List<Integer> LEAF_CHILDREN=List.of(-1,-1,-1,-1,-1,-1,-1,-1);
     record Node(LodNodeKey key, List<Integer> children, int firstPart, int partCount,
                 int flags, int childrenReady, long historyVersion) {
         Node(LodNodeKey key,List<Integer> children,int firstPart,int partCount,int flags,int childrenReady){
@@ -171,14 +172,16 @@ final class GpuHierarchy {
             known=disk instanceof SceneSet<?>?disk:Set.copyOf(disk);
             for(var key:affected) {
                 Entry entry=entries.get(key); if(entry==null) continue;
-                List<Integer> children=new ArrayList<>(8); int mask=0;
+                List<Integer> children=LEAF_CHILDREN; int mask=0;
                 if(key.level()>0) {
+                    children=new ArrayList<>(8);
                     var childKeys=key.children();
                     for(int i=0;i<8;i++) {
                         Entry child=entries.get(childKeys.get(i)); children.add(child==null?-1:child.id);
                         if(coverageProof.covers(childKeys.get(i))) mask|=1<<i;
                     }
-                } else for(int i=0;i<8;i++) children.add(-1);
+                    children=List.copyOf(children);
+                }
                 int flags=(resident.contains(key)?READY:0)|(disk.contains(key)?ON_DISK:0)|(entry.coverage>0?HAS_READY_DESCENDANT:0)
                         |(entry.terminalEmpty?TERMINAL_EMPTY:0)|(entry.underlay?UNDERLAY:0)|(entry.errorCode<<8);
                 // Invalidate a completed cut when coverage is lost, even if this
@@ -188,7 +191,7 @@ final class GpuHierarchy {
                 long historyVersion=old==null?nextHistoryVersion():old.historyVersion();
                 if(old!=null&&(((old.childrenReady()&~mask)!=0)||((old.flags()&READY)!=0&&(flags&READY)==0)))
                     historyVersion=nextHistoryVersion();
-                Node record=new Node(key,List.copyOf(children),entry.firstPart,entry.parts.size(),flags,mask,historyVersion);
+                Node record=new Node(key,children,entry.firstPart,entry.parts.size(),flags,mask,historyVersion);
                 if(!record.equals(entry.record)) { entry.record=record; changes.nodes.set(entry.id); }
             }
             return changes;
@@ -284,21 +287,23 @@ final class GpuHierarchy {
         List<Node> nodes = new ArrayList<>();
         List<Integer> roots = new ArrayList<>(), partIndices = new ArrayList<>();
         for (LodNodeKey key : keys) {
-            List<Integer> children = new ArrayList<>(8);
+            List<Integer> children = LEAF_CHILDREN;
             int mask = 0;
             if (key.level() > 0) {
+                children = new ArrayList<>(8);
                 List<LodNodeKey> childKeys = key.children();
                 for (int i = 0; i < 8; i++) {
                     children.add(indices.getOrDefault(childKeys.get(i), -1));
                     if (coverageProof.covers(childKeys.get(i))) mask |= 1 << i;
                 }
-            } else for (int i = 0; i < 8; i++) children.add(-1);
+                children = List.copyOf(children);
+            }
             List<Integer> nodeParts = parts.getOrDefault(key, List.of());
             int offset = partIndices.size();
             partIndices.addAll(nodeParts);
             int flags = (resident.contains(key) ? READY : 0) | (knownDisk.contains(key) ? ON_DISK : 0)
                     | (hasCoverage.contains(key) ? HAS_READY_DESCENDANT : 0);
-            nodes.add(new Node(key, List.copyOf(children), offset, nodeParts.size(), flags, mask));
+            nodes.add(new Node(key, children, offset, nodeParts.size(), flags, mask));
             if (key.level() == ROOT_LEVEL) roots.add(indices.get(key));
         }
         return new Topology(List.copyOf(nodes), Map.copyOf(indices), List.copyOf(roots), List.copyOf(partIndices), keys);

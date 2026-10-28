@@ -13,6 +13,7 @@ layout(location = 6) in uint TransitionInfo;
 uniform usamplerBuffer MaterialFaces;
 uniform usamplerBuffer SectionReadiness;
 uniform sampler2D Lightmap;
+#include <farfield:lod_camera.glsl>
 #ifdef LOD_SHADER_PACK
 layout(std140) uniform DistantFrame { vec4 DistantFrameData; };
 #endif
@@ -41,8 +42,8 @@ void main() {
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
         }
     }
-    uvec4 camera = texelFetch(SectionReadiness, 0);
-    vec3 fraction = uintBitsToFloat(texelFetch(SectionReadiness, 1).xyz);
+    uvec4 camera = lodCameraBits();
+    vec3 fraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relativePosition = position + vec3(TileOrigin - ivec3(camera.xyz)) - fraction;
     vec4 viewPosition = ModelViewMat * vec4(relativePosition, 1.0);
 #ifdef LOD_PACK_SHADOW

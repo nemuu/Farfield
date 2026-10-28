@@ -143,34 +143,36 @@ final class TilePayloadCodec {
 
     private static Channel readChannel(DataInputStream in, MaterialPaletteCodec.Reader palette, int count,int version) throws IOException {
         String[] keys = palette.readPalette(in);
-        int[] colors = IntVectorCodec.read(in, count, 32);
-        int[] ids = IntVectorCodec.read(in, count, IntVectorCodec.bits(keys.length - 1));
-        for (int id : ids) if (id >= keys.length) throw new IOException("Material index outside palette");
-        int[] tints = IntVectorCodec.read(in, count, 32);
-        int[] properties = IntVectorCodec.read(in, count, 16);
-        byte[] lights = new byte[count], layers = new byte[count], occlusion = new byte[count];
+        var cells=new PackedVoxelCells(count);int[] scratch=new int[count];
+        IntVectorCodec.read(in,scratch,32);
+        for(int index=0;index<count;index++)cells.appearance[index]=Integer.toUnsignedLong(scratch[index]);
+        IntVectorCodec.read(in,cells.metadata,IntVectorCodec.bits(keys.length-1));
+        for(int id:cells.metadata)if(id<0||id>=keys.length)throw new IOException("Material index outside palette");
+        IntVectorCodec.read(in,scratch,32);
+        for(int index=0;index<count;index++)cells.appearance[index]|=(long)scratch[index]<<32;
+        IntVectorCodec.read(in,scratch,16);
         for (int index = 0; index < count; index++) {
-            lights[index] = (byte) properties[index]; layers[index] = (byte) ((properties[index] >>> 8) & 3);
-            occlusion[index] = (byte) (properties[index] >>> 10);
-            if (layers[index] == 3) throw new IOException("Invalid voxel render layer");
+            int value=scratch[index],layer=(value>>>8)&3;
+            if(layer==3)throw new IOException("Invalid voxel render layer");
+            cells.metadata[index]|=((value&255)<<16)|(layer<<24)|((value>>>10)<<26);
         }
         int present = in.readUnsignedByte();
         if (present > 1) throw new IOException("Invalid directional light flag");
         long[] faceLights = present == 0 ? null : new long[count];
         if (faceLights != null) for (int face = 0; face < 6; face++) {
-            IntVectorCodec.read(in, properties, 8);
-            for (int index = 0; index < count; index++) faceLights[index] |= (long) properties[index] << (face * 8);
+            IntVectorCodec.read(in, scratch, 8);
+            for (int index = 0; index < count; index++) faceLights[index] |= (long) scratch[index] << (face * 8);
         }
         float[] errors=new float[8];
         for(int i=0;i<8;i++){
             errors[i]=version>=10?in.readFloat():-1;
             if(!dev.farfield.lod.selection.ContentLod.validError(errors[i]))throw new IOException("Invalid reduction error");
         }
-        return new Channel(keys, colors, ids, tints, lights, layers, occlusion, faceLights,errors);
+        return new Channel(keys,cells,faceLights,errors);
     }
-    private record Channel(String[] keys, int[] colors, int[] ids, int[] tints, byte[] lights, byte[] layers, byte[] occlusion, long[] faceLights,float[] errors) {
+    private record Channel(String[] keys,PackedVoxelCells packed,long[] faceLights,float[] errors) {
         VoxelTile tile(int x, int z, int minY, int width, int height, int depth, int cellSize, int[] cells, QuadMesh mesh) {
-            return new VoxelTile(x, z, minY, width, height, depth, cellSize, colors, keys, ids, tints, lights, layers, cells, mesh, occlusion).withFaceLights(faceLights).withLodErrors(errors);
+            return VoxelTile.takeDecodedOwnership(x,z,minY,width,height,depth,cellSize,packed,keys,cells,mesh,faceLights,errors);
         }
     }
 }

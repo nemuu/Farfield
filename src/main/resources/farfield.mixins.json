@@ -13,13 +13,15 @@
     "VulkanFeaturesMixin",
     "VulkanDeviceAccessor",
     "VulkanRenderPassMixin",
+    "VulkanDirectBufferMixin",
     "VulkanQueryPoolAccessor",
     "BiomeManagerAccessor",
     "LightEngineAccessor",
     "LayerLightSectionStorageAccessor",
     "SkyDataLayerStorageMapAccessor",
     "SodiumRenderSectionMixin",
-    "LevelRendererSamplerAccessor"
+    "LevelRendererSamplerAccessor",
+    "LevelRendererPassMixin"
   ],
   "injectors": {
     "defaultRequire": 1

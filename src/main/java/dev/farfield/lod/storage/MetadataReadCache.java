@@ -4,16 +4,25 @@ import java.util.*;
 
 /** Serial database-owner cache. Null values are present entries, never permanent absence. */
 final class MetadataReadCache {
-    private record Key(byte[] bytes,int hash) {
-        Key(byte[] bytes){this(bytes.clone(),Arrays.hashCode(bytes));}
+    private static final class Key {
+        byte[] bytes;int hash;
+        Key(){}
+        Key(byte[] bytes){this.bytes=bytes.clone();hash=Arrays.hashCode(bytes);}
+        void pointTo(byte[] bytes){this.bytes=Objects.requireNonNull(bytes);hash=Arrays.hashCode(bytes);}
         @Override public int hashCode(){return hash;}
         @Override public boolean equals(Object other){return other instanceof Key k&&Arrays.equals(bytes,k.bytes);}
     }
-    record Value(byte[] data) { Value copy(){return new Value(data==null?null:data.clone());} }
+    record Value(byte[] data) { Value copy(){return data==null?this:new Value(data.clone());} }
     private final LinkedHashMap<Key,Value> values=new LinkedHashMap<>(256,.75f,true);
+    // Serial database owner only. This borrowed probe is never inserted or retained in the map.
+    private final Key lookup=new Key();
     private long bytes,hits;private final long limit;
     MetadataReadCache(long limit){this.limit=limit;}
-    Value get(byte[] key){var value=values.get(new Key(key));if(value!=null){hits++;return value.copy();}return null;}
+    Value get(byte[] key){
+        lookup.pointTo(key);
+        try{var value=values.get(lookup);if(value!=null){hits++;return value.copy();}return null;}
+        finally{lookup.bytes=null;}
+    }
     void put(byte[] key,byte[] value){
         if(key.length>256||value!=null&&value.length>256)return;
         var k=new Key(key);remove(k);var v=new Value(value==null?null:value.clone());long cost=cost(k,v);
@@ -21,7 +30,7 @@ final class MetadataReadCache {
         while(bytes+cost>limit&&!values.isEmpty()){var e=values.pollFirstEntry();bytes-=cost(e.getKey(),e.getValue());}
         values.put(k,v);bytes+=cost;
     }
-    void invalidate(byte[] key){remove(new Key(key));}
+    void invalidate(byte[] key){lookup.pointTo(key);try{remove(lookup);}finally{lookup.bytes=null;}}
     private void remove(Key key){var old=values.remove(key);if(old!=null)bytes-=cost(key,old);}
     private static long cost(Key k,Value v){return 160L+k.bytes.length+(v.data==null?0:v.data.length);}
     void clear(){values.clear();bytes=0;}

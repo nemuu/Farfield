@@ -32,6 +32,9 @@ public final class VoxelTile {
     /** Accumulated reduction loss in block units, per octant; -1 is legacy/unknown. */
     private final float[] lodErrors;
     private final boolean knownEmpty;
+    // Presence still selects directional reduction. The private negative tuple means six copies of scalar light.
+    private static final long[] SCALAR_FACES={-1L};
+    private static final long[] UNIFORM_SCALAR_FACES={-2L};
     private static final PackedVoxelCells EMPTY_CELLS_4096=new PackedVoxelCells(4096),EMPTY_CELLS_512=new PackedVoxelCells(512);
     private static final float[] EMPTY_ERRORS=new float[8];
     /** A certificate, never inferred from a zero-face mesh. Shared channels are private and immutable. */
@@ -124,6 +127,27 @@ public final class VoxelTile {
         this.fluid=null;this.knownEmpty=false;this.lodErrors=new float[8];
     }
 
+    /** Decoder-only handoff of checked cells/palette/faces/errors. Detail indexes keep the original defensive copy. */
+    static VoxelTile takeDecodedOwnership(int x,int z,int minY,int width,int height,int depth,int cellSize,
+                                         PackedVoxelCells cells,String[] keys,int[] details,QuadMesh mesh,long[] faces,float[] errors){
+        if(faces!=null&&faces.length!=cells.size())throw new IllegalArgumentException("Face light channel must match cell count");
+        if(errors.length!=8)throw new IllegalArgumentException("Eight octant errors required");
+        for(float error:errors)if(!dev.farfield.lod.selection.ContentLod.validError(error))throw new IllegalArgumentException("Invalid reduction error");
+        var tile=new VoxelTile(x,z,minY,width,height,depth,cellSize,cells,keys,details,mesh,compactFaceLights(cells,faces));
+        return new VoxelTile(tile,null,tile.faceLights,errors);
+    }
+    private static long[] compactFaceLights(PackedVoxelCells cells,long[] faces){
+        if(faces==null||faces.length==1)return faces;
+        int last=faces.length-1;long first=faces[0],end=faces[last];
+        boolean constant=end==first,scalar=end==cells.light(last)*0x010101010101L;
+        if(!constant&&!scalar)return faces;
+        for(int i=0;i<faces.length;i++){
+            long value=faces[i];constant&=value==first;scalar&=value==cells.light(i)*0x010101010101L;
+            if(!constant&&!scalar)return faces;
+        }
+        return scalar?(constant?UNIFORM_SCALAR_FACES:SCALAR_FACES):new long[]{first};
+    }
+
     /**
      * Single-owner capture buffer. build transfers the buffers and seals this builder;
      * every subsequent write fails, so a frozen tile never needs channel-sized clones.
@@ -209,12 +233,25 @@ public final class VoxelTile {
         if (values == null) return faceLights == null ? this : new VoxelTile(this, fluid, null);
         if (values.length != cells.size()) throw new IllegalArgumentException("Face light channel must match cell count");
         for (long value : values) if ((value >>> 48) != 0) throw new IllegalArgumentException("Invalid face light bits");
-        return new VoxelTile(this, fluid, values.clone());
+        return new VoxelTile(this, fluid, compactFaceLights(cells,values.clone()));
     }
     public boolean hasFaceLights() { return faceLights != null; }
-    public long[] faceLights() { return faceLights == null ? null : faceLights.clone(); }
+    public long[] faceLights() {
+        if(faceLights==null)return null;
+        if(faceLights.length!=1)return faceLights.clone();
+        var result=new long[cells.size()];long value=faceLights[0];
+        if(value<0)for(int i=0;i<result.length;i++)result[i]=lightAt(i)*0x010101010101L;
+        else java.util.Arrays.fill(result,value);
+        return result;
+    }
     public long packedFaceLights(int index) {
-        return faceLights == null ? lightAt(index) * 0x010101010101L : faceLights[index];
+        long[] values=faceLights;
+        if(values!=null&&values.length>1)return values[index];
+        return compactFaceLight(index,values);
+    }
+    private long compactFaceLight(int index,long[] values){
+        if(values==null||values[0]<0)return lightAt(index)*0x010101010101L;
+        Objects.checkIndex(index,cells.size());return values[0];
     }
     public int faceLight(int index, int face) {
         if (face < 0 || face >= 6) throw new IllegalArgumentException("Invalid face");
@@ -231,7 +268,11 @@ public final class VoxelTile {
         int nextMinY = Math.toIntExact((long) minY + (long) firstCellY * cellSize);
         if(firstCellY==0&&cellCount==height)return this;
         var nextCells=new PackedVoxelCells(count);
-        long[] nextFaces=faceLights==null?null:new long[count];
+        boolean inside=firstCellY>=0&&(long)firstCellY+cellCount<=height;
+        boolean scalarFaces=faceLights==SCALAR_FACES||faceLights==UNIFORM_SCALAR_FACES;
+        boolean shareFaces=faceLights!=null&&faceLights.length==1&&(scalarFaces||faceLights[0]==0||inside);
+        long[] nextFaces=faceLights==null?null:shareFaces?faceLights:new long[count];
+        if(faceLights==UNIFORM_SCALAR_FACES&&!inside&&lightAt(0)!=0)nextFaces=SCALAR_FACES;
         int plane = width * depth;
         for (int y = 0; y < cellCount; y++) {
             long sourceY = (long) firstCellY + y;
@@ -239,7 +280,10 @@ public final class VoxelTile {
             int source = (int) sourceY * plane, target = y * plane;
             System.arraycopy(cells.appearance,source,nextCells.appearance,target,plane);
             System.arraycopy(cells.metadata,source,nextCells.metadata,target,plane);
-            if(nextFaces!=null)System.arraycopy(faceLights,source,nextFaces,target,plane);
+            if(nextFaces!=null&&!shareFaces){
+                if(faceLights.length==1)java.util.Arrays.fill(nextFaces,target,target+plane,faceLights[0]);
+                else System.arraycopy(faceLights,source,nextFaces,target,plane);
+            }
         }
         int[] nextDetails = java.util.Arrays.stream(detailCells)
                 .filter(index -> index / plane >= firstCellY && (long) index / plane < (long) firstCellY + cellCount)
@@ -276,7 +320,7 @@ public final class VoxelTile {
             detailMesh.copyCornerAttributes(quad, attributes, out);
         }
         QuadMesh nextMesh = selectedCount == 0 ? QuadMesh.empty() : new QuadMesh(words, selectedCount, selectedKeys, attributes);
-        VoxelTile result=new VoxelTile(chunkX,chunkZ,nextMinY,width,cellCount,depth,cellSize,nextCells,materialKeys,nextDetails,nextMesh,nextFaces);
+        VoxelTile result=new VoxelTile(chunkX,chunkZ,nextMinY,width,cellCount,depth,cellSize,nextCells,materialKeys,nextDetails,nextMesh,compactFaceLights(nextCells,nextFaces));
         float[] sliceErrors=new float[8];java.util.Arrays.fill(sliceErrors,channelLodError());result=result.withLodErrors(sliceErrors);
         return fluid == null ? result : result.withFluid(fluid.sliceY(firstCellY, cellCount));
     }
@@ -373,7 +417,7 @@ public final class VoxelTile {
     public int[] detailCells() { return detailCells.clone(); }
     public QuadMesh detailMesh() { return detailMesh; }
     public VoxelTile withSurfacePatches(int[] cells,QuadMesh mesh){
-        var result=new VoxelTile(chunkX,chunkZ,minY,width,height,depth,cellSize,this.cells,materialKeys,cells,mesh,faceLights).withLodErrors(lodErrors);
+        var result=new VoxelTile(chunkX,chunkZ,minY,width,height,depth,cellSize,this.cells,materialKeys,cells,mesh,compactFaceLights(this.cells,faceLights)).withLodErrors(lodErrors);
         return fluid==null?result:result.withFluid(fluid);
     }
     public boolean hasDetails() { return detailCells.length != 0; }
@@ -392,6 +436,26 @@ public final class VoxelTile {
         int surface=(metadata&0x0300ffff)|(faceLight(index,face)<<16);
         return Integer.toUnsignedLong(value)|((long)surface<<32);
     }
+    /** Operation-scoped, read-only access. Backing arrays remain private and never enter mutable scratch output. */
+    static final class SurfaceView {
+        private final PackedVoxelCells cells;
+        private final long[] dense;
+        private final long constant;
+        private SurfaceView(PackedVoxelCells cells,long[] faces){
+            this.cells=cells;dense=faces!=null&&faces.length>1?faces:null;
+            constant=faces!=null&&faces.length==1?faces[0]:-1;
+        }
+        int light(int index,int face){
+            return dense!=null?(int)(dense[index]>>>(face*8))&255:constant>=0?(int)(constant>>>(face*8))&255:cells.light(index);
+        }
+        long key(int index,int face){
+            int metadata=cells.metadata[index],material=metadata&65535;
+            int value=material==0?cells.color(index):cells.tint(index);
+            int light=dense!=null?(int)(dense[index]>>>(face*8))&255:constant>=0?(int)(constant>>>(face*8))&255:(metadata>>>16)&255;
+            return Integer.toUnsignedLong(value)|((long)((metadata&0x0300ffff)|(light<<16))<<32);
+        }
+    }
+    SurfaceView surfaceView(){return new SurfaceView(cells,faceLights);}
     int colorAt(int index) { return cells.color(index); }
     int materialIdAt(int index) { return cells.material(index); }
     int tintAt(int index) { return cells.tint(index); }
@@ -433,6 +497,10 @@ public final class VoxelTile {
         int nextHeight = (height + 1) / 2;
         int nextDepth = (depth + 1) / 2;
         if(knownEmpty)return new VoxelTile(chunkX,chunkZ,minY,nextWidth,nextHeight,nextDepth,cellSize*2);
+        // Select the dense view once; reduction samples must not rediscover the storage mode for every face.
+        long[] denseFaces=faceLights!=null&&faceLights.length>1?faceLights:null;
+        long constantFaces=faceLights==UNIFORM_SCALAR_FACES?lightAt(0)*0x010101010101L
+                :faceLights!=null&&faceLights.length==1&&faceLights[0]>=0?faceLights[0]:-1;
         var nextCells=new PackedVoxelCells(nextWidth*nextHeight*nextDepth);
         long[] nextFaces=faceLights==null?null:new long[nextCells.size()];
         int[] childIndices = new int[8];
@@ -487,7 +555,7 @@ public final class VoxelTile {
                         int id = materialIdAt(representative), layer = layerAt(representative);
                         int nextOcclusion=reducedOcclusion(x,y,z,representative),nextLight=block|sky<<4,nextTint;
                         if (nextFaces != null) {
-                            nextFaces[index] = reducedFaceLights(x, y, z, representative);
+                            nextFaces[index] = reducedFaceLights(x, y, z, representative,denseFaces,constantFaces);
                             nextLight=lightAt(representative);
                         }
                         if (id == 0) nextTint = color;
@@ -505,21 +573,21 @@ public final class VoxelTile {
                         }
                         nextCells.set(index,color,id,nextTint,nextLight,layer,nextOcclusion);
                     }
-                    float loss=reductionError(x,y,z,occupied,childIndices);
+                    float loss=reductionError(x,y,z,occupied,childIndices,denseFaces,constantFaces);
                     int octant=(x*2>=nextWidth?1:0)|(y*2>=nextHeight?2:0)|(z*2>=nextDepth?4:0);
                     nextErrors[octant]=loss<0||nextErrors[octant]<0?-1:Math.max(nextErrors[octant],loss);
                 }
             }
         }
         VoxelTile result=new VoxelTile(chunkX,chunkZ,minY,nextWidth,nextHeight,nextDepth,cellSize*2,
-                nextCells,materialKeys,new int[0],QuadMesh.empty(),nextFaces).withLodErrors(nextErrors);
+                nextCells,materialKeys,new int[0],QuadMesh.empty(),compactFaceLights(nextCells,nextFaces)).withLodErrors(nextErrors);
         if(fluid!=null)result=result.withFluid(fluid.coarsen(false));
         if(surfaces)result=CoarseSurfaces.reduce(this,result);
         return result;
     }
 
     /** Conservative geometry loss plus material/light/detail sensitivity, not a photometric guarantee. */
-    private float reductionError(int x,int y,int z,int occupied,int[] children){
+    private float reductionError(int x,int y,int z,int occupied,int[] children,long[] denseFaces,long constantFaces){
         float inherited=0;
         for(int dy=0;dy<2&&y*2+dy<height;dy++)for(int dz=0;dz<2&&z*2+dz<depth;dz++)for(int dx=0;dx<2&&x*2+dx<width;dx++){
             int sx=x*2+dx,sy=y*2+dy,sz=z*2+dz;
@@ -532,7 +600,7 @@ public final class VoxelTile {
         if(occupied<samples)return inherited+1.733f*cellSize;
         float loss=0;
         int first=children[0];
-        long firstLight=packedFaceLights(first);
+        long firstLight=constantFaces>=0?constantFaces:denseFaces==null?lightAt(first):denseFaces[first];
         for(int i=0;i<occupied;i++){
             int child=children[i];
             if(materialIdAt(child)!=materialIdAt(first)||layerAt(child)!=layerAt(first))loss=Math.max(loss,1);
@@ -545,9 +613,17 @@ public final class VoxelTile {
                 loss=Math.max(loss,Math.abs(((tintAt(child)>>>shift)&255)-((tintAt(first)>>>shift)&255))/255f);
                 loss=Math.max(loss,Math.abs(((colorAt(child)>>>shift)&255)-((colorAt(first)>>>shift)&255))/255f);
             }
-            long a=packedFaceLights(child),b=firstLight;
-            if(a!=b)
-            for(int shift=0;shift<48;shift+=4)loss=Math.max(loss,Math.abs(((a>>>shift)&15)-((b>>>shift)&15))/15f);
+            if(constantFaces<0){
+                if(denseFaces==null){
+                    int light=lightAt(child),previous=(int)firstLight;
+                    // Six identical bytes: the same block/sky maxima would each be applied six times.
+                    loss=Math.max(loss,Math.abs((light&15)-(previous&15))/15f);
+                    loss=Math.max(loss,Math.abs((light>>>4)-(previous>>>4))/15f);
+                }else{
+                    long a=denseFaces[child],b=firstLight;
+                    if(a!=b)for(int shift=0;shift<48;shift+=4)loss=Math.max(loss,Math.abs(((a>>>shift)&15)-((b>>>shift)&15))/15f);
+                }
+            }
         }
         return inherited+loss*cellSize;
     }
@@ -561,7 +637,8 @@ public final class VoxelTile {
     }
 
     /** Average the four outward-facing samples; buried child light cannot brighten a surface. */
-    private long reducedFaceLights(int x, int y, int z, int representative) {
+    private long reducedFaceLights(int x, int y, int z, int representative,long[] denseFaces,long constantFaces) {
+        if(constantFaces>=0)return constantFaces;
         long packed = 0;
         int[] origin = {x * 2, y * 2, z * 2}, size = {width, height, depth};
         int[] point = new int[3];
@@ -576,10 +653,11 @@ public final class VoxelTile {
                     if (point[axis] >= size[axis]) continue;
                     int child = point[0] + point[2] * width + point[1] * width * depth;
                     if (colorAt(child) == 0) continue;
-                    int light = faceLight(child, face); block += light & 15; sky += light >>> 4; samples++; break;
+                    int light=denseFaces==null?lightAt(child):(int)(denseFaces[child]>>>(face*8))&255;
+                    block += light & 15; sky += light >>> 4; samples++; break;
                 }
             }
-            int light = samples == 0 ? faceLight(representative, face)
+            int light = samples == 0 ? denseFaces==null?lightAt(representative):(int)(denseFaces[representative]>>>(face*8))&255
                     : (block + samples / 2) / samples | ((sky + samples / 2) / samples) << 4;
             packed |= (long) light << (face * 8);
         }

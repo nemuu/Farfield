@@ -16,5 +16,7 @@ void main() {
             || any(greaterThanEqual(c.minimum.xyz,p.maximum.xyz))) return;
     Candidate candidate=candidates[index];
     uint slot=atomicAdd(counts[candidate.batch.x],1u);
-    commands[candidate.batch.y+slot]=candidate.draw;
+    // Shadow direction differs from the main view. Restore the complete sorted part.
+    commands[candidate.batch.y+slot]=(candidate.batch.w&0x80000000u)!=0u
+        ?uvec4(candidate.draw.x,1u,0u,candidate.draw.w):candidate.draw;
 }

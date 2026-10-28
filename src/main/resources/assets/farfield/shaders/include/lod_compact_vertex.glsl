@@ -15,17 +15,22 @@ uniform usamplerBuffer QuadRecords2;
 uniform usamplerBuffer QuadRecords3;
 uvec4 cachedGeometryPage;
 uint cachedGeometryPageIndex=0xffffffffu;
+uvec4 physicalGeometryTexel(uint slab,uint word) {
+    int texel=int(word>>2u);
+    if(slab==0u)return texelFetch(QuadRecords0,texel);
+    if(slab==1u)return texelFetch(QuadRecords1,texel);
+    if(slab==2u)return texelFetch(QuadRecords2,texel);
+    return texelFetch(QuadRecords3,texel);
+}
 uvec4 geometryTexel(uint address) {
+    if((GeometryInfo.x&0x80000000u)!=0u)
+        return physicalGeometryTexel((GeometryInfo.x>>29u)&3u,address&0x1fffffffu);
     uint pageIndex=address>>14u;
     if(pageIndex!=cachedGeometryPageIndex){
         cachedGeometryPage=texelFetch(GeometryPages,int(pageIndex));cachedGeometryPageIndex=pageIndex;
     }
     uvec4 page=cachedGeometryPage;
-    int texel=int((page.y+(address&16383u))>>2u);
-    if(page.x==0u)return texelFetch(QuadRecords0,texel);
-    if(page.x==1u)return texelFetch(QuadRecords1,texel);
-    if(page.x==2u)return texelFetch(QuadRecords2,texel);
-    return texelFetch(QuadRecords3,texel);
+    return physicalGeometryTexel(page.x,page.y+(address&16383u));
 }
 uint geometryWord(uint address) {return geometryTexel(address)[address&3u];}
 uint geometryCornerColor(uint address,uint format,uint baseWords,uint corner,uint baseColor) {
@@ -58,12 +63,15 @@ uvec4 geometryThree(uint address) {
     uvec4 b=geometryTexel(address+2u);
     return lane==2u?uvec4(a.zw,b.x,0u):uvec4(a.w,b.xy,0u);
 }
+#include <farfield:lod_geometry_header.glsl>
+#include <farfield:lod_face_groups.glsl>
 #else
 uniform usamplerBuffer QuadRecords;
 #endif
 uniform usamplerBuffer SectionReadiness;
 uniform usamplerBuffer MaterialFaces;
 uniform sampler2D Lightmap;
+#include <farfield:lod_camera.glsl>
 #ifdef LOD_SHADER_PACK
 layout(std140) uniform DistantFrame { vec4 DistantFrameData; };
 #endif
@@ -127,7 +135,8 @@ void main() {
     int corner=TRIANGLE_CORNERS[gl_VertexIndex%6];
 #endif
 #ifdef LOD_PAGED_GEOMETRY
-    uint format=GeometryInfo.y,kind=format&3u;
+    quadIndex=lodOriginalQuad(quadIndex);
+    uint format=GeometryInfo.y&127u,kind=format&3u;
     uint baseWords=kind==1u?4u:kind==2u?3u:kind==3u?16u:8u;
     uint colorWords=(format&4u)==0u?0u:(format&32u)!=0u?3u:4u;
     uint stride=(format==18u||format==66u)?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
@@ -135,11 +144,11 @@ void main() {
     uvec4 first;
     if(format==66u){
         uvec2 record=geometryPair(address+4u);
-        uint color=geometryWord(GeometryInfo.x+geometryWord(GeometryInfo.x)+(record.y>>29u));
+        uint color=lodGeometryInlineTint(record);
         first=uvec4(record.x,record.y&0x1fffffffu,color,0u);
     }else if(format==18u){
         uvec2 record=geometryPair(address+4u);
-        uint attributes=GeometryInfo.x+geometryWord(GeometryInfo.x)+record.y*2u;
+        uint attributes=lodGeometryPaletteBase()+record.y*2u;
         first=uvec4(record.x,geometryPair(attributes),0u);
     }else first=kind==2u?geometryThree(address):geometryFour(address);
     uvec4 second;
@@ -172,8 +181,8 @@ void main() {
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
         }
     }
-    uvec4 camera = texelFetch(SectionReadiness, 0);
-    vec3 fraction = uintBitsToFloat(texelFetch(SectionReadiness, 1).xyz);
+    uvec4 camera = lodCameraBits();
+    vec3 fraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relativePosition = position + vec3(TileOrigin - ivec3(camera.xyz)) - fraction;
     vec4 viewPosition = ModelViewMat * vec4(relativePosition, 1.0);
 #ifdef LOD_PACK_SHADOW

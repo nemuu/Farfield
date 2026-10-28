@@ -57,9 +57,9 @@ void request(uint id) {
     if(id==0xffffffffu || (nodes[id].data.z&3u)!=2u) return;
     History h=history(id);
     if(p.options.z-h.state.w<uint(p.handoff.w)) { diagnostic(15u); return; }
-    h.state.w=p.options.z;histories[id]=h;
     uint index=atomicAdd(stats[9],1u);
-    if(index<1024u) requests[index]=id;
+    // An overflowed request has not been sent; do not throttle its next retry.
+    if(index<16384u){requests[index]=id;h.state.w=p.options.z;histories[id]=h;}
 }
 float triangleArea(vec2 a,vec2 b,vec2 c) {
     vec2 x=b-a,y=c-a; return abs(x.x*y.y-x.y*y.x)*.5;
@@ -140,16 +140,35 @@ bool visible(Node n,out float screenArea) {
 }
 void emit(uint id,Node node,uint blend) {
     // Reuse the fence-protected submitted ID map. Overflow only drops a cache hint.
-    if(node.data.y>0u){uint used=atomicAdd(stats[16],1u);if(used<4096u)requests[1024u+used]=id;}
+    if(node.data.y>0u){uint used=atomicAdd(stats[16],1u);if(used<p.dimensions.x)requests[16384u+used]=id;}
     if(node.data.y>0u) diagnostic(3u);
     for(uint j=0u;j<node.data.y;j++) {
         uint index=parts[node.data.x+j];
         Candidate c=candidates[index];
+        uvec4 draw=c.draw;uint transition=blend;
+        if((c.batch.w&0x80000000u)!=0u){
+            vec3 relative=vec3(node.origin.xyz-p.camera.xyz)-p.fractional.xyz;
+            float size=float(16<<node.origin.w),margin=max(2.0,float(1<<node.origin.w));
+            uint mask=63u;
+            if(relative.x+size < -margin)mask&=~1u;
+            if(relative.x > margin)mask&=~2u;
+            if(relative.y+size < -margin)mask&=~4u;
+            if(relative.y > margin)mask&=~8u;
+            if(relative.z+size < -margin)mask&=~16u;
+            if(relative.z > margin)mask&=~32u;
+            if((p.options.x&4u)!=0u)mask=63u;
+            uvec3 packedCounts=uvec3(c.draw.yz,c.batch.w);uint quads=0u;
+            for(uint face=0u;face<6u;face++)if((mask&(1u<<face))!=0u)
+                quads+=(packedCounts[face>>1u]>>((face&1u)*15u))&32767u;
+            if(quads==0u)continue;
+            draw=uvec4(quads*6u,1u,0u,c.draw.w);
+            if(mask!=63u)transition|=1024u|(mask<<11u);
+        }
         uint local=atomicAdd(control[(p.options.x>>8u)*4u+c.batch.x],1u);
         // Each part is emitted at most once per stage; batch capacity is exact.
-        if(local<c.batch.z) commands[c.batch.y+local]=c.draw;
-        if((p.options.x&2u)!=0u) ordered[index]=c.draw;
-        transitions[c.draw.w]=blend;
+        if(local<c.batch.z) commands[c.batch.y+local]=draw;
+        if((p.options.x&2u)!=0u) ordered[index]=draw;
+        transitions[c.draw.w]=transition;
         diagnostic(10u);
     }
 }

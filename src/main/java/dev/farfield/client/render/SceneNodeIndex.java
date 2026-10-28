@@ -12,5 +12,6 @@ final class SceneNodeIndex<T> {
     void put(LodNodeKey key,T value){nodes.put(key,value);}
     T remove(LodNodeKey key){return nodes.remove(key);}
     void under(LodNodeKey key,BiConsumer<LodNodeKey,T> action){nodes.under(key,true,action);}
+    void frontierBelow(LodNodeKey key,BiConsumer<LodNodeKey,T> action){nodes.frontierUnder(key,false,action);}
     void clear(){nodes.clear();}
 }

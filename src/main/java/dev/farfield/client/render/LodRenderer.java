@@ -115,8 +115,13 @@ public final class LodRenderer implements AutoCloseable {
             .withUniform("LodAo", UniformType.TEXEL_BUFFER, GpuFormat.RGBA32_UINT).build();
     private static final BindGroupLayout DISTANT_FRAME_LAYOUT = BindGroupLayout.builder()
             .withUniform("DistantFrame", UniformType.UNIFORM_BUFFER).build();
-    private static final BindGroupLayout READINESS_LAYOUT = BindGroupLayout.builder()
-            .withUniform("SectionReadiness", UniformType.TEXEL_BUFFER, GpuFormat.RGBA32_UINT).build();
+    private static final boolean UNIFORM_CAMERA=!"false".equalsIgnoreCase(System.getProperty("farfield.uniformCamera"));
+    private static final BindGroupLayout READINESS_LAYOUT = readinessLayout();
+    private static BindGroupLayout readinessLayout(){
+        var layout=BindGroupLayout.builder().withUniform("SectionReadiness",UniformType.TEXEL_BUFFER,GpuFormat.RGBA32_UINT);
+        if(UNIFORM_CAMERA)layout.withUniform("LodCamera",UniformType.UNIFORM_BUFFER);
+        return layout.build();
+    }
     private static final BindGroupLayout QUAD_LAYOUT = geometryLayout();
     private static BindGroupLayout geometryLayout() {
         var layout=BindGroupLayout.builder();
@@ -169,6 +174,7 @@ public final class LodRenderer implements AutoCloseable {
             .withVertexBinding(2, TRANSITION_FORMAT)
             .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
             .withCull(true);
+        if(UNIFORM_CAMERA)builder.withShaderDefine("LOD_CAMERA_UNIFORM");
         if(indexed)builder.withShaderDefine("LOD_INDEXED_QUADS");
         if (pass != SurfacePass.OPAQUE && pass != SurfacePass.PRE_DEPTH
                 && pass != SurfacePass.OPAQUE_HDR && pass != SurfacePass.PRE_DEPTH_HDR) builder.withShaderDefine("LOD_TRANSLUCENT");
@@ -213,6 +219,7 @@ public final class LodRenderer implements AutoCloseable {
                 .withShaderDefine("LOD_SHADER_PACK")
                 .withShaderDefine("LOD_PACK_MATERIAL")
                 .withCull(true);
+        if(UNIFORM_CAMERA)builder.withShaderDefine("LOD_CAMERA_UNIFORM");
         if (compactGeometry()) {builder.withBindGroupLayout(QUAD_LAYOUT);if(PAGED)builder.withShaderDefine("LOD_PAGED_GEOMETRY");}
         else builder.withVertexBinding(0, EXPANDED_FORMAT);
         return builder;
@@ -272,6 +279,7 @@ public final class LodRenderer implements AutoCloseable {
     private SceneSet<LodNodeKey> gpuUnderlayKeys = SceneSet.empty();
     private SceneSet<LodNodeKey> maskedUnderlayKeys=SceneSet.empty();
     private final DescendantMasks descendantMasks=new DescendantMasks();
+    private final DescendantMasks.Changes descendantMaskChanges=new DescendantMasks.Changes();
     private final Map<LodNodeKey,Integer> activeAncestorReferences = new HashMap<>();
     private final Map<LodNodeKey,Integer> residentRootReferences = new HashMap<>();
     private boolean allReadinessDirty;
@@ -363,16 +371,22 @@ public final class LodRenderer implements AutoCloseable {
     private Set<LodNodeKey> candidateKeys = Set.of(), desiredRoots = Set.of();
     private boolean pendingUploads = true;
     private volatile boolean sceneBackpressured;
+    private volatile int scenePublicationBacklog;
     private boolean hotRestoreUploads;
     private final java.util.ArrayDeque<RenderTile> transitionUploads=new java.util.ArrayDeque<>();
     private long transitionUploadNanos;
     private final Set<LodNodeKey> debugEvicted = new HashSet<>();
-    private final ConcurrentLinkedQueue<LodNodeKey> streamingFeedback = new ConcurrentLinkedQueue<>();
+    private final BoundedRequestQueue<LodNodeKey> streamingFeedback = new BoundedRequestQueue<>(16384);
     private MappableRingBuffer frameStream;
     private MappableRingBuffer readinessStream;
     private final IdentityHashMap<GpuBuffer, GpuFramePayload> gpuFramePayloads = new IdentityHashMap<>();
     private final IdentityHashMap<GpuBuffer, ShadowPlan> shadowPlans = new IdentityHashMap<>();
     private TranslucencyPlan translucentPlan;
+    private SparseDepthOrder alphaOrder=new SparseDepthOrder();
+    private List<LayoutBatch> indexedAlphaLayout=List.of();
+    private boolean sparseAlphaValid;
+    private List<LayoutBatch> legacyAlphaLayout;
+    private Set<LodNodeKey> legacyAlphaCut;
     private GpuTranslucencyPlan gpuTranslucencyPlan;
     private GpuShadowPlan gpuShadowPlan;
     private Matrix4f previousTransparencyView;
@@ -382,6 +396,9 @@ public final class LodRenderer implements AutoCloseable {
     private boolean orderedTranslucencyOptimizations = true;
     private long translucentPlanBuilds, translucentPlanHits;
     private long framePayloadCacheHits, framePayloadWrites;
+    private final GeometryAddressIndex geometryAddressIndex=new GeometryAddressIndex();
+    private SceneList<LayoutPart> indexedAddressParts=SceneList.empty();
+    private long frameAddressPatches,frameInstanceWrites,framePayloadFullWrites;
     private SodiumBridge.ReadinessSnapshot cachedSodiumReadiness;
     private FrameReadinessCache cachedReadinessPages;
     private FrameReadinessCache clippedReadinessPages;
@@ -592,6 +609,8 @@ public final class LodRenderer implements AutoCloseable {
     public boolean allUploadsCompleteForTelemetry() { return !pendingUploads && !refinementDirty && refinementService.idle() && sceneInputs.idle(); }
     /** Pause optional derived loading while the authoritative upload queue drains. */
     public boolean sceneBackpressured() { return sceneBackpressured; }
+    /** Published by the render owner; admission also reserves outstanding CPU reads. */
+    public int scenePublicationBacklog() { return scenePublicationBacklog; }
 
     private int selectGeometryPageBytes() {
         int supported=Math.min(VulkanGeometryLimits.pageBytes(GEOMETRY_MODE),
@@ -797,6 +816,7 @@ public final class LodRenderer implements AutoCloseable {
         RenderSystem.assertOnRenderThread();
         orderedTranslucencyOptimizations = enabled;
         translucentPlan = null;
+        alphaOrder=new SparseDepthOrder();indexedAlphaLayout=List.of();sparseAlphaValid=false;legacyAlphaLayout=null;legacyAlphaCut=null;
         gpuTranslucencyPlan = null;
         gpuShadowPlan = null;
     }
@@ -813,12 +833,14 @@ public final class LodRenderer implements AutoCloseable {
         return drainStreamingRequests(Set.of());
     }
     public List<LodNodeKey> drainStreamingRequests(Set<LodNodeKey> unavailable) {
-        Set<LodNodeKey> result = new java.util.LinkedHashSet<>();
-        LodNodeKey key;
-        while ((key = streamingFeedback.poll()) != null) result.add(key);
+        return drainStreamingRequests(unavailable,Set.of(),Integer.MAX_VALUE);
+    }
+    public List<LodNodeKey> drainStreamingRequests(Set<LodNodeKey> unavailable,Set<LodNodeKey> alreadyQueued,int maximum) {
+        var result=streamingFeedback.drain(refinementSourceRequests,
+                key->!unavailable.contains(key)&&!alreadyQueued.contains(key),maximum);
         List<LodNodeKey> rejected=null;
         for(var request:refinementSourceRequests){
-            if(!unavailable.contains(request)){result.add(request);continue;}
+            if(!unavailable.contains(request))continue;
             if(rejected==null)rejected=new ArrayList<>();
             rejected.add(request);
         }
@@ -826,7 +848,7 @@ public final class LodRenderer implements AutoCloseable {
         // Relearn only outstanding discovery requests: repeated GPU readback of a
         // known missing node must not continuously restart background planning.
         if(rejected!=null)streamingSourceAvailable(rejected,false);
-        return List.copyOf(result);
+        return result;
     }
 
     /** Negative reads must release discovery slots; a source change makes the exact key eligible again. */
@@ -890,6 +912,10 @@ public final class LodRenderer implements AutoCloseable {
         result.put("framePayloadCache", framePayloadCacheEnabled);
         result.put("framePayloadCacheHits", framePayloadCacheHits);
         result.put("framePayloadWrites", framePayloadWrites);
+        result.put("frameAddressPatches",frameAddressPatches);
+        result.put("frameInstanceWrites",frameInstanceWrites);
+        result.put("framePayloadFullWrites",framePayloadFullWrites);
+        result.put("directAddressIndexedInstances",geometryAddressIndex.slots());
         result.put("framePreparationCacheHits", framePreparationCacheHits);
         result.put("translucentPlanBuilds", translucentPlanBuilds);
         result.put("translucentPlanHits", translucentPlanHits);
@@ -951,6 +977,8 @@ public final class LodRenderer implements AutoCloseable {
             result.put("geometryPageTableBytes",pagedGeometry.mappingBytes());
             result.put("geometryPageTableWrittenBytes",pagedGeometry.mappingWrittenBytes());
             result.put("geometryMovedBytes",pagedGeometry.movedBytes());
+            result.put("geometryTranslucentBanks",pagedGeometry.translucentBanks());
+            result.put("geometryLayerBankFallbacks",pagedGeometry.layerBankFallbacks());
             result.put("geometryTrimmedBytes",pagedGeometry.trimmedBytes());
             result.put("geometryUploadCalls",pagedGeometry.uploadCalls());
             result.put("geometryBindings",pagedGeometry.binds());
@@ -1026,12 +1054,12 @@ public final class LodRenderer implements AutoCloseable {
             if (ssao != null) ssao.beginFrame();
             ssaoPath="not-drawn";
         }
-        if (gpuVisibility != null) for (LodNodeKey key : gpuVisibility.drainStreamingRequests()) {
+        if (gpuVisibility != null) for (LodNodeKey key : gpuVisibility.drainStreamingRequests(streamingFeedback.remaining())) {
             if (debugEvicted.remove(key)) {
                 RenderTile tile=input.tileMap().get(key);
                 if(tile!=null){pendingSceneUploads.put(key,tile);pendingUploads=true;}
             }
-            if (input.knownDiskKeys().contains(key) && streamingFeedback.size() < 1024) streamingFeedback.add(key);
+            if (input.knownDiskKeys().contains(key)) streamingFeedback.add(key);
         }
         if (gpuCullingEnabled && !gpuVisibilityAttempted && !closed) {
             gpuVisibilityAttempted = true;
@@ -1183,7 +1211,7 @@ public final class LodRenderer implements AutoCloseable {
             VulkanVisibility.Candidate candidate = part == null ? null : new VulkanVisibility.Candidate(
                     gpuOrder.get(part.nodeIndex()),part.vertexCount(),part.firstVertex(),index,bucket,first,capacity,
                     residents.get(gpuOrder.get(part.nodeIndex())).tile().lodCode(),
-                    residents.get(gpuOrder.get(part.nodeIndex())).receipt());
+                    residents.get(gpuOrder.get(part.nodeIndex())).receipt(),part.part().faces());
             gpuCandidates = ((SceneList<VulkanVisibility.Candidate>)gpuCandidates).with(index,candidate);
             if (description != null) {
                 LayoutBatch old = bucket < gpuLayout.size() ? gpuLayout.get(bucket) : null;
@@ -1212,13 +1240,6 @@ public final class LodRenderer implements AutoCloseable {
             stableInstances = stableInstances.with(gpuPartCount-1,
                     gpuPartCount-1 < stableInstances.size() ? stableInstances.get(gpuPartCount-1) : null);
         }
-        // An underlay estimate's mask follows its descendants' GPU readiness.
-        if (RefinementService.PROGRESSIVE||RefinementService.ESTIMATE_UNDERLAY) for (LodNodeKey key : dirtyGeometry)
-            for (var ancestor = key; ancestor.level() < RefinementService.UNDERLAY_MAX_LEVEL; ) {
-                ancestor = ancestor.parent();
-                int index = gpuUnderlayKeys.contains(ancestor) ? gpuNodeIndices.getOrDefault(ancestor,-1) : -1;
-                if (index >= 0) dirtyFrameNodes.add(index);
-            }
         gpuCoveredChunks = readinessIndex.coveredColumns();
         gpuLayoutPatches++; gpuPatchedNodes += dirtyGeometry.size(); gpuInstanceRevision++;
         dirtyGeometry.clear(); gpuOrderRevision = geometryRevision;
@@ -1226,6 +1247,12 @@ public final class LodRenderer implements AutoCloseable {
 
     private GpuFrameTemplate buildGpuFrameTemplate(ClientLevel level, FrameReadinessCache rawPages,
             long readinessEpoch, int renderDistance, int cameraChunkX, int cameraChunkZ) {
+        // Geometry replacement does not change coverage. Only the nearest ready ancestor's
+        // descendant plane can change; higher planes already cover that ancestor's whole region.
+        descendantMaskChanges.replace(gpuReadyKeys,key->{
+            int index=gpuUnderlayKeys.contains(key)?gpuNodeIndices.getOrDefault(key,-1):-1;
+            if(index>=0)dirtyFrameNodes.add(index);
+        });
         descendantMasks.replace(gpuReadyKeys);
         GpuFrameTemplate old = cachedGpuFrameTemplate;
         boolean windowChanged = old == null || old.level() != level || old.rawPages() != rawPages
@@ -1431,6 +1458,7 @@ public final class LodRenderer implements AutoCloseable {
         }
         if(pendingGroupRetirement&&uploadedBytes>0)retireUnplannedGeometry();
         pendingUploads=!pendingSceneUploads.isEmpty()||geometryUploadCursor.pending();deferredTiles=pendingSceneUploads.size();
+        scenePublicationBacklog=pendingSceneUploads.size();
         if(pendingSceneUploads.size()>=512)sceneBackpressured=true;
         else if(pendingSceneUploads.size()<=128)sceneBackpressured=false;
         // An empty queue before the asynchronous scene/plan arrives is not a
@@ -1518,7 +1546,8 @@ public final class LodRenderer implements AutoCloseable {
             translucentQuads = cached.translucentQuads();
             framePreparationCacheHits++;
         } else {
-            staticSceneEpoch++;
+            if(Boolean.getBoolean("farfield.legacyPublicationEpoch")||cached==null||!cached.matchesGpuScene(snapshot,residentRevision,geometryRevision,gpuVisibility,
+                    cachedSodiumReadiness,activeCut,event.getOptionsRenderState().renderDistance,camera))staticSceneEpoch++;
             if (useGpuCulling) {
                 int cameraChunkX = Math.floorDiv((int) Math.floor(camera.pos.x), 16);
                 int cameraChunkZ = Math.floorDiv((int) Math.floor(camera.pos.z), 16);
@@ -1625,7 +1654,11 @@ public final class LodRenderer implements AutoCloseable {
                 }
                 coveredChunks = coveredColumns.size();
             }
-            if (useGpuCulling && gpuPartCount != 0 && !pendingUploads)
+            // Queued/encoding uploads are not yet part of the rendered scene.
+            // Retain its identity even while CPU preparation must keep checking
+            // that queue. Actual residency, geometry, cut, readiness, and camera
+            // changes still invalidate matchesScene and the native table version.
+            if (useGpuCulling && gpuPartCount != 0)
                 cachedGpuFramePreparation = new CachedFramePreparation(snapshot.revision(), residentRevision,
                         geometryRevision, snapshot.level(), gpuVisibility, cachedSodiumReadiness, activeCut,
                         event.getOptionsRenderState().renderDistance, camera.pos.x, camera.pos.y, camera.pos.z,
@@ -1736,6 +1769,15 @@ public final class LodRenderer implements AutoCloseable {
                 long start=System.nanoTime();
                 try {drawFrame(event.getLevelRenderState(),event.getRenderPass(),SurfacePass.OPAQUE);}
                 finally {drawNanosLastFrame+=System.nanoTime()-start;}
+                if(!frame.gpuFrame().finalStage)VulkanPassHooks.afterClose(event.getRenderPass(),descriptor->{
+                    long refineStart=System.nanoTime();
+                    // These very commands have already written this frame's color
+                    // and depth. Refine only their selected cut for subsequent frames.
+                    // Never change parent/child representation after drawing it.
+                    gpuVisibility.dispatchFinal(frame.gpuFrame(),descriptor.depthAttachment().textureView(),projection,frame.transform());
+                    if(computeAo)ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(),projection,ssaoStrength/100.0f,frame.gpuFrame().timing())?"refined":"dispatch-skipped";
+                    drawNanosLastFrame+=System.nanoTime()-refineStart;
+                });
                 return;
             }
         }
@@ -1745,6 +1787,18 @@ public final class LodRenderer implements AutoCloseable {
                     long start = System.nanoTime();
                     boolean dispatched = frame.gpuFrame() != null && gpuVisibility != null
                             && gpuVisibility.dispatch(frame.gpuFrame(), descriptor.depthAttachment().textureView(), projection, frame.transform());
+                    if(dispatched&&frame.gpuFrame().progressiveRefresh) {
+                        // The unchanged scene can first render its conservative
+                        // native-depth cut. Its next reuse refines that same cut
+                        // against the depth it actually wrote, without a second draw.
+                        try(RenderPass color=RenderSystem.getDevice().createCommandEncoder()
+                                .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
+                            drawFrame(event.getLevelRenderState(),color,SurfacePass.OPAQUE);
+                        }
+                        if(computeAo)ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(),projection,ssaoStrength/100.0f,frame.gpuFrame().timing())?"computed":"dispatch-skipped";
+                        drawNanosLastFrame+=System.nanoTime()-start;
+                        return;
+                    }
                     if (computeAo || dispatched && secondPassOcclusionEnabled) {
                         // The exact GPU-selected cut writes current-frame opaque/cutout depth.
                         // Final compute may only cull that same cut, never switch parent/child geometry.
@@ -1933,6 +1987,7 @@ public final class LodRenderer implements AutoCloseable {
                 RenderSystem.bindDefaultUniforms(pass);
                 pass.setUniform("DynamicTransforms", frame.transform());
                 pass.setUniform("SectionReadiness", frame.readiness());
+                if(UNIFORM_CAMERA)pass.setUniform("LodCamera",frame.readiness().slice(0,32));
                 pass.setUniform("MaterialFaces", frame.materials());
                 pass.setUniform("ExtraLayers", materials.extraBuffer());
                 pass.setUniform("LodAo", disabledAo);
@@ -2045,6 +2100,18 @@ public final class LodRenderer implements AutoCloseable {
 
     private void drawClassic(RenderLevelStageEvent.AfterTranslucentBlocks event) {
         if (ShaderPackBridge.nativeWorldFrame()) return;
+        PreparedFrame frame=event.getLevelRenderState().getRenderData(PREPARED);
+        // Classic vanilla keeps opaque and alpha in the same pass. Its opaque-close
+        // continuation must finish visibility before the ordered alpha gather runs.
+        if(!Boolean.getBoolean("farfield.disableClassicFastPath")&&frame!=null&&frame.gpuFrame()!=null&&gpuVisibility!=null
+                &&VulkanPassHooks.afterClose(event.getRenderPass(),descriptor->{
+                    long start=System.nanoTime();var plan=prepareOrderedTranslucency(frame,false);
+                    drawNanosLastFrame+=System.nanoTime()-start;
+                    try(RenderPass alpha=RenderSystem.getDevice().createCommandEncoder()
+                            .createRenderPass(VulkanPassHooks.continuation(descriptor,"FarField batched translucent terrain"))){
+                        drawTransparent(event.getLevelRenderState(),alpha,SurfacePass.CLASSIC,plan,plan!=null);
+                    }
+                }))return;
         drawTransparent(event.getLevelRenderState(), event.getRenderPass(), SurfacePass.CLASSIC);
     }
 
@@ -2059,9 +2126,14 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private void drawTransparent(LevelRenderState state, RenderPass pass, SurfacePass surface) {
+        drawTransparent(state,pass,surface,null,false);
+    }
+    private void drawTransparent(LevelRenderState state, RenderPass pass, SurfacePass surface,TranslucencyPlan plan,boolean compacted) {
         long start = System.nanoTime();
         int before = drawCalls;
-        try { drawFrame(state, pass, surface); }
+        try {
+            drawFrame(state,pass,surface,null,plan,compacted);
+        }
         finally {
             int submitted = drawCalls - before;
             translucentDrawCalls += submitted;
@@ -2076,6 +2148,16 @@ public final class LodRenderer implements AutoCloseable {
             }
             drawNanosLastFrame += System.nanoTime() - start;
         }
+    }
+
+    private TranslucencyPlan prepareOrderedTranslucency(PreparedFrame frame,boolean indexed){
+        if(closed||frame==null||frame.generation()!=generation.get()||frame.revision()!=input.revision()
+                ||frame.gpuFrame()==null||!frame.gpuFrame().dispatched||gpuVisibility==null
+                ||!RenderSystem.getDevice().getDeviceInfo().features().multiDrawIndirect())return null;
+        var plan=sortedOnGpu(frame);if(plan!=null)return plan;
+        plan=orderedTranslucency(frame);
+        return gpuVisibility.gatherOrdered(frame.gpuFrame(),plan.instances(),orderedTranslucencyOptimizations,
+                indexed&&!Boolean.getBoolean("farfield.disableClassicIndexed"))?plan:null;
     }
 
     private void drawFrame(LevelRenderState state, RenderPass pass, SurfacePass surface) {
@@ -2115,7 +2197,9 @@ public final class LodRenderer implements AutoCloseable {
         boolean gpuCommands = frame.gpuFrame() != null && frame.gpuFrame().dispatched;
         boolean indexedQuads=PAGED&&program==null&&gpuCommands&&frame.gpuFrame().indexedCommands!=null
                 &&(surface==SurfacePass.OPAQUE||surface==SurfacePass.PRE_DEPTH||surface==SurfacePass.DEPTH_BOUNDS
-                ||surface==SurfacePass.TRANSMITTANCE||surface==SurfacePass.ACCUMULATE);
+                ||surface==SurfacePass.TRANSMITTANCE||surface==SurfacePass.ACCUMULATE
+                ||surface==SurfacePass.CLASSIC&&compactedTranslucency&&sortedTranslucency!=null
+                &&!sortedTranslucency.gpuSorted()&&frame.gpuFrame().orderedIndexed);
         Frustum fallbackFrustum = null;
         if (frame.commandBytes() == 0 && !gpuCommands) {
             Matrix4f cullProjection = new Matrix4f(frame.projection());
@@ -2138,6 +2222,7 @@ public final class LodRenderer implements AutoCloseable {
             pass.setUniform("DynamicTransforms", frame.transform());
             // RenderPearl texel-buffer bindings require the entire buffer, not a slice.
             pass.setUniform("SectionReadiness", frame.readiness());
+            if(UNIFORM_CAMERA)pass.setUniform("LodCamera",frame.readiness().slice(0,32));
             pass.setUniform("MaterialFaces", frame.materials());
             pass.setUniform("ExtraLayers", materials.extraBuffer());
             pass.setUniform("LodAo", ssao == null || surface == SurfacePass.OPAQUE_HDR || surface == SurfacePass.PRE_DEPTH_HDR
@@ -2160,8 +2245,7 @@ public final class LodRenderer implements AutoCloseable {
             if (surface == SurfacePass.CLASSIC || surface == SurfacePass.TRANSLUCENT_HDR) {
                 // Classic alpha sorts bounded transparent parts by view depth.
                 // OIT handles intersecting faces without this ordering limit.
-                List<ClassicDraw> ordered = sortedTranslucency == null
-                        ? classicDraws(frame, fallbackFrustum) : sortedTranslucency.draws();
+                List<ClassicDraw> ordered = compactedTranslucency?List.of():classicDraws(frame,fallbackFrustum);
                 if (compactedTranslucency) {
                     for (Batch batch : sortedTranslucency.batches()) {
                         bindGeometry(pass, batch.vertices());
@@ -2172,7 +2256,8 @@ public final class LodRenderer implements AutoCloseable {
                         int end = batch.first() + batch.count();
                         for (int run = batch.first(); run < end;) {
                             int count = Math.min(maxIndirectDraws, end - run);
-                            pass.drawIndirect(frame.gpuFrame().sortedCommands().slice((long) run * COMMAND_BYTES,
+                            if(indexedQuads)pass.drawIndexedIndirect(frame.gpuFrame().sortedCommands().slice((long)run*20,count*20L),count);
+                            else pass.drawIndirect(frame.gpuFrame().sortedCommands().slice((long) run * COMMAND_BYTES,
                                     (long) count * COMMAND_BYTES), count);
                             drawCalls++;
                             run += count;
@@ -2263,6 +2348,7 @@ public final class LodRenderer implements AutoCloseable {
         Matrix4f view = frame.view();
         for (int batchIndex = 0; batchIndex < frame.layout().size(); batchIndex++) {
             LayoutBatch group = frame.layout().get(batchIndex);
+            if((group.key().layerMask()&2)==0)continue;
             int instance = frame.batches().get(batchIndex).first();
             for (LayoutPart geometry : group.parts()) {
                 if(geometry==null){instance++;continue;}
@@ -2284,25 +2370,99 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private TranslucencyPlan orderedTranslucency(PreparedFrame frame) {
-        if (orderedTranslucencyOptimizations && translucentPlan != null && translucentPlan.matches(frame)) {
+        if(Boolean.getBoolean("farfield.disableSparseAlpha"))return legacyOrderedTranslucency(frame);
+        boolean sameView=translucentPlan!=null&&translucentPlan.matches(frame);
+        boolean reset=!sameView||!sparseAlphaValid||!orderedTranslucencyOptimizations;
+        if(reset) {
+            alphaOrder.clear();indexedAlphaLayout=List.of();sparseAlphaValid=true;
+        } else if(indexedAlphaLayout==frame.layout()) {
+            translucentPlanHits++;return translucentPlan;
+        }
+        boolean[] changed={reset};
+        int capacity=stableSlots.bucketCapacity();
+        for(int i=0;i<Math.max(indexedAlphaLayout.size(),frame.layout().size());i++) {
+            LayoutBatch before=i<indexedAlphaLayout.size()?indexedAlphaLayout.get(i):null;
+            LayoutBatch now=i<frame.layout().size()?frame.layout().get(i):null;
+            if(!alphaBatch(before))before=null;if(!alphaBatch(now))now=null;
+            if(before==now)continue;
+            int first=i*capacity;List<LayoutPart> oldParts=before==null?SceneList.empty():before.parts();
+            if(now==null) {
+                forChangedParts(oldParts,SceneList.empty(),local->changed[0]|=alphaOrder.remove(first+local));
+            } else {
+                if(before==null||!before.key().equals(now.key()))changed[0]=true;
+                List<LayoutPart> parts=now.parts();
+                forChangedParts(parts,oldParts,local->{
+                    LayoutPart part=local<parts.size()?parts.get(local):null;
+                    if(part==null||(part.part().layerMask()&2)==0){changed[0]|=alphaOrder.remove(first+local);return;}
+                    FrameNode node=frame.frameNodes().get(part.nodeIndex());MeshPart mesh=part.part();
+                    double x=node.x()-frame.cameraX()+mesh.centerX(),y=node.y()-frame.cameraY()+mesh.centerY(),z=node.z()-frame.cameraZ()+mesh.centerZ();
+                    Matrix4f view=frame.view();double depth=-(view.m02()*x+view.m12()*y+view.m22()*z+view.m32());
+                    changed[0]|=alphaOrder.put(first+local,depth);
+                });
+            }
+        }
+        indexedAlphaLayout=frame.layout();
+        if(!changed[0]&&translucentPlan!=null){translucentPlanHits++;return translucentPlan;}
+        int[] instances=alphaOrder.instances();var batches=new ArrayList<Batch>();
+        GpuBuffer[] banks=new GpuBuffer[frame.layout().size()];
+        for(int i=0;i<banks.length;i++)if(alphaBatch(frame.layout().get(i)))banks[i]=frame.layout().get(i).key().vertices();
+        for(int first=0;first<instances.length;) {
+            GpuBuffer bank=banks[instances[first]/capacity];int end=first+1;
+            while(end<instances.length&&banks[instances[end]/capacity]==bank)end++;
+            batches.add(new Batch(bank,first,end-first,2));first=end;
+        }
+        translucentPlanBuilds++;
+        return translucentPlan=new TranslucencyPlan(new Matrix4f(frame.view()),frame.cameraX(),frame.cameraY(),frame.cameraZ(),instances,List.copyOf(batches),false);
+    }
+    private static boolean alphaBatch(LayoutBatch batch){return batch!=null&&batch.key()!=null&&(batch.key().layerMask()&2)!=0;}
+    private static void forChangedParts(List<LayoutPart> now,List<LayoutPart> before,java.util.function.IntConsumer changed) {
+        if(now instanceof SceneList<LayoutPart> scene)scene.changesFrom(before,changed);
+        else for(int i=0;i<Math.max(now.size(),before.size());i++)if((i<now.size()?now.get(i):null)!=(i<before.size()?before.get(i):null))changed.accept(i);
+    }
+    /** Original whole-list sort retained for controlled comparisons and diagnosis. */
+    private TranslucencyPlan legacyOrderedTranslucency(PreparedFrame frame) {
+        sparseAlphaValid=false;
+        if (orderedTranslucencyOptimizations && translucentPlan != null && legacyAlphaLayout==frame.layout()
+                &&legacyAlphaCut==frame.activeCut()&&translucentPlan.matches(frame)) {
             translucentPlanHits++;
             return translucentPlan;
         }
-        List<ClassicDraw> draws = classicDraws(frame, null);
-        int[] instances = new int[draws.size()];
+        int count=0;
+        for(var group:frame.layout())if((group.key().layerMask()&2)!=0)
+            for(var geometry:group.parts())if(geometry!=null&&(geometry.part().layerMask()&2)!=0)count++;
+        double[] depths=new double[count];
+        int[] sourceInstances=new int[count];
+        GpuBuffer[] verticesByPart=new GpuBuffer[count];
+        int cursor=0;Matrix4f view=frame.view();
+        for(int batch=0;batch<frame.layout().size();batch++) {
+            var group=frame.layout().get(batch);if((group.key().layerMask()&2)==0)continue;
+            int instance=frame.batches().get(batch).first();
+            for(var geometry:group.parts()) {
+                if(geometry!=null&&(geometry.part().layerMask()&2)!=0) {
+                    var node=frame.frameNodes().get(geometry.nodeIndex());var part=geometry.part();
+                    double x=node.x()-frame.cameraX()+part.centerX();
+                    double y=node.y()-frame.cameraY()+part.centerY();
+                    double z=node.z()-frame.cameraZ()+part.centerZ();
+                    depths[cursor]=-(view.m02()*x+view.m12()*y+view.m22()*z+view.m32());
+                    sourceInstances[cursor]=instance;verticesByPart[cursor]=group.key().vertices();cursor++;
+                }
+                instance++;
+            }
+        }
+        int[] order=DepthOrder.farToNear(depths),instances=new int[count];
         List<Batch> batches = new ArrayList<>();
-        for (int first = 0; first < draws.size();) {
-            GpuBuffer vertices = draws.get(first).vertices();
+        for (int first = 0; first < count;) {
+            GpuBuffer vertices = verticesByPart[order[first]];
             int end = first;
-            do { instances[end] = draws.get(end).instance(); end++; }
-            while (end < draws.size() && draws.get(end).vertices() == vertices);
+            do { instances[end] = sourceInstances[order[end]]; end++; }
+            while (end < count && verticesByPart[order[end]] == vertices);
             batches.add(new Batch(vertices, first, end - first, 2));
             first = end;
         }
         translucentPlanBuilds++;
-        translucentPlan = new TranslucencyPlan(frame.layout(), frame.frameNodes(), frame.activeCut(),
-                new Matrix4f(frame.view()), frame.cameraX(), frame.cameraY(), frame.cameraZ(),
-                List.copyOf(draws), instances, List.copyOf(batches),false);
+        legacyAlphaLayout=frame.layout();legacyAlphaCut=frame.activeCut();
+        translucentPlan = new TranslucencyPlan(new Matrix4f(frame.view()), frame.cameraX(), frame.cameraY(), frame.cameraZ(),
+                instances, List.copyOf(batches),false);
         return translucentPlan;
     }
 
@@ -2337,8 +2497,8 @@ public final class LodRenderer implements AutoCloseable {
                     }
                 }
             }
-            var plan=centers==null?null:new TranslucencyPlan(frame.layout(),frame.frameNodes(),frame.activeCut(),null,0,0,0,
-                    List.of(),null,List.of(new Batch(token,0,count,2)),true);
+            var plan=centers==null?null:new TranslucencyPlan(null,0,0,0,
+                    null,List.of(new Batch(token,0,count,2)),true);
             gpuTranslucencyPlan=new GpuTranslucencyPlan(frame.layout(),centers,count,plan);
         }
         var p=gpuTranslucencyPlan;
@@ -2595,15 +2755,19 @@ public final class LodRenderer implements AutoCloseable {
         var parts=new ArrayList<MeshPart>(packed.parts().size());boolean complete=false;
         try{
             for(var source:packed.parts()){
-                var allocation=pagedGeometry.allocate(source.bytes());
+                var faces=OpaqueFaceGroups.inspect(source);
+                int size=source.bytes()+(faces==null?0:64),prefix=faces==null?0:OpaqueFaceGroups.HEADER_BYTES;
+                var allocation=pagedGeometry.allocate(size,source.layerMask());
                 if(allocation==null){budgetDeferrals++;return null;}
                 var batch=new BatchKey(null,allocation.bank().token(),source.layerMask());
-                parts.add(new MeshPart(null,allocation.range().offset(),source.quadCount(),source.bytes(),
-                        source.rectangle(),source.detailAttributes(),source.layerMask(),batch,source.centerX(),source.centerY(),source.centerZ(),source.format(),allocation));
+                parts.add(new MeshPart(null,allocation.range().offset()+prefix,source.quadCount(),size,
+                        source.rectangle(),source.detailAttributes(),source.layerMask(),batch,source.centerX(),source.centerY(),source.centerZ(),GeometryInstanceHeader.encode(source),allocation,faces));
             }
             for(int i=0;i<parts.size();i++){
                 var source=packed.parts().get(i);
-                ByteBuffer bytes=MemoryUtil.memAlloc(source.bytes()).order(ByteOrder.LITTLE_ENDIAN);
+                var target=parts.get(i);int prefix=target.faces()==null?0:OpaqueFaceGroups.HEADER_BYTES;
+                ByteBuffer upload=MemoryUtil.memCalloc(target.bytes()).order(ByteOrder.LITTLE_ENDIAN);
+                ByteBuffer bytes=upload.slice(prefix,source.bytes()).order(ByteOrder.LITTLE_ENDIAN);
                 try {
                     source.copyTo(bytes);bytes.flip();
                     if(ids!=null){
@@ -2612,12 +2776,16 @@ public final class LodRenderer implements AutoCloseable {
                         if(local!=0){int id=ids[(local<<3)|((metadata>>>24)&7)];bytes.putInt(at,MaterialTable.remapMetadata(metadata,id,materials.layer(id)));}
                     }
                     }
-                    pagedGeometry.write(parts.get(i).paged(),bytes);uploadedBytesTotal+=source.bytes();uploadCallsTotal++;
-                } finally { MemoryUtil.memFree(bytes); }
+                    if(target.faces()!=null){
+                        target.faces().reorder(bytes,source.format(),source.quadCount());
+                        upload.putInt(0,target.faces().first()).putInt(4,target.faces().second()).putInt(8,target.faces().third());
+                    }
+                    pagedGeometry.write(target.paged(),upload);uploadedBytesTotal+=target.bytes();uploadCallsTotal++;
+                } finally { MemoryUtil.memFree(upload); }
             }
             tile=resolvedGeometrySink.apply(tile,packed.residentForm());
             var b=mesh.bounds();var resident=new ResidentMesh(tile,List.copyOf(parts),
-                    new AABB(b.minX(),b.minY(),b.minZ(),b.maxX(),b.maxY(),b.maxZ()),packed.bytes(),
+                    new AABB(b.minX(),b.minY(),b.minZ(),b.maxX(),b.maxY(),b.maxZ()),parts.stream().mapToLong(MeshPart::bytes).sum(),
                     packed.texturedQuads(),packed.detailQuads(),packed.cutoutQuads(),packed.translucentQuads());
             if(cached!=null){releasePrepacked(mesh);packedUsedTiles++;}
             allocatedArenaBytes=pagedGeometry.allocatedBytes();complete=true;return new UploadResult(resident,false);
@@ -2831,7 +2999,8 @@ public final class LodRenderer implements AutoCloseable {
         gpuFramePayloads.clear();
         shadowPlans.clear();
         readinessStream = new MappableRingBuffer(() -> "FarField native section readiness",
-                GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_MAP_WRITE, capacity);
+                GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_MAP_WRITE
+                        |(UNIFORM_CAMERA?GpuBuffer.USAGE_UNIFORM:0), capacity);
     }
 
     /** Two texels shared by the vertex and fragment shaders; only this header changes as the camera moves. */
@@ -2847,11 +3016,29 @@ public final class LodRenderer implements AutoCloseable {
     private void writeGpuFramePayload(GpuBuffer stream,GpuBuffer readiness,CameraRenderState camera,
             float radius,int maskTexels,int instanceBytes,int transitionBytes) {
         GpuFramePayload previous=framePayloadCacheEnabled?gpuFramePayloads.get(stream):null;
+        long geometryMoves=pagedGeometry==null||!GeometryInstanceAddress.ENABLED?0:pagedGeometry.movedBytes();
+        var addresses=pagedGeometry==null||!GeometryInstanceAddress.ENABLED?null:pagedGeometry.addressSnapshot();
         if(previous!=null&&previous.readiness()!=readiness)previous=null;
         SceneList<LayoutPart> oldParts=previous==null?SceneList.empty():previous.instances();
         SceneList<FrameNode> oldNodes=previous==null?SceneList.empty():previous.nodes();
         BitSet changedParts=new BitSet(),changedMasks=new BitSet();
         stableInstances.changesFrom(oldParts,changedParts::set);
+        if(addresses!=null){
+            var indexed=indexedAddressParts;
+            stableInstances.changesFrom(indexed,slot->{
+                LayoutPart old=slot<indexed.size()?indexed.get(slot):null,now=slot<stableInstances.size()?stableInstances.get(slot):null;
+                if(old!=null&&old.part().paged()!=null){var allocation=old.part().paged();geometryAddressIndex.remove(allocation.bank(),allocation.range().offset(),allocation.range().bytes(),slot);}
+                if(now!=null&&now.part().paged()!=null){var allocation=now.part().paged();geometryAddressIndex.add(allocation.bank(),allocation.range().offset(),allocation.range().bytes(),slot);}
+            });
+            indexedAddressParts=stableInstances;
+            // Keep each slot's mapping root until its fence completes. A move repairs only
+            // current owners of changed physical pages, including moves skipped by this slot.
+            if(previous!=null&&previous.geometryMoves()!=geometryMoves){
+                int before=changedParts.cardinality();
+                geometryAddressIndex.changes(previous.addresses(),addresses,changedParts::set);
+                frameAddressPatches+=changedParts.cardinality()-before;
+            }
+        }
         stableFrameNodes.changesFrom(oldNodes,index->{
             FrameNode now=stableFrameNodes.get(index),before=index<oldNodes.size()?oldNodes.get(index):null;
             if(now==null)return;
@@ -2867,10 +3054,11 @@ public final class LodRenderer implements AutoCloseable {
         if(!changedParts.isEmpty()||previous==null) {
             try(GpuBufferSlice.MappedView mapped=stream.slice(0,instanceBytes+transitionBytes).map(false,true)) {
                 long address=MemoryUtil.memAddress(mapped.data());
-                if(previous==null)MemoryUtil.memSet(address,0,instanceBytes+transitionBytes);
+                if(previous==null){MemoryUtil.memSet(address,0,instanceBytes+transitionBytes);framePayloadFullWrites++;}
                 else if(previous.instanceBytes()!=instanceBytes)
                     MemoryUtil.memSet(address+instanceBytes,0,transitionBytes);
                 for(int slot=changedParts.nextSetBit(0);slot>=0&&slot<stableInstances.size();slot=changedParts.nextSetBit(slot+1)) {
+                    frameInstanceWrites++;
                     LayoutPart part=stableInstances.get(slot);
                     writeInstance(address+(long)slot*INSTANCE_BYTES,part==null?null:stableFrameNodes.get(part.nodeIndex()),part);
                 }
@@ -2883,14 +3071,16 @@ public final class LodRenderer implements AutoCloseable {
         }
         if(changedParts.isEmpty()&&changedMasks.isEmpty()&&previous!=null)framePayloadCacheHits++;
         else framePayloadWrites++;
-        if(framePayloadCacheEnabled)gpuFramePayloads.put(stream,new GpuFramePayload(readiness,stableInstances,stableFrameNodes,maskTexels,instanceBytes));
+        if(framePayloadCacheEnabled)gpuFramePayloads.put(stream,new GpuFramePayload(readiness,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses));
     }
 
     private static void writeInstance(long data,FrameNode node,LayoutPart part) {
         if(node==null||part==null){MemoryUtil.memSet(data,0,INSTANCE_BYTES);return;}
         MemoryUtil.memPutInt(data,node.x());MemoryUtil.memPutInt(data+4,node.y());MemoryUtil.memPutInt(data+8,node.z());
         MemoryUtil.memPutInt(data+12,node.maskBase());MemoryUtil.memPutInt(data+16,part.instanceFlags());
-        MemoryUtil.memPutInt(data+20,part.part().offset()/4);MemoryUtil.memPutInt(data+24,part.part().format());
+        MemoryUtil.memPutInt(data+20,part.part().paged()==null?part.part().offset()/4:PagedGeometryStore.instanceAddress(part.part().paged())
+                +(part.part().offset()-part.part().paged().range().offset())/4);
+        MemoryUtil.memPutInt(data+24,part.part().format());
     }
     private static void writeNodeMask(ByteBuffer masks,FrameNode node) {
         if(node==null||node.maskBase()==0)return;
@@ -3100,11 +3290,11 @@ public final class LodRenderer implements AutoCloseable {
             var parts=new ArrayList<MeshPart>();boolean complete=false;
             try {
                 for(var part:old.parts()) {
-                    var allocation=pagedGeometry.allocate(part.bytes());if(allocation==null)break;
+                    var allocation=pagedGeometry.allocate(part.bytes(),part.layerMask());if(allocation==null)break;
                     var batch=new BatchKey(null,allocation.bank().token(),part.layerMask());
-                    parts.add(new MeshPart(null,allocation.range().offset(),part.quadCount(),part.bytes(),
+                    parts.add(new MeshPart(null,allocation.range().offset()+part.offset()-part.paged().range().offset(),part.quadCount(),part.bytes(),
                             part.rectangle(),part.detailAttributes(),part.layerMask(),batch,
-                            part.centerX(),part.centerY(),part.centerZ(),part.format(),allocation));
+                            part.centerX(),part.centerY(),part.centerZ(),part.format(),allocation,part.faces()));
                 }
                 if(parts.size()!=old.parts().size()){geometryMigrations.addLast(key);break;}
                 for(int i=0;i<parts.size();i++)pagedGeometry.copy(old.parts().get(i).paged(),parts.get(i).paged());
@@ -3275,7 +3465,7 @@ public final class LodRenderer implements AutoCloseable {
         geometryPageBytes = GEOMETRY_MODE.pageBytes;
         geometryPlans.setPageBytes(geometryPageBytes);
         residents.clear();
-        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuTerminalEmptyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();cpuReadyCoverage.clear();
+        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuTerminalEmptyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();descendantMaskChanges.clear();cpuReadyCoverage.clear();
         refinementService.clear();refinementSubmittedCosts.clear();refinementSubmittedCodes.clear();refinementCosts.clear();geometryTargets=geometryDemandTargets=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
         refinementSourceRequests=refinementSourceGaps=Set.of();
         directlyDrawnGeometry=Set.of();
@@ -3291,6 +3481,7 @@ public final class LodRenderer implements AutoCloseable {
         sceneInputs.ready(SceneSet.empty(),sceneInputs.latest().inputVersion());preparedScene=SceneInputService.State.empty(-1);
         pendingSceneUploads.clear();orphanCandidates.clear();adoptedCut=SceneSet.empty();
         sceneBackpressured=false;
+        scenePublicationBacklog=0;
         stableSlots=null;previousSceneParts=SceneList.empty();previousSceneBuckets=SceneList.empty();
         stableFrameNodes=SceneList.empty();stableInstances=SceneList.empty();readinessIndex.clear();
         freeMaskRanges.clear();nodeMaskCapacity.clear();nearMaskNodes.clear();maskSpan=READINESS_HEADER_TEXELS;
@@ -3316,7 +3507,9 @@ public final class LodRenderer implements AutoCloseable {
         gpuFramePayloads.clear();
         shadowPlans.clear();
         cachedSodiumReadiness = null;
+        geometryAddressIndex.clear();indexedAddressParts=SceneList.empty();
         translucentPlan = null;
+        alphaOrder=new SparseDepthOrder();indexedAlphaLayout=List.of();sparseAlphaValid=false;legacyAlphaLayout=null;legacyAlphaCut=null;
         previousTransparencyView = null;
         gpuTranslucencyPlan = null;
         gpuShadowPlan = null;
@@ -3445,12 +3638,10 @@ public final class LodRenderer implements AutoCloseable {
     }
     private record ClassicDraw(GpuBuffer vertices, int vertexCount, int firstVertex,
                                int instance, boolean cpuSelected, double depth) {}
-    private record TranslucencyPlan(List<LayoutBatch> layout, List<FrameNode> nodes, Set<LodNodeKey> cut,
-                                    Matrix4f view, double cameraX, double cameraY, double cameraZ,
-                                    List<ClassicDraw> draws, int[] instances, List<Batch> batches,boolean gpuSorted) {
+    private record TranslucencyPlan(Matrix4f view, double cameraX, double cameraY, double cameraZ,
+                                    int[] instances, List<Batch> batches,boolean gpuSorted) {
         boolean matches(PreparedFrame frame) {
-            return layout == frame.layout() && cut == frame.activeCut()
-                    && cameraX == frame.cameraX() && cameraY == frame.cameraY() && cameraZ == frame.cameraZ()
+            return cameraX == frame.cameraX() && cameraY == frame.cameraY() && cameraZ == frame.cameraZ()
                     && view.equals(frame.view());
         }
     }
@@ -3478,7 +3669,8 @@ public final class LodRenderer implements AutoCloseable {
         }
     }
     private record GpuFramePayload(GpuBuffer readiness, SceneList<LayoutPart> instances,
-                                   SceneList<FrameNode> nodes, int maskTexels, int instanceBytes) {}
+                                   SceneList<FrameNode> nodes, int maskTexels, int instanceBytes,long geometryMoves,
+                                   GeometryAddressIndex.Snapshot addresses) {}
     private record CachedFramePreparation(long inputRevision, long residentRevision, long geometryRevision,
                                           ClientLevel level, VulkanVisibility visibility,
                                           SodiumBridge.ReadinessSnapshot sodium, Set<LodNodeKey> activeCut,
@@ -3490,9 +3682,19 @@ public final class LodRenderer implements AutoCloseable {
         boolean matches(Snapshot snapshot, long residentRevision, long geometryRevision,
                         VulkanVisibility visibility, SodiumBridge.ReadinessSnapshot sodium,
                         Set<LodNodeKey> activeCut, int renderDistance, CameraRenderState camera) {
-            return inputRevision == snapshot.revision() && this.residentRevision == residentRevision
+            return inputRevision == snapshot.revision() && matchesScene(snapshot,residentRevision,geometryRevision,visibility,sodium,activeCut,renderDistance,camera);
+        }
+        boolean matchesScene(Snapshot snapshot,long residentRevision,long geometryRevision,
+                        VulkanVisibility visibility,SodiumBridge.ReadinessSnapshot sodium,
+                        Set<LodNodeKey> activeCut,int renderDistance,CameraRenderState camera){
+            return this.activeCut==activeCut&&matchesGpuScene(snapshot,residentRevision,geometryRevision,visibility,sodium,activeCut,renderDistance,camera);
+        }
+        boolean matchesGpuScene(Snapshot snapshot,long residentRevision,long geometryRevision,
+                        VulkanVisibility visibility,SodiumBridge.ReadinessSnapshot sodium,
+                        Set<LodNodeKey> activeCut,int renderDistance,CameraRenderState camera){
+            return this.residentRevision == residentRevision
                     && this.geometryRevision == geometryRevision && level == snapshot.level()
-                    && this.visibility == visibility && this.sodium == sodium && this.activeCut == activeCut
+                    && this.visibility == visibility && this.sodium == sodium
                     && this.renderDistance == renderDistance
                     && Double.doubleToRawLongBits(cameraX) == Double.doubleToRawLongBits(camera.pos.x)
                     && Double.doubleToRawLongBits(cameraY) == Double.doubleToRawLongBits(camera.pos.y)
@@ -3505,7 +3707,11 @@ public final class LodRenderer implements AutoCloseable {
     private record Allocation(GeometryArena arena, int offset) {}
     private record MeshPart(GeometryArena arena, int offset, int quadCount, int bytes,
                             boolean rectangle, boolean detailAttributes, int layerMask, BatchKey batchKey,
-                            float centerX,float centerY,float centerZ,int format,PagedGeometryStore.Allocation paged) {
+                            float centerX,float centerY,float centerZ,int format,PagedGeometryStore.Allocation paged,OpaqueFaceGroups faces) {
+        MeshPart(GeometryArena arena,int offset,int quadCount,int bytes,boolean rectangle,boolean detailAttributes,int layerMask,
+                 BatchKey batchKey,float x,float y,float z,int format,PagedGeometryStore.Allocation paged){
+            this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,format,paged,null);
+        }
         MeshPart(GeometryArena arena,int offset,int quadCount,int bytes,boolean rectangle,boolean detailAttributes,
                  int layerMask,BatchKey batchKey,float x,float y,float z) {
             this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,rectangle?1:detailAttributes?3:0,null);

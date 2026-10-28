@@ -138,7 +138,9 @@ public final class GeometryPageStore {
             var source=ByteBuffer.allocate(sourceBytes);for(int word:mesh.words())source.putInt(word);for(int corner:mesh.cornerAttributes())source.putInt(corner);
             compressedSource=Zstd.compress(source.array(),1);
         }
-        var bytes=new ByteArrayOutputStream((int)Math.min(estimate,1024*1024));
+        var cached=ENCODE_SCRATCH.get();var bytes=cached.inUse?new EncodeBuffer():cached;
+        bytes.inUse=true;bytes.reset();
+        try{
         try(var out=new DataOutputStream(bytes)){
             out.writeInt(tile.minY());out.writeFloat(tile.lodError());out.writeInt(mesh.quadCount());String[] materials=mesh.materialKeys();out.writeInt(materials.length);
             for(String material:materials){byte[] name=material.getBytes(StandardCharsets.UTF_8);if(name.length>4096||bytes.size()>MAX_BYTES-name.length-4)throw new IOException("Geometry material too long");out.writeInt(name.length);out.write(name);}
@@ -148,11 +150,26 @@ public final class GeometryPageStore {
             out.writeInt(packed.usedMaterials().size());for(var material:packed.usedMaterials()){out.writeInt(material.token());out.writeInt(material.layer());}
             out.writeInt(packed.parts().size());for(var part:packed.parts()){
                 out.writeInt(part.quadCount());out.writeInt(part.format());out.writeInt(part.layerMask());out.writeFloat(part.centerX());out.writeFloat(part.centerY());out.writeFloat(part.centerZ());
-                if(bytes.size()>MAX_BYTES-part.bytes()-4)throw new IOException("Geometry parts exceed cache limit");out.writeInt(part.bytes());out.write(part.data());
+                if(bytes.size()>MAX_BYTES-part.bytes()-4)throw new IOException("Geometry parts exceed cache limit");out.writeInt(part.bytes());bytes.append(part);
             }
         }
-        byte[] raw=bytes.toByteArray();if(raw.length>MAX_BYTES)throw new IOException("Geometry payload exceeds cache limit");
-        byte[] compressed=Zstd.compress(raw,1);return new Encoded(ByteBuffer.allocate(4+compressed.length).putInt(checksum(raw)).put(compressed).array(),raw.length,sourceBytes);
+        if(bytes.size()>MAX_BYTES)throw new IOException("Geometry payload exceeds cache limit");
+        byte[] output=new byte[Math.toIntExact(Zstd.compressBound(bytes.size()))+4];
+        long written=Zstd.compressByteArray(output,4,output.length-4,bytes.buffer(),0,bytes.size(),1);
+        if(Zstd.isError(written))throw new IOException(Zstd.getErrorName(written));
+        var crc=new java.util.zip.CRC32C();crc.update(bytes.buffer(),0,bytes.size());ByteBuffer.wrap(output).putInt((int)crc.getValue());
+        return new Encoded(Arrays.copyOf(output,Math.toIntExact(written)+4),bytes.size(),sourceBytes);
+        }finally{bytes.inUse=false;if(bytes==cached&&bytes.capacity()>65536)ENCODE_SCRATCH.remove();}
+    }
+    private static final ThreadLocal<EncodeBuffer> ENCODE_SCRATCH=ThreadLocal.withInitial(EncodeBuffer::new);
+    private static final class EncodeBuffer extends ByteArrayOutputStream {
+        boolean inUse;
+        EncodeBuffer(){super(8192);}
+        byte[] buffer(){return buf;}int capacity(){return buf.length;}
+        void append(PackedGeometry.Part part){
+            int needed=count+part.bytes();if(needed>buf.length)buf=Arrays.copyOf(buf,Math.min(MAX_BYTES,Math.max(needed,buf.length*2)));
+            part.serializeTo(ByteBuffer.wrap(buf,count,part.bytes()));count=needed;
+        }
     }
     public boolean save(LodNodeKey node,long stamp,long revision,Encoded encoded)throws IOException{
         return saveStep(node,stamp,revision,encoded)==SaveResult.SAVED;

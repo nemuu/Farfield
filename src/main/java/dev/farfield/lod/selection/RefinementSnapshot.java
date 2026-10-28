@@ -21,7 +21,9 @@ final class RefinementSnapshot extends AbstractSet<LodNodeKey> implements Increm
         }
     }
     static Branch branch(LodNodeKey key,boolean selected,Branch[] children,Branch previous){
-        boolean any=selected;if(children!=null)for(var child:children)any|=child!=null;
+        // Factory results are nonempty and their arrays immutable. A borrowed array needs no rescan.
+        if(previous!=null&&previous.selected==selected&&previous.children==children)return previous;
+        boolean any=selected;if(!any&&children!=null)for(var child:children)if(child!=null){any=true;break;}
         if(!any)return null;
         if(previous!=null&&previous.selected==selected&&Arrays.equals(previous.children,children))return previous;
         return new Branch(key,selected,children);

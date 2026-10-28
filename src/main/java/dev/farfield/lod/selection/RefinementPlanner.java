@@ -23,10 +23,12 @@ public final class RefinementPlanner {
     private final Map<LodNodeKey,Node> nodes=new HashMap<>();
     private final Set<Node> roots=new HashSet<>();
     private static final class Node {
-        final LodNodeKey key;final Node parent;final Node[] children=new Node[8];
+        // Only parents (level > 0) have child insertions/removals. Leaves share the all-null table.
+        private static final Node[] LEAF_CHILDREN=new Node[8];
+        final LodNodeKey key;final Node parent;final Node[] children;
         long bytes=-1;int links,readyDescendants,retainedDescendants;boolean ready,retained;double rank,workRank;
         long change,wideChange,wideEpoch;int wideFlags;Wide wide;
-        Node(LodNodeKey key,Node parent){this.key=key;this.parent=parent;}
+        Node(LodNodeKey key,Node parent){this.key=key;this.parent=parent;children=key.level()==0?LEAF_CHILDREN:new Node[8];}
     }
     public RefinementPlanner(int maxLevel){this.maxLevel=maxLevel;}
     private Node node(LodNodeKey key) {
@@ -86,9 +88,12 @@ public final class RefinementPlanner {
     private record Inputs(long epoch,Predicate<LodNodeKey> refine,
                           Predicate<LodNodeKey> requestable,Predicate<LodNodeKey> replaceable,
                           Predicate<LodNodeKey> estimate,Predicate<LodNodeKey> underlay) {}
-    private record Wide(RefinementSnapshot.Branch targets,long bytes,long bound,long coverage,long fallback,
-                        int complete,int deferred,int sourceGroups,int missing,int unavailable,
-                        int delayedGroups,int waitingGroups,int childFlags,boolean initial,boolean group,boolean delayed,boolean waiting) {}
+    /** Owner-confined cache. Only immutable Branch objects escape into a published Plan. */
+    private static final class Wide {
+        RefinementSnapshot.Branch targets;long bytes,bound,coverage,fallback;
+        int complete,deferred,sourceGroups,missing,unavailable,delayedGroups,waitingGroups,childFlags;
+        boolean initial,group,delayed,waiting;
+    }
     private static final int SEEK=1,GROUP=2,SCAN=4,INCOMPLETE=8,BASE_ESTIMATE=16,CANDIDATE=32;
     private static long add(long a,long b){return b>Long.MAX_VALUE-a?Long.MAX_VALUE:a+b;}
     /**
@@ -154,20 +159,30 @@ public final class RefinementPlanner {
         boolean nextBaseEstimate=base?estimate:baseEstimate;
         int childFlags=(seeking&&!base?SEEK:0)|(group?GROUP:0)|(nextScan?SCAN:0)|(nextIncomplete?INCOMPLETE:0)
                 |(nextBaseEstimate?BASE_ESTIMATE:0)|(admitted&&refining?CANDIDATE:0);
-        var childTargets=n.key.level()==0?null:new RefinementSnapshot.Branch[8];
-        for(int i=0;i<8&&n.key.level()>0;i++){
-            var child=n.children[i];
+        var previousTargets=previous==null?null:previous.targets;
+        var previousChildren=previousTargets==null?null:previousTargets.children;
+        var childTargets=previousChildren;
+        if(n.key.level()>0&&(childFlags&(SEEK|GROUP|SCAN|CANDIDATE))!=0)for(int i=0;i<8;i++){
+            var child=n.children[i];RefinementSnapshot.Branch target=null;
             // CANDIDATE alone charges the immediate child but must not admit or traverse its descendants.
-            if(child!=null&&(childFlags&(SEEK|GROUP|SCAN|CANDIDATE))!=0){
-                var value=wide(child,childFlags,in);childTargets[i]=value.targets;
+            if(child!=null){
+                var value=wide(child,childFlags,in);target=value.targets;
                 bytes=add(bytes,value.bytes);bound=add(bound,value.bound);coverage=add(coverage,value.coverage);fallback=add(fallback,value.fallback);
                 complete+=value.complete;deferred+=value.deferred;sourceGroups+=value.sourceGroups;totalMissing+=value.missing;unavailable+=value.unavailable;
                 delayedGroups+=value.delayedGroups;waitingGroups+=value.waitingGroups;
             }
-        }
-        var result=new Wide(RefinementSnapshot.branch(n.key,selected,childTargets,previous==null?null:previous.targets),
-                bytes,bound,coverage,fallback,complete,deferred,sourceGroups,totalMissing,unavailable,
-                delayedGroups,waitingGroups,childFlags,base||known&&scan&&(flags&INCOMPLETE)!=0,group,delayed,waiting);
+            // Published arrays are immutable. Copy once, and clear slots even for unvisited/missing children.
+            if(target!=(childTargets==null?null:childTargets[i])){
+                if(childTargets==previousChildren)childTargets=previousChildren==null?new RefinementSnapshot.Branch[8]:previousChildren.clone();
+                childTargets[i]=target;
+            }
+        }else childTargets=null;
+        var targets=RefinementSnapshot.branch(n.key,selected,childTargets,previousTargets);
+        var result=previous==null?new Wide():previous;
+        result.targets=targets;result.bytes=bytes;result.bound=bound;result.coverage=coverage;result.fallback=fallback;
+        result.complete=complete;result.deferred=deferred;result.sourceGroups=sourceGroups;result.missing=totalMissing;result.unavailable=unavailable;
+        result.delayedGroups=delayedGroups;result.waitingGroups=waitingGroups;result.childFlags=childFlags;
+        result.initial=base||known&&scan&&(flags&INCOMPLETE)!=0;result.group=group;result.delayed=delayed;result.waiting=waiting;
         n.wide=result;n.wideEpoch=in.epoch;n.wideFlags=flags;n.wideChange=n.change;return result;
     }
     private record Sources(Set<LodNodeKey> requests,Set<LodNodeKey> gaps){

@@ -30,7 +30,7 @@ final class VulkanQuadIndexing implements AutoCloseable {
     VulkanQuadIndexing(VulkanDevice device) {
         this.device=device;
         pipeline=new VulkanVisibility.ComputePipeline(device,"quad_indices.comp",
-                new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},4);
+                new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},16);
         VulkanVisibility.NativeBuffer created=null;
         java.nio.ByteBuffer data=null;
         try {
@@ -54,17 +54,19 @@ final class VulkanQuadIndexing implements AutoCloseable {
         return result;
     }
     void convert(VkCommandBuffer command,VulkanVisibility.NativeBuffer source,
-                 VulkanVisibility.NativeBuffer target,int count,MemoryStack stack) {
+                 VulkanVisibility.NativeBuffer target,int count,VulkanVisibility.NativeBuffer counts,int batches,MemoryStack stack) {
         VulkanVisibility.barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
         vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
-        var writes=VkWriteDescriptorSet.calloc(2,stack);
+        var writes=VkWriteDescriptorSet.calloc(3,stack);
         VulkanVisibility.bufferDescriptor(writes.get(0),0,source,0,source.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
         VulkanVisibility.bufferDescriptor(writes.get(1),1,target,0,target.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+        VulkanVisibility.bufferDescriptor(writes.get(2),2,counts,0,counts.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
         KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.layout,0,writes);
-        vkCmdPushConstants(command,pipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,stack.ints(count));
-        int groups=(count+63)/64;
-        vkCmdDispatch(command,Math.min(groups,65535),(groups+65534)/65535,1);
+        int capacity=batches>0&&batches<=65535&&count%batches==0&&!Boolean.getBoolean("farfield.fullCommandConversion")?count/batches:0;
+        vkCmdPushConstants(command,pipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,stack.ints(count,capacity,(int)VulkanVisibility.drawCountOffset(0)/4,batches));
+        if(capacity!=0)vkCmdDispatch(command,batches,4,1);
+        else {int groups=(count+63)/64;vkCmdDispatch(command,Math.min(groups,65535),(groups+65534)/65535,1);}
         conversions++;
     }
     void bind(RenderPass pass) {pass.setIndexBuffer(indices,IndexType.INT);}

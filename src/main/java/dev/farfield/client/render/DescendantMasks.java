@@ -5,6 +5,21 @@ import java.util.*;
 
 /** Owner-thread sparse index. Each column stores native readiness then a separate 128-bit descendant plane. */
 final class DescendantMasks {
+    /** GPU publication membership is independent of the composition index used by the CPU fallback. */
+    static final class Changes {
+        private SceneSet<LodNodeKey> ready=SceneSet.empty();
+        void replace(SceneSet<LodNodeKey> next,java.util.function.Consumer<LodNodeKey> changed){
+            if(next==ready)return;
+            next.changesFrom(ready,(key,present)->{
+                for(var ancestor=key;ancestor.level()<GpuHierarchy.ROOT_LEVEL;){
+                    ancestor=ancestor.parent();
+                    if(next.contains(ancestor)){changed.accept(ancestor);break;}
+                }
+            });
+            ready=next;
+        }
+        void clear(){ready=SceneSet.empty();}
+    }
     private Set<LodNodeKey> ready=Set.of();
     private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>();
     void replace(Set<LodNodeKey> next){
@@ -19,9 +34,7 @@ final class DescendantMasks {
         int span=key.spanChunks(),area=span*span;
         final int[][] result={nativeMask.length==0?null:new int[area*8]};
         if(result[0]!=null)for(int i=0;i<area;i++)System.arraycopy(nativeMask,i*4,result[0],i*8,4);
-        if(underlay)index.under(key,(below,ignored)->{
-            if(below.level()>=key.level())return;
-            for(var a=below.parent();a.level()<key.level();a=a.parent())if(ready.contains(a))return;
+        if(underlay)index.frontierBelow(key,(below,ignored)->{
             if(result[0]==null)result[0]=new int[area*8];
             int x0=below.originChunkX()-key.originChunkX(),z0=below.originChunkZ()-key.originChunkZ();
             int first=below.originSectionY()-key.originSectionY(),last=first+below.spanSections()-1;

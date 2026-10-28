@@ -16,6 +16,7 @@ import net.minecraft.client.renderer.MappableRingBuffer;
 /** Four bound slabs per bank, immutable per-frame page tables and fence-delayed range recycling. */
 final class PagedGeometryStore implements AutoCloseable {
     static final int SLABS=4;
+    private static final boolean LAYER_BANKS=!Boolean.getBoolean("farfield.disableLayerBanks");
     final class Bank {
         final GeometryPageTable table;
         final GpuBuffer[] slabs=new GpuBuffer[SLABS];
@@ -25,8 +26,10 @@ final class PagedGeometryStore implements AutoCloseable {
         boolean draining;
         final int capacity;
         final int slabBytes;
+        final int affinity;
         final GeometryTailTrim tailTrim=new GeometryTailTrim();
-        Bank(int bytes,int slabBytes){capacity=bytes;this.slabBytes=slabBytes;table=new GeometryPageTable(bytes);}
+        Bank(int bytes,int slabBytes){this(bytes,slabBytes,0);}
+        Bank(int bytes,int slabBytes,int affinity){capacity=bytes;this.slabBytes=slabBytes;this.affinity=affinity;table=new GeometryPageTable(bytes);}
         GpuBuffer buffer(int slot){
             if(slabs[slot]==null)slabs[slot]=RenderSystem.getDevice().createBuffer(()->"FarField paged geometry",
                     GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC,slabBytes);
@@ -55,16 +58,23 @@ final class PagedGeometryStore implements AutoCloseable {
         }
     }
     record Allocation(Bank bank,GeometryPageTable.Range range){}
+    static int instanceAddress(Allocation allocation){
+        int offset=allocation.range.offset(),bytes=allocation.range.bytes();
+        if(!GeometryInstanceAddress.ENABLED||bytes>GeometryPageTable.PAGE_BYTES-(offset&(GeometryPageTable.PAGE_BYTES-1)))return offset/4;
+        int physical=allocation.bank.table.pages().get(offset/GeometryPageTable.PAGE_BYTES).physical();
+        return GeometryInstanceAddress.encode(offset,bytes,physical,allocation.bank.slabBytes);
+    }
     private record Retirement(GpuFence fence,List<Allocation> allocations,List<Runnable> moves){}
     private final List<Bank> banks=new ArrayList<>();
     private final Map<GpuBuffer,Bank> tokens=new IdentityHashMap<>();
+    private GeometryAddressIndex.Snapshot addressSnapshot=new GeometryAddressIndex.Snapshot(Map.of());
     private final List<Allocation> pending=new ArrayList<>();
     private final List<Runnable> pendingMoves=new ArrayList<>();
     private final ArrayDeque<Retirement> retired=new ArrayDeque<>();
     private GeometryCapacity capacity;
     private final int maximumSlabBytes;
     private long reservedBankBytes;
-    private long trimmedBytes;
+    private long trimmedBytes,layerBankFallbacks;
     private long liveBytes,pendingBytes,movedBytes,uploadedBytes,uploadCalls,binds,stagingPeakBytes,mappingWrittenBytes;
     private RenderPass boundPass;
     private GpuBuffer boundToken;
@@ -87,14 +97,20 @@ final class PagedGeometryStore implements AutoCloseable {
         return repack;
     }
     boolean migrationRequired(Allocation allocation){return allocation.bank.draining;}
-    Allocation allocate(int bytes){
+    Allocation allocate(int bytes){return allocate(bytes,0);}
+    Allocation allocate(int bytes,int layerMask){
         poll();
+        int affinity=!LAYER_BANKS||layerMask==0?0:layerMask==2?2:1;
         long current=0;for(Bank bank:banks)if(!bank.draining)current+=bank.table.usedBytes();
         if(current+bytes>capacity.dataBytes())return null;
-        for(Bank bank:banks)if(!bank.draining){var range=bank.table.allocate(bytes);if(range!=null){liveBytes+=bytes;return new Allocation(bank,range);}}
+        for(Bank bank:banks)if(!bank.draining&&(affinity==0||bank.affinity==affinity)){var range=bank.table.allocate(bytes);if(range!=null){liveBytes+=bytes;return new Allocation(bank,range);}}
         int bankBytes=capacity.nextBankBytes(reservedBankBytes);
-        if(bankBytes<bytes)return null;
-        Bank bank=new Bank(bankBytes,capacity.slabBytes());var range=bank.table.allocate(bytes);if(range==null)return null;
+        if(bankBytes<bytes){
+            // Affinity is a performance hint. Spare holes remain usable at the budget boundary.
+            for(Bank bank:banks)if(!bank.draining){var range=bank.table.allocate(bytes);if(range!=null){layerBankFallbacks++;liveBytes+=bytes;return new Allocation(bank,range);}}
+            return null;
+        }
+        Bank bank=new Bank(bankBytes,capacity.slabBytes(),affinity);var range=bank.table.allocate(bytes);if(range==null)return null;
         banks.add(bank);reservedBankBytes+=bankBytes;tokens.put(bank.token(),bank);liveBytes+=bytes;return new Allocation(bank,range);
     }
     void write(Allocation allocation,ByteBuffer data){
@@ -191,6 +207,16 @@ final class PagedGeometryStore implements AutoCloseable {
     long mappedBytes(){return banks.stream().mapToLong(b->(long)b.table.allocatedPages()*GeometryPageTable.PAGE_BYTES).sum();}
     long mappingBytes(){return banks.stream().mapToLong(b->b.mappings==null?0:b.mappings.size()*3L).sum();}
     long movedBytes(){return movedBytes;}
+    long layerBankFallbacks(){return layerBankFallbacks;}
+    int translucentBanks(){int count=0;for(Bank bank:banks)if(bank.affinity==2)count++;return count;}
+    GeometryAddressIndex.Snapshot addressSnapshot(){
+        boolean same=addressSnapshot.banks()==banks.size();
+        if(same)for(Bank bank:banks)if(!addressSnapshot.matches(bank,bank.table.pages())){same=false;break;}
+        if(same)return addressSnapshot;
+        var pages=new IdentityHashMap<Object,SceneList<GeometryPageTable.Page>>();
+        for(Bank bank:banks)pages.put(bank,bank.table.pages());
+        return addressSnapshot=new GeometryAddressIndex.Snapshot(pages);
+    }
     long trimmedBytes(){return trimmedBytes;}
     long uploadCalls(){return uploadCalls;}
     long binds(){return binds;}

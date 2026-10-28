@@ -125,6 +125,18 @@ public final class LodNodeIndex<T> {
         Page p=page(id);int s=slot(id);T value=value(id);if(value!=null)action.accept(p.keys[s],value);
         for(int child=p.child[s];child!=0;child=page(child).next[slot(child)])visit(child,action);
     }
+    /** Nearest valued nodes under the query; a value covers its subtree, so descendants are not visited.
+     * The callback must not mutate the index. Excluding self still descends through a valued query root. */
+    public void frontierUnder(LodNodeKey key,boolean includeSelf,BiConsumer<LodNodeKey,T> action){
+        int id=ids.getInt(key);if(id==0)return;
+        if(includeSelf)visitFrontier(id,action);
+        else for(int child=page(id).child[slot(id)];child!=0;child=page(child).next[slot(child)])visitFrontier(child,action);
+    }
+    private void visitFrontier(int id,BiConsumer<LodNodeKey,T> action){
+        Page p=page(id);int s=slot(id);T value=value(id);
+        if(value!=null){action.accept(p.keys[s],value);return;}
+        for(int child=p.child[s];child!=0;child=page(child).next[slot(child)])visitFrontier(child,action);
+    }
     /** Lazy read-only subtree walk, valid until the next membership change or clear. */
     public Iterable<T> valuesUnder(LodNodeKey key,boolean includeSelf){
         int root=ids.getInt(key),expected=revision;

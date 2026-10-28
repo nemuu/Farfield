@@ -152,6 +152,7 @@ public final class TileMesher {
     /** The bit path changes candidate enumeration, not greedy order or surface equivalence. */
     private static void packedRectangles(VoxelTile tile, VoxelTile owner, Scratch out,
                                          java.util.function.BooleanSupplier cancelled) {
+        var surfaces=tile.surfaceView();
         boolean bits=tile==owner && tile.width()<=64 && tile.height()<=64 && tile.depth()<=64;
         if(bits)out.buildMasks(tile,cancelled);
         for(int face=0;face<6;face++) {
@@ -176,18 +177,18 @@ public final class TileMesher {
                         long active=rows[row];if(active==0)break;
                         u=Long.numberOfTrailingZeros(active);cell=slice*ds+u*du+v*dv;
                     } else {cell=out.mask[u+v*width]-1;if(cell<0){u++;continue;}}
-                    long surface=tile.surfaceKey(cell,face);
+                    long surface=surfaces.key(cell,face);
                     int spanU=1;
-                    while(u+spanU<width && (bits ? (rows[row]&(1L<<(u+spanU)))!=0 && surface==tile.surfaceKey(cell+spanU*du,face)
-                            : sameSurfaceKey(tile,surface,out.mask[u+spanU+v*width]-1,face)))spanU++;
+                    while(u+spanU<width && (bits ? (rows[row]&(1L<<(u+spanU)))!=0 && surface==surfaces.key(cell+spanU*du,face)
+                            : sameSurfaceKey(surfaces,surface,out.mask[u+spanU+v*width]-1,face)))spanU++;
                     long range=spanU==64?-1L:((1L<<spanU)-1)<<u;
                     int spanV=1;
                     rowsLoop:while(v+spanV<height) {
                         if(bits && (rows[row+spanV]&range)!=range)break;
-                        for(int offset=0;offset<spanU;offset++)if(!sameSurfaceKey(tile,surface,bits?cell+offset*du+spanV*dv:out.mask[u+offset+(v+spanV)*width]-1,face))break rowsLoop;
+                        for(int offset=0;offset<spanU;offset++)if(!sameSurfaceKey(surfaces,surface,bits?cell+offset*du+spanV*dv:out.mask[u+offset+(v+spanV)*width]-1,face))break rowsLoop;
                         spanV++;
                     }
-                    out.emit(tile,owner,face,slice,u,v,spanU,spanV,cell);
+                    out.emit(tile,owner,face,slice,u,v,spanU,spanV,cell,surfaces);
                     for(int y=0;y<spanV;y++) {
                         if(bits)rows[row+y]&=~range;
                         else Arrays.fill(out.mask,u+(v+y)*width,u+(v+y)*width+spanU,0);
@@ -207,9 +208,9 @@ public final class TileMesher {
         long[] occupied=new long[0];
         void reset(int materials){count=0;lit=false;if(used.length<materials)used=new boolean[materials];else Arrays.fill(used,0,materials,false);}
         void trim(){if(words.length>65536)words=new int[2048];if(lights.length>8192)lights=new int[256];if(mask.length>65536)mask=new int[0];}
-        void emit(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV,int cell) {
+        void emit(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV,int cell,VoxelTile.SurfaceView surfaces) {
             if(direct!=null){
-                int material=tile.materialIdAt(cell),faceLight=tile.faceLight(cell,face);
+                int material=tile.materialIdAt(cell),faceLight=surfaces.light(cell,face);
                 int meta=remap[material]|faceLight<<16|face<<24|tile.layerAt(cell)<<27,light=0;
                 if(tile.cellSize()>1&&material!=0){int sampled=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);if(lightRange(sampled)>1){meta|=QuadMesh.COARSE_LIGHT_FLAG;light=sampled;}}
                 int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
@@ -222,7 +223,7 @@ public final class TileMesher {
             int sx=axis==0?1:uAxis==0?spanU:spanV,sy=axis==1?1:uAxis==1?spanU:spanV,sz=axis==2?1:uAxis==2?spanU:spanV;
             int material=tile.materialIdAt(cell);used[material]=true;
             int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
-            writeRectangle(words,count,x,y,z,sx,sy,sz,tile.cellSize(),material,tile.faceLight(cell,face),face,tile.layerAt(cell),color);
+            writeRectangle(words,count,x,y,z,sx,sy,sz,tile.cellSize(),material,surfaces.light(cell,face),face,tile.layerAt(cell),color);
             if(tile.cellSize()>1 && material!=0) {
                 int light=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);
                 if(lightRange(light)>1) {
@@ -315,8 +316,8 @@ public final class TileMesher {
         return Math.max(maxBlock-minBlock,maxSky-minSky);
     }
 
-    private static boolean sameSurfaceKey(VoxelTile tile,long surface,int other,int face){
-        return other>=0&&surface==tile.surfaceKey(other,face);
+    private static boolean sameSurfaceKey(VoxelTile.SurfaceView surfaces,long surface,int other,int face){
+        return other>=0&&surface==surfaces.key(other,face);
     }
 
     /**

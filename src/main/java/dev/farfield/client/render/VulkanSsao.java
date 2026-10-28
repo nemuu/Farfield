@@ -203,8 +203,10 @@ final class VulkanSsao implements AutoCloseable {
     }
 
     /** Adds storage usage alongside the engine-visible uniform texel usage. */
-    private static final class NativeBuffer extends VulkanGpuBuffer {
+    private static final class NativeBuffer extends VulkanGpuBuffer implements VulkanTexelViewAccess {
         private final VulkanDevice device; private final long allocation; private boolean closed;
+        private TexelBufferViews views;
+        @Override public TexelBufferViews farfield$texelViews(){if(views==null)views=new TexelBufferViews();return views;}
         private NativeBuffer(VulkanDevice device,long handle,long allocation,long bytes,boolean texel) {
             super(handle,texel?GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER:0,bytes);this.device=device;this.allocation=allocation;
         }
@@ -223,7 +225,10 @@ final class VulkanSsao implements AutoCloseable {
             throw new IllegalStateException("SSAO work buffers are GPU-only");
         }
         @Override public void close(){if(!closed){closed=true;device.createCommandEncoder().queueForDestroy(this);}}
-        @Override public void destroy(){Vma.vmaDestroyBuffer(device.vma(),vkBuffer(),allocation);}
+        @Override public void destroy(){
+            if(views!=null)views.destroy(handle->{vkDestroyBufferView(device.vkDevice(),handle,null);TexelBufferViews.destroyed();});
+            Vma.vmaDestroyBuffer(device.vma(),vkBuffer(),allocation);
+        }
     }
 
     private static final class ComputePipeline {

@@ -551,7 +551,7 @@ final class TerrainCache {
         // GPU feedback must overlap the initial uploads; otherwise a partial hot
         // working set waits for an unrelated one-second recovery timer before reading.
         {
-            var feedback=renderer.drainStreamingRequests(failedLoads);
+            var feedback=renderer.drainStreamingRequests(failedLoads,gpuRequests,Math.max(0,1024-gpuRequests.size()));
             var currentView=feedback.isEmpty()?null:view(mc);
             for(var key:feedback) {
                 // A completed resident already satisfies this GPU request. Do
@@ -2629,8 +2629,7 @@ final class TerrainCache {
                 +((Number)session.ioStats.getOrDefault("geometryCacheCorrupt",0L)).longValue();
         // Verified pages require no mesh worker. Keep ordinary voxel decode batches bounded
         // separately, so a formerly warm cache cannot expand the fallback input allocation.
-        int slots=Math.max(0,Math.min(publicationPressure?8:256,512-pendingJobs.size()));
-        if(!memoryPressure.optionalAllowed())slots=Math.min(slots,8);
+        int slots=preloadSlots(publicationPressure,renderer.scenePublicationBacklog(),pendingJobs.size(),memoryPressure.optionalAllowed());
         var savedView=renderer.residencyView();
         var saved=savedReads.take(Math.min(128,slots),512,
                 key->!window.includes(key)||cpuLoadSatisfied(key)&&!refreshingResidents.contains(key)
@@ -2709,6 +2708,15 @@ final class TerrainCache {
         for(var key:requested)queueVisibleRead(current,key,false);
         submit(()->{});
         // Pending jobs own their request until publication, failure or explicit budget deferral.
+    }
+
+    /** Refill drained publication space instead of retaining an eight-per-tick throttle
+     * throughout the upload queue's hysteresis band. Eight critical reads can still
+     * make progress at a full queue; memory pressure keeps the previous low limit. */
+    static int preloadSlots(boolean publicationPressure,int backlog,int pending,boolean optionalAllowed){
+        int limit=publicationPressure?(int)Math.clamp(512L-backlog-pending,8L,64L):256;
+        if(!optionalAllowed)limit=Math.min(limit,8);
+        return Math.max(0,Math.min(limit,512-pending));
     }
 
     private static boolean samePreloadArea(HierarchySelector.View a,HierarchySelector.View b){
