@@ -170,7 +170,21 @@ final class TerrainCache {
     private Set<LodNodeKey> recentlyRendered=Set.of();
     private Set<LodNodeKey> geometryWorkingSet=Set.of();
     /** GPU descriptors satisfy demand without occupying CPU payload/node budgets. */
-    private final Set<LodNodeKey> gpuOnlyResidentKeys=new HashSet<>();
+    private final Set<LodNodeKey> gpuOnlyResidentKeys=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
+    /**
+     * Keys in {@link #resident} or {@link #gpuOnlyResidentKeys}, by packed identity. Desired-set deltas test
+     * every changed key against both while turning; this answers with one primitive probe. Kept in step at
+     * every mutation of either collection; farfield.checkPresence verifies each lookup against them.
+     */
+    private final dev.farfield.lod.hierarchy.PackedKeySet presentKeys=new dev.farfield.lod.hierarchy.PackedKeySet();
+    private static final boolean CHECK_PRESENCE=Boolean.getBoolean("farfield.checkPresence");
+    private void syncPresence(LodNodeKey key){presentKeys.set(key,resident.containsKey(key)||gpuOnlyResidentKeys.contains(key));}
+    private boolean present(LodNodeKey key){
+        boolean present=presentKeys.contains(key);
+        if(CHECK_PRESENCE&&present!=(resident.containsKey(key)||gpuOnlyResidentKeys.contains(key)))
+            throw new IllegalStateException("Resident presence index diverged at "+key);
+        return present;
+    }
     private final Map<LodNodeKey,Object> cpuReleaseChecks=new HashMap<>();
     private long cpuGeometryReleasedNodes,cpuGeometryReleasedBytes,cpuGeometryReloadRequests;
     private static final boolean GPU_ONLY_RESIDENCY=!Boolean.getBoolean("farfield.disableGpuOnlyResidency");
@@ -1199,7 +1213,7 @@ final class TerrainCache {
                 current.storage.clearResource();current.versions.clear();
                 complete(()->{
                     if(session==current){
-                        resident.clear();gpuOnlyResidentKeys.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();dirtyRenderNodes.clear();refreshingResidents.clear();residentBytes=0;residentNonEmpty=0;residentIndex=null;
+                        resident.clear();gpuOnlyResidentKeys.clear();presentKeys.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();dirtyRenderNodes.clear();refreshingResidents.clear();residentBytes=0;residentNonEmpty=0;residentIndex=null;
                         diskKeys.clear();diskBounds.clear();if(diskPriority!=null)diskPriority.clear();diskChanged();preloadService.clear();preloadCursor.clear();preloadAppliedRevision=0;
                         selectedKeys=desiredKeys=streamingKeys=Set.of();desiredResidency.clear();gpuRequests.clear();renderer.clear();resetRenderPublication();
                     }
@@ -1348,7 +1362,7 @@ final class TerrainCache {
         if(admitted.tiles().size()!=restored.tiles().size())preparedTopology=null;
         restored=admitted;
         addDiskKeys(restored.known());
-        resident.putAll(restored.tiles());residentIndex=null;
+        resident.putAll(restored.tiles());residentIndex=null;for(var key:restored.tiles().keySet())presentKeys.add(key);
         completedNodeLoads+=restored.tiles().size();
         for(var key:restored.tiles().keySet()) {
             dirtyRenderNodes.add(key);renderRoots.computeIfAbsent(rootOf(key),unused->new HashSet<>()).add(key);
@@ -1366,7 +1380,7 @@ final class TerrainCache {
         // Publish the known cut now; a partial checkpoint still queues discovery
         // and cannot claim that the world's target set is complete.
         desiredKeys=HierarchySelector.selectSet(diskIndex(),view(Minecraft.getInstance()));
-        desiredResidency.clear();desiredResidency.desire(desiredKeys,key->resident.containsKey(key)||gpuOnlyResidentKeys.contains(key));
+        desiredResidency.clear();desiredResidency.desire(desiredKeys,this::present);
         if(source.equals("derived transition")) {
             hotSnapshotMissing=(int)desiredKeys.stream().filter(key->!resident.containsKey(key)).count();
             hotSnapshotRoute="derived-prepared";
@@ -1446,7 +1460,7 @@ final class TerrainCache {
         unchangedCaptures=earlyUnchangedCaptures=backgroundBakes=compatibilityBakes=knownAirRebuilds=emptyFastPublications=emptyMeshPublications=0;
         nextIncrementalPublication=incrementalPublications=incrementalPublishedNodes=0;
         cpuReleaseChecks.clear();
-        gpuOnlyResidentKeys.clear();
+        gpuOnlyResidentKeys.clear();presentKeys.clear();
         resident.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();dirtyRenderNodes.clear(); refreshingResidents.clear(); diskKeys.clear();diskBounds.clear(); failedLoads.clear();
         residentBytes = 0; residentNonEmpty = 0;
         desiredKeys = Set.of(); streamingKeys = Set.of();
@@ -2607,7 +2621,7 @@ final class TerrainCache {
             // ranks the entire world on the client thread.
             desiredKeys=plan.desired();streamingKeys=plan.streaming();session.buildDesired=desiredKeys;
             dev.farfield.diagnostics.TargetTimeline.markAll(streamingKeys,dev.farfield.diagnostics.TargetTimeline.Event.PRELOAD_STREAMING);
-            desiredResidency.desire(desiredKeys,key->resident.containsKey(key)||gpuOnlyResidentKeys.contains(key));
+            desiredResidency.desire(desiredKeys,this::present);
             preloadBootstrap=plan.bootstrap();preloadCursor.update(plan.candidates(),moved);
             preloadCursor.promote(plan.candidates());
             var prediction=motionPrefetch.update(view.x(),view.y(),view.z(),System.nanoTime());
@@ -3118,6 +3132,7 @@ final class TerrainCache {
     private void gpuGeometryEvicted(LodNodeKey key){
         residentBudget.gpuBacked(key,false);
         if(!gpuOnlyResidentKeys.remove(key))return;
+        syncPresence(key);
         updateResidentBytes();
         budgetDeferred.remove(key);
         boolean cpuPresent=resident.containsKey(key);
@@ -3155,7 +3170,7 @@ final class TerrainCache {
         if(next==tile)return;
         long previous=meshBytes(tile),cost=meshBytes(next);
         renderer.releaseCpuGeometry(tile);
-        resident.put(next.key(),next);residentPayloads.replace(tile,next,previous,cost);updateResidentBytes();
+        resident.put(next.key(),next);presentKeys.add(next.key());residentPayloads.replace(tile,next,previous,cost);updateResidentBytes();
         residentBudget.put(next.key(),cost,false,next.lodCode(),dev.farfield.client.render.CpuResidentCost.retainedAfterEviction(next));preloadService.resident(next.key(),next.lodCode(),cost);
         // Loading still reserves the actual source/output cost rather than the tiny metadata descriptor.
         residentCostHints.put(next.key(),previous,false);
@@ -3176,7 +3191,7 @@ final class TerrainCache {
         var next=new RenderTile(current.key(),current.minY(),current.mesh(),current.artifact().withGeometry(packed),current.lodError(),current.cacheStamp(),current.knownEmpty());
         long cost=meshBytes(next),previousCost=meshBytes(current),delta=cost-previousCost;
         if(delta>0&&delta>cpuBudget()-residentBytes)return uploaded;
-        resident.put(next.key(),next);residentPayloads.replace(current,next,previousCost,cost);updateResidentBytes();
+        resident.put(next.key(),next);presentKeys.add(next.key());residentPayloads.replace(current,next,previousCost,cost);updateResidentBytes();
         residentBudget.put(next.key(),cost,next.mesh().quadCount()==0,next.lodCode(),dev.farfield.client.render.CpuResidentCost.retainedAfterEviction(next));
         preloadService.resident(next.key(),next.lodCode(),cost);
         residentCostHints.put(next.key(),cost,next.mesh().quadCount()==0);
@@ -3201,7 +3216,7 @@ final class TerrainCache {
         gpuRequests.remove(key);
         refreshingResidents.remove(key);
         boolean gpuBacked=gpuOnlyResidentKeys.remove(key);
-        var previous = resident.put(key, tile);if(tile.artifact()!=null&&tile.artifact().sourceReceipt()!=null)tile.artifact().sourceReceipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.CPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.CPU_RESIDENT);
+        var previous = resident.put(key, tile);presentKeys.add(key);if(tile.artifact()!=null&&tile.artifact().sourceReceipt()!=null)tile.artifact().sourceReceipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.CPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.CPU_RESIDENT);
         residentPayloads.replace(previous,tile,previous==null?0:meshBytes(previous),cost);
         if(installingPreview){checkpointIndex.remove(key);previewResident.add(key);previewInstalled.incrementAndGet();}
         else{checkpointIndex.put(tile);previewResident.remove(key);}
@@ -3229,6 +3244,7 @@ final class TerrainCache {
         residentPayloads.replace(previous,null,previous==null?0:meshBytes(previous),0);
         boolean gpuBacked=previous!=null&&renderer.geometryUploaded(key)&&renderer.geometryUploaded(previous);
         if(gpuBacked)gpuOnlyResidentKeys.add(key);
+        syncPresence(key);
         if(previous!=null)desiredResidency.changed(key,true,gpuBacked);
         checkpointIndex.remove(key);
         if(gpuBacked)preloadService.resident(key,previous.lodCode(),dev.farfield.client.render.CpuResidentCost.GPU_ONLY_STATE_BYTES);else preloadService.missing(key);

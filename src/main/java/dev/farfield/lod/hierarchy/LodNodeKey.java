@@ -44,6 +44,16 @@ public record LodNodeKey(int level, int x, int y, int z) {
         int mixed = Integer.rotateLeft(coordinate * 0xcc9e2d51, 15) * 0x1b873593;
         return Integer.rotateLeft(hash ^ mixed, 13) * 5 + 0xe6546b64;
     }
+    /** {@link #packed()} for keys outside the packed ranges. Its level bits (31) exceed {@link #MAX_LEVEL}. */
+    public static final long UNPACKED = -1L;
+    /**
+     * Exact 64-bit identity: level 5 bits, y 9, x 25 and z 25 (two's complement). Covers |y| &lt; 256 sections
+     * and |x|, |z| &lt; 2^24 nodes, beyond any vanilla world border; other keys return {@link #UNPACKED}.
+     */
+    public long packed() {
+        if (y < -256 || y > 255 || x < -(1 << 24) || x >= 1 << 24 || z < -(1 << 24) || z >= 1 << 24) return UNPACKED;
+        return (long) level << 59 | (long) (y & 0x1ff) << 50 | (long) (x & 0x1ffffff) << 25 | (z & 0x1ffffffL);
+    }
     public LodNodeKey parent() {
         if (level == MAX_LEVEL) throw new IllegalStateException("Maximum level has no parent");
         return new LodNodeKey(level + 1, Math.floorDiv(x, 2), Math.floorDiv(y, 2), Math.floorDiv(z, 2));
