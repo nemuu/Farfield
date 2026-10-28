@@ -9,9 +9,13 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 public final class ResidentCostHints {
     public record Cost(long bytes,boolean empty) {}
     private final int capacity;
-    private final Object2ObjectLinkedOpenHashMap<LodNodeKey,Cost> costs=new Object2ObjectLinkedOpenHashMap<>();
+    private final Object2ObjectLinkedOpenHashMap<LodNodeKey,Cost> costs;
     private final NodeWindowBounds bounds=new NodeWindowBounds();
-    public ResidentCostHints(int capacity){if(capacity<1)throw new IllegalArgumentException();this.capacity=capacity;}
+    /** Sized for its bound once: growing a linked table rehashes every entry on the render thread (tens of ms while loading). */
+    public ResidentCostHints(int capacity){
+        if(capacity<1)throw new IllegalArgumentException();this.capacity=capacity;
+        costs=new Object2ObjectLinkedOpenHashMap<>(Math.min(capacity,1<<20)+1);
+    }
     public void put(LodNodeKey key,long bytes,boolean empty){
         if(bytes<0)throw new IllegalArgumentException();costs.putAndMoveToLast(key,new Cost(bytes,empty));bounds.add(key);
         while(costs.size()>capacity)costs.removeFirst();

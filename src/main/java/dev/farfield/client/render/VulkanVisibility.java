@@ -734,7 +734,8 @@ final class VulkanVisibility implements AutoCloseable {
         }
         slot.requestsReady=false;
         long now=System.nanoTime();if(now-lastDrawFeedback<250_000_000L)return;lastDrawFeedback=now;
-        var used=new HashSet<LodNodeKey>();
+        // Sized up front: growing from the default capacity rehashed tens of thousands of keys every 250 ms.
+        var used=new HashSet<LodNodeKey>(Math.max(16,(int)(drawn/0.75f)+1));
         if(drawn>0)try(var mapped=slot.requests.map(REQUEST_CAPACITY*4L,drawn*4L,true,false)){
             var data=mapped.data().order(ByteOrder.nativeOrder());
             for(int i=0;i<drawn;i++){

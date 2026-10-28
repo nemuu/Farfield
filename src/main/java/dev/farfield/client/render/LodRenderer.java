@@ -240,8 +240,12 @@ public final class LodRenderer implements AutoCloseable {
     private SceneSet<LodNodeKey> uploadReadyKeys = SceneSet.empty();
     private final SceneInputService sceneInputs = new SceneInputService();
     private final RefinementService refinementService = new RefinementService();
-    private final Map<LodNodeKey,Integer> refinementSubmittedCodes=new HashMap<>();
-    private final Map<LodNodeKey,Long> refinementSubmittedCosts=new HashMap<>();
+    /**
+     * Last recorded geometry cost and the cost/code submitted to refinement, per node. One table instead of
+     * three keyed alike: one lookup per update, and one resize instead of three in the same frame.
+     */
+    private record RefinementState(GeometryCost recorded,long submittedCost,int submittedCode) {}
+    private final Map<LodNodeKey,RefinementState> refinementStates=new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(1<<17);
     private Set<LodNodeKey> geometryTargets=Set.of();
     private Set<LodNodeKey> geometryDemandTargets=Set.of();
     private int geometryCachedNodes;
@@ -268,7 +272,6 @@ public final class LodRenderer implements AutoCloseable {
     private int refinementGroups,refinementDeferredGroups,geometryBudgetWaiting;
     private dev.farfield.lod.selection.RefinementPlanner.Status refinementStatus=dev.farfield.lod.selection.RefinementPlanner.Status.EMPTY;
     private record GeometryCost(Object identity,long bytes) {}
-    private final Map<LodNodeKey,GeometryCost> refinementCosts=new HashMap<>();
     private final CoverageResolver.ReadyFallbackCache cpuReadyCoverage = new CoverageResolver.ReadyFallbackCache();
     private SceneInputService.State preparedScene = SceneInputService.State.empty(-1);
     private LinkedHashMap<LodNodeKey,RenderTile> pendingSceneUploads = new LinkedHashMap<>();
@@ -3321,16 +3324,16 @@ public final class LodRenderer implements AutoCloseable {
     private void updateRefinementCost(RenderTile tile) {
         PackedGeometry packed=prepackedGeometry.get(tile.mesh());
         if(packed==null&&tile.artifact()!=null&&tile.artifact().resourceGeneration()==MaterialResolver.generation())packed=tile.artifact().geometry();
-        var recorded=refinementCosts.get(tile.key());
+        var state=refinementStates.get(tile.key());var recorded=state==null?null:state.recorded();
         long bytes=tile.mesh().quadCount()==0?0:GEOMETRY_MODE==GeometryMode.EXPANDED?GEOMETRY_MODE.bytesForQuads(tile.mesh().quadCount()):packed!=null?packed.bytes():recorded!=null&&recorded.identity()==tile.mesh().sourceIdentity()?recorded.bytes():
                 (long)tile.mesh().quadCount()*(GEOMETRY_MODE==GeometryMode.COMPACT?64:192);
         var uploaded=residents.get(tile.key());
         if(uploaded!=null&&uploaded.sameSource(tile.mesh()))bytes=uploaded.bytes();
-        refinementCosts.put(tile.key(),new GeometryCost(tile.mesh().sourceIdentity(),bytes));
         var old=residents.get(tile.key());
         long conservative=old==null?bytes:Math.max(bytes,old.bytes());
-        boolean costChanged=!java.util.Objects.equals(refinementSubmittedCosts.put(tile.key(),conservative),conservative);
-        boolean errorChanged=!java.util.Objects.equals(refinementSubmittedCodes.put(tile.key(),tile.lodCode()),tile.lodCode());
+        boolean costChanged=state==null||state.submittedCost()!=conservative;
+        boolean errorChanged=state==null||state.submittedCode()!=tile.lodCode();
+        refinementStates.put(tile.key(),new RefinementState(new GeometryCost(tile.mesh().sourceIdentity(),bytes),conservative,tile.lodCode()));
         if(costChanged||errorChanged) {
             refinementService.update(tile.key(),conservative,tile.lodCode());refinementDirty=true;
         }
@@ -3543,7 +3546,7 @@ public final class LodRenderer implements AutoCloseable {
 
     private void forgetRefinementCost(LodNodeKey key){
         refinementService.update(key,-1);refinementService.estimate(key,false);
-        refinementSubmittedCosts.remove(key);refinementSubmittedCodes.remove(key);refinementCosts.remove(key);refinementDirty=true;
+        refinementStates.remove(key);refinementDirty=true;
     }
 
     private void retire(ResidentMesh resident) {
@@ -3608,7 +3611,7 @@ public final class LodRenderer implements AutoCloseable {
         geometryPlans.setPageBytes(geometryPageBytes);
         residents.clear();
         residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuTerminalEmptyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();descendantMaskChanges.clear();cpuReadyCoverage.clear();
-        refinementService.clear();refinementSubmittedCosts.clear();refinementSubmittedCodes.clear();refinementCosts.clear();geometryTargets=geometryDemandTargets=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
+        refinementService.clear();refinementStates.clear();geometryTargets=geometryDemandTargets=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
         refinementSourceRequests=refinementSourceGaps=Set.of();
         directlyDrawnGeometry=Set.of();
         geometryRetirement.clear();geometryUploadCursor.clear();uploadPlanView=null;
