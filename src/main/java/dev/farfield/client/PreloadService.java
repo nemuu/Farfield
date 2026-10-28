@@ -28,9 +28,18 @@ final class PreloadService implements AutoCloseable {
     private volatile Throwable failure;
 
     PreloadService(int maxLevel){this.maxLevel=maxLevel;}
+    static final int COARSE_FIRST_LEVEL=2;
+    static final double COARSE_FIRST_BLOCKS=1024;
+    /** farfield.coarseFirst=false restores visible-L0-first ordering. Read per call so a diagnostic can switch it before a load. */
+    static boolean coarseFirst(){return !"false".equalsIgnoreCase(System.getProperty("farfield.coarseFirst"));}
     /** Shared by planning and actual admission; a later batch must not undo visible refinement priority. */
     static int readTier(LodNodeKey key,HierarchySelector.View view,ScreenSpaceView camera,boolean bootstrap,NativeCoverage nativeReady){
         if(nativeReady.ready(key))return 4;
+        // Beyond COARSE_FIRST_BLOCKS, L2+ nodes are what stays on screen; loading them before visible L0 detail
+        // covered the distance ~20 s sooner. Nearer L2 nodes are soon replaced by finer ones, and putting them
+        // first delayed mid-range L1 by 5-9 s, so they keep their ordinary tier.
+        if(coarseFirst()&&key.level()>=COARSE_FIRST_LEVEL
+                &&key.distanceSquaredTo(view.x(),view.z())>=COARSE_FIRST_BLOCKS*COARSE_FIRST_BLOCKS)return 0;
         double nearRadius=Math.max(16,view.nearChunks()+4)*16.0;
         if(bootstrap&&key.level()>0&&key.distanceSquaredTo(view.x(),view.y(),view.z())<=nearRadius*nearRadius)return 0;
         if(camera!=null&&key.level()==0&&camera.visible(key)&&camera.refine(key.parent()))return 1;
