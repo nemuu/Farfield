@@ -7,6 +7,7 @@ layout(location = 0) in ivec3 TileOrigin;
 layout(location = 1) in uvec2 MaskInfo;
 layout(location = 2) in uvec2 GeometryInfo;
 layout(location = 3) in uint TransitionInfo;
+layout(location = 4) in uvec3 FaceCounts;
 #ifdef LOD_PAGED_GEOMETRY
 uniform usamplerBuffer GeometryPages;
 uniform usamplerBuffer QuadRecords0;

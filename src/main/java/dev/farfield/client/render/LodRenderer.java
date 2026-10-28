@@ -109,8 +109,12 @@ public final class LodRenderer implements AutoCloseable {
             .addAttribute("TileOrigin", GpuFormat.RGB32_SINT)
             .addAttribute("MaskInfo", GpuFormat.RG32_UINT)
             .addAttribute("GeometryInfo", GpuFormat.RG32_UINT).build();
+    // FaceCounts repeats a part's packed per-face quad counts next to its transition word, so the vertex
+    // shader maps visible face groups without a dependent geometry-page read (~1% at full clock, ~14% throttled).
     private static final VertexFormat TRANSITION_FORMAT = VertexFormat.builder(1)
-            .addAttribute("TransitionInfo", GpuFormat.R32_UINT).build();
+            .addAttribute("TransitionInfo", GpuFormat.R32_UINT)
+            .addAttribute("FaceCounts", GpuFormat.RGB32_UINT).build();
+    static final int TRANSITION_BYTES = 16;
     private static final BindGroupLayout AO_LAYOUT = BindGroupLayout.builder()
             .withUniform("LodAo", UniformType.TEXEL_BUFFER, GpuFormat.RGBA32_UINT).build();
     private static final BindGroupLayout DISTANT_FRAME_LAYOUT = BindGroupLayout.builder()
@@ -1712,7 +1716,7 @@ public final class LodRenderer implements AutoCloseable {
         // retained layout directly without an otherwise redundant host upload.
         int commandBytes = useGpuCulling ? 0 : Math.multiplyExact(count, COMMAND_BYTES);
         int instanceBytes = Math.multiplyExact(count, INSTANCE_BYTES);
-        int transitionBytes = Math.multiplyExact(count, 4);
+        int transitionBytes = Math.multiplyExact(count, TRANSITION_BYTES);
         // The spare tail holds a compact light-space command list when a package
         // requests shadow casters. It is never part of the main-camera commands.
         int shadowCommandBytes = Math.multiplyExact(count, COMMAND_BYTES);
@@ -1938,7 +1942,7 @@ public final class LodRenderer implements AutoCloseable {
         boolean indirectShadow = features.drawIndirect() && features.nonZeroFirstInstance()
                 && features.multiDrawIndirect();
         int shadowCommandOffset = frame.commandBytes() + frame.instanceBytes()
-                + frame.instanceBytes() / INSTANCE_BYTES * 4;
+                + frame.instanceBytes() / INSTANCE_BYTES * TRANSITION_BYTES;
         boolean gpuShadow=GPU_SHADOW&&indirectShadow&&frame.gpuFrame()!=null&&gpuVisibility!=null
                 &&gpuVisibility.supportsSubmissions()&&frame.gpuFrame().count<=VulkanSubmission.MAXIMUM_PARTS
                 &&gpuVisibility.shadowCommands(frame.gpuFrame(),shadowCasters(frame),bounds);
@@ -2028,7 +2032,7 @@ public final class LodRenderer implements AutoCloseable {
                 if (indirectShadow) {
                     pass.setVertexBuffer(1, frame.stream().slice(frame.commandBytes(), frame.instanceBytes()));
                     pass.setVertexBuffer(2, frame.stream().slice(frame.commandBytes() + frame.instanceBytes(),
-                            (long) frame.instanceBytes() / INSTANCE_BYTES * 4));
+                            (long) frame.instanceBytes() / INSTANCE_BYTES * TRANSITION_BYTES));
                     int maxDraws = VulkanVisibility.maxDrawsPerBatch(
                             RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount());
                     for (int batchIndex=0;batchIndex<shadowBatches.size();batchIndex++) {
@@ -2061,7 +2065,7 @@ public final class LodRenderer implements AutoCloseable {
                         pass.setVertexBuffer(1, frame.stream().slice(frame.commandBytes() + (long) instance * INSTANCE_BYTES,
                                 INSTANCE_BYTES));
                         pass.setVertexBuffer(2, frame.stream().slice(frame.commandBytes() + frame.instanceBytes()
-                                + (long) instance * 4, 4));
+                                + (long) instance * TRANSITION_BYTES, TRANSITION_BYTES));
                         pass.draw(geometry.vertexCount(), 1, geometry.firstVertex(), 0);
                         submitted++;
                     }
@@ -2273,7 +2277,7 @@ public final class LodRenderer implements AutoCloseable {
             // OitRenderPassProvider; retain those game-owned targets and passes.
             pass.setVertexBuffer(1, frame.stream().slice(frame.commandBytes(), frame.instanceBytes()));
             GpuBufferSlice transitions = gpuCommands ? frame.gpuFrame().transitions().slice()
-                    : frame.stream().slice(frame.commandBytes() + frame.instanceBytes(), frame.instanceBytes() / INSTANCE_BYTES * 4L);
+                    : frame.stream().slice(frame.commandBytes() + frame.instanceBytes(), frame.instanceBytes() / INSTANCE_BYTES * (long) TRANSITION_BYTES);
             pass.setVertexBuffer(2, transitions);
             if (surface == SurfacePass.CLASSIC || surface == SurfacePass.TRANSLUCENT_HDR) {
                 // Classic alpha sorts bounded transparent parts by view depth.
@@ -2311,7 +2315,7 @@ public final class LodRenderer implements AutoCloseable {
                     else {
                         pass.setVertexBuffer(1, frame.stream().slice(
                                 frame.commandBytes() + (long) entry.instance() * INSTANCE_BYTES, INSTANCE_BYTES));
-                        pass.setVertexBuffer(2, transitions.buffer().slice(transitions.offset() + entry.instance() * 4L, 4));
+                        pass.setVertexBuffer(2, transitions.buffer().slice(transitions.offset() + entry.instance() * (long) TRANSITION_BYTES, TRANSITION_BYTES));
                         pass.draw(entry.vertexCount(), 1, entry.firstVertex(), 0);
                     }
                     drawCalls++;
@@ -2344,7 +2348,7 @@ public final class LodRenderer implements AutoCloseable {
                         } else {
                             pass.setVertexBuffer(1, frame.stream().slice(
                                     frame.commandBytes() + (long) i * INSTANCE_BYTES, INSTANCE_BYTES));
-                            pass.setVertexBuffer(2, transitions.buffer().slice(transitions.offset() + i * 4L, 4));
+                            pass.setVertexBuffer(2, transitions.buffer().slice(transitions.offset() + i * (long) TRANSITION_BYTES, TRANSITION_BYTES));
                             pass.draw(geometry.vertexCount(), 1, geometry.firstVertex(), 0);
                         }
                         drawCalls++;

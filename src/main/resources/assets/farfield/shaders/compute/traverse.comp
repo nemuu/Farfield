@@ -20,7 +20,8 @@ struct History { ivec4 identity; uvec4 state; uvec4 tracking; };
 // state: float progress bits, requested split, previous milliseconds, last request milliseconds.
 // tracking: previous visited frame, active subtree, lifetime low 24 bits, high 24 bits + 1.
 layout(std430,set=0,binding=12) buffer Histories { History histories[]; };
-layout(std430,set=0,binding=13) writeonly buffer Transitions { uint transitions[]; };
+// Per instance: transition word, then the face-group quad counts the vertex shader remaps with.
+layout(std430,set=0,binding=13) writeonly buffer Transitions { uvec4 transitions[]; };
 layout(push_constant) uniform Params {
     uvec4 dimensions; // node capacity, width, height, mip count
     ivec4 camera;     // floor(camera xyz), input queue level
@@ -147,7 +148,7 @@ void emit(uint id,Node node,uint blend) {
     for(uint j=0u;j<node.data.y;j++) {
         uint index=parts[node.data.x+j];
         Candidate c=candidates[index];
-        uvec4 draw=c.draw;uint transition=blend;
+        uvec4 draw=c.draw;uint transition=blend;uvec3 faceCounts=uvec3(0u);
         if((c.batch.w&0x80000000u)!=0u){
             vec3 relative=vec3(node.origin.xyz-p.camera.xyz)-p.fractional.xyz;
             float size=float(16<<node.origin.w),margin=max(2.0,float(1<<node.origin.w));
@@ -164,7 +165,7 @@ void emit(uint id,Node node,uint blend) {
                 quads+=(packedCounts[face>>1u]>>((face&1u)*15u))&32767u;
             if(quads==0u)continue;
             draw=uvec4(quads*6u,1u,0u,c.draw.w);
-            if(mask!=63u)transition|=1024u|(mask<<11u);
+            if(mask!=63u){transition|=1024u|(mask<<11u);faceCounts=packedCounts;}
         }
         uint local=atomicAdd(control[(p.options.x>>8u)*4u+c.batch.x],1u);
         // Each part is emitted at most once per stage; batch capacity is exact.
@@ -172,7 +173,7 @@ void emit(uint id,Node node,uint blend) {
         // Diagnostic submitted quads per stage (first, final).
         if((p.options.x&1u)!=0u) atomicAdd(stats[17u+min(p.options.y,1u)],draw.x/6u);
         if((p.options.x&2u)!=0u) ordered[index]=draw;
-        transitions[c.draw.w]=transition;
+        transitions[c.draw.w]=uvec4(transition,faceCounts);
         diagnostic(10u);
     }
 }

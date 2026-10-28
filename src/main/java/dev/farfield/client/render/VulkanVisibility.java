@@ -540,7 +540,7 @@ final class VulkanVisibility implements AutoCloseable {
                     VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
             if(!second) {
                 vkCmdFillBuffer(command,frame.slot.stats.vkBuffer(),0,STAT_BYTES,0);
-                vkCmdFillBuffer(command,frame.slot.transitions.vkBuffer(),0,(long)frame.count*4,0);
+                vkCmdFillBuffer(command,frame.slot.transitions.vkBuffer(),0,(long)frame.count*LodRenderer.TRANSITION_BYTES,0);
                 ByteBuffer headers=stack.calloc(QUEUE_LEVELS*16).order(ByteOrder.nativeOrder());
                 for(int i=0;i<QUEUE_LEVELS;i++) { headers.putInt(i*16+4,1); headers.putInt(i*16+8,1); }
                 int roots=frame.slot.rootCount;
@@ -919,7 +919,7 @@ final class VulkanVisibility implements AutoCloseable {
             sortedIndices=NativeBuffer.create(device,64,GpuBuffer.USAGE_MAP_WRITE,true);
             stats=NativeBuffer.create(device,STAT_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_MAP_READ,true);
             requests=NativeBuffer.create(device,(REQUEST_CAPACITY+nodeCapacity)*4L,GpuBuffer.USAGE_MAP_READ,true);
-            transitions=NativeBuffer.create(device,partCapacity*4L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_VERTEX,false);
+            transitions=NativeBuffer.create(device,(long)partCapacity*LodRenderer.TRANSITION_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_VERTEX,false);
         }
         void ensureOrderedSource(){
             long bytes=partCapacity*16L;if(ordered.size()>=bytes)return;
