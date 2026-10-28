@@ -23,6 +23,20 @@ public final class TileMesher {
 
     private TileMesher() {}
 
+    /**
+     * farfield.coarsePatches (default off): mesh the full-resolution surface patches CoarseSurfaces keeps in
+     * level 1-2 tiles. They replaced nearly every surface cell (any cell the terrain surface cuts), so a level 2
+     * node carried thousands of unmerged quads at distances where a cell is about a pixel. Off, coarse tiles mesh
+     * their proxy cells like any other level; stored tiles are unchanged. Production meshing applies this through
+     * {@link #meshSource}; the meshing functions themselves still mesh any patches they are given.
+     */
+    public static final boolean COARSE_PATCHES=Boolean.getBoolean("farfield.coarsePatches");
+    /** The tile as meshed: coarse tiles without their surface patches unless farfield.coarsePatches is set. */
+    public static VoxelTile meshSource(VoxelTile tile){
+        if(COARSE_PATCHES||tile.cellSize()<=1||!tile.hasDetails()&&tile.detailMesh().quadCount()==0)return tile;
+        return tile.withSurfacePatches(new int[0],QuadMesh.empty());
+    }
+
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
     /** Conservative output bound without face extraction or allocating a copied voxel array. */

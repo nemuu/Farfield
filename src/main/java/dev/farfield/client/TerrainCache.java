@@ -3037,7 +3037,7 @@ final class TerrainCache {
 
     /** Includes transient growth/copies, packed output and retained scratch, before work is queued. */
     private static long buildReservation(VoxelTile tile) {
-        long quads=TileMesher.maximumQuadCount(tile);
+        long quads=TileMesher.maximumQuadCount(TileMesher.meshSource(tile));
         return Math.addExact(snapshotBytes(tile)*2,64L*1024+quads*256L);
     }
     private static long snapshotBytes(VoxelTile tile){return VoxelMemory.estimatedBytes(tile);}
@@ -3682,13 +3682,13 @@ final class TerrainCache {
     }
     private static RenderTile build(LodNodeKey key, VoxelTile tile) {
         long start = PerformanceMetrics.start();
-        try { return new RenderTile(key, tile.minY(), TileMesher.quads(tile),null,tile.lodError()); }
+        try { return new RenderTile(key, tile.minY(), TileMesher.quads(TileMesher.meshSource(tile)),null,tile.lodError()); }
         finally { PerformanceMetrics.end(PerformanceMetrics.Stage.MESH, start); }
     }
     private static RenderTile build(Session current,LodNodeKey key,VoxelTile tile,long version,long submitted,dev.farfield.diagnostics.SourceTimeline.Receipt sourceAccepted) {
         java.util.function.BooleanSupplier cancelled=()->!wanted(current,key)||!Objects.equals(current.versions.get(key),version);
         long start=PerformanceMetrics.start();QuadMesh mesh;
-        try{mesh=TileMesher.quads(tile,cancelled);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.MESH,start);}
+        try{mesh=TileMesher.quads(TileMesher.meshSource(tile),cancelled);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.MESH,start);}
         if(cancelled.getAsBoolean())throw new CancellationException();
         if(!PackedGeometry.backgroundEnabled()||mesh.quadCount()==0)return new RenderTile(key,tile.minY(),mesh,null,tile.lodError());
         start=PerformanceMetrics.start();PackedGeometry packed;
