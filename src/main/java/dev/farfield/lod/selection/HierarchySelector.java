@@ -22,12 +22,22 @@ public final class HierarchySelector {
             if(children!=null)for(var child:children)if(child!=null)count+=child.size;size=count;
         }
     }
-    private static CutNode cut(LodNodeKey key,boolean selected,CutNode[] children,CutNode... previous){
+    /**
+     * Shares an equal previous node. {@code children} may be a reused scratch array: a new node keeps
+     * its own copy. Fixed arity avoids a varargs array per call on the selection path.
+     */
+    private static CutNode cut(LodNodeKey key,boolean selected,CutNode[] children,CutNode a,CutNode b,CutNode c){
         boolean any=selected;if(children!=null)for(var child:children)any|=child!=null;
         if(!any)return null;
-        for(var node:previous)if(node!=null&&node.selected==selected&&Arrays.equals(node.children,children))return node;
-        return new CutNode(key,selected,children);
+        if(same(a,selected,children))return a;if(same(b,selected,children))return b;if(same(c,selected,children))return c;
+        return new CutNode(key,selected,children==null?null:children.clone());
     }
+    private static boolean same(CutNode node,boolean selected,CutNode[] children){
+        return node!=null&&node.selected==selected&&Arrays.equals(node.children,children);
+    }
+    /** Per-thread scratch child arrays, one set per level: selection recursion holds one set per level at a time. */
+    private static final ThreadLocal<CutNode[][]> SCRATCH=ThreadLocal.withInitial(()->new CutNode[(LodNodeKey.MAX_LEVEL+1)*5][8]);
+    private static CutNode[] scratch(int level,int slot){var array=SCRATCH.get()[level*5+slot];Arrays.fill(array,null);return array;}
     private static final class CutSet extends AbstractSet<LodNodeKey> implements IncrementalSet<LodNodeKey> {
         final Map<LodNodeKey,CutNode> roots;final int maxLevel,size;
         CutSet(Map<LodNodeKey,CutNode> roots,int maxLevel){this.roots=Map.copyOf(roots);this.maxLevel=maxLevel;int count=0;for(var root:roots.values())count+=root.size;size=count;}
@@ -127,30 +137,39 @@ public final class HierarchySelector {
             selectionNodes++;var previous=entry.selection;var key=entry.key;
             boolean refine=screen==null?!prefersCoarse(key,view):screen.refine(key,code.applyAsInt(key));
             boolean visible=screen!=null&&screen.visible(key);
-            var self=entry.available?cut(key,true,null,previous==null?null:previous.wanted,previous==null?null:previous.coarse):null;
+            var self=entry.available?cut(key,true,null,previous==null?null:previous.wanted,previous==null?null:previous.coarse,null):null;
             Selection result;
-            if(entry.available&&(key.level()==0||!refine))result=new Selection(self,self,visible?self:null,self,self,true);
+            if(entry.available&&(key.level()==0||!refine)){
+                var shownSelf=visible?self:null;
+                result=previous!=null&&previous.wanted==self&&previous.closure==self&&previous.visible==shownSelf&&previous.stream==self
+                        &&previous.coarse==self&&previous.complete?previous:new Selection(self,self,shownSelf,self,self,true);
+            }
             else{
-                CutNode[] wanted=key.level()==0?null:new CutNode[8],closure=key.level()==0?null:new CutNode[8],shown=key.level()==0?null:new CutNode[8],coarse=key.level()==0?null:new CutNode[8];
+                int level=key.level();
+                CutNode[] wanted=level==0?null:scratch(level,0),closure=level==0?null:scratch(level,1),shown=level==0?null:scratch(level,2),coarse=level==0?null:scratch(level,3);
                 boolean complete=key.level()>0;
                 if(entry.children!=null)for(int i=0;i<8;i++){
                     var child=entry.children[i];if(child==null){complete=false;continue;}
                     var value=selection(child,view,screen,code);wanted[i]=value.wanted;closure[i]=value.closure;coarse[i]=value.coarse;
                     if(visible&&refine)shown[i]=value.visible;complete&=value.complete;
                 }
-                var desired=!complete&&entry.available?self:cut(key,false,wanted,previous==null?null:previous.wanted);
-                var ancestors=!complete&&entry.available?self:cut(key,entry.available&&desired!=null,closure,desired,previous==null?null:previous.closure);
+                var desired=!complete&&entry.available?self:cut(key,false,wanted,previous==null?null:previous.wanted,null,null);
+                var ancestors=!complete&&entry.available?self:cut(key,entry.available&&desired!=null,closure,desired,previous==null?null:previous.closure,null);
                 var shownCut=visible?cut(key,entry.available,refine?shown:null,ancestors,desired,previous==null?null:previous.visible):null;
                 var coarseCut=entry.available?self:cut(key,false,coarse,desired,ancestors,previous==null?null:previous.coarse);
                 var streaming=merge(entry,ancestors,shownCut);
-                result=new Selection(desired,ancestors,shownCut,streaming,coarseCut,entry.available||complete);
+                boolean whole=entry.available||complete;
+                // An unchanged result keeps the previous record, as unchanged cuts keep their nodes.
+                result=previous!=null&&previous.wanted==desired&&previous.closure==ancestors&&previous.visible==shownCut
+                        &&previous.stream==streaming&&previous.coarse==coarseCut&&previous.complete==whole
+                        ?previous:new Selection(desired,ancestors,shownCut,streaming,coarseCut,whole);
             }
             entry.selection=result;entry.selectionChange=entry.change;entry.selectionEpoch=selectionEpoch;return result;
         }
         private CutNode merge(Entry entry,CutNode a,CutNode b){
             if(a==null)return b;if(b==null||a==b)return a;
             if(entry.mergeLeft==a&&entry.mergeRight==b)return entry.mergeResult;
-            CutNode[] children=entry.key.level()==0?null:new CutNode[8];
+            CutNode[] children=entry.key.level()==0?null:scratch(entry.key.level(),4);
             if(children!=null)for(int i=0;i<8;i++){
                 var left=a.children==null?null:a.children[i];var right=b.children==null?null:b.children[i];
                 if(left==null)children[i]=right;else if(right==null)children[i]=left;else children[i]=merge(entry.children[i],left,right);

@@ -409,6 +409,8 @@ public final class LodRenderer implements AutoCloseable {
     private static final boolean PAYLOAD_IMAGE=!Boolean.getBoolean("farfield.disablePayloadImage");
     private long payloadImage,maskImage,payloadImageBytes,maskImageBytes;
     private GpuFramePayload payloadImageState;
+    // Reused per frame: the mirror update and then the ring buffer write each clear them first.
+    private final BitSet payloadParts=new BitSet(),payloadMasks=new BitSet();
     private SodiumBridge.ReadinessSnapshot cachedSodiumReadiness;
     private FrameReadinessCache cachedReadinessPages;
     private FrameReadinessCache clippedReadinessPages;
@@ -3125,7 +3127,7 @@ public final class LodRenderer implements AutoCloseable {
             }
             framePayloadFullWrites++;framePayloadImageCopies++;framePayloadWrites++;
         } else {
-            changedParts=new BitSet();changedMasks=new BitSet();
+            changedParts=payloadParts;changedMasks=payloadMasks;changedParts.clear();changedMasks.clear();
             payloadChanges(previous,geometryMoves,addresses,changedParts,changedMasks);
             // Each ring buffer keeps its own immutable snapshot. Skipped publications are diffed
             // against that slot, after its fence, so slot reuse cannot overwrite an in-flight frame.
@@ -3199,7 +3201,7 @@ public final class LodRenderer implements AutoCloseable {
             if(maskImage==0)throw new OutOfMemoryError("FarField mask mirror");
             MemoryUtil.memSet(maskImage+maskImageBytes,0,bytes-maskImageBytes);maskImageBytes=bytes;
         }
-        BitSet changedParts=new BitSet(),changedMasks=new BitSet();
+        BitSet changedParts=payloadParts,changedMasks=payloadMasks;changedParts.clear();changedMasks.clear();
         payloadChanges(previous,geometryMoves,addresses,changedParts,changedMasks);
         writeParts(payloadImage,changedParts);
         if(!changedMasks.isEmpty()){

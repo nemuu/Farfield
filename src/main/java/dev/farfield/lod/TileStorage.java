@@ -114,12 +114,18 @@ public final class TileStorage {
         // A reusable plain buffer and one single-shot frame: the stream encoder allocated its window buffers per record.
         var plain = ENCODE_BUFFER.get(); plain.reset();
         var out = new DataOutputStream(plain); TilePayloadCodec.write(out, tile); out.flush();
-        byte[] frame = new byte[Math.toIntExact(com.github.luben.zstd.Zstd.compressBound(plain.size()))];
-        long size = com.github.luben.zstd.Zstd.compressByteArray(frame, 0, frame.length, plain.array(), 0, plain.size(), 1);
-        if (plain.array().length > 1 << 20) ENCODE_BUFFER.remove();
+        int bound = Math.toIntExact(com.github.luben.zstd.Zstd.compressBound(plain.size()));
+        byte[] frame = FRAME_BUFFER.get();
+        if (frame.length < bound) { frame = new byte[bound]; if (bound <= RETAINED_BUFFER_BYTES) FRAME_BUFFER.set(frame); }
+        long size = com.github.luben.zstd.Zstd.compressByteArray(frame, 0, bound, plain.array(), 0, plain.size(), 1);
+        // Coarse payloads often pass 1 MiB; dropping the buffer there made every such record regrow it from 64 KiB.
+        if (plain.array().length > RETAINED_BUFFER_BYTES) ENCODE_BUFFER.remove();
         if (com.github.luben.zstd.Zstd.isError(size)) throw new IOException("Zstd compression failed: " + com.github.luben.zstd.Zstd.getErrorName(size));
         return java.util.Arrays.copyOf(frame, (int) size);
     }
+    private static final int RETAINED_BUFFER_BYTES = 8 << 20, MAX_SINGLE_SHOT_BYTES = 256 << 20;
+    private static final ThreadLocal<byte[]> FRAME_BUFFER = ThreadLocal.withInitial(() -> new byte[64 * 1024]);
+    private static final ThreadLocal<byte[]> DECODE_BUFFER = ThreadLocal.withInitial(() -> new byte[64 * 1024]);
     private static final ThreadLocal<PlainBuffer> ENCODE_BUFFER = ThreadLocal.withInitial(() -> new PlainBuffer(64 * 1024));
     private static final class PlainBuffer extends ByteArrayOutputStream {
         PlainBuffer(int size) { super(size); }
@@ -127,8 +133,29 @@ public final class TileStorage {
     }
     public static VoxelTile decodeZstd(byte[] compressed, int chunkX, int chunkZ) throws IOException {
         Objects.requireNonNull(compressed, "compressed");
-        try (var in = new DataInputStream(new BufferedInputStream(
-                new com.github.luben.zstd.ZstdInputStream(new ByteArrayInputStream(compressed)), BUFFER_BYTES))) {
+        return decodeZstd(compressed, 0, compressed.length, chunkX, chunkZ);
+    }
+    /**
+     * Single-shot frames record their content size: decode into a reusable thread buffer instead of a stream
+     * that allocated its own window and a 32 KiB copy buffer per record. Frames without a size still stream.
+     */
+    public static VoxelTile decodeZstd(byte[] record, int offset, int length, int chunkX, int chunkZ) throws IOException {
+        Objects.requireNonNull(record, "record");
+        Objects.checkFromIndexSize(offset, length, record.length);
+        long content = com.github.luben.zstd.Zstd.getFrameContentSize(record, offset, length);
+        if (content < 0 || content > MAX_SINGLE_SHOT_BYTES) {
+            try (var in = new DataInputStream(new BufferedInputStream(new com.github.luben.zstd.ZstdInputStreamNoFinalizer(
+                    new ByteArrayInputStream(record, offset, length), com.github.luben.zstd.RecyclingBufferPool.INSTANCE), BUFFER_BYTES))) {
+                return TilePayloadCodec.read(in, chunkX, chunkZ, "database record");
+            }
+        }
+        byte[] plain = DECODE_BUFFER.get();
+        if (plain.length < content) { plain = new byte[(int) content]; if (content <= RETAINED_BUFFER_BYTES) DECODE_BUFFER.set(plain); }
+        long size = com.github.luben.zstd.Zstd.decompressByteArray(plain, 0, (int) content, record, offset, length);
+        if (com.github.luben.zstd.Zstd.isError(size)) throw new IOException("Zstd decompression failed: " + com.github.luben.zstd.Zstd.getErrorName(size));
+        if (size != content) throw new IOException("Zstd frame size mismatch");
+        // The codec copies every value out; the reused buffer never escapes the returned tile.
+        try (var in = new DataInputStream(new ByteArrayInputStream(plain, 0, (int) size))) {
             return TilePayloadCodec.read(in, chunkX, chunkZ, "database record");
         }
     }

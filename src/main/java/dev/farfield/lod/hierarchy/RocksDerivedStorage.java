@@ -164,7 +164,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
         loads++;
         if(record.length==HEADER){emptyReads++;return Optional.of(VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),1<<key.level()));}
         try {
-            VoxelTile tile = TileStorage.decodeZstd(Arrays.copyOfRange(record, HEADER, record.length), key.originChunkX(), key.originChunkZ());
+            VoxelTile tile = TileStorage.decodeZstd(record, HEADER, record.length - HEADER, key.originChunkX(), key.originChunkZ());
             RegionPyramid.validate(key, tile);return Optional.of(tile);
         }catch(IOException|IllegalArgumentException invalid){throw new CorruptRecordException("Invalid derived payload for "+key,invalid);}
     }

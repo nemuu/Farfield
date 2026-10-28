@@ -5,7 +5,10 @@ import java.util.*;
 
 /** Bounded recent GPU use. This is a residency hint, never a proof of coverage or invisibility. */
 public final class RecentDraws {
-    private final LinkedHashMap<LodNodeKey,Long> times=new LinkedHashMap<>(256,.75f,true);
+    // Most recently observed last; primitive timestamps (no boxed Long per observation).
+    private static final long ABSENT=Long.MIN_VALUE;
+    private final it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap<LodNodeKey> times=new it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap<>(256,.75f);
+    {times.defaultReturnValue(ABSENT);}
     private final int maxLevel,limit;
     private final long keepMillis;
     private final Set<LodNodeKey> changed=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
@@ -37,18 +40,18 @@ public final class RecentDraws {
     public void observe(Collection<LodNodeKey> keys,long now){
         for(var key:keys)for(var current=key;;current=current.parent()){
             if(current.level()>maxLevel)throw new IllegalArgumentException("Level exceeds history tree");
-            Long previous=times.put(current,now);
-            if(previous==null)changed(current);
-            if(times.size()>limit)changed(times.pollFirstEntry().getKey());
+            long previous=times.putAndMoveToLast(current,now);
+            if(previous==ABSENT)changed(current);
+            if(times.size()>limit)changed(pollFirst());
             // Siblings share ancestors. This timestamp already refreshed the
             // rest of this path; it need not repeat up to seven map writes.
-            if(previous!=null&&previous==now)break;
+            if(previous==now)break;
             if(current.level()==maxLevel)break;
         }
     }
     public Set<LodNodeKey> snapshot(long now){
-        while(!times.isEmpty()&&now-times.firstEntry().getValue()>=keepMillis)
-            changed(times.pollFirstEntry().getKey());
+        while(!times.isEmpty()&&now-times.getLong(times.firstKey())>=keepMillis)
+            changed(pollFirst());
         if(!changed.isEmpty()){
             // Bulk copies allocate one hash table rather than a path of trie
             // nodes for every newly restored mesh in a large startup batch.
@@ -58,6 +61,7 @@ public final class RecentDraws {
         }
         return snapshot;
     }
+    private LodNodeKey pollFirst(){LodNodeKey eldest=times.firstKey();times.removeFirstLong();return eldest;}
     public void clear(){times.clear();changed.clear();lifetime=new Object();version=0;snapshot=new Snapshot(lifetime,0,-1,Set.of(),Set.of());}
     public static double priority(ScreenSpaceView view,LodNodeKey key,Set<LodNodeKey> recent){
         return priority(view,key,0,recent);
