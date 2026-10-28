@@ -64,6 +64,7 @@ final class VulkanVisibility implements AutoCloseable {
     }
     private static final int REQUEST_CAPACITY=16384, STAT_BYTES=80, QUEUE_LEVELS=GpuHierarchy.ROOT_LEVEL+2;
     private Set<LodNodeKey> recentlyDrawn=Set.of();
+    private final TableImage image=new TableImage();
     private long drawFeedbackTotal,firstStageQuads,finalStageQuads;
     private long lastDrawFeedback;
     Set<LodNodeKey> recentlyDrawn(){return recentlyDrawn;}
@@ -189,6 +190,7 @@ final class VulkanVisibility implements AutoCloseable {
                     && failure.getMessage().startsWith("GPU node table exceeds");
             failedCandidates=candidates; topology=null; currentFrame=null;resetHistory=true;
             for(Slot slot:slots) if(slot!=null) slot.fullUpload=true;
+            image.invalidate();
             for(int i=0;i<slots.length;i++) if(slots[i]!=null && slots[i].fence==null) {
                 slots[i].close(); slots[i]=null;
             }
@@ -200,7 +202,7 @@ final class VulkanVisibility implements AutoCloseable {
     void primeTopology(HotGpuTopology prepared,Set<LodNodeKey> ready,Set<LodNodeKey> known,
                        long residentRevision) {
         if(topology!=null||prepared==null||!prepared.matches(ready,known))return;
-        topology=prepared.topology();resetHistory=true;
+        topology=prepared.topology();resetHistory=true;image.invalidate();
         cachedKnown=known;
         cachedResidentRevision=residentRevision;
         tableRebuilds++;
@@ -226,7 +228,7 @@ final class VulkanVisibility implements AutoCloseable {
         boolean partsChanged=firstTopology || cachedCandidates!=candidates;
         boolean emptyChanged=firstTopology || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
         if(readyChanged || knownChanged || partsChanged || emptyChanged) {
-            if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; }
+            if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; image.invalidate(); }
             var changes=topology.update(SceneSet.copyOf(ready),SceneSet.copyOf(known),owners);
             topology.terminalEmpty(terminalEmpty,changes);cachedTerminalEmpty=terminalEmpty;
             topology.underlay(underlay,changes);cachedUnderlay=underlay;
@@ -242,6 +244,7 @@ final class VulkanVisibility implements AutoCloseable {
             }
             if(!changes.empty() || !changedCandidates.isEmpty()) {
                 for(Slot pending:slots) if(pending!=null) pending.mark(changes,changedCandidates);
+                image.mark(changes,changedCandidates);
                 tableVersion++;
             }
             if(partsChanged)cachedCandidates=candidates;
@@ -259,7 +262,8 @@ final class VulkanVisibility implements AutoCloseable {
         if(orderedCommandsRequired)slot.ensureOrderedSource();
         if(slot.submission!=null)slot.submission.used=false;
         if(slot.version!=tableVersion) {
-            slot.upload(topology,cachedCandidates);
+            if(image.version!=tableVersion){image.update(topology,cachedCandidates);image.version=tableVersion;}
+            slot.upload(image);
             slot.version=tableVersion;slot.cachedSceneEpoch=-1;topologyUploads++;
         }
         ensureHistory(topology.nodeSpan());
@@ -930,44 +934,39 @@ final class VulkanVisibility implements AutoCloseable {
             if(compaction==null||compaction.size()<bytes){if(compaction!=null)compaction.close();
                 compaction=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);orderedCache.clear();}
         }
-        void upload(GpuHierarchy.Persistent data,List<Candidate> draws) {
+        /** Copies this slot's dirty ranges from the shared image; records are serialized there once per change. */
+        void upload(TableImage image) {
             if(fence!=null) throw new IllegalStateException("Cannot upload an in-flight GPU table slot");
             if(fullUpload) {
-                dirtyNodes.set(0,data.nodeSpan()); dirtyCandidates.set(0,draws.size());
-                dirtyParts.set(0,data.partSpan()); dirtyRoots.set(0,data.rootCount());
+                dirtyNodes.set(0,image.nodeSpan); dirtyCandidates.set(0,image.candidateCount);
+                dirtyParts.set(0,image.partSpan); dirtyRoots.set(0,image.rootCount);
                 fullTableUploads++;
             } else partialTableUploads++;
             // Keep holes and removals in the per-slot submitted identity map as
             // well as in GPU records; a later reuse must not inherit an old key.
-            submitted.resize(data.nodeSpan());
-            dirtyNodeRecords+=uploadRanges(nodes,dirtyNodes,data.nodeSpan(),64,(b,index)->{
-                var n=data.node(index); submitted.key(index,n==null?null:n.key());
-                if(n==null||n.partCount()==0)submitted.receipt(index,null);
-                if(n==null) { for(int word=0;word<16;word++) b.putInt(0); return; }
-                var k=n.key(); b.putInt(k.originChunkX()*16).putInt(k.originBlockY()).putInt(k.originChunkZ()*16).putInt(k.level());
-                for(int child:n.children()) b.putInt(child);
-                b.putInt(n.firstPart()).putInt(n.partCount()).putInt(n.gpuFlags()).putInt(n.gpuCoverage());
-            });
-            dirtyCandidateRecords+=uploadRanges(candidates,dirtyCandidates,draws.size(),32,(b,index)->{
-                Candidate c=draws.get(index);
-                if(c==null){for(int word=0;word<8;word++)b.putInt(0);return;}
-                int node=data.id(c.key());if(node>=0)submitted.receipt(node,c.sourceReceipt());
-                b.putInt(c.vertexCount).putInt(c.faces==null?1:c.faces.first()).putInt(c.faces==null?c.firstVertex:c.faces.second()).putInt(c.instance)
-                        .putInt(c.batch).putInt(c.batchFirst).putInt(c.batchCapacity).putInt(c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG);
-            });
-            dirtyPartRecords+=uploadRanges(parts,dirtyParts,data.partSpan(),4,(b,index)->b.putInt(data.part(index)));
-            uploadRanges(queue,dirtyRoots,data.rootCount(),4,(b,index)->b.putInt(data.root(index)));
-            rootCount=data.rootCount(); fullUpload=false;
+            submitted.resize(image.nodeSpan);
+            for(int start=dirtyNodes.nextSetBit(0);start>=0&&start<image.nodeSpan;) {
+                int end=Math.min(image.nodeSpan,dirtyNodes.nextClearBit(start));
+                submitted.copyFrom(image.submitted,start,end);start=dirtyNodes.nextSetBit(end);
+            }
+            // A changed candidate refreshes its node's receipt even when the node record is unchanged.
+            for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<image.candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
+                int node=image.candidateNodes[i];if(node>=0&&node<image.nodeSpan)submitted.receipt(node,image.submitted.receipt(node));
+            }
+            dirtyNodeRecords+=copyRanges(nodes,dirtyNodes,image.nodeSpan,TableImage.NODE_WORDS,image.nodes);
+            dirtyCandidateRecords+=copyRanges(candidates,dirtyCandidates,image.candidateCount,TableImage.CANDIDATE_WORDS,image.candidates);
+            dirtyPartRecords+=copyRanges(parts,dirtyParts,image.partSpan,1,image.parts);
+            copyRanges(queue,dirtyRoots,image.rootCount,1,image.roots);
+            rootCount=image.rootCount; fullUpload=false;
         }
-        private int uploadRanges(NativeBuffer buffer,BitSet dirty,int size,int stride,RecordWriter writer) {
+        private int copyRanges(NativeBuffer buffer,BitSet dirty,int size,int words,int[] source) {
             int count=0;
             for(int start=dirty.nextSetBit(0);start>=0 && start<size;) {
                 int end=Math.min(size,dirty.nextClearBit(start));
-                try(var map=buffer.map((long)start*stride,(long)(end-start)*stride,false,true)) {
-                    ByteBuffer b=map.data().order(ByteOrder.nativeOrder());
-                    for(int i=start;i<end;i++) writer.write(b,i);
+                try(var map=buffer.map((long)start*words*4,(long)(end-start)*words*4,false,true)) {
+                    map.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(source,start*words,(end-start)*words);
                 }
-                count+=end-start; tableUploadBytes+=(long)(end-start)*stride;
+                count+=end-start; tableUploadBytes+=(long)(end-start)*words*4;
                 start=dirty.nextSetBit(end);
             }
             dirty.clear(); return count;
@@ -981,7 +980,59 @@ final class VulkanVisibility implements AutoCloseable {
         }
         @Override public void close(){if(fence!=null){fence.close();fence=null;}closeBuffers();}
     }
-    @FunctionalInterface private interface RecordWriter { void write(ByteBuffer buffer,int index); }
+    /**
+     * Serialized node, candidate, part and root tables shared by every slot. A changed record is written
+     * here once; each slot then copies its own dirty ranges in bulk, so a slot whose buffers grew copies
+     * the image instead of serializing every record again (100 ms stalls while a large scene streamed in).
+     */
+    static final class TableImage {
+        static final int NODE_WORDS=16,CANDIDATE_WORDS=8;
+        int[] nodes=new int[0],candidates=new int[0],parts=new int[0],roots=new int[0],candidateNodes=new int[0];
+        final SubmittedNodes submitted=new SubmittedNodes();
+        final BitSet dirtyNodes=new BitSet(),dirtyCandidates=new BitSet(),dirtyParts=new BitSet(),dirtyRoots=new BitSet();
+        boolean full=true;
+        long version=-1;
+        int nodeSpan,candidateCount,partSpan,rootCount;
+        void mark(GpuHierarchy.Changes changes,BitSet changedCandidates) {
+            dirtyNodes.or(changes.nodes()); dirtyParts.or(changes.parts()); dirtyRoots.or(changes.roots());
+            dirtyCandidates.or(changedCandidates);
+        }
+        void invalidate(){full=true;version=-1;}
+        private static int[] fit(int[] array,int count){
+            if(array.length>=count)return array;
+            return Arrays.copyOf(array,Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1));
+        }
+        void update(GpuHierarchy.Persistent data,List<Candidate> draws) {
+            nodeSpan=data.nodeSpan();candidateCount=draws.size();partSpan=data.partSpan();rootCount=data.rootCount();
+            if(full) {
+                dirtyNodes.set(0,nodeSpan); dirtyCandidates.set(0,candidateCount);
+                dirtyParts.set(0,partSpan); dirtyRoots.set(0,rootCount); full=false;
+            }
+            nodes=fit(nodes,nodeSpan*NODE_WORDS);candidates=fit(candidates,candidateCount*CANDIDATE_WORDS);
+            candidateNodes=fit(candidateNodes,candidateCount);parts=fit(parts,partSpan);roots=fit(roots,rootCount);
+            submitted.resize(nodeSpan);
+            for(int i=dirtyNodes.nextSetBit(0);i>=0&&i<nodeSpan;i=dirtyNodes.nextSetBit(i+1)) {
+                var n=data.node(i);int at=i*NODE_WORDS;submitted.key(i,n==null?null:n.key());
+                if(n==null||n.partCount()==0)submitted.receipt(i,null);
+                if(n==null){Arrays.fill(nodes,at,at+NODE_WORDS,0);continue;}
+                var k=n.key();nodes[at]=k.originChunkX()*16;nodes[at+1]=k.originBlockY();nodes[at+2]=k.originChunkZ()*16;nodes[at+3]=k.level();
+                int c=0;for(int child:n.children())nodes[at+4+c++]=child;
+                nodes[at+12]=n.firstPart();nodes[at+13]=n.partCount();nodes[at+14]=n.gpuFlags();nodes[at+15]=n.gpuCoverage();
+            }
+            for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
+                Candidate c=draws.get(i);int at=i*CANDIDATE_WORDS;
+                if(c==null){Arrays.fill(candidates,at,at+CANDIDATE_WORDS,0);candidateNodes[i]=-1;continue;}
+                int node=data.id(c.key());candidateNodes[i]=node;if(node>=0)submitted.receipt(node,c.sourceReceipt());
+                candidates[at]=c.vertexCount;candidates[at+1]=c.faces==null?1:c.faces.first();
+                candidates[at+2]=c.faces==null?c.firstVertex:c.faces.second();candidates[at+3]=c.instance;
+                candidates[at+4]=c.batch;candidates[at+5]=c.batchFirst;candidates[at+6]=c.batchCapacity;
+                candidates[at+7]=c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG;
+            }
+            for(int i=dirtyParts.nextSetBit(0);i>=0&&i<partSpan;i=dirtyParts.nextSetBit(i+1))parts[i]=data.part(i);
+            for(int i=dirtyRoots.nextSetBit(0);i>=0&&i<rootCount;i=dirtyRoots.nextSetBit(i+1))roots[i]=data.root(i);
+            dirtyNodes.clear();dirtyCandidates.clear();dirtyParts.clear();dirtyRoots.clear();
+        }
+    }
 
     /** Storage usage is missing in the public API; this native buffer adds only that usage bit. */
     static final class NativeBuffer extends VulkanGpuBuffer {

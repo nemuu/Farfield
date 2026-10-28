@@ -405,7 +405,10 @@ public final class LodRenderer implements AutoCloseable {
     private long framePayloadCacheHits, framePayloadWrites;
     private final GeometryAddressIndex geometryAddressIndex=new GeometryAddressIndex();
     private SceneList<LayoutPart> indexedAddressParts=SceneList.empty();
-    private long frameAddressPatches,frameInstanceWrites,framePayloadFullWrites;
+    private long frameAddressPatches,frameInstanceWrites,framePayloadFullWrites,framePayloadImageCopies;
+    private static final boolean PAYLOAD_IMAGE=!Boolean.getBoolean("farfield.disablePayloadImage");
+    private long payloadImage,maskImage,payloadImageBytes,maskImageBytes;
+    private GpuFramePayload payloadImageState;
     private SodiumBridge.ReadinessSnapshot cachedSodiumReadiness;
     private FrameReadinessCache cachedReadinessPages;
     private FrameReadinessCache clippedReadinessPages;
@@ -700,6 +703,7 @@ public final class LodRenderer implements AutoCloseable {
         sceneInputs.close();
         refinementService.close();
         if(alphaSorter!=null){alphaSorter.shutdownNow();alphaSorter=null;alphaSortJob=null;}
+        freePayloadImage();
     }
 
     public int residentTileCount() { return residentTileCount; }
@@ -922,7 +926,7 @@ public final class LodRenderer implements AutoCloseable {
         result.put("framePayloadWrites", framePayloadWrites);
         result.put("frameAddressPatches",frameAddressPatches);
         result.put("frameInstanceWrites",frameInstanceWrites);
-        result.put("framePayloadFullWrites",framePayloadFullWrites);
+        result.put("framePayloadFullWrites",framePayloadFullWrites);result.put("framePayloadImageCopies",framePayloadImageCopies);
         result.put("directAddressIndexedInstances",geometryAddressIndex.slots());
         result.put("framePreparationCacheHits", framePreparationCacheHits);
         result.put("translucentPlanBuilds", translucentPlanBuilds);
@@ -3097,10 +3101,6 @@ public final class LodRenderer implements AutoCloseable {
         long geometryMoves=pagedGeometry==null||!GeometryInstanceAddress.ENABLED?0:pagedGeometry.movedBytes();
         var addresses=pagedGeometry==null||!GeometryInstanceAddress.ENABLED?null:pagedGeometry.addressSnapshot();
         if(previous!=null&&previous.readiness()!=readiness)previous=null;
-        SceneList<LayoutPart> oldParts=previous==null?SceneList.empty():previous.instances();
-        SceneList<FrameNode> oldNodes=previous==null?SceneList.empty():previous.nodes();
-        BitSet changedParts=new BitSet(),changedMasks=new BitSet();
-        stableInstances.changesFrom(oldParts,changedParts::set);
         if(addresses!=null){
             var indexed=indexedAddressParts;
             stableInstances.changesFrom(indexed,slot->{
@@ -3109,13 +3109,57 @@ public final class LodRenderer implements AutoCloseable {
                 if(now!=null&&now.part().paged()!=null){var allocation=now.part().paged();geometryAddressIndex.add(allocation.bank(),allocation.range().offset(),allocation.range().bytes(),slot);}
             });
             indexedAddressParts=stableInstances;
-            // Keep each slot's mapping root until its fence completes. A move repairs only
-            // current owners of changed physical pages, including moves skipped by this slot.
-            if(previous!=null&&previous.geometryMoves()!=geometryMoves){
-                int before=changedParts.cardinality();
-                geometryAddressIndex.changes(previous.addresses(),addresses,changedParts::set);
-                frameAddressPatches+=changedParts.cardinality()-before;
+        }
+        boolean mirrored=framePayloadCacheEnabled&&PAYLOAD_IMAGE;
+        if(mirrored)updatePayloadImage(maskTexels,instanceBytes,geometryMoves,addresses);
+        BitSet changedParts,changedMasks;
+        if(previous==null&&mirrored) {
+            // A new or regrown ring buffer copies the mirror instead of serializing every part and mask again.
+            try(GpuBufferSlice.MappedView mapped=stream.slice(0,instanceBytes+transitionBytes).map(false,true)) {
+                long address=MemoryUtil.memAddress(mapped.data());
+                MemoryUtil.memCopy(payloadImage,address,instanceBytes);MemoryUtil.memSet(address+instanceBytes,0,transitionBytes);
             }
+            try(GpuBufferSlice.MappedView mapped=readiness.slice(0,maskTexels*16L).map(false,true)) {
+                MemoryUtil.memCopy(maskImage,MemoryUtil.memAddress(mapped.data()),maskTexels*16L);
+                writeReadinessHeader(mapped.data(),camera,radius);
+            }
+            framePayloadFullWrites++;framePayloadImageCopies++;framePayloadWrites++;
+        } else {
+            changedParts=new BitSet();changedMasks=new BitSet();
+            payloadChanges(previous,geometryMoves,addresses,changedParts,changedMasks);
+            // Each ring buffer keeps its own immutable snapshot. Skipped publications are diffed
+            // against that slot, after its fence, so slot reuse cannot overwrite an in-flight frame.
+            if(!changedParts.isEmpty()||previous==null) {
+                try(GpuBufferSlice.MappedView mapped=stream.slice(0,instanceBytes+transitionBytes).map(false,true)) {
+                    long address=MemoryUtil.memAddress(mapped.data());
+                    if(previous==null){MemoryUtil.memSet(address,0,instanceBytes+transitionBytes);framePayloadFullWrites++;}
+                    else if(previous.instanceBytes()!=instanceBytes)
+                        MemoryUtil.memSet(address+instanceBytes,0,transitionBytes);
+                    writeParts(address,changedParts);
+                }
+            }
+            try(GpuBufferSlice.MappedView mapped=readiness.slice(0,maskTexels*16L).map(false,true)) {
+                ByteBuffer masks=mapped.data().order(ByteOrder.nativeOrder());writeReadinessHeader(masks,camera,radius);
+                for(int index=changedMasks.nextSetBit(0);index>=0;index=changedMasks.nextSetBit(index+1))
+                    writeNodeMask(masks,stableFrameNodes.get(index));
+            }
+            if(changedParts.isEmpty()&&changedMasks.isEmpty()&&previous!=null)framePayloadCacheHits++;
+            else framePayloadWrites++;
+        }
+        if(framePayloadCacheEnabled)gpuFramePayloads.put(stream,new GpuFramePayload(readiness,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses));
+    }
+    /** Parts and node masks that differ from a snapshot (all of them without one), including moved geometry pages. */
+    private void payloadChanges(GpuFramePayload previous,long geometryMoves,GeometryAddressIndex.Snapshot addresses,
+                                BitSet changedParts,BitSet changedMasks) {
+        SceneList<LayoutPart> oldParts=previous==null?SceneList.empty():previous.instances();
+        SceneList<FrameNode> oldNodes=previous==null?SceneList.empty():previous.nodes();
+        stableInstances.changesFrom(oldParts,changedParts::set);
+        // Keep each slot's mapping root until its fence completes. A move repairs only
+        // current owners of changed physical pages, including moves skipped by this slot.
+        if(addresses!=null&&previous!=null&&previous.geometryMoves()!=geometryMoves){
+            int before=changedParts.cardinality();
+            geometryAddressIndex.changes(previous.addresses(),addresses,changedParts::set);
+            frameAddressPatches+=changedParts.cardinality()-before;
         }
         stableFrameNodes.changesFrom(oldNodes,index->{
             FrameNode now=stableFrameNodes.get(index),before=index<oldNodes.size()?oldNodes.get(index):null;
@@ -3127,31 +3171,49 @@ public final class LodRenderer implements AutoCloseable {
                 if(parts!=null)parts.forEach(changedParts::set);
             }
         });
-        // Each ring buffer keeps its own immutable snapshot. Skipped publications are diffed
-        // against that slot, after its fence, so slot reuse cannot overwrite an in-flight frame.
-        if(!changedParts.isEmpty()||previous==null) {
-            try(GpuBufferSlice.MappedView mapped=stream.slice(0,instanceBytes+transitionBytes).map(false,true)) {
-                long address=MemoryUtil.memAddress(mapped.data());
-                if(previous==null){MemoryUtil.memSet(address,0,instanceBytes+transitionBytes);framePayloadFullWrites++;}
-                else if(previous.instanceBytes()!=instanceBytes)
-                    MemoryUtil.memSet(address+instanceBytes,0,transitionBytes);
-                for(int slot=changedParts.nextSetBit(0);slot>=0&&slot<stableInstances.size();slot=changedParts.nextSetBit(slot+1)) {
-                    frameInstanceWrites++;
-                    LayoutPart part=stableInstances.get(slot);
-                    writeInstance(address+(long)slot*INSTANCE_BYTES,part==null?null:stableFrameNodes.get(part.nodeIndex()),part);
-                }
-            }
+    }
+    private void writeParts(long address,BitSet changedParts) {
+        for(int slot=changedParts.nextSetBit(0);slot>=0&&slot<stableInstances.size();slot=changedParts.nextSetBit(slot+1)) {
+            frameInstanceWrites++;
+            LayoutPart part=stableInstances.get(slot);
+            writeInstance(address+(long)slot*INSTANCE_BYTES,part==null?null:stableFrameNodes.get(part.nodeIndex()),part);
         }
-        try(GpuBufferSlice.MappedView mapped=readiness.slice(0,maskTexels*16L).map(false,true)) {
-            ByteBuffer masks=mapped.data().order(ByteOrder.nativeOrder());writeReadinessHeader(masks,camera,radius);
+    }
+    /**
+     * CPU mirror of the instance and node-mask payload, brought up to date once per frame against its own
+     * snapshot. Growing the ring buffers used to make each of them serialize every part and mask again
+     * (30-60 ms per buffer while a large scene streamed in); now a new buffer copies the mirror.
+     * farfield.disablePayloadImage restores the per-buffer full writes.
+     */
+    private void updatePayloadImage(int maskTexels,int instanceBytes,long geometryMoves,GeometryAddressIndex.Snapshot addresses) {
+        GpuFramePayload previous=payloadImageState;
+        if(payloadImageBytes<instanceBytes){
+            long bytes=Math.max(4096,Long.highestOneBit(Math.max(1,instanceBytes-1))<<1);
+            payloadImage=MemoryUtil.nmemRealloc(payloadImage,bytes);
+            if(payloadImage==0)throw new OutOfMemoryError("FarField payload mirror");
+            MemoryUtil.memSet(payloadImage+payloadImageBytes,0,bytes-payloadImageBytes);payloadImageBytes=bytes;
+        }
+        if(maskImageBytes<maskTexels*16L){
+            long bytes=Math.max(4096,Long.highestOneBit(Math.max(1,maskTexels*16L-1))<<1);
+            maskImage=MemoryUtil.nmemRealloc(maskImage,bytes);
+            if(maskImage==0)throw new OutOfMemoryError("FarField mask mirror");
+            MemoryUtil.memSet(maskImage+maskImageBytes,0,bytes-maskImageBytes);maskImageBytes=bytes;
+        }
+        BitSet changedParts=new BitSet(),changedMasks=new BitSet();
+        payloadChanges(previous,geometryMoves,addresses,changedParts,changedMasks);
+        writeParts(payloadImage,changedParts);
+        if(!changedMasks.isEmpty()){
+            ByteBuffer masks=MemoryUtil.memByteBuffer(maskImage,(int)Math.min(Integer.MAX_VALUE,maskImageBytes)).order(ByteOrder.nativeOrder());
             for(int index=changedMasks.nextSetBit(0);index>=0;index=changedMasks.nextSetBit(index+1))
                 writeNodeMask(masks,stableFrameNodes.get(index));
         }
-        if(changedParts.isEmpty()&&changedMasks.isEmpty()&&previous!=null)framePayloadCacheHits++;
-        else framePayloadWrites++;
-        if(framePayloadCacheEnabled)gpuFramePayloads.put(stream,new GpuFramePayload(readiness,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses));
+        payloadImageState=new GpuFramePayload(null,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses);
     }
-
+    private void freePayloadImage(){
+        if(payloadImage!=0)MemoryUtil.nmemFree(payloadImage);
+        if(maskImage!=0)MemoryUtil.nmemFree(maskImage);
+        payloadImage=maskImage=0;payloadImageBytes=maskImageBytes=0;payloadImageState=null;
+    }
     private static void writeInstance(long data,FrameNode node,LayoutPart part) {
         if(node==null||part==null){MemoryUtil.memSet(data,0,INSTANCE_BYTES);return;}
         MemoryUtil.memPutInt(data,node.x());MemoryUtil.memPutInt(data+4,node.y());MemoryUtil.memPutInt(data+8,node.z());
@@ -3586,6 +3648,7 @@ public final class LodRenderer implements AutoCloseable {
         shadowPlans.clear();
         cachedSodiumReadiness = null;
         geometryAddressIndex.clear();indexedAddressParts=SceneList.empty();
+        payloadImageState=null; // The mirror is rewritten against the new, empty scene.
         translucentPlan = null;
         alphaOrder=new SparseDepthOrder();indexedAlphaLayout=List.of();sparseAlphaValid=false;legacyAlphaLayout=null;legacyAlphaCut=null;
         previousTransparencyView = null;

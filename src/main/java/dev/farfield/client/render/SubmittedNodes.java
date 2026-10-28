@@ -23,6 +23,11 @@ final class SubmittedNodes {
         check(index);if(!Objects.equals(keys[index],key))receipts[index]=null;keys[index]=key;
     }
     void receipt(int index,SourceTimeline.Receipt receipt){check(index);receipts[index]=receipt;}
+    /** Copies keys and receipts for [start,end) from another map of at least that size. */
+    void copyFrom(SubmittedNodes source,int start,int end){
+        if(start<0||end>size||end>source.size||start>end)throw new IndexOutOfBoundsException(start+".."+end);
+        System.arraycopy(source.keys,start,keys,start,end-start);System.arraycopy(source.receipts,start,receipts,start,end-start);
+    }
     LodNodeKey key(int index){return index>=0&&index<size?keys[index]:null;}
     SourceTimeline.Receipt receipt(int index){return index>=0&&index<size?receipts[index]:null;}
     private void check(int index){if(index<0||index>=size)throw new IndexOutOfBoundsException(index);}
