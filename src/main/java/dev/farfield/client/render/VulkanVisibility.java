@@ -73,6 +73,12 @@ final class VulkanVisibility implements AutoCloseable {
     private static final int REQUEST_CAPACITY=16384, STAT_BYTES=80, QUEUE_LEVELS=GpuHierarchy.ROOT_LEVEL+2;
     private Set<LodNodeKey> recentlyDrawn=Set.of();
     private final TableImage image=new TableImage();
+    /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
+    private static final int KNOWN_STEP=Integer.getInteger("farfield.knownStep",512);
+    private boolean knownLagging;
+    private long knownStepFrames;
+    /** Diagnostic: hierarchy updates over 5 ms and the node records they rewrote. */
+    private long topologyUpdateMaxNanos,topologySlowUpdates,topologySlowNodes,topologySlowMaxNodes;
     private long drawFeedbackTotal,firstStageQuads,finalStageQuads,lateStageQuads,lateStages;
     private long lastDrawFeedback;
     Set<LodNodeKey> recentlyDrawn(){return recentlyDrawn;}
@@ -211,7 +217,7 @@ final class VulkanVisibility implements AutoCloseable {
     void primeTopology(HotGpuTopology prepared,Set<LodNodeKey> ready,Set<LodNodeKey> known,
                        long residentRevision) {
         if(topology!=null||prepared==null||!prepared.matches(ready,known))return;
-        topology=prepared.topology();resetHistory=true;image.invalidate();
+        topology=prepared.topology();resetHistory=true;image.invalidate();knownLagging=false;
         cachedKnown=known;
         cachedResidentRevision=residentRevision;
         tableRebuilds++;
@@ -233,12 +239,22 @@ final class VulkanVisibility implements AutoCloseable {
         boolean readyChanged=firstTopology || cachedResidentRevision!=residentRevision;
         // The published disk set and candidate list are immutable. Their identity
         // survives unrelated cut revisions, so those large tables need no scan.
-        boolean knownChanged=firstTopology || cachedKnown!=known;
+        boolean knownChanged=firstTopology || cachedKnown!=known || knownLagging;
         boolean partsChanged=firstTopology || cachedCandidates!=candidates;
         boolean emptyChanged=firstTopology || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
         if(readyChanged || knownChanged || partsChanged || emptyChanged) {
             if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; image.invalidate(); }
-            var changes=topology.update(SceneSet.copyOf(ready),SceneSet.copyOf(known),owners);
+            long topologyStarted=System.nanoTime();
+            var knownTarget=SceneSet.copyOf(known);var knownStep=knownTarget;
+            // An index batch or window crossing changes thousands of disk keys at once, and the table update costs
+            // ~10 us per changed node. Disk-only flags may lag a few frames; ready membership never does.
+            if(!firstTopology&&KNOWN_STEP>0&&topology.known() instanceof SceneSet<LodNodeKey> applied)
+                knownStep=applied.stepToward(knownTarget,KNOWN_STEP);
+            knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
+            var changes=topology.update(SceneSet.copyOf(ready),knownStep,owners);
+            long topologyNanos=System.nanoTime()-topologyStarted;topologyUpdateMaxNanos=Math.max(topologyUpdateMaxNanos,topologyNanos);
+            if(topologyNanos>=5_000_000L){topologySlowUpdates++;topologySlowNodes+=changes.nodes().cardinality();
+                topologySlowMaxNodes=Math.max(topologySlowMaxNodes,changes.nodes().cardinality());}
             topology.terminalEmpty(terminalEmpty,changes);cachedTerminalEmpty=terminalEmpty;
             topology.underlay(underlay,changes);cachedUnderlay=underlay;
             BitSet changedCandidates=new BitSet();
@@ -851,7 +867,9 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("drawFeedbackTruncated",topology!=null&&drawFeedbackTotal>topology.nodeSpan()),Map.entry("contentLod",false),
                 Map.entry("queuedStreamingRequests",feedback.size()),Map.entry("requestCapacity",REQUEST_CAPACITY),
                 Map.entry("progressiveRefreshes",progressiveRefreshes),Map.entry("singleStageFrames",singleStageFrames),Map.entry("cachedCutRefinements",cachedCutRefinements),
-                Map.entry("lateStages",lateStages),Map.entry("lateStageQuads",lateStageQuads),
+                Map.entry("lateStages",lateStages),Map.entry("topologyUpdateMaxMs",topologyUpdateMaxNanos/1e6),
+                Map.entry("topologySlowUpdates",topologySlowUpdates),Map.entry("topologySlowNodes",topologySlowNodes),
+                Map.entry("topologySlowMaxNodes",topologySlowMaxNodes),Map.entry("topologyKnownStepFrames",knownStepFrames),Map.entry("lateStageQuads",lateStageQuads),
                 Map.entry("refinementMetric","projected-node-area"),
                 Map.entry("reuseMissSlot",reuseMissSlot),Map.entry("reuseMissHandoff",reuseMissHandoff),
                 Map.entry("reuseMissRefresh",reuseMissRefresh),

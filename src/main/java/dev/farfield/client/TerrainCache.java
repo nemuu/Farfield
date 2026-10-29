@@ -11,6 +11,7 @@ import dev.farfield.client.render.RenderTile;
 import dev.farfield.client.render.PackedGeometry;
 import dev.farfield.client.render.HotGpuTopology;
 import dev.farfield.lod.selection.StreamingWindow;
+import dev.farfield.lod.selection.WindowScan;
 import dev.farfield.lod.selection.SnapshotBudget;
 import dev.farfield.lod.selection.SnapshotLease;
 import dev.farfield.lod.selection.ResidentBudget;
@@ -494,7 +495,7 @@ final class TerrainCache {
                 }
             }
         }
-        if (mc.player != null) refreshWindow(mc);
+        if (mc.player != null) {refreshWindow(mc);windowCatchUp(SPREAD_WINDOW_CATCH_UP);}
         for(var key:loadRetries.due(ticks)){
             failedLoads.remove(key);
             renderer.streamingSourceAvailable(List.of(key),true);
@@ -1056,7 +1057,7 @@ final class TerrainCache {
                 }
             }
         }
-        if(mc.player!=null)refreshWindow(mc);
+        if(mc.player!=null){refreshWindow(mc);windowCatchUp(false);}
         PreloadedHot preloaded=preloadedHot;
         preloadedHot=null;
         Set<String> transitionMaterials=Set.of();
@@ -1232,34 +1233,110 @@ final class TerrainCache {
     private void refreshWindow(Minecraft mc) {
         var next=StreamingWindow.of(view(mc),session.minY,session.height);
         if(next.equals(window))return;
+        long refreshStarted=System.nanoTime();
+        windowCatchUp(false);
+        try{refreshWindowTo(mc,next);}
+        finally{long d=System.nanoTime()-refreshStarted;windowRefreshes++;windowRefreshNanos+=d;windowRefreshMaxNanos=Math.max(windowRefreshMaxNanos,d);}
+    }
+    // Diagnostic: synchronous cost of recentring the streaming window on the client thread.
+    private long windowRefreshes,windowRefreshNanos,windowRefreshMaxNanos;
+    private void refreshWindowTo(Minecraft mc,StreamingWindow next) {
         hotLoading=false;
         savedReads.clear();
         window=next;windowEpoch++;session.window=next;session.epoch=windowEpoch;budgetDeferred.clear();
-        residentCostHints.retain(next);
+        long pass=System.nanoTime();
+        // Cost hints are a bounded LRU keyed by node; out-of-window entries are only memory, so a crossing
+        // does not walk them (a 30+ ms linked-map removeIf) unless farfield.windowRetainHints=true.
+        if(RETAIN_HINTS_ON_CROSSING)residentCostHints.retain(next);pass=windowPass(0,pass);
         if(diskPriority==null)diskPriority=new dev.farfield.lod.selection.IndexedPriorityHeap<>(next.priority());
-        if(!diskBounds.allIncluded(next)){
-            diskBounds.clear();var outside=new ArrayList<LodNodeKey>();
-            for(var key:diskKeys)if(next.includes(key))diskBounds.add(key);else outside.add(key);
-            for(var key:outside)removeDiskKey(key);
-        }
-        // Preserve the member index across partition crossings; reprioritization is linear and does not allocate a tree.
-        diskPriority.reorderRanked(next.priority(),key->-key.level(),key->key.distanceSquaredTo(next.x(),next.y(),next.z()));diskChanged();
-        failedLoads.retainAll(diskKeys);debugAwaitingFeedback.retainAll(diskKeys);gpuRequests.retainAll(diskKeys);
-        renderer.resetStreamingSources();renderer.streamingSourceAvailable(failedLoads,false);
         captures.setView(next.x(),next.y(),next.z());
         indexReady=false;indexScanComplete=false;nextIndexTick=ticks;indexFailures=0;indexFailedRegions=0;indexLastError="";
-        factsIndexReady=false;nextFactsIndexTick=ticks;knownFactKeys.window(next);
+        factsIndexReady=false;nextFactsIndexTick=Long.MAX_VALUE;
+        windowCatchUp=CATCH_UP_DISK|CATCH_UP_PRIORITY|CATCH_UP_FACTS;windowCatchUpAfter=ticks;
         rebakeKeys.removeIf(key->!next.includes(key));
         missingDerived.removeIf(key->!next.includes(key));loadRetries.retain(next::includes);
         rebakeAfter.keySet().removeIf(key->!next.includes(key));
-        refreshRebuilds.removeIf(key->!next.includes(key));
+        refreshRebuilds.removeIf(key->!next.includes(key));pass=windowPass(5,pass);
         // Keep resident coarse coverage while the new window is indexed; only evict truly out-of-view geometry.
         var view=view(mc);
         // The root index already owns this partition. A window crossing must
         // not allocate up to seven ancestor keys for every cached resident.
         for(var root:List.copyOf(renderRoots.keySet()))if(!inViewRoot(root,view))
             for(var key:List.copyOf(renderRoots.get(root)))removeResident(key);
+        windowPass(6,pass);
     }
+    /**
+     * Catalogue passes of a crossing, each over up to {@link StreamingWindow#MAX_KNOWN_NODES} keys (15-35 ms when
+     * run whole). Later ticks advance them in order within a small budget, against the current window; a later
+     * crossing or any non-tick refresh completes them at once. farfield.windowCatchUp=false keeps the old
+     * all-in-the-crossing-tick behaviour; farfield.windowCatchUpMs sets the per-tick budget.
+     */
+    private static final int CATCH_UP_DISK=1,CATCH_UP_PRIORITY=2,CATCH_UP_FACTS=4;
+    private static final boolean SPREAD_WINDOW_CATCH_UP=!"false".equals(System.getProperty("farfield.windowCatchUp"));
+    private static final long CATCH_UP_BUDGET_NANOS=(long)(Double.parseDouble(System.getProperty("farfield.windowCatchUpMs","3"))*1e6);
+    private int windowCatchUp;
+    private long windowCatchUpAfter;
+    /** Out-of-window disk keys still to remove, from one scan of the catalogue; null until scanned. */
+    private Object[] staleDiskKeys;
+    private int staleDiskCursor;
+    private boolean factsReordering;
+    /** Advances pending crossing passes: within the tick budget when {@code spread}, otherwise to completion. */
+    private void windowCatchUp(boolean spread){
+        if(window==null||diskPriority==null){windowCatchUp=0;staleDiskKeys=null;factsReordering=false;return;}
+        if(windowCatchUp==0||spread&&ticks<=windowCatchUpAfter)return;
+        long started=System.nanoTime(),deadline=spread?started+CATCH_UP_BUDGET_NANOS:Long.MAX_VALUE;
+        while(windowCatchUp!=0){
+            int next=Integer.lowestOneBit(windowCatchUp);
+            if(!catchUp(next,deadline))break;
+            windowCatchUp&=~next;
+            if(System.nanoTime()>=deadline)break;
+        }
+        long spent=System.nanoTime()-started;windowCatchUpMaxNanos=Math.max(windowCatchUpMaxNanos,spent);windowCatchUpTicks++;
+    }
+    private long windowCatchUpMaxNanos,windowCatchUpTicks;
+    /** One pass toward {@code deadline}; true once it is complete. */
+    private boolean catchUp(int pass,long deadline){
+        long started=System.nanoTime();
+        if(pass==CATCH_UP_DISK){
+            if(staleDiskKeys==null){
+                if(diskBounds.allIncluded(window))return true;
+                // The heap mirrors diskKeys; copying its slots avoids walking the hash table.
+                diskBounds.clear();var keys=diskPriority.memberSlots();var outside=new boolean[keys.length];
+                int count=WindowScan.split(keys,keys.length,window,outside,diskBounds);
+                staleDiskKeys=new Object[count];for(int i=0,o=0;i<keys.length;i++)if(outside[i])staleDiskKeys[o++]=keys[i];
+                staleDiskCursor=0;
+                if(System.nanoTime()>=deadline){windowPass(1,started);return false;}
+            }
+            // Keys removed late are only outside the window: selection is view-bounded, and eviction picks by priority.
+            while(staleDiskCursor<staleDiskKeys.length){
+                for(int end=Math.min(staleDiskKeys.length,staleDiskCursor+512);staleDiskCursor<end;staleDiskCursor++)
+                    removeDiskKey((LodNodeKey)staleDiskKeys[staleDiskCursor]);
+                if(staleDiskCursor<staleDiskKeys.length&&System.nanoTime()>=deadline){windowPass(1,started);return false;}
+            }
+            staleDiskKeys=null;diskRevision++;
+            failedLoads.retainAll(diskKeys);debugAwaitingFeedback.retainAll(diskKeys);gpuRequests.retainAll(diskKeys);
+            renderer.resetStreamingSources();renderer.streamingSourceAvailable(failedLoads,false);windowPass(1,started);
+            return true;
+        }
+        if(pass==CATCH_UP_PRIORITY){
+            // Preserve the member index across partition crossings; reprioritization is linear and does not allocate a tree.
+            var current=window;
+            diskPriority.reorderRanked(current.priority(),key->-key.level(),key->key.distanceSquaredTo(current.x(),current.y(),current.z()));
+            diskChanged();windowPass(2,started);return true;
+        }
+        if(!factsReordering){knownFactKeys.beginWindow(window);factsReordering=true;}
+        boolean done=knownFactKeys.continueWindow(deadline);windowPass(4,started);
+        // The facts index scan fills the hints, so it starts once they follow the new window.
+        if(done){factsReordering=false;nextFactsIndexTick=ticks;}
+        return done;
+    }
+    private static final boolean RETAIN_HINTS_ON_CROSSING=Boolean.getBoolean("farfield.windowRetainHints");
+    /**
+     * Diagnostic maxima per window pass: 0 hints, 1 disk keys and request sets (per catch-up slice), 2 priority,
+     * 3 unused, 4 facts index (per slice), 5 pending sets, 6 residents.
+     */
+    private final long[] windowPassMaxNanos=new long[7];
+    private long windowPass(int index,long started){long now=System.nanoTime();windowPassMaxNanos[index]=Math.max(windowPassMaxNanos[index],now-started);return now;}
     private void queueIndex() {
         var current=session;var requested=window;long epoch=windowEpoch;
         if(current==null||requested==null)return;
@@ -1439,7 +1516,7 @@ final class TerrainCache {
         memoryPressure.reset();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
         rebuildSourceChecks.clear();rebuildSourceCheckAfter.clear();rebuildDemandNodes=Set.of();
         nextCheckpointTick=ticks+200;checkpointQueued=false;
-        window=null;diskPriority=null;windowEpoch++;metadataOmitted=indexRegions=indexTotalRegions=0;
+        window=null;diskPriority=null;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
         hotSnapshotRoute="pending";hotSnapshotMissing=0;
         hotLoading=false;hotLoadingUntilTick=hotBackgroundResumeTick=0;
         pendingHotMaterials.clear();
@@ -3607,7 +3684,7 @@ final class TerrainCache {
         result.put("preloadPendingSum",preloadPendingSum);result.put("preloadLimitSum",preloadLimitSum);result.put("preloadCandidatesSum",preloadCandidatesSum);result.put("preloadAdmittedSum",preloadAdmittedSum);
         result.put("cursorScanned",cursorScanned);result.put("cursorNotWanted",cursorNotWanted);result.put("cursorPressureSkipped",cursorPressureSkipped);result.put("cursorIneligible",cursorIneligible);
         result.put("cursorPassEnds",cursorPassEnds);result.put("cursorScanCapped",cursorScanCapped);result.put("cursorDeadlines",cursorDeadlines);result.put("gpuRequestsOutsideWindow",gpuRequestsOutsideWindow);
-        for(int i=0;i<INELIGIBLE.length;i++)result.put("cursorIneligible."+INELIGIBLE[i],cursorIneligibleBy[i]);result.put("geometrySaveLaneFull",geometrySaveLaneFull.get());result.put("geometrySaveZeroFace",geometrySaveZeroFace.get());result.put("geometryCacheWorkBytes",geometryCacheBytes.used());result.put("prefetchWorkBytes",prefetchBytes.used());result.put("prefetchRequested",prefetchRequested);result.put("prefetchUsed",prefetchUsed);result.put("prefetchCancelled",prefetchCancelled);
+        for(int i=0;i<INELIGIBLE.length;i++)result.put("cursorIneligible."+INELIGIBLE[i],cursorIneligibleBy[i]);result.put("geometrySaveLaneFull",geometrySaveLaneFull.get());result.put("windowRefreshes",windowRefreshes);result.put("windowRefreshMs",windowRefreshNanos/1e6);result.put("windowRefreshMaxMs",windowRefreshMaxNanos/1e6);for(int i=0;i<windowPassMaxNanos.length;i++)result.put("windowPassMaxMs."+i,windowPassMaxNanos[i]/1e6);result.put("windowPassCatchUpMaxMs",windowCatchUpMaxNanos/1e6);result.put("windowPassCatchUpTicks",windowCatchUpTicks);result.put("geometrySaveZeroFace",geometrySaveZeroFace.get());result.put("geometryCacheWorkBytes",geometryCacheBytes.used());result.put("prefetchWorkBytes",prefetchBytes.used());result.put("prefetchRequested",prefetchRequested);result.put("prefetchUsed",prefetchUsed);result.put("prefetchCancelled",prefetchCancelled);
         result.put("buildWorkBytes",TerrainWorkExecutor.memoryBudget().used());result.put("buildWorkers",TerrainWorkExecutor.workers());
         result.put("buildPeakWorkBytes",TerrainWorkExecutor.memoryBudget().peak());
         result.put("buildWorkByteLimit",TerrainWorkExecutor.memoryBudget().limit());
@@ -3971,7 +4048,7 @@ final class TerrainCache {
         if (!next.captureEnabled()) captures.clearPending();
         else if (!wasCapturing && !CACHE_REPLAY) for (long key : loaded) enqueueColumn(key,false);
         if (session != null && !session.diagnosticPaused && mc.level == session.level && mc.player != null) {
-            refreshWindow(mc); evict(mc);
+            refreshWindow(mc); windowCatchUp(false); evict(mc);
             if (enabled) { preload(mc); select(mc); }
         }
     }

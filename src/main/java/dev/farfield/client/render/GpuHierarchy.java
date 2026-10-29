@@ -178,7 +178,8 @@ final class GpuHierarchy {
                     var childKeys=key.children();
                     for(int i=0;i<8;i++) {
                         Entry child=entries.get(childKeys.get(i)); children.add(child==null?-1:child.id);
-                        if(coverageProof.covers(childKeys.get(i))) mask|=1<<i;
+                        // Covered children are ready or have ready descendants, so their path refs keep an entry.
+                        if(child!=null&&coverageProof.covers(childKeys.get(i))) mask|=1<<i;
                     }
                     children=List.copyOf(children);
                 }
@@ -261,6 +262,8 @@ final class GpuHierarchy {
         int id(LodNodeKey key) { Entry entry=entries.get(key); return entry==null?-1:entry.id; }
         int nodeSpan() { return slots.size(); }
         int nodeCount() { return entries.size(); }
+        /** The disk membership the table currently reflects. */
+        Set<LodNodeKey> known() { return known; }
         int partSpan() { return partSpan; }
         int part(int index) { return parts[index]; }
         int rootCount() { return roots.size(); }

@@ -442,6 +442,9 @@ public final class LodRenderer implements AutoCloseable {
     private final IdentityHashMap<RenderTile, int[]> rawTileReadinessMasks = new IdentityHashMap<>();
     private long rawReadinessEpoch;
     private long tileReadinessHits, tileReadinessMisses;
+    /** Diagnostic: where prepares over 10 ms spent their time (phase totals and maxima). */
+    private final SlowFrameProfile slowPrepare=new SlowFrameProfile(10_000_000L);
+    private long nearRingPatches;
     private CachedFramePreparation cachedGpuFramePreparation;
     private GpuFrameTemplate cachedGpuFrameTemplate;
     private long staticSceneEpoch;
@@ -963,6 +966,8 @@ public final class LodRenderer implements AutoCloseable {
         result.put("indirectDrawLimit", Integer.toUnsignedLong(
                 RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount()));
         result.put("tileReadinessHits", tileReadinessHits);
+        result.put("slowPrepare", slowPrepare.snapshot());
+        result.put("nearRingPatches", nearRingPatches);
         result.put("sodiumSectionEvents", dev.farfield.client.SodiumBridge.sectionEvents());
         result.put("sodiumReadinessEvents", dev.farfield.client.SodiumBridge.readinessEvents());
         result.put("tileReadinessMisses", tileReadinessMisses);
@@ -1301,7 +1306,23 @@ public final class LodRenderer implements AutoCloseable {
                 || old.renderDistance() != renderDistance || old.cameraChunkX() != cameraChunkX || old.cameraChunkZ() != cameraChunkZ;
         double centerX = cameraChunkX*16.0+8.0, centerZ = cameraChunkZ*16.0+8.0;
         double radius = (renderDistance+2)*16.0+32.0;
-        if (windowChanged || allReadinessDirty) {
+        // A raw readiness mask does not depend on the camera; only membership of the near ring does. When just the
+        // camera chunk moved, rebuild the nodes entering or leaving it instead of every near node (tens of thousands,
+        // twice a second at elytra speed). farfield.fullNearRebuild=true restores rebuilding all of them.
+        boolean cameraOnly = old != null && !allReadinessDirty && old.level() == level && old.rawPages() == rawPages
+                && old.renderDistance() == renderDistance && !Boolean.getBoolean("farfield.fullNearRebuild");
+        if (windowChanged && cameraOnly) {
+            var next = new HashSet<Integer>(nearMaskNodes.size() * 2 + 16);
+            int margin = renderDistance+5;
+            readinessIndex.window(cameraChunkX-margin,cameraChunkZ-margin,cameraChunkX+margin,cameraChunkZ+margin,index -> {
+                var key = gpuOrder.get(index);
+                if (key.distanceSquaredTo(centerX,centerZ) <= radius*radius) next.add(index);
+            });
+            for (int index : nearMaskNodes) if (!next.contains(index)) dirtyFrameNodes.add(index);
+            for (int index : next) if (!nearMaskNodes.contains(index)) dirtyFrameNodes.add(index);
+            nearMaskNodes.clear(); nearMaskNodes.addAll(next);
+            nearRingPatches++;
+        } else if (windowChanged || allReadinessDirty) {
             dirtyFrameNodes.addAll(nearMaskNodes);
             nearMaskNodes.clear();
             int margin = renderDistance+5;
@@ -1397,11 +1418,12 @@ public final class LodRenderer implements AutoCloseable {
                     (PAGED?GeometryPageTable.PAGE_BYTES:geometryPageBytes)/1024,geometryPageBytes/1024,GEOMETRY_MODE.property);
         }
         CameraRenderState camera = event.getLevelRenderState().cameraRenderState;
-        adoptScene(snapshot.scene(),camera);
-        planRefinements(camera);
+        slowPrepare.begin();
+        adoptScene(snapshot.scene(),camera);slowPrepare.mark(0);
+        planRefinements(camera);slowPrepare.mark(1);
         geometryRetirement.beginFrame(512,System.nanoTime()+500_000L);
-        retireUnplannedGeometry();
-        queuePlannedUploads();
+        retireUnplannedGeometry();slowPrepare.mark(2);
+        queuePlannedUploads();slowPrepare.mark(3);
         long uploadedBytes = 0;
         long uploadByteBudget=hotRestoreUploads?HOT_UPLOAD_BYTES_PER_FRAME:UPLOAD_BYTES_PER_FRAME;
         long uploadTimeBudget=Math.max(0,(hotRestoreUploads?HOT_UPLOAD_NANOS_PER_FRAME:UPLOAD_NANOS_PER_FRAME)-transitionUploadNanos);
@@ -1499,6 +1521,7 @@ public final class LodRenderer implements AutoCloseable {
             if(uploadElapsed>uploadTimeBudget){uploadDebtNanos+=uploadElapsed-uploadTimeBudget;uploadOverruns++;}
         }
         if(pendingGroupRetirement&&uploadedBytes>0)retireUnplannedGeometry();
+        slowPrepare.mark(4);
         pendingUploads=!pendingSceneUploads.isEmpty()||geometryUploadCursor.pending();deferredTiles=pendingSceneUploads.size();
         scenePublicationBacklog=pendingSceneUploads.size();
         if(pendingSceneUploads.size()>=512)sceneBackpressured=true;
@@ -1518,6 +1541,7 @@ public final class LodRenderer implements AutoCloseable {
         // Coverage is published by the worker only after this frame has completed its uploads.
         // This frame keeps its extracted source version and the previous fallback cut.
         sceneInputs.ready(useGpuCulling?gpuReadyKeys:residentKeys,snapshot.scene().inputVersion());
+        slowPrepare.mark(5);
         long profileCoverageEnd=profileHot?System.nanoTime():0;
 
         Map<BatchKey, List<LayoutPart>> dynamicGroups = useGpuCulling ? null : new LinkedHashMap<>();
@@ -1744,7 +1768,9 @@ public final class LodRenderer implements AutoCloseable {
         List<Batch> batches = useGpuCulling ? gpuBatches : new ArrayList<>();
         if (!useGpuCulling) { gpuFramePayloads.clear(); shadowPlans.clear(); }
         if(useGpuCulling) {
+            slowPrepare.mark(6);
             writeGpuFramePayload(stream,readiness,camera,sodiumReadiness.radius(),maskTexels,instanceBytes,transitionBytes);
+            slowPrepare.mark(7);
         } else {
             try(GpuBufferSlice.MappedView mapped=stream.slice(0,commandBytes+instanceBytes+transitionBytes).map(false,true);
                 GpuBufferSlice.MappedView maskMapped=readiness.slice(0,maskTexels*16L).map(false,true)) {
@@ -1789,6 +1815,7 @@ public final class LodRenderer implements AutoCloseable {
                         Minecraft.getInstance().gameRenderer.mainRenderTarget().width,
                         Minecraft.getInstance().gameRenderer.mainRenderTarget().height,
                         staticReuseEnabled&&secondPassOcclusionEnabled,renderDistanceBlocks) : null));
+        slowPrepare.end();
         if(profileHot)FarField.LOGGER.info("FARFIELD_HOT_FRAME scanUpload={} ms bulkFlush={} ms coverage={} ms frameTail={} ms residentQuads={} residentTiles={} transferCalls={} packedTiles={} layerRemapTiles={} layerRemapQuads={} materialDeferrals={} pendingModels={} projectionActive={} projectionQueue={} pending={}",
                 (profileUploadEnd-profileStarted)/1e6,bulkFlushNanosLastFrame/1e6,
                 (profileCoverageEnd-profileUploadEnd)/1e6,(System.nanoTime()-profileCoverageEnd)/1e6,

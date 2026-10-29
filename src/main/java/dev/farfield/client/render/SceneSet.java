@@ -71,6 +71,30 @@ final class SceneSet<K> extends AbstractSet<K> {
         return children.length==1&&children[0] instanceof Leaf?children[0]:new Branch(b.bitmap^bit,children);
     }
     void changesFrom(SceneSet<K> previous,BiConsumer<K,Boolean> changed){diff(root,previous.root,previous,changed);}
+    @FunctionalInterface interface Step<K> { boolean accept(K key,boolean present); }
+    /** At most {@code limit} membership changes from this set toward {@code target}; {@code target} itself once within reach. */
+    SceneSet<K> stepToward(SceneSet<K> target,int limit){
+        if(target==this)return this;
+        var step=new Object(){SceneSet<K> next=SceneSet.this;int left=limit;};
+        boolean complete=diffLimited(target.root,root,target,this,(key,present)->{
+            step.next=present?step.next.with(key):step.next.without(key);return --step.left>0;});
+        return complete?target:step.next;
+    }
+    /** {@link #diff} that stops when {@code changed} returns false; true when every difference was visited. */
+    private static <K> boolean diffLimited(Node now,Node old,SceneSet<K> current,SceneSet<K> previous,Step<K> changed){
+        if(now==old)return true;
+        if(now instanceof Branch a&&old instanceof Branch b){
+            int bits=a.bitmap|b.bitmap;
+            while(bits!=0){int bit=Integer.lowestOneBit(bits);bits^=bit;
+                if(!diffLimited((a.bitmap&bit)==0?null:a.children[Integer.bitCount(a.bitmap&(bit-1))],
+                        (b.bitmap&bit)==0?null:b.children[Integer.bitCount(b.bitmap&(bit-1))],current,previous,changed))return false;}
+            return true;
+        }
+        var keys=new ArrayList<K>();
+        current.walk(old,keys::add);for(K k:keys)if(!current.contains(k)&&!changed.accept(k,false))return false;
+        keys.clear();current.walk(now,keys::add);for(K k:keys)if(!previous.contains(k)&&!changed.accept(k,true))return false;
+        return true;
+    }
     private void diff(Node now,Node old,SceneSet<K> previous,BiConsumer<K,Boolean> changed){
         if(now==old)return;
         if(now instanceof Branch a&&old instanceof Branch b){

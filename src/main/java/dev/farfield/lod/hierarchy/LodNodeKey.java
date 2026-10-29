@@ -40,6 +40,10 @@ public record LodNodeKey(int level, int x, int y, int z) {
         hash *= 0xc2b2ae35;
         return hash ^ (hash >>> 16);
     }
+    /** Plain field compare: the record default dispatches through method handles in hot hash probes. */
+    @Override public boolean equals(Object other) {
+        return this == other || other instanceof LodNodeKey key && level == key.level && x == key.x && y == key.y && z == key.z;
+    }
     private static int mixCoordinate(int hash, int coordinate) {
         int mixed = Integer.rotateLeft(coordinate * 0xcc9e2d51, 15) * 0x1b873593;
         return Integer.rotateLeft(hash ^ mixed, 13) * 5 + 0xe6546b64;

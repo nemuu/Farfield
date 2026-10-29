@@ -35,6 +35,8 @@ public final class IndexedPriorityHeap<E> {
     public int size(){return size;}
     public boolean contains(E key){return members.containsKey(key);}
     public void clear(){members.clear();if(expected>0)members.trim(expected);else members.trim();keys=new Object[0];heap=new int[0];positions=new int[0];tiers=new int[0];costs=new double[0];size=allocatedIds=0;freeHead=-1;version++;}
+    /** Member slots in id order; free slots are null. A plain copy, so no key is dereferenced. */
+    public Object[] memberSlots(){return Arrays.copyOf(keys,allocatedIds);}
     public E last(){if(size==0)throw new NoSuchElementException();return key(heap[0]);}
     public boolean add(E key){
         Objects.requireNonNull(key);
@@ -69,7 +71,8 @@ public final class IndexedPriorityHeap<E> {
     }
     /** Call after externally cached priorities change, before querying or mutating this heap. */
     public void reorder(){
-        if(rankTier!=null)for(int id=0;id<allocatedIds;id++)if(keys[id]!=null)rank(id);
+        // Ranking dereferences every member; ids own their tier and cost slots, so it splits across threads.
+        if(rankTier!=null)WindowScan.forEach(allocatedIds,id->{if(keys[id]!=null)rank(id);});
         for(int i=(size>>>1)-1;i>=0;i--)down(i);
         version++;
     }

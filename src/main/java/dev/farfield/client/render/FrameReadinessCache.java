@@ -1,37 +1,43 @@
 package dev.farfield.client.render;
 
-import java.util.LinkedHashMap;
-import java.util.Map;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.util.Set;
 
 /** Revision-scoped raw Sodium readiness pages, shared by vertical nodes and camera frames. */
 final class FrameReadinessCache {
-    private static final int MAX_PAGES=4096;
+    // Must exceed the near ring: at render distance 32 it spans over 4096 columns, and a smaller LRU missed on
+    // every cyclic sweep of a camera-chunk crossing.
+    private static final int MAX_PAGES=32768;
     @FunctionalInterface
     interface Source { int[] read(int chunkX, int chunkZ, int minSectionY); }
 
-    private record Page(int chunkX, int chunkZ, int firstSectionY) {}
-    private final int worldMinSectionY, worldMaxSectionY;
+    private final int worldMinSectionY, worldMaxSectionY, columnPages;
     private final Source source;
-    private final Map<Page, int[]> pages = new LinkedHashMap<>(512,0.75f,true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<Page,int[]> eldest) {
-            return size()>MAX_PAGES;
-        }
-    };
+    // Packed primitive keys: record keys clustered into treeified bins on the chunk grid.
+    private final Long2ObjectLinkedOpenHashMap<int[]> pages = new Long2ObjectLinkedOpenHashMap<>(MAX_PAGES+1);
 
     FrameReadinessCache(int worldMinSectionY, int worldMaxSectionY, Source source) {
         this.worldMinSectionY = worldMinSectionY;
         this.worldMaxSectionY = worldMaxSectionY;
+        this.columnPages = Math.floorDiv(worldMaxSectionY - worldMinSectionY, 128) + 2;
         this.source = source;
     }
 
-    void clear() {pages.clear();}
+    private long lastKey;
+    private int[] lastPage;
+
+    void clear() {pages.clear(); lastPage = null;}
 
     void invalidateColumns(Set<Long> columns) {
-        pages.keySet().removeIf(page->columns.contains(((long)page.chunkX()<<32)
-                |Integer.toUnsignedLong(page.chunkZ())));
+        for (long column : columns)
+            for (int page = 0; page < columnPages; page++) pages.remove(key((int)(column >> 32), (int)column, page));
+        lastPage = null;
     }
 
+    /** Chunk coordinates keep 28 bits, past the world border; page 0 is the one starting below the world. */
+    private static long key(int chunkX, int chunkZ, int page) {
+        return (long)(chunkX & 0xFFFFFFF) << 36 | (long)(chunkZ & 0xFFFFFFF) << 8 | page;
+    }
     /** Matches the original four-word window, including a halo below a tile and tall dimensions. */
     int[] masks(int chunkX, int chunkZ, int firstSectionY) {
         int[] result = new int[4];
@@ -52,9 +58,17 @@ final class FrameReadinessCache {
     private int word(int chunkX, int chunkZ, int alignedSectionY) {
         if (alignedSectionY + 31 < worldMinSectionY || alignedSectionY > worldMaxSectionY) return 0;
         int offset = alignedSectionY - worldMinSectionY;
-        int pageStart = worldMinSectionY + Math.floorDiv(offset, 128) * 128;
-        int[] page = pages.computeIfAbsent(new Page(chunkX, chunkZ, pageStart),
-                key -> source.read(key.chunkX(), key.chunkZ(), key.firstSectionY()));
+        int index = Math.floorDiv(offset, 128);
+        long key = key(chunkX, chunkZ, index + 1);
+        // A column's four words (eight halves) almost always share one page.
+        if (key == lastKey && lastPage != null) return lastPage[Math.floorMod(offset, 128) >>> 5];
+        int[] page = pages.getAndMoveToLast(key);
+        if (page == null) {
+            page = source.read(chunkX, chunkZ, worldMinSectionY + index * 128);
+            pages.putAndMoveToLast(key, page);
+            if (pages.size() > MAX_PAGES) pages.removeFirst();
+        }
+        lastKey = key; lastPage = page;
         return page[Math.floorMod(offset, 128) >>> 5];
     }
 }

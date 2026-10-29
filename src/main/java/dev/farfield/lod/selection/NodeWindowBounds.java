@@ -16,6 +16,13 @@ public final class NodeWindowBounds {
         else{b[0]=Math.min(b[0],x);b[1]=Math.min(b[1],y);b[2]=Math.min(b[2],z);
             b[3]=Math.max(b[3],x);b[4]=Math.max(b[4],y);b[5]=Math.max(b[5],z);}
     }
+    public void merge(NodeWindowBounds other){
+        for(int bits=other.levels;bits!=0;bits&=bits-1){
+            int level=Integer.numberOfTrailingZeros(bits);var b=bounds[level];var o=other.bounds[level];
+            if((levels&1<<level)==0){System.arraycopy(o,0,b,0,6);levels|=1<<level;continue;}
+            for(int i=0;i<3;i++){b[i]=Math.min(b[i],o[i]);b[i+3]=Math.max(b[i+3],o[i+3]);}
+        }
+    }
     /** Worst interval distances by level conservatively bound every node's distance. */
     public boolean allIncluded(StreamingWindow window){
         double radius=(window.distanceChunks()+16)*16.0;

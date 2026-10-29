@@ -15,28 +15,53 @@ public final class SourceKeyIndex {
         if(capacity<1||capacity>StreamingWindow.MAX_KNOWN_NODES)throw new IllegalArgumentException("Invalid source hint capacity");
         worstFirst=new LodNodeKey[capacity];distances=new double[capacity];
     }
-    public int size(){return size;}
-    public boolean isEmpty(){return size==0;}
+    public int size(){return size+deferred.size();}
+    public boolean isEmpty(){return size()==0;}
     public boolean contains(LodNodeKey key){return keys.contains(key);}
-    public void clear(){Arrays.fill(worstFirst,0,size,null);keys.clear();bounds.clear();size=0;window=null;}
+    public void clear(){Arrays.fill(worstFirst,0,size,null);keys.clear();bounds.clear();size=0;window=null;filterRead=heapCursor=-1;deferred.clear();}
     /** Window changes retain the old hints and heapify in linear time, without a full sort or extra tree. */
-    public void window(StreamingWindow next){
-        Objects.requireNonNull(next);if(next.equals(window))return;
-        window=next;
-        if(!bounds.allIncluded(next)){
-            bounds.clear();int retained=0;
-            for(int i=0;i<size;i++){
-                var key=worstFirst[i];if(next.includes(key)){worstFirst[retained++]=key;bounds.add(key);}else keys.remove(key);
+    public void window(StreamingWindow next){if(beginWindow(next))continueWindow(Long.MAX_VALUE);}
+    // A window change filters and rescores every hint, then heapifies bottom-up; both resume at a cursor, so a
+    // client tick can spend a few ms on it instead of 20-35 ms at once.
+    private static final int SLICE=4096;
+    private int filterRead=-1,filterWrite,heapCursor=-1;
+    /** Hints added while a change is pending: in {@link #keys} at once, in the heap when it completes. */
+    private final List<LodNodeKey> deferred=new ArrayList<>();
+    public boolean reordering(){return filterRead>=0||heapCursor>=0;}
+    /** Starts a window change that {@link #continueWindow} completes; false when the window is unchanged. */
+    public boolean beginWindow(StreamingWindow next){
+        Objects.requireNonNull(next);if(next.equals(window))return false;
+        continueWindow(Long.MAX_VALUE);
+        window=next;bounds.clear();filterRead=filterWrite=0;return true;
+    }
+    /** Advances a pending window change until {@code deadline} ({@link System#nanoTime}); true once complete. */
+    public boolean continueWindow(long deadline){
+        while(filterRead>=0){
+            int end=Math.min(size,filterRead+SLICE);
+            for(int i=filterRead;i<end;i++){
+                // Each score is evaluated once, rather than again at every heap edge.
+                var key=worstFirst[i];
+                if(window.includes(key)){worstFirst[filterWrite]=key;distances[filterWrite++]=distance(key);bounds.add(key);}
+                else keys.remove(key);
             }
-            Arrays.fill(worstFirst,retained,size,null);size=retained;
+            filterRead=end;
+            if(end==size){Arrays.fill(worstFirst,filterWrite,size,null);size=filterWrite;filterRead=-1;heapCursor=(size>>>1)-1;}
+            if(reordering()&&System.nanoTime()>=deadline)return false;
         }
-        // Each score is evaluated once, rather than again at every heap edge.
-        for(int i=0;i<size;i++)distances[i]=distance(worstFirst[i]);
-        for(int i=(size>>>1)-1;i>=0;i--)down(i);
+        while(heapCursor>=0){
+            for(int stop=Math.max(-1,heapCursor-SLICE);heapCursor>stop;heapCursor--)down(heapCursor);
+            if(heapCursor>=0&&System.nanoTime()>=deadline)return false;
+        }
+        if(!deferred.isEmpty()){
+            var pending=List.copyOf(deferred);deferred.clear();
+            for(var key:pending){keys.remove(key);add(key);}
+        }
+        return true;
     }
     public void addAll(Collection<LodNodeKey> incoming){for(var key:incoming)add(key);}
     public boolean add(LodNodeKey key){
         if(window==null||!window.includes(key)||keys.contains(key))return false;
+        if(reordering()){keys.add(key);deferred.add(key);return true;}
         double distance=distance(key);
         if(size==worstFirst.length){
             if(compare(key,distance,worstFirst[0],distances[0])>=0)return false;
@@ -56,9 +81,14 @@ public final class SourceKeyIndex {
         }
         worstFirst[parent]=key;distances[parent]=distance;
     }
-    private double distance(LodNodeKey key){return key.distanceSquaredTo(window.x(),window.y(),window.z());}
+    /** Coarser levels first, then nearer: folding the level into the score keeps heap edges off the keys. */
+    private double distance(LodNodeKey key){
+        return (LodNodeKey.MAX_LEVEL-key.level())*LEVEL_SCORE+key.distanceSquaredTo(window.x(),window.y(),window.z());
+    }
+    // Squared distances inside a window stay far below this, and the sum stays an exact integer double.
+    private static final double LEVEL_SCORE=0x1p40;
     private static int compare(LodNodeKey a,double ad,LodNodeKey b,double bd){
-        int order=Integer.compare(b.level(),a.level());if(order==0)order=Double.compare(ad,bd);
+        int order=Double.compare(ad,bd);
         if(order==0)order=Integer.compare(a.x(),b.x());if(order==0)order=Integer.compare(a.y(),b.y());
         return order==0?Integer.compare(a.z(),b.z()):order;
     }
