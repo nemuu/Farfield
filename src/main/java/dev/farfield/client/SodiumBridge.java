@@ -12,7 +12,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 /** Integration with the pinned Sodium 0.9.2 renderer, independent of its GPU backend. */
@@ -27,14 +30,49 @@ public final class SodiumBridge {
 
     private SodiumBridge() {}
 
-    /** Called when Sodium installs or removes a built section. */
-    public static void sectionReadinessChanged(int chunkX,int chunkZ) {
+    private static final AtomicLong SECTION_EVENTS=new AtomicLong(),READINESS_EVENTS=new AtomicLong();
+    /** Sodium section state calls seen, and those forwarded as readiness changes (diagnostic). */
+    public static long sectionEvents(){return SECTION_EVENTS.get();}
+    public static long readinessEvents(){return READINESS_EVENTS.get();}
+
+    /**
+     * Called when Sodium installs or removes a built section. farfield.readinessTransitionsOnly (default on, read per
+     * call): only a change of its built state is forwarded; re-meshing a built section while flying otherwise
+     * invalidated its whole column and re-queried Sodium for every tile above it, frame after frame.
+     */
+    public static void sectionReadinessChanged(int chunkX,int sectionY,int chunkZ,boolean builtChanged,boolean built) {
+        SECTION_EVENTS.incrementAndGet();
+        if(builtChanged)setBuilt(chunkX,sectionY,chunkZ,built);
+        if(!builtChanged&&!"false".equalsIgnoreCase(System.getProperty("farfield.readinessTransitionsOnly")))return;
+        READINESS_EVENTS.incrementAndGet();
         READINESS_REVISION.incrementAndGet();
         if(CHANGED_COUNT.incrementAndGet()>MAX_CHANGED_COLUMNS) {
             CHANGED_COUNT.decrementAndGet();CHANGED_OVERFLOW.set(true);return;
         }
         CHANGED_COLUMNS.add(((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ));
     }
+
+    /**
+     * Built sections per chunk column, section Y -128..127 as four longs. Sodium's isSectionReady is exactly "the
+     * section exists and isBuilt()", and every change of that state passes setRenderState/clearRenderState (delete()
+     * clears through clearRenderState), so this mirror answers readiness without Sodium's per-section map lookups.
+     */
+    private static final Map<Long,long[]> BUILT=new HashMap<>();
+    private static final AtomicLong VERIFY_MISMATCHES=new AtomicLong(),VERIFY_READS=new AtomicLong();
+    public static long readinessVerifyMismatches(){return VERIFY_MISMATCHES.get();}
+    public static long readinessVerifyReads(){return VERIFY_READS.get();}
+    private static long column(int chunkX,int chunkZ){return ((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ);}
+    private static void setBuilt(int chunkX,int sectionY,int chunkZ,boolean built){
+        int bit=sectionY+128;if(bit<0||bit>=256)return;
+        synchronized(BUILT){
+            long key=column(chunkX,chunkZ);long[] words=BUILT.get(key);
+            if(words==null){if(!built)return;words=new long[4];BUILT.put(key,words);}
+            if(built)words[bit>>>6]|=1L<<(bit&63);
+            else{words[bit>>>6]&=~(1L<<(bit&63));if((words[0]|words[1]|words[2]|words[3])==0)BUILT.remove(key);}
+        }
+    }
+    /** farfield.readinessBitmap (default on, read per call); false queries Sodium per section as before. */
+    static boolean bitmapReadiness(){return !"false".equalsIgnoreCase(System.getProperty("farfield.readinessBitmap"));}
 
     public record ReadinessChanges(boolean all,Set<Long> columns) {}
 
@@ -146,9 +184,27 @@ public final class SodiumBridge {
         public int[] rawSectionMasks(int chunkX, int chunkZ, int minSectionY) {
             int[] masks = new int[4];
             if (renderer == null) return masks;
+            int first = Math.max(minSectionY, worldMinY);
+            int last = Math.min(minSectionY + 127, worldMaxY);
+            if (bitmapReadiness()) {
+                synchronized (BUILT) {
+                    long[] words = BUILT.get(column(chunkX, chunkZ));
+                    if (words != null) for (int sectionY = Math.max(first, -128); sectionY <= Math.min(last, 127); sectionY++) {
+                        int bit = sectionY + 128;
+                        if ((words[bit >>> 6] & (1L << (bit & 63))) != 0) { int out = sectionY - minSectionY; masks[out >>> 5] |= 1 << (out & 31); }
+                    }
+                }
+                if (!Boolean.getBoolean("farfield.readinessVerify")) return masks;
+                VERIFY_READS.incrementAndGet();
+                if (!Arrays.equals(masks, queriedMasks(chunkX, chunkZ, minSectionY, first, last))) VERIFY_MISMATCHES.incrementAndGet();
+                return masks;
+            }
+            return queriedMasks(chunkX, chunkZ, minSectionY, first, last);
+        }
+
+        private int[] queriedMasks(int chunkX, int chunkZ, int minSectionY, int first, int last) {
+            int[] masks = new int[4];
             try {
-                int first = Math.max(minSectionY, worldMinY);
-                int last = Math.min(minSectionY + 127, worldMaxY);
                 for (int sectionY = first; sectionY <= last; sectionY++) {
                     if (renderer.isSectionReady(chunkX, sectionY, chunkZ)) {
                         int bit = sectionY - minSectionY;

@@ -963,6 +963,8 @@ public final class LodRenderer implements AutoCloseable {
         result.put("indirectDrawLimit", Integer.toUnsignedLong(
                 RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount()));
         result.put("tileReadinessHits", tileReadinessHits);
+        result.put("sodiumSectionEvents", dev.farfield.client.SodiumBridge.sectionEvents());
+        result.put("sodiumReadinessEvents", dev.farfield.client.SodiumBridge.readinessEvents());
         result.put("tileReadinessMisses", tileReadinessMisses);
         result.put("gpuPartCount", gpuPartCount);
         result.putAll(sceneInputs.stats());
