@@ -22,7 +22,7 @@ public final class TerrainWorkExecutor {
      */
     public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
-            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,2,2},
+            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",2),1,WORKERS),2},
             new int[]{16,32,64,Math.max(8,ENCODE_IN_FLIGHT)},250_000_000L);
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}

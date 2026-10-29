@@ -39,6 +39,10 @@ public final class WorldDatabase implements AutoCloseable {
      */
     static final boolean WRITE_BEHIND=!"false".equalsIgnoreCase(System.getProperty("farfield.writeBehind"));
     private static final long WRITE_BEHIND_BYTES=Math.max(16L,Long.getLong("farfield.writeBehindMiB",256L))*1024*1024;
+    /** farfield.dbMaxOpenFiles: RocksDB table-reader handles kept open (-1 keeps every SST open). */
+    static final int MAX_OPEN_FILES=Integer.getInteger("farfield.dbMaxOpenFiles",64);
+    /** farfield.metadataPrefetch (default on): window scans warm their per-key metadata with one sorted MultiGet. */
+    public static final boolean METADATA_PREFETCH=!"false".equalsIgnoreCase(System.getProperty("farfield.metadataPrefetch"));
     /** Newest value not yet written to RocksDB; a null value marks a deletion. */
     private record Pending(byte[] value,long sequence) {}
     /** One map per family in RocksDB's default order, unsigned bytes. */
@@ -68,7 +72,7 @@ public final class WorldDatabase implements AutoCloseable {
                 // With only 64 file handles, the default 64 table-cache shards can
                 // evict colliding hot SST readers on every metadata lookup. This
                 // database has one I/O owner; share the same bounded table capacity.
-                .setMaxBackgroundJobs(2).setMaxOpenFiles(64).setTableCacheNumshardbits(0).setMaxTotalWalSize(64L*1024*1024);
+                .setMaxBackgroundJobs(2).setMaxOpenFiles(MAX_OPEN_FILES).setTableCacheNumshardbits(0).setMaxTotalWalSize(64L*1024*1024);
         reads=new ReadOptions().setVerifyChecksums(true);
         RocksDB opened=null;
         try{
@@ -150,6 +154,26 @@ public final class WorldDatabase implements AutoCloseable {
         if(cache){var value=metadataReads.get(key);if(value!=null)return value.data();}
         try{readCount++;var value=db.get(handle(family),reads,key);if(cache)metadataReads.put(key,value);return value;}
         catch(RocksDBException failure){throw new IOException("Cannot read "+family,failure);}
+    }
+    /**
+     * Loads absent META cache entries with one native MultiGet, so the point reads that follow hit the read cache.
+     * Keys the overlay holds stay uncached, exactly as get() leaves them.
+     */
+    public void prefetchMetadata(List<byte[]> keys)throws IOException{
+        ensureOpen();
+        if(Boolean.getBoolean("farfield.disableMetadataCache"))return;
+        var misses=new ArrayList<byte[]>(keys.size());
+        var overlayMeta=overlay==null?null:overlay.get(Family.META.ordinal());
+        for(byte[] key:keys){
+            if(key.length>256||overlayMeta!=null&&overlayMeta.containsKey(key)||metadataReads.get(key)!=null)continue;
+            misses.add(key);
+        }
+        if(misses.isEmpty())return;
+        try{
+            var values=db.multiGetAsList(reads,Collections.nCopies(misses.size(),handle(Family.META)),misses);
+            readCount+=misses.size();
+            for(int i=0;i<misses.size();i++)metadataReads.put(misses.get(i),values.get(i));
+        }catch(RocksDBException failure){throw new IOException("Cannot read "+Family.META,failure);}
     }
     public Batch newBatch(){ensureOpen();var batch=new Batch();batches.add(batch);return batch;}
     public final class Batch implements AutoCloseable {

@@ -140,7 +140,8 @@ final class TerrainCache {
     private long prefetchRequested,prefetchUsed,prefetchCancelled;
     private final SnapshotBudget prefetchBytes=new SnapshotBudget(8L*1024*1024,TerrainWorkExecutor.memoryBudget());
     private final SnapshotBudget geometryCacheBytes=new SnapshotBudget(32L*1024*1024,TerrainWorkExecutor.memoryBudget());
-    private final java.util.concurrent.atomic.AtomicLong geometrySaveNoBudget=new java.util.concurrent.atomic.AtomicLong(),geometrySaveLaneFull=new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong geometrySaveNoBudget=new java.util.concurrent.atomic.AtomicLong(),geometrySaveLaneFull=new java.util.concurrent.atomic.AtomicLong(),
+            geometrySaveZeroFace=new java.util.concurrent.atomic.AtomicLong();
     private final dev.farfield.client.cache.GeometryWriteback geometryWriteback=new dev.farfield.client.cache.GeometryWriteback(
             error->FarField.LOGGER.warn("Cannot complete rebuildable geometry writeback",error));
     private final dev.farfield.client.cache.CheckpointWriteback checkpointWrites=new dev.farfield.client.cache.CheckpointWriteback(
@@ -2654,12 +2655,13 @@ final class TerrainCache {
                         ||liveNativeCoverage.ready(key)||pendingJobs.contains(key)||failedLoads.contains(key),
                 key->loadEligible(key,view),key->savedView==null||savedView.visible(key));
         Set<LodNodeKey> savedSet=saved.isEmpty()?Set.of():new HashSet<>(saved);
-        int admission=Math.max(saved.size(),cacheHits>=128&&cacheHits>cacheMisses*8?256:Math.max(16,TerrainWorkExecutor.meshRemainingCapacity()));
+        int admission=Math.max(saved.size(),cacheHits>=128&&cacheHits>cacheMisses*CACHE_WARM_RATIO?256:Math.max(16,TerrainWorkExecutor.meshRemainingCapacity()));
         // pendingJobs bounds outstanding loads. A full ordinary owner queue (often wakeups) no
         // longer stops admission: overflow loads continue through the owner's read turns.
         int limit = Math.min(admission,slots);
         if(!memoryPressure.optionalAllowed())limit=Math.min(limit,8);
-        if (limit == 0) return;
+        preloadPasses++;preloadPendingSum+=pendingJobs.size();preloadLimitSum+=limit;if(publicationPressure)preloadPressured++;
+        if (limit == 0) {preloadZeroLimit++;return;}
         var bootstrap=preloadBootstrap;
         // A complete coarse cut does not finish progressive reads. Only a plan
         // without remaining candidates can declare this lane idle.
@@ -2676,16 +2678,20 @@ final class TerrainCache {
         for(var it=gpuRequests.iterator();it.hasNext()&&scanned<128;){
             var key=it.next();it.remove();scanned++;
             if(cpuLoadSatisfied(key)&&!refreshingResidents.contains(key))continue;
-            rotate.add(key);if(loadEligible(key,view))candidates.add(key);
+            // The read itself drops keys outside the load window; admitting them only spent slots (~40 per tick, forever).
+            rotate.add(key);if(session.window!=null&&session.window.includes(key)&&loadEligible(key,view))candidates.add(key);else gpuRequestsOutsideWindow++;
             if(System.nanoTime()>=scanDeadline)break;
         }
         gpuRequests.addAll(rotate);
+        int cursorScans=0;boolean cursorEnded=false;
         for(int i=0;i<2048&&candidates.size()<256&&System.nanoTime()<scanDeadline;i++){
-            var key=preloadCursor.next();if(key==null)break;scanned++;
-            if(!streamingKeys.contains(key)&&!bootstrap.contains(key)&&!refreshingResidents.contains(key))continue;
-            if(publicationPressure&&!desiredKeys.contains(key)&&!bootstrap.contains(key)&&!refreshingResidents.contains(key))continue;
-            if(loadEligible(key,view))candidates.add(key);
+            var key=preloadCursor.next();if(key==null){cursorEnded=true;break;}scanned++;cursorScans++;
+            if(!streamingKeys.contains(key)&&!bootstrap.contains(key)&&!refreshingResidents.contains(key)){cursorNotWanted++;continue;}
+            if(publicationPressure&&!desiredKeys.contains(key)&&!bootstrap.contains(key)&&!refreshingResidents.contains(key)){cursorPressureSkipped++;continue;}
+            if(loadEligible(key,view))candidates.add(key);else {cursorIneligible++;cursorIneligibleBy[ineligibleReason(key,view)]++;}
         }
+        cursorScanned+=cursorScans;if(cursorEnded)cursorPassEnds++;else if(cursorScans>=2048)cursorScanCapped++;else if(candidates.size()<256)cursorDeadlines++;
+        preloadCandidatesSum+=candidates.size();
         if(!publicationPressure)for(var key:prefetchKeys)if(loadEligible(key,view))candidates.add(key);
         preloadScanned+=scanned;
         var loadRanks=new HashMap<LodNodeKey,Double>();
@@ -2710,7 +2716,7 @@ final class TerrainCache {
             }
             admitted.add(key);if(admitted.size()==limit||System.nanoTime()>=hintDeadline)break;
         }
-        var requested=List.copyOf(admitted);
+        var requested=List.copyOf(admitted);preloadAdmittedSum+=requested.size();
         var unadmitted=new ArrayList<LodNodeKey>();
         var savedRetry=new ArrayList<LodNodeKey>();
         for(var key:candidates)if(!admitted.contains(key)&&!budgetDeferred.contains(key)){
@@ -2731,15 +2737,36 @@ final class TerrainCache {
     /** Refill drained publication space instead of retaining an eight-per-tick throttle
      * throughout the upload queue's hysteresis band. Eight critical reads can still
      * make progress at a full queue; memory pressure keeps the previous low limit. */
+    /** farfield.pendingLoads (default 512): accepted geometry loads kept in flight until publication. */
+    static final int PENDING_LOADS=Math.clamp(Integer.getInteger("farfield.pendingLoads",512),64,4096);
     static int preloadSlots(boolean publicationPressure,int backlog,int pending,boolean optionalAllowed){
         int limit=publicationPressure?(int)Math.clamp(512L-backlog-pending,8L,64L):256;
         if(!optionalAllowed)limit=Math.min(limit,8);
-        return Math.max(0,Math.min(limit,512-pending));
+        return Math.max(0,Math.min(limit,PENDING_LOADS-pending));
     }
 
     private static boolean samePreloadArea(HierarchySelector.View a,HierarchySelector.View b){
         return a!=null&&b!=null&&a.nearChunks()==b.nearChunks()&&a.distanceChunks()==b.distanceChunks()&&a.maxLevel()==b.maxLevel()
                 &&Math.floor(a.x()/16)==Math.floor(b.x()/16)&&Math.floor(a.y()/16)==Math.floor(b.y()/16)&&Math.floor(a.z()/16)==Math.floor(b.z()/16);
+    }
+    // Diagnostic admission counters (cumulative): where each preload pass's scan and slots went.
+    private long preloadPasses,preloadZeroLimit,preloadPressured,preloadPendingSum,preloadLimitSum,preloadCandidatesSum,preloadAdmittedSum;
+    private long cursorScanned,cursorNotWanted,cursorPressureSkipped,cursorIneligible,cursorPassEnds,cursorScanCapped,cursorDeadlines;
+    private final long[] cursorIneligibleBy=new long[9];
+    private long gpuRequestsOutsideWindow;
+    /**
+     * Cache hits per miss at which preload admits 256 per tick instead of the mesh queue's remaining capacity
+     * (farfield.cacheWarmRatio). At 8 a reload with 3.6 hits per miss admitted ~72 per tick for its whole load;
+     * pending jobs, per-slice decode limits and work leases still bound miss-heavy work.
+     */
+    static final long CACHE_WARM_RATIO=Math.max(1,Long.getLong("farfield.cacheWarmRatio",2L));
+    private static final String[] INELIGIBLE={"outsideView","satisfied","refreshNoDisk","pending","failed","budget","feedback","building","native"};
+    /** Diagnostic: first loadEligible condition that rejects the key (columns pending fold into native). */
+    private int ineligibleReason(LodNodeKey key,HierarchySelector.View view){
+        if(!inViewRoot(key,view))return 0;if(cpuLoadSatisfied(key)&&!refreshingResidents.contains(key))return 1;
+        if(refreshingResidents.contains(key)&&!diskKeys.contains(key))return 2;if(pendingJobs.contains(key))return 3;
+        if(failedLoads.contains(key))return 4;if(budgetDeferred.contains(key))return 5;if(debugAwaitingFeedback.contains(key))return 6;
+        if(session.versions.containsKey(key))return 7;return 8;
     }
     private boolean loadEligible(LodNodeKey key,HierarchySelector.View view){
         if(!inViewRoot(key,view)||cpuLoadSatisfied(key)&&!refreshingResidents.contains(key))return false;
@@ -2785,11 +2812,28 @@ final class TerrainCache {
         public void run(){loadSliceJob(current,List.of(key),0,skipGeometry);}
     }
     /** Preserve batch publication/meshing while selecting the current visible frontier. */
+    /**
+     * Visible reads per owner turn (farfield.readBatch). Each turn also runs writeback, checkpoint, live and
+     * publication steps (~2.4 ms); at 8 keys per turn a cache-warm reload read ~2,200 nodes per second while each
+     * key took ~0.07 ms. The slice's 4 ms bound still yields to the rest of the turn.
+     */
+    static final int READ_BATCH=Math.clamp(Integer.getInteger("farfield.readBatch",32),1,128);
+    /**
+     * farfield.readTurnMillis (default 8; 0 keeps one batch): each owner turn keeps reading visible batches for this long.
+     * At one 32-key batch per turn, reads advanced only as fast as turns did, and a single window-scan or writeback
+     * turn costs tens of milliseconds, so a warm reload left ~250 accepted reads queued behind an idle mesh lane.
+     */
+    static final long READ_TURN_NANOS=Math.clamp(Long.getLong("farfield.readTurnMillis",8L),0L,50L)*1_000_000L;
     private void readVisibleTurn(){
+        long started=System.nanoTime();
+        do readVisibleBatch();
+        while(System.nanoTime()-started<READ_TURN_NANOS&&!visibleReads.isEmpty()&&TerrainWorkExecutor.meshRemainingCapacity()>=READ_BATCH);
+    }
+    private void readVisibleBatch(){
         var first=visibleReads.poll();if(first==null)return;
         if(!(first instanceof NodeRead read)){first.run();return;}
         var keys=new ArrayList<LodNodeKey>();keys.add(read.key);
-        for(int i=1;i<8;i++){
+        for(int i=1;i<READ_BATCH;i++){
             var next=visibleReads.poll();if(next==null)break;
             if(next instanceof NodeRead node&&node.current==read.current&&node.skipGeometry==read.skipGeometry)keys.add(node.key);
             else {readContinuations.add(next);}
@@ -2808,8 +2852,13 @@ final class TerrainCache {
         var failed=new HashSet<LodNodeKey>();
         var decoding=new HashSet<LodNodeKey>();
         int end=from;
+        try{
+            var slice=all.subList(from,Math.min(all.size(),from+READ_BATCH));
+            current.storage.prefetchLoads(slice);
+            if(!skipGeometry)current.geometry.prefetch(slice);
+        }catch(IOException|RuntimeException ignored){}// the point reads below report real failures per key
         for(;end<all.size();end++) {
-            if(end>from&&(end-from>=8||System.nanoTime()-sliceStarted>=4_000_000L))break;
+            if(end>from&&(end-from>=READ_BATCH||System.nanoTime()-sliceStarted>=4_000_000L))break;
             var key=all.get(end);
             if(!wanted(current,key)){current.staleJobs.incrementAndGet();continue;}
             current.loadStages.put(key,"GEOMETRY_READ");
@@ -3026,8 +3075,15 @@ final class TerrainCache {
     }
 
     /** Encoding is CPU work; only bounded, immutable compressed records enter the I/O queue. */
+    /**
+     * farfield.cacheZeroFace (default on): a solid node with no visible faces also gets a geometry page. Its source is
+     * not air, so no empty marker covers it, and without a page every warm reload re-decoded and re-meshed thousands of
+     * them on the serial owner. Reads of zero-face pages were always supported.
+     */
+    static final boolean CACHE_ZERO_FACE=!"false".equalsIgnoreCase(System.getProperty("farfield.cacheZeroFace"));
     private void queueGeometrySave(Session current,RenderTile tile,long sourceStamp,long derivedVersion){
-        if(tile.mesh().quadCount()==0||!GeometryPageStore.enabled()||current.cancelled||diskUsage.overBudget())return;
+        if(tile.mesh().quadCount()==0){geometrySaveZeroFace.incrementAndGet();if(!CACHE_ZERO_FACE)return;}
+        if(!GeometryPageStore.enabled()||current.cancelled||diskUsage.overBudget())return;
         long reservation=262144L+tile.mesh().quadCount()*256L+VoxelMemory.estimatedBytes(tile.mesh());
         var lease=SnapshotLease.tryAcquire(geometryCacheBytes,reservation);if(lease==null){geometrySaveNoBudget.incrementAndGet();return;}
         var cpuProof=dev.farfield.client.cache.CpuGeometryResidency.Proof.of(tile,current.materialGeneration);
@@ -3546,7 +3602,12 @@ final class TerrainCache {
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
         result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
         if(session!=null)result.putAll(session.sourcePages.stats());
-        result.putAll(sharedFacts.stats());result.putAll(geometryWriteback.stats());result.put("geometrySaveNoBudget",geometrySaveNoBudget.get());result.put("geometrySaveLaneFull",geometrySaveLaneFull.get());result.put("geometryCacheWorkBytes",geometryCacheBytes.used());result.put("prefetchWorkBytes",prefetchBytes.used());result.put("prefetchRequested",prefetchRequested);result.put("prefetchUsed",prefetchUsed);result.put("prefetchCancelled",prefetchCancelled);
+        result.putAll(sharedFacts.stats());result.putAll(geometryWriteback.stats());result.put("geometrySaveNoBudget",geometrySaveNoBudget.get());
+        result.put("preloadPasses",preloadPasses);result.put("preloadZeroLimit",preloadZeroLimit);result.put("preloadPressured",preloadPressured);
+        result.put("preloadPendingSum",preloadPendingSum);result.put("preloadLimitSum",preloadLimitSum);result.put("preloadCandidatesSum",preloadCandidatesSum);result.put("preloadAdmittedSum",preloadAdmittedSum);
+        result.put("cursorScanned",cursorScanned);result.put("cursorNotWanted",cursorNotWanted);result.put("cursorPressureSkipped",cursorPressureSkipped);result.put("cursorIneligible",cursorIneligible);
+        result.put("cursorPassEnds",cursorPassEnds);result.put("cursorScanCapped",cursorScanCapped);result.put("cursorDeadlines",cursorDeadlines);result.put("gpuRequestsOutsideWindow",gpuRequestsOutsideWindow);
+        for(int i=0;i<INELIGIBLE.length;i++)result.put("cursorIneligible."+INELIGIBLE[i],cursorIneligibleBy[i]);result.put("geometrySaveLaneFull",geometrySaveLaneFull.get());result.put("geometrySaveZeroFace",geometrySaveZeroFace.get());result.put("geometryCacheWorkBytes",geometryCacheBytes.used());result.put("prefetchWorkBytes",prefetchBytes.used());result.put("prefetchRequested",prefetchRequested);result.put("prefetchUsed",prefetchUsed);result.put("prefetchCancelled",prefetchCancelled);
         result.put("buildWorkBytes",TerrainWorkExecutor.memoryBudget().used());result.put("buildWorkers",TerrainWorkExecutor.workers());
         result.put("buildPeakWorkBytes",TerrainWorkExecutor.memoryBudget().peak());
         result.put("buildWorkByteLimit",TerrainWorkExecutor.memoryBudget().limit());
@@ -3723,7 +3784,7 @@ final class TerrainCache {
             PerformanceMetrics.end(PerformanceMetrics.Stage.IO_QUEUE_WAIT,submitted);
             try{job.run();}finally{
                 try{readVisibleTurn();}catch(Throwable failure){FarField.LOGGER.error("Visible terrain read failed",failure);}
-                dev.farfield.client.cache.IoTurn.drain(essentialIo,4,2_000_000L,failure->FarField.LOGGER.error("Required terrain completion failed",failure));
+                dev.farfield.client.cache.IoTurn.drain(essentialIo,ESSENTIAL_BATCH,2_000_000L,failure->FarField.LOGGER.error("Required terrain completion failed",failure));
                 // Geometry reads can keep the ordinary queue full for many seconds. Give
                 // accepted remote facts one turn without bypassing the database owner.
                 remoteIo.step();
@@ -3746,9 +3807,16 @@ final class TerrainCache {
         return remoteIo.offer(job,()->submit(()->{}));
     }
     /** Accepted CPU tasks must be able to settle even when the ordinary I/O queue is full. */
+    /**
+     * Required completions run per owner turn (farfield.essentialBatch, was 4); the 2 ms bound still applies. Every
+     * cache-hit decode returns here; a wakeup turn is only submitted when none is queued. Measured alone this did not
+     * shorten a warm reload (28.1 s vs 25.6-27.4 s); it removes no-op turns that repeat writeback/checkpoint steps.
+     */
+    static final int ESSENTIAL_BATCH=Math.clamp(Integer.getInteger("farfield.essentialBatch",64),1,1024);
     private void submitEssential(Runnable job){
         essentialIo.add(job);
-        submit(()->{}); // A full queue already has an owner which drains required work in finally.
+        // A queued turn drains essentials in its finally and resubmits while any remain.
+        if(worker.getQueue().isEmpty())submit(()->{});
     }
     /** Covers corruption discovered by metadata checks and failed scans as well as normal load/save paths. */
     private void publishStorageChanges(Session current){

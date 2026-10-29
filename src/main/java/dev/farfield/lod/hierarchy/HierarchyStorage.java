@@ -142,6 +142,8 @@ public final class HierarchyStorage implements AutoCloseable {
         var keys=records.listKeys();keys.addAll(remoteCoverage);if(previews!=null)keys.addAll(previews.keys());keys.removeIf(k->k.level()>maxLevel||blockedKeys.contains(k)||exterior(k));return Set.copyOf(withExteriorChildren(keys));
     }
     public WindowScan scanWindow(StreamingWindow window){return new WindowScan(window);}
+    /** One batched metadata read for the stamp checks the following node loads repeat per key. */
+    public void prefetchLoads(Collection<LodNodeKey> keys)throws IOException{if(WorldDatabase.METADATA_PREFETCH)records.prefetchLoads(keys);}
     public boolean containsColumn(int x,int z,int minY,int height)throws IOException{
         for(int y=minY>>4;y<(minY+height)>>4;y++)if(!isKnown(new LodNodeKey(0,x,y,z)))return false;return true;
     }
@@ -560,7 +562,8 @@ public final class HierarchyStorage implements AutoCloseable {
     /** Bounded key-only pages and coordinate seeks; no payload reads outside the requested window. */
     public final class WindowScan implements AutoCloseable {
         private final StreamingWindow window;
-        private final TreeSet<LodNodeKey> keys;
+        // Unordered until it first exceeds MAX_KNOWN_NODES; only trimming needs the priority order.
+        private Set<LodNodeKey> keys=new HashSet<>();
         private final Set<LodNodeKey> batch=new HashSet<>();
         private final Iterator<LodNodeKey> previewScan=previewKeys().iterator();
         private int level,scanned,minX,maxX,minY,maxY,minZ,maxZ;
@@ -568,7 +571,26 @@ public final class HierarchyStorage implements AutoCloseable {
         private String lastError="";
         private byte[] after;
         private boolean done;
-        private WindowScan(StreamingWindow window){this.window=Objects.requireNonNull(window);keys=new TreeSet<>(window.priority());level=Math.min(maxLevel,window.maxLevel());startLevel();}
+        private WindowScan(StreamingWindow window){this.window=Objects.requireNonNull(window);level=Math.min(maxLevel,window.maxLevel());startLevel();}
+        /** Keeps the MAX_KNOWN_NODES nearest keys by window priority, dropping the rest from this batch. */
+        private void trim(){
+            if(keys.size()<=StreamingWindow.MAX_KNOWN_NODES)return;
+            if(!(keys instanceof TreeSet<LodNodeKey>)){var ordered=new TreeSet<>(window.priority());ordered.addAll(keys);keys=ordered;}
+            var ordered=(TreeSet<LodNodeKey>)keys;
+            while(ordered.size()>StreamingWindow.MAX_KNOWN_NODES){var removed=ordered.pollLast();batch.remove(removed);omitted++;}
+        }
+        /** The in-window nodes (and parents) this page's loop will probe, up to its first coordinate jump. */
+        private void prefetch(List<byte[]> page)throws IOException{
+            var probes=new LinkedHashSet<LodNodeKey>();
+            for(byte[] encoded:page){
+                LodNodeKey key;
+                try{key=records.node(encoded);}catch(IOException|IllegalArgumentException bad){continue;}
+                if(key.x()>maxX||key.y()<minY||key.y()>maxY||key.z()<minZ||key.z()>maxZ)break;
+                if(!window.includes(key)||exterior(key))continue;
+                probes.add(key);if(key.level()<maxLevel)probes.add(key.parent());
+            }
+            records.prefetchProbes(probes);
+        }
         private int coordinate(double block,int span){return (int)Math.max(Integer.MIN_VALUE/span,Math.min(Integer.MAX_VALUE/span,Math.floor(block/span)));}
         private void startLevel(){
             if(level<0){done=true;return;}
@@ -589,6 +611,7 @@ public final class HierarchyStorage implements AutoCloseable {
             while(!done&&spent<budget){
                 var page=records.scanKeys(records.levelPrefix(level),after,Math.min(128,budget-spent));
                 if(page.keys().isEmpty()){spent++;nextLevel();continue;}
+                if(WorldDatabase.METADATA_PREFETCH)prefetch(page.keys());
                 boolean jumped=false;
                 for(byte[] encoded:page.keys()){
                     spent++;scanned++;after=encoded;
@@ -608,7 +631,6 @@ public final class HierarchyStorage implements AutoCloseable {
                         if(covered)continue;
                         keys.add(key);batch.add(key);
                         for(var empty:withExteriorChildren(List.of(key)))if(!empty.equals(key)){keys.add(empty);batch.add(empty);}
-                        if(keys.size()>StreamingWindow.MAX_KNOWN_NODES){var removed=keys.pollLast();batch.remove(removed);omitted++;}
                     }catch(IOException bad){failures++;lastError=bad.toString();}
                 }
                 if(!jumped&&page.complete())nextLevel();
@@ -619,7 +641,7 @@ public final class HierarchyStorage implements AutoCloseable {
                 if(window.includes(key)&&contains(key)){var added=withExteriorChildren(List.of(key));keys.addAll(added);batch.addAll(added);}
             }
             for(var repaired:withExteriorChildren(repairedKeys))if(window.includes(repaired)){keys.add(repaired);batch.add(repaired);}
-            while(keys.size()>StreamingWindow.MAX_KNOWN_NODES){var removed=keys.pollLast();batch.remove(removed);omitted++;}
+            trim();
             return enumerationComplete()&&upperRepairs.isEmpty();
         }
         /** Existing keys are indexed even while live updates keep adding parent repairs. */

@@ -87,6 +87,12 @@ public final class GeometryPageStore {
     }
     private byte[] key(LodNodeKey node){return ByteBuffer.allocate(prefix.length+13).put(prefix).put(WorldDatabase.nodeKey(node)).array();}
     private byte[] manifestKey(LodNodeKey node){return ByteBuffer.allocate(prefix.length+14).put((byte)'g').put(key(node)).array();}
+    /** Warms the manifest reads read() makes for these nodes with one batched lookup. */
+    public void prefetch(Collection<LodNodeKey> nodes)throws IOException{
+        if(!enabled()||!WorldDatabase.METADATA_PREFETCH||nodes.isEmpty())return;
+        var keys=new ArrayList<byte[]>(nodes.size());for(var node:nodes)keys.add(manifestKey(node));
+        db.prefetchMetadata(keys);
+    }
     public boolean contains(LodNodeKey node,RenderTile.CacheStamp stamp)throws IOException{
         byte[] metadata=db.get(WorldDatabase.Family.META,manifestKey(node));if(metadata==null||metadata.length!=HEADER)return false;
         var header=ByteBuffer.wrap(metadata);

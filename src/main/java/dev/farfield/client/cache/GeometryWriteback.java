@@ -8,7 +8,11 @@ import java.util.function.Consumer;
 
 /** Serial I/O owner; encoded payloads retain their existing byte leases until completion. */
 public final class GeometryWriteback {
-    private static final int MAX_PENDING=128;
+    /**
+     * farfield.writebackPending (default 4096). Every queued write already holds its encoded bytes under the caller's
+     * geometry-cache lease, which bounds memory; at 128 a warm reload discarded thousands of small zero-face pages.
+     */
+    public static final int MAX_PENDING=Math.clamp(Integer.getInteger("farfield.writebackPending",4096),1,65536);
     @FunctionalInterface public interface Current { boolean valid()throws IOException; }
     private record Write(GeometryPageStore store,LodNodeKey key,long source,long derived,
                          GeometryPageStore.Encoded encoded,Current current,Runnable release,Runnable saved) {}

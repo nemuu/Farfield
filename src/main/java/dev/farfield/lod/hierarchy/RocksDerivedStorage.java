@@ -126,6 +126,20 @@ public final class RocksDerivedStorage implements AutoCloseable {
         if (key.length != prefix.length + 13) throw new IOException("Invalid derived node key");
         return WorldDatabase.nodeFromKey(Arrays.copyOfRange(key, prefix.length, key.length));
     }
+    /** Warms the stamp, node-stamp and remote-receipt reads contains() and remoteReceipt() make for these nodes. */
+    void prefetchProbes(Collection<LodNodeKey> nodes) throws IOException {
+        if(nodes.isEmpty())return;
+        var keys=new ArrayList<byte[]>(nodes.size()*3);
+        for(var node:nodes){keys.add(stampKey(node));keys.add(WorldDatabase.nodeStampKey(node));keys.add(remoteKey(node));}
+        db().prefetchMetadata(keys);
+    }
+    /** Warms the empty-flag, stamp, node-stamp and content-version reads a node load makes. */
+    void prefetchLoads(Collection<LodNodeKey> nodes) throws IOException {
+        if(nodes.isEmpty())return;
+        var keys=new ArrayList<byte[]>(nodes.size()*4);
+        for(var node:nodes){keys.add(emptyKey(node));keys.add(stampKey(node));keys.add(WorldDatabase.nodeStampKey(node));keys.add(contentKey(node));}
+        db().prefetchMetadata(keys);
+    }
     WorldDatabase.KeyPage scanKeys(byte[] scanPrefix, byte[] after, int budget) throws IOException {
         return db().scanKeys(WorldDatabase.Family.DERIVED, scanPrefix, after, budget);
     }
