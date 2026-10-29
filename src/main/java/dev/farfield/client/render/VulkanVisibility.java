@@ -46,7 +46,13 @@ final class VulkanVisibility implements AutoCloseable {
         boolean dispatched, finalStage, cached, shadowTimed, postTimed,orderedIndexed,orderedCompacted,progressiveRefresh,feedbackWritten;
         /** Set by the renderer before dispatch: this frame draws its first-stage cut without a prepass. */
         boolean singleStage;
-        NativeBuffer indexedCommands;
+        /**
+         * Set by the renderer before dispatch: the first stage draws only nodes that passed their last own-depth test
+         * and a late stage culls the rest against the depth those draws wrote. lateDrawn: this frame has late commands
+         * to draw (also on reuse of such a frame); drawLate routes drawCount to them while the renderer draws that set.
+         */
+        boolean temporal,lateDrawn,drawLate;
+        NativeBuffer indexedCommands,indexedLate;
         Frame(Slot slot, int count, int nodeCount, int batches, double x, double y, double z,
               boolean transitionsEnabled,boolean orderedCommandsRequired,int serial,int timeMillis,
               long sceneEpoch,boolean cached,int visibleDistanceBlocks) {
@@ -67,7 +73,7 @@ final class VulkanVisibility implements AutoCloseable {
     private static final int REQUEST_CAPACITY=16384, STAT_BYTES=80, QUEUE_LEVELS=GpuHierarchy.ROOT_LEVEL+2;
     private Set<LodNodeKey> recentlyDrawn=Set.of();
     private final TableImage image=new TableImage();
-    private long drawFeedbackTotal,firstStageQuads,finalStageQuads;
+    private long drawFeedbackTotal,firstStageQuads,finalStageQuads,lateStageQuads,lateStages;
     private long lastDrawFeedback;
     Set<LodNodeKey> recentlyDrawn(){return recentlyDrawn;}
     private final VulkanDevice device;
@@ -88,7 +94,7 @@ final class VulkanVisibility implements AutoCloseable {
     private final Slot[] slots=new Slot[6];
     private final BoundedRequestQueue<LodNodeKey> feedback=new BoundedRequestQueue<>(REQUEST_CAPACITY);
     private NativeBuffer pyramid;
-    private NativeBuffer history;
+    private NativeBuffer history,visibility;
     private int historyCapacity,frameSerial;
     private boolean resetHistory=true;
     private final long clockOrigin=System.nanoTime();
@@ -147,7 +153,8 @@ final class VulkanVisibility implements AutoCloseable {
         long createdSampler=0;
         try {
             hi=new ComputePipeline(device,fusedHiZ?"hiz_fused.comp":"hiz.comp",new int[]{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},32);
-            int[] types=new int[14]; Arrays.fill(types,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            // Bindings 0-14 of traverse.comp; 14 is the per-node visible-last flags.
+            int[] types=new int[15]; Arrays.fill(types,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             types[10]=types[11]=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             traverse=new ComputePipeline(device,"traverse.comp",types,96);
             gather=new ComputePipeline(device,"gather_ordered.comp",new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -270,13 +277,14 @@ final class VulkanVisibility implements AutoCloseable {
         }
         ensureHistory(topology.nodeSpan());
         slot.timing=timings==null?null:timings.beginFrame(slotIndex);
-        NativeBuffer indexed=null;
+        NativeBuffer indexed=null,indexedLate=null;
         if(quadIndexingEnabled&&indirectCount&&!quadIndexingFailed) {
             indexableCandidates=indexEligibility.update(cachedCandidates,
                     candidate->VulkanQuadIndexing.supported(candidate.vertexCount,candidate.firstVertex));
             if(indexableCandidates)try {
                 if(quadIndexing==null)quadIndexing=new VulkanQuadIndexing(device);
                 indexed=quadIndexing.storage(slot,candidates.size());
+                indexedLate=quadIndexing.storage(slot.lateKey,candidates.size());
             } catch(RuntimeException|LinkageError failure) {
                 quadIndexingFailed=true;
                 FarField.LOGGER.warn("FarField indexed quad adapter unavailable; retaining triangle commands",failure);
@@ -300,7 +308,7 @@ final class VulkanVisibility implements AutoCloseable {
         currentFrame=new Frame(slot,candidates.size(),topology.nodeSpan(),batches,cameraX,cameraY,cameraZ,
                 transitionsEnabled,orderedCommandsRequired,++frameSerial,(int)((now-clockOrigin)/1_000_000L),
                 sceneEpoch,cached,visibleDistanceBlocks);
-        currentFrame.indexedCommands=indexed;
+        currentFrame.indexedCommands=indexed;currentFrame.indexedLate=indexed==null?null:indexedLate;
         currentFrame.progressiveRefresh=progressive;
         slot.feedbackFrameStarted=now;
         if(currentFrame.timing()!=null) {
@@ -316,17 +324,23 @@ final class VulkanVisibility implements AutoCloseable {
             if(frame!=null)frame.cached=false;
             return false;
         }
-        frame.dispatched=true;frame.finalStage=frame.slot.cachedFinal;cachedFrames++;
+        frame.dispatched=true;frame.finalStage=frame.slot.cachedFinal;frame.lateDrawn=frame.slot.lateValid;cachedFrames++;
         return true;
     }
     boolean dispatch(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform) {
         if(frame!=null)frame.cached=false;
         if(frame!=null&&frame.slot.fence!=null)return false;
-        return execute(frame,depth,projection,transform,false);
+        return execute(frame,depth,projection,transform,FIRST_STAGE);
     }
     boolean dispatchFinal(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform) {
-        return frame.dispatched && execute(frame,depth,projection,transform,true);
+        return frame.dispatched && execute(frame,depth,projection,transform,FINAL_STAGE);
     }
+    /** Late stage of a temporal frame: cull the rest of its first-stage cut against the depth its first draws wrote. */
+    boolean dispatchLate(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform) {
+        return frame.dispatched && frame.temporal && !frame.finalStage && execute(frame,depth,projection,transform,LATE_STAGE);
+    }
+    /** The temporal split draws its two command sets with GPU-written counts only. */
+    boolean temporalSupported(){return indirectCount;}
     boolean supportsSubmissions(){return submissions!=null;}
     boolean sortTranslucency(Frame frame,byte[] centers,int count,org.joml.Matrix4f view) {
         if(submissions==null||frame==null||frame!=currentFrame||!frame.dispatched
@@ -519,9 +533,13 @@ final class VulkanVisibility implements AutoCloseable {
     void setTransitionsEnabled(boolean enabled){
         if(transitionsEnabled!=enabled){transitionsEnabled=enabled;invalidateCachedFrames();}
     }
-    private boolean execute(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform,boolean second) {
+    /** traverse.comp stages (push constant options.y): full traversal, own-depth refinement of a drawn cut, temporal late cull. */
+    private static final int FIRST_STAGE=0,FINAL_STAGE=1,LATE_STAGE=2;
+    private boolean execute(Frame frame,GpuTextureView depth,GpuBufferSlice projection,GpuBufferSlice transform,int stage) {
         if(closed || frame==null || !(depth instanceof VulkanGpuTextureView view)
                 || !(projection.buffer() instanceof VulkanGpuBuffer) || !(transform.buffer() instanceof VulkanGpuBuffer)) return false;
+        // Both later stages read depth this frame's own draws wrote and re-test only the queued first-stage cut.
+        boolean second=stage!=FIRST_STAGE,late=stage==LATE_STAGE;
         int w=view.getWidth(0),h=view.getHeight(0); if(w<=0 || h<=0) return false;
         frame.slot.orderedCache.clear();
         ensurePyramid(w,h);
@@ -553,25 +571,30 @@ final class VulkanVisibility implements AutoCloseable {
                 int roots=frame.slot.rootCount;
                 headers.putInt(0,(roots+63)/64); headers.putInt(12,roots);
                 vkCmdUpdateBuffer(command,frame.slot.control.vkBuffer(),0,headers);
-            } else {
+            } else if(!late) {
                 // Preserve native-depth pruning counters and the exact selected queue.
                 // Only final visible/compacted totals replace their pre-depth values.
                 vkCmdFillBuffer(command,frame.slot.stats.vkBuffer(),12,4,0);
                 vkCmdFillBuffer(command,frame.slot.stats.vkBuffer(),40,4,0);
                 vkCmdFillBuffer(command,frame.slot.stats.vkBuffer(),64,4,0);
             }
-            vkCmdFillBuffer(command,frame.slot.control.vkBuffer(),QUEUE_LEVELS*16L,(long)frame.batches*4,0);
-            // Indirect-count draws consume only the compact prefix written by
-            // traversal. The zero-command fallback still needs a full clear.
-            if(!indirectCount) vkCmdFillBuffer(command,frame.slot.commands.vkBuffer(),0,(long)frame.count*16,0);
-            if(frame.orderedCommandsRequired)
-                vkCmdFillBuffer(command,frame.slot.ordered.vkBuffer(),0,(long)frame.count*16,0);
+            // The late stage appends to this frame's first-stage commands, ordered entries and feedback.
+            // Every other dispatch restarts both command sets; a refined cut leaves no late commands.
+            if(!late) {
+                vkCmdFillBuffer(command,frame.slot.control.vkBuffer(),QUEUE_LEVELS*16L,(long)frame.batches*4,0);
+                vkCmdFillBuffer(command,frame.slot.control.vkBuffer(),lateCountOffset(frame.slot,0),(long)frame.batches*4,0);
+                // Indirect-count draws consume only the compact prefix written by
+                // traversal. The zero-command fallback still needs a full clear.
+                if(!indirectCount) vkCmdFillBuffer(command,frame.slot.commands.vkBuffer(),0,(long)frame.count*16,0);
+                if(frame.orderedCommandsRequired)
+                    vkCmdFillBuffer(command,frame.slot.ordered.vkBuffer(),0,(long)frame.count*16,0);
+            }
             barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                     VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
             VulkanGpuTimings.Ticket timing=frame.timing();
-            VulkanGpuTimings.Stage hiStage=second?VulkanGpuTimings.Stage.FINAL_HIZ:VulkanGpuTimings.Stage.INITIAL_HIZ;
-            VulkanGpuTimings.Stage treeStage=second?VulkanGpuTimings.Stage.FINAL_TRAVERSAL:VulkanGpuTimings.Stage.INITIAL_TRAVERSAL;
+            VulkanGpuTimings.Stage hiStage=late?VulkanGpuTimings.Stage.LATE_HIZ:second?VulkanGpuTimings.Stage.FINAL_HIZ:VulkanGpuTimings.Stage.INITIAL_HIZ;
+            VulkanGpuTimings.Stage treeStage=late?VulkanGpuTimings.Stage.LATE_TRAVERSAL:second?VulkanGpuTimings.Stage.FINAL_TRAVERSAL:VulkanGpuTimings.Stage.INITIAL_TRAVERSAL;
             if(timing!=null) timing.beginCompute(command,hiStage);
             buildHiZ(command,view,stack);
             if(timing!=null) {
@@ -579,14 +602,15 @@ final class VulkanVisibility implements AutoCloseable {
                 timing.beginCompute(command,treeStage);
             }
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,traversalPipeline.pipeline);
-            var writes=VkWriteDescriptorSet.calloc(14,stack);
+            var writes=VkWriteDescriptorSet.calloc(15,stack);
             NativeBuffer[] buffers={frame.slot.nodes,frame.slot.candidates,frame.slot.parts,frame.slot.queue,
-                    frame.slot.control,frame.slot.commands,frame.slot.ordered,frame.slot.stats,frame.slot.requests,pyramid};
+                    frame.slot.control,late?frame.slot.lateCommands:frame.slot.commands,frame.slot.ordered,frame.slot.stats,frame.slot.requests,pyramid};
             for(int i=0;i<10;i++) bufferDescriptor(writes.get(i),i,buffers[i],0,buffers[i].size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
             bufferDescriptor(writes.get(10),10,(VulkanGpuBuffer)projection.buffer(),projection.offset(),64,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,stack);
             bufferDescriptor(writes.get(11),11,(VulkanGpuBuffer)transform.buffer(),transform.offset(),64,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,stack);
             bufferDescriptor(writes.get(12),12,history,0,history.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
             bufferDescriptor(writes.get(13),13,frame.slot.transitions,0,frame.slot.transitions.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            bufferDescriptor(writes.get(14),14,visibility,0,visibility.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
             KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,traversalPipeline.layout,0,writes);
             int first=second?GpuHierarchy.ROOT_LEVEL+1:0,last=second?first:GpuHierarchy.ROOT_LEVEL;
             for(int level=first;level<=last;level++) {
@@ -597,20 +621,23 @@ final class VulkanVisibility implements AutoCloseable {
                         .putFloat((float)(frame.cameraX-cx)).putFloat((float)(frame.cameraY-cy)).putFloat((float)(frame.cameraZ-cz))
                         .putFloat(screenPixels*screenPixels/((float)w*h))
                         .putInt((diagnosticsEnabled?1:0)|(frame.orderedCommandsRequired?2:0)
-                                |(Boolean.getBoolean("farfield.disableOpaqueFacing")?4:0)|(ALWAYS_DESCEND_UNDERLAY?8:0)|(QUEUE_LEVELS<<8))
-                        .putInt(second?1:0).putInt(frame.timeMillis).putInt(frame.serial)
+                                |(Boolean.getBoolean("farfield.disableOpaqueFacing")?4:0)|(ALWAYS_DESCEND_UNDERLAY?8:0)
+                                |(frame.temporal&&stage==FIRST_STAGE?16:0)|(QUEUE_LEVELS<<8))
+                        .putInt(stage).putInt(frame.timeMillis).putInt(frame.serial)
                         .putFloat(frame.transitionsEnabled?LodHandoff.SPLIT_AREA_FACTOR:1)
                         .putFloat(frame.transitionsEnabled?LodHandoff.MERGE_AREA_FACTOR:1)
                         .putFloat(frame.transitionsEnabled?LodHandoff.DURATION_MILLIS:0)
                         .putFloat(LodHandoff.REQUEST_INTERVAL_MILLIS)
-                        .putFloat(frame.visibleDistanceBlocks).putFloat(hizBias()).putFloat(0).putFloat(0).flip();
+                        .putFloat(frame.visibleDistanceBlocks).putFloat(hizBias()).putFloat(frame.slot.batchCapacity).putFloat(0).flip();
                 vkCmdPushConstants(command,traversalPipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,push);
                 vkCmdDispatchIndirect(command,frame.slot.control.vkBuffer(),level*16L);
                 barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                         VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
             }
-            if(frame.indexedCommands!=null)quadIndexing.convert(command,frame.slot.commands,frame.indexedCommands,frame.count,frame.slot.control,frame.batches,stack);
+            if(late){if(frame.indexedLate!=null)quadIndexing.convert(command,frame.slot.lateCommands,frame.indexedLate,frame.count,frame.slot.control,
+                    frame.batches,(int)(lateCountOffset(frame.slot,0)/4),stack);}
+            else if(frame.indexedCommands!=null)quadIndexing.convert(command,frame.slot.commands,frame.indexedCommands,frame.count,frame.slot.control,frame.batches,stack);
             barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|VK_PIPELINE_STAGE_HOST_BIT
@@ -623,9 +650,15 @@ final class VulkanVisibility implements AutoCloseable {
             check(vkEndCommandBuffer(command),"finish tree command buffer");
         }
         encoder.execute(command);
+        dispatches+=(fusedHiZ?(levels+3)/4:levels)+(second?1:GpuHierarchy.ROOT_LEVEL+1);
+        if(late) {
+            // Same published cut, now with late commands: reuse draws both until a refinement replaces them.
+            frame.lateDrawn=true;frame.slot.lateValid=true;frame.feedbackWritten=true;lateStages++;
+            return true;
+        }
+        frame.slot.lateValid=false;frame.lateDrawn=false;
         frame.dispatched=true; frame.finalStage=second;frame.feedbackWritten=true;
         if(!second)frame.slot.requestsReady=true;
-        dispatches+=(fusedHiZ?(levels+3)/4:levels)+(second?1:GpuHierarchy.ROOT_LEVEL+1);
         // A single-stage frame is drawn from this cut. Publish it (cachedFinal=false) so a still camera reuses
         // it and refines it once against its own depth; otherwise every such frame missed the cache.
         if(second||frame.progressiveRefresh||frame.singleStage) {
@@ -665,14 +698,19 @@ final class VulkanVisibility implements AutoCloseable {
     }
     boolean drawCount(Frame frame,RenderPass pass,int batch,int first,int maximum,boolean indexed) {
         if(!indirectCount || maximum>maxDrawsPerBatch) return false;
+        boolean late=frame.drawLate;
+        if(late&&!frame.lateDrawn)throw new IllegalStateException("No late commands for this frame");
+        long counter=late?lateCountOffset(frame.slot,batch):drawCountOffset(batch);
         if(indexed) {
-            if(frame.indexedCommands==null)throw new IllegalStateException("Missing indexed commands");
-            VulkanIndirectCount.drawIndexed(pass,frame.indexedCommands.slice(first*20L,maximum*20L),maximum,
-                    frame.slot.control,drawCountOffset(batch));indexedDraws++;
-        } else VulkanIndirectCount.draw(pass,frame.slot.commands.slice(first*16L,maximum*16L),maximum,
-                frame.slot.control,drawCountOffset(batch));
+            NativeBuffer commands=late?frame.indexedLate:frame.indexedCommands;
+            if(commands==null)throw new IllegalStateException("Missing indexed commands");
+            VulkanIndirectCount.drawIndexed(pass,commands.slice(first*20L,maximum*20L),maximum,frame.slot.control,counter);indexedDraws++;
+        } else VulkanIndirectCount.draw(pass,(late?frame.slot.lateCommands:frame.slot.commands).slice(first*16L,maximum*16L),maximum,
+                frame.slot.control,counter);
         indirectCountDraws++; return true;
     }
+    /** Late-stage visible counters follow the first-stage block, one batch capacity further. */
+    static long lateCountOffset(Slot slot,int batch){return drawCountOffset(batch)+slot.batchCapacity*4L;}
     void bindQuadIndices(RenderPass pass){quadIndexing.bind(pass);}
     /** The visible counters follow every traversal/selected-cut dispatch header. */
     static long drawCountOffset(int batch) {
@@ -731,7 +769,8 @@ final class VulkanVisibility implements AutoCloseable {
             if(slot.requestsReady){handoffsStarted+=Integer.toUnsignedLong(b.getInt(52));
                 hysteresisHolds=Integer.toUnsignedLong(b.getInt(56));throttledRequests+=Integer.toUnsignedLong(b.getInt(60));}
             drawFeedbackTotal=Integer.toUnsignedLong(b.getInt(64));
-            if(diagnosticsEnabled){firstStageQuads=Integer.toUnsignedLong(b.getInt(68));finalStageQuads=Integer.toUnsignedLong(b.getInt(72));}
+            if(diagnosticsEnabled){firstStageQuads=Integer.toUnsignedLong(b.getInt(68));finalStageQuads=Integer.toUnsignedLong(b.getInt(72));
+                lateStageQuads=Integer.toUnsignedLong(b.getInt(76));}
             drawn=(int)Math.min(drawFeedbackTotal,slot.nodeCapacity);
         }
         if(requested>0&&slot.requestsReady)streamingActiveUntil=System.nanoTime()+2_000_000_000L;
@@ -812,6 +851,7 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("drawFeedbackTruncated",topology!=null&&drawFeedbackTotal>topology.nodeSpan()),Map.entry("contentLod",false),
                 Map.entry("queuedStreamingRequests",feedback.size()),Map.entry("requestCapacity",REQUEST_CAPACITY),
                 Map.entry("progressiveRefreshes",progressiveRefreshes),Map.entry("singleStageFrames",singleStageFrames),Map.entry("cachedCutRefinements",cachedCutRefinements),
+                Map.entry("lateStages",lateStages),Map.entry("lateStageQuads",lateStageQuads),
                 Map.entry("refinementMetric","projected-node-area"),
                 Map.entry("reuseMissSlot",reuseMissSlot),Map.entry("reuseMissHandoff",reuseMissHandoff),
                 Map.entry("reuseMissRefresh",reuseMissRefresh),
@@ -832,6 +872,7 @@ final class VulkanVisibility implements AutoCloseable {
     private void ensureHistory(int nodes){
         boolean grow=history==null||historyCapacity<nodes;
         if(!grow&&!resetHistory)return;
+        ensureVisibility(grow?Math.max(64,Integer.highestOneBit(Math.max(1,nodes-1))<<1):historyCapacity,resetHistory);
         int capacity=grow?Math.max(64,Integer.highestOneBit(Math.max(1,nodes-1))<<1):historyCapacity;
         NativeBuffer next=grow?NativeBuffer.create(device,capacity*48L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false):history;
         NativeBuffer previous=history;
@@ -850,6 +891,27 @@ final class VulkanVisibility implements AutoCloseable {
             check(vkEndCommandBuffer(command),"initialize handoff history");
         }catch(RuntimeException|Error failure){if(grow)next.close();throw failure;}
         encoder.execute(command);history=next;historyCapacity=capacity;resetHistory=false;
+        if(previous!=null&&previous!=next)previous.close();
+    }
+    /** One visible-last flag per node slot, sized with the history table; growth keeps flags, a history reset clears them. */
+    private void ensureVisibility(int capacity,boolean reset){
+        long bytes=capacity*4L;
+        if(visibility!=null&&visibility.size()>=bytes&&!reset)return;
+        NativeBuffer next=visibility!=null&&visibility.size()>=bytes?visibility
+                :NativeBuffer.create(device,bytes,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);
+        NativeBuffer previous=visibility;
+        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        try(MemoryStack stack=MemoryStack.stackPush()){
+            barrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+            long preserved=previous==null||reset||previous==next?0:previous.size();
+            vkCmdFillBuffer(command,next.vkBuffer(),preserved,next.size()-preserved,0);
+            if(preserved>0)vkCmdCopyBuffer(command,previous.vkBuffer(),next.vkBuffer(),VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(preserved));
+            barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
+            check(vkEndCommandBuffer(command),"initialize visibility flags");
+        }catch(RuntimeException|Error failure){if(next!=previous)next.close();throw failure;}
+        encoder.execute(command);visibility=next;
         if(previous!=null&&previous!=next)previous.close();
     }
     private void ensurePyramid(int w,int h) {
@@ -879,11 +941,16 @@ final class VulkanVisibility implements AutoCloseable {
         if(submissions!=null)submissions.close();
         if(pyramid!=null) pyramid.close();
         if(history!=null)history.close();
+        if(visibility!=null)visibility.close();
         encoder.queueForDestroy(()->{hizPipeline.destroy();traversalPipeline.destroy();orderedGatherPipeline.destroy();orderedCompactPipeline.destroy();vkDestroySampler(device.vkDevice(),sampler,null);});
     }
     private final class Slot implements AutoCloseable {
         VulkanSubmission.Slot submission;
-        NativeBuffer nodes,candidates,parts,queue,control,commands,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction;
+        NativeBuffer nodes,candidates,parts,queue,control,commands,lateCommands,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction;
+        /** Identity of this slot's late indexed command storage in the shared quad-index adapter. */
+        final Object lateKey=new Object();
+        /** The cut last published from this slot also has late commands (a temporal frame not yet refined). */
+        boolean lateValid;
         int[] submittedOrder;
         int submittedOrderCount;
         final OrderedDrawCache orderedCache=new OrderedDrawCache();
@@ -919,8 +986,11 @@ final class VulkanVisibility implements AutoCloseable {
             candidates=NativeBuffer.create(device,partCapacity*32L,GpuBuffer.USAGE_MAP_WRITE,true);
             parts=NativeBuffer.create(device,partIndexCapacity*4L,GpuBuffer.USAGE_MAP_WRITE,true);
             queue=NativeBuffer.create(device,nodeCapacity*QUEUE_LEVELS*4L,GpuBuffer.USAGE_MAP_WRITE,true);
-            control=NativeBuffer.create(device,QUEUE_LEVELS*16L+batchCapacity*4L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            // Two counter blocks: first/final-stage commands, then late-stage commands (lateCountOffset).
+            control=NativeBuffer.create(device,QUEUE_LEVELS*16L+batchCapacity*8L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
             commands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            lateCommands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            lateValid=false;
             ordered=NativeBuffer.create(device,64,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
             sorted=NativeBuffer.create(device,64,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
             sortedIndices=NativeBuffer.create(device,64,GpuBuffer.USAGE_MAP_WRITE,true);
@@ -989,7 +1059,8 @@ final class VulkanVisibility implements AutoCloseable {
             submittedOrder=null;
             orderedCache.clear();
             if(submission!=null){submission.close();submission=null;}
-            for(NativeBuffer b:new NativeBuffer[]{nodes,candidates,parts,queue,control,commands,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
+            for(NativeBuffer b:new NativeBuffer[]{nodes,candidates,parts,queue,control,commands,lateCommands,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
+            lateCommands=null;lateValid=false;
             ranges=compaction=null;
         }
         @Override public void close(){if(fence!=null){fence.close();fence=null;}closeBuffers();}

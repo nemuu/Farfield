@@ -25,7 +25,8 @@ final class VulkanGpuTimings implements AutoCloseable {
         OIT_TRANSMITTANCE("oitTransmittance"), OIT_ACCUMULATION("oitAccumulation"),
         TRANSLUCENT_SORT("translucentSort"), ORDERED_GATHER("orderedGather"),
         SHADOW_COMMANDS("shadowCommands"), SHADOW_DRAW("shadowDraw"),
-        WORLD_FRAME_SPAN("worldThroughFrameEnd"), POST_FRAME_SPAN("postTranslucentThroughFrameEnd");
+        WORLD_FRAME_SPAN("worldThroughFrameEnd"), POST_FRAME_SPAN("postTranslucentThroughFrameEnd"),
+        LATE_HIZ("lateHiZ"), LATE_TRAVERSAL("lateTraversal"), OPAQUE_LATE("opaqueLate");
 
         final String label;
         Stage(String label) { this.label = label; }

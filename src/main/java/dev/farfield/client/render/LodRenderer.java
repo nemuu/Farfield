@@ -351,6 +351,19 @@ public final class LodRenderer implements AutoCloseable {
     private boolean secondPassOcclusionEnabled = !Boolean.getBoolean("farfield.disableSecondPassOcclusion");
     /** farfield.motionPrepass keeps the depth prepass and second cull on every frame that misses the reuse cache. */
     private static final boolean MOTION_PREPASS = Boolean.getBoolean("farfield.motionPrepass");
+    /**
+     * farfield.temporalOcclusion (default on, read per frame; false restores single-stage moving frames): a frame drawn
+     * from its first-stage cut draws only nodes that passed their last own-depth test, culls the rest against the depth
+     * those draws wrote, then draws the newly visible. Without it a moving frame has native-depth occlusion only and
+     * draws buried far terrain. Paired turning A/B: opaque 0.956 -> 0.655 ms, world 1.66 -> 1.39 ms, late cull 0.08 ms.
+     */
+    private static boolean temporalOcclusion(){return !"false".equalsIgnoreCase(System.getProperty("farfield.temporalOcclusion"));}
+    /** Draws the late-stage commands of a temporal frame after its first-stage commands. */
+    private void drawLateOpaque(LevelRenderState state,RenderPass pass,PreparedFrame frame){
+        var gpu=frame.gpuFrame();if(gpu==null||!gpu.lateDrawn)return;
+        gpu.drawLate=true;
+        try{drawFrame(state,pass,SurfacePass.OPAQUE);}finally{gpu.drawLate=false;}
+    }
     private boolean staticReuseEnabled = true;
     private boolean framePayloadCacheEnabled = !Boolean.getBoolean("farfield.disableFramePayloadCache");
     private String gpuFallbackReason = "not initialized";
@@ -1794,7 +1807,8 @@ public final class LodRenderer implements AutoCloseable {
             if(depth!=null && gpuVisibility.canReuse(frame.gpuFrame(),depth) && (!computeAo||ssao.reuse(depth))) {
                 if(computeAo)ssaoPath="reused";
                 long start=System.nanoTime();
-                try {drawFrame(event.getLevelRenderState(),event.getRenderPass(),SurfacePass.OPAQUE);}
+                try {drawFrame(event.getLevelRenderState(),event.getRenderPass(),SurfacePass.OPAQUE);
+                    drawLateOpaque(event.getLevelRenderState(),event.getRenderPass(),frame);}
                 finally {drawNanosLastFrame+=System.nanoTime()-start;}
                 if(!frame.gpuFrame().finalStage)VulkanPassHooks.afterClose(event.getRenderPass(),descriptor->{
                     long refineStart=System.nanoTime();
@@ -1817,7 +1831,11 @@ public final class LodRenderer implements AutoCloseable {
                     // draws its first-stage cut. SSAO needs this frame's depth before opaque, so with SSAO on
                     // the prepass stays: AO computed from the previous frame's depth flickered while turning.
                     boolean singleStage = !MOTION_PREPASS && !computeAo;
-                    if (frame.gpuFrame() != null) frame.gpuFrame().singleStage = singleStage;
+                    if (frame.gpuFrame() != null) {
+                        frame.gpuFrame().singleStage = singleStage;
+                        frame.gpuFrame().temporal = !computeAo && (singleStage || frame.gpuFrame().progressiveRefresh)
+                                && gpuVisibility != null && gpuVisibility.temporalSupported() && temporalOcclusion();
+                    }
                     boolean dispatched = frame.gpuFrame() != null && gpuVisibility != null
                             && gpuVisibility.dispatch(frame.gpuFrame(), descriptor.depthAttachment().textureView(), projection, frame.transform());
                     if(dispatched&&(frame.gpuFrame().progressiveRefresh||singleStage)) {
@@ -1828,6 +1846,13 @@ public final class LodRenderer implements AutoCloseable {
                                 .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
                             drawFrame(event.getLevelRenderState(),color,SurfacePass.OPAQUE);
                         }
+                        // Temporal split: the first draws covered only last-visible nodes. Cull the rest of this
+                        // cut against the depth they and native terrain wrote, then draw what became visible.
+                        if(frame.gpuFrame().temporal&&gpuVisibility.dispatchLate(frame.gpuFrame(),descriptor.depthAttachment().textureView(),projection,frame.transform()))
+                            try(RenderPass late=RenderSystem.getDevice().createCommandEncoder()
+                                    .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
+                                drawLateOpaque(event.getLevelRenderState(),late,frame);
+                            }
                         if(computeAo)ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(),projection,ssaoStrength/100.0f,frame.gpuFrame().timing())?"computed":"dispatch-skipped";
                         drawNanosLastFrame+=System.nanoTime()-start;
                         return;
@@ -2218,7 +2243,7 @@ public final class LodRenderer implements AutoCloseable {
                 && frame.translucentQuads() == 0) return;
         VulkanGpuTimings.Ticket timing = frame.gpuFrame() == null ? null : frame.gpuFrame().timing();
         VulkanGpuTimings.Stage timingStage = switch (surface) {
-            case OPAQUE -> VulkanGpuTimings.Stage.OPAQUE;
+            case OPAQUE -> frame.gpuFrame() != null && frame.gpuFrame().drawLate ? VulkanGpuTimings.Stage.OPAQUE_LATE : VulkanGpuTimings.Stage.OPAQUE;
             case PRE_DEPTH -> VulkanGpuTimings.Stage.PRE_DEPTH;
             case OPAQUE_HDR -> VulkanGpuTimings.Stage.OPAQUE;
             case PRE_DEPTH_HDR -> VulkanGpuTimings.Stage.PRE_DEPTH;
@@ -2330,6 +2355,14 @@ public final class LodRenderer implements AutoCloseable {
                 bindGeometry(pass, batch.vertices());
                 if (gpuCommands && gpuVisibility.drawCount(frame.gpuFrame(), pass, batchIndex, batch.first(), batch.count(),indexedQuads)) {
                     drawCalls++;
+                    // Translucent batches of a temporal frame include its late-stage parts in the same pass;
+                    // its late opaque parts are drawn by drawLateOpaque after the late cull.
+                    var gpu=frame.gpuFrame();
+                    if(passMask==2&&gpu.lateDrawn&&!gpu.drawLate){
+                        gpu.drawLate=true;
+                        try{if(gpuVisibility.drawCount(gpu,pass,batchIndex,batch.first(),batch.count(),indexedQuads))drawCalls++;}
+                        finally{gpu.drawLate=false;}
+                    }
                     continue;
                 }
                 if (canIndirect && features.multiDrawIndirect()) {

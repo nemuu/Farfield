@@ -22,13 +22,17 @@ struct History { ivec4 identity; uvec4 state; uvec4 tracking; };
 layout(std430,set=0,binding=12) buffer Histories { History histories[]; };
 // Per instance: transition word, then the face-group quad counts the vertex shader remaps with.
 layout(std430,set=0,binding=13) writeonly buffer Transitions { uvec4 transitions[]; };
+// Per node slot: passed the last own-depth test (final or late stage). A stale or reused slot only costs efficiency.
+layout(std430,set=0,binding=14) buffer Visibility { uint visibleLast[]; };
 layout(push_constant) uniform Params {
     uvec4 dimensions; // node capacity, width, height, mip count
     ivec4 camera;     // floor(camera xyz), input queue level
     vec4 fractional;  // camera fraction xyz, squared node-pixel tolerance / viewport area
-    uvec4 options;    // bit 0 diagnostic counters, bit 1 classic draw order; second-stage flag, milliseconds, serial
+    // x: bit 0 diagnostic counters, bit 1 classic draw order, bit 4 temporal split; y: stage (0 first, 1 final, 2 late);
+    // z: milliseconds; w: serial
+    uvec4 options;
     vec4 handoff;     // split/merge area factors, fade milliseconds, request interval
-    vec4 range;       // visible radius in blocks, Hi-Z mip bias, reserved zw
+    vec4 range;       // visible radius in blocks, Hi-Z mip bias, late-stage draw counter base, reserved w
 } p;
 
 const uint NODE_MASK=2097151u,ACTIVE=256u,FINE=512u,FREEZE=1u<<31u;
@@ -168,11 +172,13 @@ void emit(uint id,Node node,uint blend) {
             draw=uvec4(quads*6u,1u,0u,c.draw.w);
             if(mask!=63u){transition|=1024u|(mask<<11u);faceCounts=packedCounts;}
         }
-        uint local=atomicAdd(control[(p.options.x>>8u)*4u+c.batch.x],1u);
+        // The late stage counts into its own block; its dispatch binds the late command buffer at binding 5.
+        uint late=p.options.y==2u?uint(p.range.z):0u;
+        uint local=atomicAdd(control[(p.options.x>>8u)*4u+late+c.batch.x],1u);
         // Each part is emitted at most once per stage; batch capacity is exact.
         if(local<c.batch.z) commands[c.batch.y+local]=draw;
-        // Diagnostic submitted quads per stage (first, final).
-        if((p.options.x&1u)!=0u) atomicAdd(stats[17u+min(p.options.y,1u)],draw.x/6u);
+        // Diagnostic submitted quads per stage (first, final, late).
+        if((p.options.x&1u)!=0u) atomicAdd(stats[17u+min(p.options.y,2u)],draw.x/6u);
         if((p.options.x&2u)!=0u) ordered[index]=draw;
         transitions[c.draw.w]=uvec4(transition,faceCounts);
         diagnostic(10u);
@@ -182,6 +188,9 @@ void selectNode(uint id,Node node,uint blend) {
     appendQueue((p.options.x>>8u)-1u,queued(id,blend));
     diagnostic(4u);
     if(node.origin.w>0) diagnostic(5u);
+    // Temporal split: only nodes that passed their last own-depth test draw now; the late
+    // stage tests the rest of this queued cut against the depth those draws wrote.
+    if((p.options.x&16u)!=0u && visibleLast[id]==0u) return;
     emit(id,node,blend);
 }
 bool childrenBusy(Node node) {
@@ -207,10 +216,12 @@ void main() {
     diagnostic(0u);
     if(p.options.y==0u) diagnostic(8u);
     float area;
-    if(!visible(node,area)) return;
+    if(!visible(node,area)) { if(p.options.y!=0u) visibleLast[id]=0u; return; }
     // The second stage only culls the exact selected node/weight pairs. It never
     // advances histories or chooses a different representation after pre-depth.
-    if(p.options.y!=0u) { emit(id,node,blend); return; }
+    if(p.options.y==1u) { visibleLast[id]=1u; emit(id,node,blend); return; }
+    // Late stage: the first stage already drew this cut's previously visible nodes; draw only the newly visible.
+    if(p.options.y==2u) { bool drawn=visibleLast[id]!=0u; visibleLast[id]=1u; if(!drawn) emit(id,node,blend); return; }
     bool ready=(node.data.z&1u)!=0u;
     bool complete=(node.data.w&255u)==255u;
     // An underlay estimate is drawn clipped (per-section fragment mask) together with its ready descendants until

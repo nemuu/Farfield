@@ -55,6 +55,11 @@ final class VulkanQuadIndexing implements AutoCloseable {
     }
     void convert(VkCommandBuffer command,VulkanVisibility.NativeBuffer source,
                  VulkanVisibility.NativeBuffer target,int count,VulkanVisibility.NativeBuffer counts,int batches,MemoryStack stack) {
+        convert(command,source,target,count,counts,batches,(int)VulkanVisibility.drawCountOffset(0)/4,stack);
+    }
+    /** counterWord: index of batch 0's visible count in {@code counts} (the late stage keeps its own block). */
+    void convert(VkCommandBuffer command,VulkanVisibility.NativeBuffer source,
+                 VulkanVisibility.NativeBuffer target,int count,VulkanVisibility.NativeBuffer counts,int batches,int counterWord,MemoryStack stack) {
         VulkanVisibility.barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
         vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
@@ -64,7 +69,7 @@ final class VulkanQuadIndexing implements AutoCloseable {
         VulkanVisibility.bufferDescriptor(writes.get(2),2,counts,0,counts.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
         KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.layout,0,writes);
         int capacity=batches>0&&batches<=65535&&count%batches==0&&!Boolean.getBoolean("farfield.fullCommandConversion")?count/batches:0;
-        vkCmdPushConstants(command,pipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,stack.ints(count,capacity,(int)VulkanVisibility.drawCountOffset(0)/4,batches));
+        vkCmdPushConstants(command,pipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,stack.ints(count,capacity,counterWord,batches));
         if(capacity!=0)vkCmdDispatch(command,batches,4,1);
         else {int groups=(count+63)/64;vkCmdDispatch(command,Math.min(groups,65535),(groups+65534)/65535,1);}
         conversions++;
