@@ -398,6 +398,13 @@ final class VulkanVisibility implements AutoCloseable {
     }
     /** farfield.alwaysDescendUnderlay restores drawing every ready descendant below an underlay regardless of its screen size. */
     private static final boolean ALWAYS_DESCEND_UNDERLAY=Boolean.getBoolean("farfield.alwaysDescendUnderlay");
+    /**
+     * farfield.hizBias (default 2, 0 = previous mip choice): how many mips finer than the node's screen span the
+     * occlusion test reads. The coarse mip let a buried node's rectangle reach ground far behind it or sky, so an
+     * offline replay of two real views culled 33% of drawn quads at 0 and 48-51% at 2. In game (still camera, paired):
+     * final quads 2.46M -> 2.00M, opaque GPU p50 0.743 -> 0.631 ms, traversal unchanged. Read per dispatch for A/B.
+     */
+    static float hizBias(){return Math.clamp(Integer.getInteger("farfield.hizBias",2),0,4);}
     private long singleStageFrames;
     private static final boolean DISABLE_COMPACTION=Boolean.getBoolean("farfield.disableOrderedCompaction");
     /** Ranges are first,end pairs: non-empty, contiguous and covering [0,count). Anything else is gathered uncompacted. */
@@ -596,7 +603,7 @@ final class VulkanVisibility implements AutoCloseable {
                         .putFloat(frame.transitionsEnabled?LodHandoff.MERGE_AREA_FACTOR:1)
                         .putFloat(frame.transitionsEnabled?LodHandoff.DURATION_MILLIS:0)
                         .putFloat(LodHandoff.REQUEST_INTERVAL_MILLIS)
-                        .putFloat(frame.visibleDistanceBlocks).putFloat(0).putFloat(0).putFloat(0).flip();
+                        .putFloat(frame.visibleDistanceBlocks).putFloat(hizBias()).putFloat(0).putFloat(0).flip();
                 vkCmdPushConstants(command,traversalPipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,push);
                 vkCmdDispatchIndirect(command,frame.slot.control.vkBuffer(),level*16L);
                 barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
