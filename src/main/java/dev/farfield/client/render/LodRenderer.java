@@ -204,6 +204,7 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     static boolean compactGeometry() { return GEOMETRY_MODE == GeometryMode.COMPACT; }
+    static boolean indexedQuadsAvailable() { return PAGED; }
 
     /** Shared bindings and vertex streams for package-authored surface programs. */
     static RenderPipeline.Builder distantPipelineBuilder(Identifier location) {
@@ -227,15 +228,6 @@ public final class LodRenderer implements AutoCloseable {
         if (compactGeometry()) {builder.withBindGroupLayout(QUAD_LAYOUT);if(PAGED)builder.withShaderDefine("LOD_PAGED_GEOMETRY");}
         else builder.withVertexBinding(0, EXPANDED_FORMAT);
         return builder;
-    }
-
-    static String distantVertexSource() {
-        var resource = id(compactGeometry() ? "shaders/core/lod_compact.vsh" : "shaders/core/lod.vsh");
-        try (var stream = Minecraft.getInstance().getResourceManager().getResourceOrThrow(resource).open()) {
-            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-        } catch (IOException failure) {
-            throw new IllegalStateException("Cannot load FarField distant geometry vertex source", failure);
-        }
     }
 
     // Node-keyed tables sized once for the known-node bound: growth rehashed 100k+ keys mid-frame while loading.
@@ -445,6 +437,11 @@ public final class LodRenderer implements AutoCloseable {
     /** Diagnostic: where prepares over 10 ms spent their time (phase totals and maxima). */
     private final SlowFrameProfile slowPrepare=new SlowFrameProfile(10_000_000L);
     private long nearRingPatches;
+    /** Horizontal radius (blocks) inside which surfaces yield to ready native sections, as last sent to the shaders. */
+    private float nativeCoverageRadius;
+    private long shaderPackShadowSkips;
+    /** Diagnostic: shader-pack opaque passes, those with a depth prepass, and frames without a GPU cull dispatch. */
+    private long shaderPackOpaquePasses, shaderPackDepthPasses, shaderPackUndispatched;
     private CachedFramePreparation cachedGpuFramePreparation;
     private GpuFrameTemplate cachedGpuFrameTemplate;
     private long staticSceneEpoch;
@@ -968,6 +965,10 @@ public final class LodRenderer implements AutoCloseable {
         result.put("tileReadinessHits", tileReadinessHits);
         result.put("slowPrepare", slowPrepare.snapshot());
         result.put("nearRingPatches", nearRingPatches);
+        result.put("shaderPackOpaquePasses", shaderPackOpaquePasses);
+        result.put("shaderPackDepthPasses", shaderPackDepthPasses);
+        result.put("shaderPackUndispatched", shaderPackUndispatched);
+        result.put("shaderPackShadowSkips", shaderPackShadowSkips);
         result.put("sodiumSectionEvents", dev.farfield.client.SodiumBridge.sectionEvents());
         result.put("sodiumReadinessEvents", dev.farfield.client.SodiumBridge.readinessEvents());
         result.put("tileReadinessMisses", tileReadinessMisses);
@@ -1923,25 +1924,32 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     /** Called after the native shader pack's opaque terrain pass has closed. The target is borrowed for this frame only. */
-    boolean drawShaderPackOpaque(LevelRenderState state, RenderTarget target, float jitterPixelsX, float jitterPixelsY,
-                                 ShaderPackBridge.Program program) {
+    // Live diagnostic switches for measuring FarField's share of a shader-pack frame (read every frame).
+    private static boolean packDistantDisabled() { return "false".equals(System.getProperty("farfield.packDistant")); }
+    boolean drawShaderPackOpaque(LevelRenderState state, RenderTarget target, ShaderPackBridge.Program program) {
+        if (packDistantDisabled()) return false;
         PreparedFrame frame = state.getRenderData(PREPARED);
         if (closed || frame == null || target.getColorTextureView() == null || target.getDepthTextureView() == null
                 || frame.generation() != generation.get() || frame.revision() != input.revision()) return false;
         int before = drawCalls;
-        uploadDistantFrame(target, jitterPixelsX, jitterPixelsY);
+        uploadDistantFrame(0, 0, 0);
         long start = System.nanoTime();
         var projection = RenderSystem.getProjectionMatrixBuffer();
         var depth = target.getDepthTextureView();
         // The package owns scene AO. Its full-scene pass will read the depth written here.
         boolean dispatched = projection != null && frame.gpuFrame() != null && gpuVisibility != null
                 && gpuVisibility.dispatch(frame.gpuFrame(), depth, projection, frame.transform());
-        if (dispatched && secondPassOcclusionEnabled) {
+        // The depth pass reuses the pack's vertex program, so its jitter and any displacement match the shading pass.
+        ShaderPackBridge.Program depthProgram = program.depthOnly();
+        if (!dispatched) shaderPackUndispatched++;
+        if (dispatched && secondPassOcclusionEnabled && depthProgram != null) {
+            shaderPackDepthPasses++;
             try (RenderPass preDepth = shaderPackPass(target)) {
-                drawFrame(state, preDepth, SurfacePass.PRE_DEPTH_HDR);
+                drawFrame(state, preDepth, SurfacePass.PRE_DEPTH_HDR, depthProgram);
             }
             gpuVisibility.dispatchFinal(frame.gpuFrame(), depth, projection, frame.transform());
         }
+        shaderPackOpaquePasses++;
         try (RenderPass opaque = shaderPackPass(target)) {
             drawFrame(state, opaque, SurfacePass.OPAQUE_HDR, program);
         } finally {
@@ -1953,14 +1961,14 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     /** Ordered translucent geometry uses the package's own target and shading program. */
-    boolean drawShaderPackTranslucent(LevelRenderState state, RenderTarget target, float jitterPixelsX, float jitterPixelsY,
-                                      ShaderPackBridge.Program program) {
+    boolean drawShaderPackTranslucent(LevelRenderState state, RenderTarget target, ShaderPackBridge.Program program) {
+        if (packDistantDisabled()) return false;
         PreparedFrame frame = state.getRenderData(PREPARED);
         if (closed || frame == null || program == null || frame.translucentQuads() == 0
                 || target.getColorTextureView() == null || target.getDepthTextureView() == null
                 || frame.generation() != generation.get() || frame.revision() != input.revision()) return false;
         int before = drawCalls;
-        uploadDistantFrame(target, jitterPixelsX, jitterPixelsY);
+        uploadDistantFrame(0, 0, 0);
         long start = System.nanoTime();
         TranslucencyPlan plan = null;
         boolean compacted = false;
@@ -1987,13 +1995,25 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     /** Light-space selection is independent of the main camera's Hi-Z command list. */
-    boolean drawShaderPackShadow(LevelRenderState state, RenderTarget target, AABB bounds, ShaderPackBridge.Program program) {
+    boolean drawShaderPackShadow(LevelRenderState state, RenderTarget target, AABB bounds,
+                                 double originX, double originY, double originZ, ShaderPackBridge.Program program) {
+        if (packDistantDisabled() || "false".equals(System.getProperty("farfield.packShadowCasters"))) return false;
+        PreparedFrame shadowFrame = state.getRenderData(PREPARED);
+        // Every distant surface inside the native radius yields to ready native sections, so a light volume within it
+        // receives no distant casters: skip the pass (two chunks of margin for the per-chunk test).
+        if (shadowFrame != null && bounds != null && !Boolean.getBoolean("farfield.packShadowInsideNative")) {
+            double inner = nativeCoverageRadius - 32, dx = Math.max(Math.abs(bounds.minX - shadowFrame.cameraX()), Math.abs(bounds.maxX - shadowFrame.cameraX())),
+                    dz = Math.max(Math.abs(bounds.minZ - shadowFrame.cameraZ()), Math.abs(bounds.maxZ - shadowFrame.cameraZ()));
+            if (inner > 0 && dx * dx + dz * dz < inner * inner) { shaderPackShadowSkips++; return false; }
+        }
         PreparedFrame frame = state.getRenderData(PREPARED);
         if (closed || frame == null || bounds == null || program == null
                 || frame.generation() != generation.get() || frame.revision() != input.revision()
                 || frame.layout().isEmpty() || target.getDepthTextureView() == null)
             return false;
         long shadowPrepareStart = System.nanoTime();
+        // Casters wholly inside the native radius only draw surfaces that yield to native sections.
+        float shadowExclusion = Boolean.getBoolean("farfield.packShadowInsideNative") ? 0f : Math.max(0f, nativeCoverageRadius - 32f);
         var features = RenderSystem.getDevice().getDeviceInfo().features();
         boolean indirectShadow = features.drawIndirect() && features.nonZeroFirstInstance()
                 && features.multiDrawIndirect();
@@ -2001,7 +2021,7 @@ public final class LodRenderer implements AutoCloseable {
                 + frame.instanceBytes() / INSTANCE_BYTES * TRANSITION_BYTES;
         boolean gpuShadow=GPU_SHADOW&&indirectShadow&&frame.gpuFrame()!=null&&gpuVisibility!=null
                 &&gpuVisibility.supportsSubmissions()&&frame.gpuFrame().count<=VulkanSubmission.MAXIMUM_PARTS
-                &&gpuVisibility.shadowCommands(frame.gpuFrame(),shadowCasters(frame),bounds);
+                &&gpuVisibility.shadowCommands(frame.gpuFrame(),shadowCasters(frame),bounds,shadowExclusion);
         ShadowPlan shadowPlan = indirectShadow ? shadowPlans.get(frame.stream()) : null;
         if(!gpuShadow) {
         if (shadowPlan == null || !shadowPlan.matches(frame, bounds, shadowCommandOffset)) {
@@ -2020,6 +2040,11 @@ public final class LodRenderer implements AutoCloseable {
                         || local.maxZ + node.z() <= bounds.minZ || local.minZ + node.z() >= bounds.maxZ)
                     continue;
                 if (!frame.activeCut().contains(node.resident().tile().key())) continue;
+                if (shadowExclusion > 0) {
+                    double farX = Math.max(Math.abs(local.minX + node.x() - frame.cameraX()), Math.abs(local.maxX + node.x() - frame.cameraX()));
+                    double farZ = Math.max(Math.abs(local.minZ + node.z() - frame.cameraZ()), Math.abs(local.maxZ + node.z() - frame.cameraZ()));
+                    if (farX * farX + farZ * farZ < (double) shadowExclusion * shadowExclusion) continue;
+                }
                 for (MeshPart part : node.resident().parts()) if ((part.layerMask() & 1) != 0) {
                     casterNodes[index] = true;
                     anyCaster = true;
@@ -2060,7 +2085,8 @@ public final class LodRenderer implements AutoCloseable {
         }
         boolean[] casterNodes = gpuShadow?null:shadowPlan.casterNodes();
         List<Batch> shadowBatches = gpuShadow?frame.batches():shadowPlan.batches();
-        uploadDistantFrame(target, 0, 0);
+        // Light-view programs expect positions relative to the integer light origin, like the loader's own casters.
+        uploadDistantFrame((float) (frame.cameraX() - originX), (float) (frame.cameraY() - originY), (float) (frame.cameraZ() - originZ));
         shaderPackShadowPrepareNanosLastFrame += System.nanoTime() - shadowPrepareStart;
         int submitted = 0;
         long start = System.nanoTime();
@@ -2166,14 +2192,15 @@ public final class LodRenderer implements AutoCloseable {
         recentDraws.observe(used,System.nanoTime()/1_000_000L);
     }
 
-    private void uploadDistantFrame(RenderTarget target, float jitterPixelsX, float jitterPixelsY) {
+    /** DistantFrame: (unused jitter xy, range in blocks, 0), then the offset added to camera-relative positions. */
+    private void uploadDistantFrame(float originX, float originY, float originZ) {
         if (distantFrameUniform == null)
             distantFrameUniform = RenderSystem.getDevice().createBuffer(() -> "FarField native package frame",
-                    GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST, 16);
+                    GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST, 32);
         try (var stack = MemoryStack.stackPush()) {
-            var bytes = stack.malloc(16).order(ByteOrder.nativeOrder());
-            bytes.putFloat(jitterPixelsX / target.width).putFloat(jitterPixelsY / target.height)
-                    .putFloat(renderDistanceBlocks).putFloat(0).flip();
+            var bytes = stack.malloc(32).order(ByteOrder.nativeOrder());
+            bytes.putFloat(0).putFloat(0).putFloat(renderDistanceBlocks).putFloat(0)
+                    .putFloat(originX).putFloat(originY).putFloat(originZ).putFloat(0).flip();
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(distantFrameUniform.slice(), bytes);
         }
     }
@@ -2288,11 +2315,14 @@ public final class LodRenderer implements AutoCloseable {
                 RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount());
         indirectActive = features.drawIndirect() && features.nonZeroFirstInstance();
         boolean gpuCommands = frame.gpuFrame() != null && frame.gpuFrame().dispatched;
-        boolean indexedQuads=PAGED&&program==null&&gpuCommands&&frame.gpuFrame().indexedCommands!=null
-                &&(surface==SurfacePass.OPAQUE||surface==SurfacePass.PRE_DEPTH||surface==SurfacePass.DEPTH_BOUNDS
+        boolean indexedSurface=program==null
+                ?surface==SurfacePass.OPAQUE||surface==SurfacePass.PRE_DEPTH||surface==SurfacePass.DEPTH_BOUNDS
                 ||surface==SurfacePass.TRANSMITTANCE||surface==SurfacePass.ACCUMULATE
                 ||surface==SurfacePass.CLASSIC&&compactedTranslucency&&sortedTranslucency!=null
-                &&!sortedTranslucency.gpuSorted()&&frame.gpuFrame().orderedIndexed);
+                &&!sortedTranslucency.gpuSorted()&&frame.gpuFrame().orderedIndexed
+                :program.indexed()!=null&&(surface==SurfacePass.OPAQUE_HDR||surface==SurfacePass.PRE_DEPTH_HDR)
+                    &&!"false".equals(System.getProperty("farfield.packIndexed"));
+        boolean indexedQuads=PAGED&&gpuCommands&&frame.gpuFrame().indexedCommands!=null&&indexedSurface;
         Frustum fallbackFrustum = null;
         if (frame.commandBytes() == 0 && !gpuCommands) {
             Matrix4f cullProjection = new Matrix4f(frame.projection());
@@ -2307,7 +2337,7 @@ public final class LodRenderer implements AutoCloseable {
         try {
             CompiledRenderPipeline pipeline = program == null ? RenderSystem.getCompiledPipeline(
                     (indexedQuads?INDEXED_PIPELINES:GEOMETRY_MODE == GeometryMode.COMPACT ? COMPACT_PIPELINES : EXPANDED_PIPELINES)[surface.ordinal()])
-                    : program.pipeline();
+                    : indexedQuads ? program.indexed() : program.pipeline();
             pass.setPipeline(pipeline);
             if(indexedQuads)gpuVisibility.bindQuadIndices(pass);
             if(pagedGeometry!=null)pagedGeometry.resetBindings();
@@ -3170,6 +3200,7 @@ public final class LodRenderer implements AutoCloseable {
 
     /** Two texels shared by the vertex and fragment shaders; only this header changes as the camera moves. */
     private void writeReadinessHeader(ByteBuffer buffer, CameraRenderState camera, float radius) {
+        nativeCoverageRadius = radius;
         buffer.order(ByteOrder.nativeOrder());
         int x = (int) Math.floor(camera.pos.x), y = (int) Math.floor(camera.pos.y), z = (int) Math.floor(camera.pos.z);
         buffer.putInt(0, x).putInt(4, y).putInt(8, z).putFloat(12, radius);

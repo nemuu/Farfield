@@ -77,6 +77,8 @@ public final class VulkanSubmission implements AutoCloseable {
         int sortCapacity,shadowCapacity,batchCapacity;
         boolean used;
         AABB shadowBounds;
+        float shadowExclusion;
+        double shadowCameraX,shadowCameraZ;
         long shadowCandidateVersion=-1;
         NativeBuffer readSource,readSorted,readCount;
         byte[] checkCenters;
@@ -146,10 +148,13 @@ public final class VulkanSubmission implements AutoCloseable {
         }
         encoder.execute(command);slot.used=true;sorts++;return true;
     }
-    boolean shadow(Slot slot,NativeBuffer candidates,long candidateVersion,SceneList<Caster> casters,int count,int batches,AABB bounds,VulkanGpuTimings.Ticket timing) {
+    /** {@code exclusion}: casters whose horizontal extent lies within this radius of the camera are skipped (0 = none). */
+    boolean shadow(Slot slot,NativeBuffer candidates,long candidateVersion,SceneList<Caster> casters,int count,int batches,AABB bounds,
+                   double cameraX,double cameraZ,float exclusion,VulkanGpuTimings.Ticket timing) {
         if(Math.max(slot.shadowCapacity,capacity(count))*80L+Math.max(slot.batchCapacity,capacity(batches))*4L+slot.sortCapacity*80L+4>SLOT_BUDGET){budgetFallbacks++;return false;}
         slot.ensureShadow(count,batches);
-        if(slot.casterVersion==casters&&slot.shadowCandidateVersion==candidateVersion&&bounds.equals(slot.shadowBounds)){slot.used=true;shadowReuses++;return true;}
+        if(slot.casterVersion==casters&&slot.shadowCandidateVersion==candidateVersion&&bounds.equals(slot.shadowBounds)
+                &&(exclusion==0?slot.shadowExclusion==0:slot.shadowExclusion==exclusion&&slot.shadowCameraX==cameraX&&slot.shadowCameraZ==cameraZ)){slot.used=true;shadowReuses++;return true;}
         if(slot.casterVersion!=casters) {
             // A fenced slot may lag several publications. Persistent-tree differences
             // include removals and avoid uploading the whole world for one changed tile.
@@ -176,14 +181,15 @@ public final class VulkanSubmission implements AutoCloseable {
             if(timing!=null)timing.beginCompute(command,VulkanGpuTimings.Stage.SHADOW_COMMANDS);
             bind(command,shadow,stack,slot.casters,candidates,slot.shadowCommands,slot.shadowCounts);
             ByteBuffer push=stack.malloc(72).order(ByteOrder.nativeOrder());
-            push.putDouble(bounds.minX).putDouble(bounds.minY).putDouble(bounds.minZ).putDouble(0)
-                    .putDouble(bounds.maxX).putDouble(bounds.maxY).putDouble(bounds.maxZ).putDouble(0).putInt(count).putInt(0).flip();
+            push.putDouble(bounds.minX).putDouble(bounds.minY).putDouble(bounds.minZ).putDouble(cameraX)
+                    .putDouble(bounds.maxX).putDouble(bounds.maxY).putDouble(bounds.maxZ).putDouble(cameraZ).putInt(count).putFloat(exclusion).flip();
             vkCmdPushConstants(command,shadow.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,push);
             dispatch(command,(count+63)/64);drawReady(command,stack);
             if(timing!=null)timing.endCompute(command,VulkanGpuTimings.Stage.SHADOW_COMMANDS);
             check(vkEndCommandBuffer(command),"finish shadow commands");
         }
-        encoder.execute(command);slot.used=true;slot.shadowBounds=bounds;slot.shadowCandidateVersion=candidateVersion;shadowDispatches++;return true;
+        encoder.execute(command);slot.used=true;slot.shadowBounds=bounds;slot.shadowCandidateVersion=candidateVersion;
+        slot.shadowExclusion=exclusion;slot.shadowCameraX=cameraX;slot.shadowCameraZ=cameraZ;shadowDispatches++;return true;
     }
     private NativeBuffer readback(NativeBuffer previous,long bytes) {
         if(previous!=null&&previous.size()>=bytes)return previous;

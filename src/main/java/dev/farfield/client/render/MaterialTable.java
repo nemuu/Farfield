@@ -146,6 +146,18 @@ final class MaterialTable implements AutoCloseable {
     static void put(ByteBuffer out, MaterialResolver.FaceMaterial material) {
         put(out,material,0,0,0);
     }
+    /** Shader-pack material flags: 1 water, 2 lava, light emission in bits 4..7. */
+    static int stateFlags(int stateId) {
+        if (stateId == 0) return 0;
+        var state = net.minecraft.world.level.block.Block.stateById(stateId);
+        int flags = state.getLightEmission() << 4;
+        if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) {
+            var fluid = state.getFluidState();
+            if (fluid.is(net.minecraft.tags.FluidTags.WATER)) flags |= 1;
+            else if (fluid.is(net.minecraft.tags.FluidTags.LAVA)) flags |= 2;
+        }
+        return flags;
+    }
     private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material,int bakeId,int extraStart,int stateId) {
         if (material == null) {
             for (int i = 0; i < BYTES_PER_FACE / 4; i++) out.putInt(0);
@@ -169,7 +181,7 @@ final class MaterialTable implements AutoCloseable {
         }
         out.putInt(flags).putFloat(material.shade()).putInt(packed).putFloat(depth);
         out.putInt(material.explicitTint() ? material.baseTint() : 0)
-                .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(stateId).putInt(0);
+                .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(stateId).putInt(stateFlags(stateId));
         out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(0).putInt(0);
     }
 

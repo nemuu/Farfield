@@ -7,13 +7,19 @@ layout(std430,binding=0) readonly buffer Casters { Caster casters[]; };
 layout(std430,binding=1) readonly buffer Candidates { Candidate candidates[]; };
 layout(std430,binding=2) writeonly buffer Commands { uvec4 commands[]; };
 layout(std430,binding=3) buffer Counts { uint counts[]; };
-layout(push_constant) uniform Params { dvec4 minimum; dvec4 maximum; uint count; } p;
+// minimum.w/maximum.w: camera x/z; exclusion: horizontal radius whose casters native terrain owns (0 = none).
+layout(push_constant) uniform Params { dvec4 minimum; dvec4 maximum; uint count; float exclusion; } p;
 void main() {
     uint index=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
     if(index>=p.count) return;
     Caster c=casters[index];
     if(c.minimum.w==0.0 || any(lessThanEqual(c.maximum.xyz,p.minimum.xyz))
             || any(greaterThanEqual(c.minimum.xyz,p.maximum.xyz))) return;
+    if(p.exclusion>0.0){
+        dvec2 camera=dvec2(p.minimum.w,p.maximum.w);
+        dvec2 far=max(abs(c.minimum.xz-camera),abs(c.maximum.xz-camera));
+        if(dot(far,far)<double(p.exclusion)*double(p.exclusion)) return;
+    }
     Candidate candidate=candidates[index];
     uint slot=atomicAdd(counts[candidate.batch.x],1u);
     // Shadow direction differs from the main view. Restore the complete sorted part.

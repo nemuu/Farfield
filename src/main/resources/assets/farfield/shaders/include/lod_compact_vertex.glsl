@@ -1,7 +1,10 @@
 
+#ifndef FARFIELD_ABI_LIBRARY
 #include <minecraft:projection.glsl>
 #include <minecraft:dynamictransforms.glsl>
 #include <minecraft:sample_lightmap.glsl>
+#endif
+#include <farfield:lod_varying_locations.glsl>
 
 layout(location = 0) in ivec3 TileOrigin;
 layout(location = 1) in uvec2 MaskInfo;
@@ -74,19 +77,20 @@ uniform usamplerBuffer MaterialFaces;
 uniform sampler2D Lightmap;
 #include <farfield:lod_camera.glsl>
 #ifdef LOD_SHADER_PACK
-layout(std140) uniform DistantFrame { vec4 DistantFrameData; };
+// DistantOrigin.xyz moves camera-relative positions into the caller's frame (a light origin for shadows).
+layout(std140) uniform DistantFrame { vec4 DistantFrameData; vec4 DistantOrigin; };
 #endif
 
-layout(location = 0) out vec4 lodColor;
-layout(location = 1) out float lodDistance;
-layout(location = 2) out vec3 lodLocalPosition;
-layout(location = 3) flat out uvec2 maskInfo;
-layout(location = 4) out float lodCylindricalDistance;
-layout(location = 5) flat out uvec3 materialInfo;
-layout(location = 6) out vec2 detailCorner;
-layout(location = 7) flat out uint lodTransition;
-layout(location = 8) out vec3 lodVertexLight;
-layout(location = 9) flat out ivec3 lodTileOrigin;
+layout(location = LOD_LOC_0) out vec4 lodColor;
+layout(location = LOD_LOC_1) out float lodDistance;
+layout(location = LOD_LOC_2) out vec3 lodLocalPosition;
+layout(location = LOD_LOC_3) flat out uvec2 maskInfo;
+layout(location = LOD_LOC_4) out float lodCylindricalDistance;
+layout(location = LOD_LOC_5) flat out uvec3 materialInfo;
+layout(location = LOD_LOC_6) out vec2 detailCorner;
+layout(location = LOD_LOC_7) flat out uint lodTransition;
+layout(location = LOD_LOC_8) out vec3 lodVertexLight;
+layout(location = LOD_LOC_9) flat out ivec3 lodTileOrigin;
 #include <farfield:corner_lighting.glsl>
 
 const int TRIANGLE_CORNERS[6] = int[6](0, 1, 2, 0, 2, 3);
@@ -127,7 +131,20 @@ vec3 gridPosition(uint packed, uint face, int corner) {
         float((packed>>15u)&31u),float((packed>>20u)&31u),float(1u<<((packed>>25u)&15u))/16.0,face,corner);
 }
 
+#ifdef FARFIELD_ABI_LIBRARY
+/**
+ * One distant vertex in loader-neutral terms. relative is camera-relative (plus DistantOrigin); light is
+ * block/sky light in 0..1; shade is the face's directional shade times captured AO, which farfieldAlbedo leaves out;
+ * flags hold FarField material flags (1 water, 2 lava, emission in bits 4..7).
+ */
+struct FarfieldVertex { vec3 relative; vec3 normal; vec2 light; float shade; uint stateId; uint flags; vec2 spriteCenter; };
+const vec3 FARFIELD_FACE_NORMALS[6] = vec3[6](vec3(-1,0,0), vec3(1,0,0), vec3(0,-1,0), vec3(0,1,0), vec3(0,0,-1), vec3(0,0,1));
+// Vanilla directional shade per face; DETAIL colors already contain it.
+const float FARFIELD_FACE_SHADE[6] = float[6](0.6, 0.6, 0.5, 1.0, 0.8, 0.8);
+FarfieldVertex farfieldVertex() {
+#else
 void main() {
+#endif
 #ifdef LOD_INDEXED_QUADS
     int quadIndex=gl_VertexIndex/4;
     int corner=gl_VertexIndex&3;
@@ -185,18 +202,19 @@ void main() {
     uvec4 camera = lodCameraBits();
     vec3 fraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relativePosition = position + vec3(TileOrigin - ivec3(camera.xyz)) - fraction;
-    vec4 viewPosition = ModelViewMat * vec4(relativePosition, 1.0);
-#ifdef LOD_PACK_SHADOW
-    gl_Position = farfieldShadowClip(relativePosition);
+#ifdef FARFIELD_ABI_LIBRARY
+    // The pack's own vertex program projects; rotation-only view space keeps the same length.
+    lodDistance = length(relativePosition);
 #else
+    vec4 viewPosition = ModelViewMat * vec4(relativePosition, 1.0);
     gl_Position = ProjMat * viewPosition;
 #ifdef LOD_SHADER_PACK
     gl_Position.xy += DistantFrameData.xy * gl_Position.w;
 #endif
+    lodDistance = length(viewPosition.xyz);
 #endif
     lodColor = vec4((second.w >> 16u) & 255u, (second.w >> 8u) & 255u,
         second.w & 255u, second.w >> 24u) / 255.0;
-    lodDistance = length(viewPosition.xyz);
     lodLocalPosition = position;
     lodTileOrigin = TileOrigin;
     maskInfo = uvec2(MaskInfo.x, MaskInfo.y & 0x3fffffffu);
@@ -224,4 +242,27 @@ void main() {
     }
 #endif
     applyCornerLighting(light);
+#ifdef FARFIELD_ABI_LIBRARY
+    FarfieldVertex result;
+    uint face = materialInfo.y;
+    bool detail = (materialInfo.z & (1u << 10u)) != 0u;
+    result.relative = relativePosition + DistantOrigin.xyz;
+    result.normal = FARFIELD_FACE_NORMALS[min(face, 5u)];
+    result.light = detail ? lodVertexLight.xy : vec2(float(light & 15u), float((light >> 4u) & 15u)) / 15.0;
+    result.shade = FARFIELD_FACE_SHADE[min(face, 5u)];
+    result.stateId = 0u;
+    result.flags = 0u;
+    result.spriteCenter = vec2(0);
+    if (materialInfo.x != 0u) {
+        int base = int(materialInfo.x) * 7;
+        if (!detail) result.shade = uintBitsToFloat(texelFetch(MaterialFaces, base + 4).y);
+        uvec4 identity = texelFetch(MaterialFaces, base + 5);
+        result.stateId = identity.z;
+        result.flags = identity.w;
+        vec4 cornersA = uintBitsToFloat(texelFetch(MaterialFaces, base));
+        vec4 cornersB = uintBitsToFloat(texelFetch(MaterialFaces, base + 1));
+        result.spriteCenter = (cornersA.xy + cornersA.zw + cornersB.xy + cornersB.zw) * 0.25;
+    }
+    return result;
+#endif
 }

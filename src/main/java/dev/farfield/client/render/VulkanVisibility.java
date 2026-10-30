@@ -366,11 +366,11 @@ final class VulkanVisibility implements AutoCloseable {
         return submissions.sort(frame.slot.submission,frame.slot.ordered,centers,count,view,frame.cameraX,frame.cameraY,frame.cameraZ,frame.timing());
     }
     int drawSorted(Frame frame,RenderPass pass,int count){return submissions.drawSorted(frame.slot.submission,pass,count);}
-    boolean shadowCommands(Frame frame,SceneList<VulkanSubmission.Caster> casters,net.minecraft.world.phys.AABB bounds) {
+    boolean shadowCommands(Frame frame,SceneList<VulkanSubmission.Caster> casters,net.minecraft.world.phys.AABB bounds,float exclusion) {
         if(submissions==null||frame==null||frame!=currentFrame||frame.slot.fence!=null)return false;
         if(frame.slot.submission==null)frame.slot.submission=submissions.slot();
         return submissions.shadow(frame.slot.submission,frame.slot.candidates,frame.slot.version,casters,frame.count,frame.batches,bounds,
-                frame.shadowTimed?null:frame.timing());
+                frame.cameraX,frame.cameraZ,exclusion,frame.shadowTimed?null:frame.timing());
     }
     int drawShadow(Frame frame,RenderPass pass,int batch,int first,int count){return submissions.drawShadow(frame.slot.submission,pass,batch,first,count);}
     Map<String,Object> submissionDiagnostics(){return submissions==null?Map.of("gpuSubmissionSupported",false):submissions.diagnostics();}

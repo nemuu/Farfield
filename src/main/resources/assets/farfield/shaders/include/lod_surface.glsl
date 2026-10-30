@@ -1,25 +1,23 @@
 #include <minecraft:texture_sampling.glsl>
 
-#ifndef FARFIELD_PACK_SHADE
+#ifndef FARFIELD_ABI_LIBRARY
 #include <minecraft:fog.glsl>
 #include <minecraft:oit.glsl>
 #include <minecraft:sample_lightmap.glsl>
-#else
-// xy: clip-space jitter; z: FarField's configured range in blocks.
-layout(std140) uniform DistantFrame { vec4 DistantFrameData; };
 #endif
+#include <farfield:lod_varying_locations.glsl>
 
-layout(location = 0) in vec4 lodColor;
-layout(location = 1) in float lodDistance;
-layout(location = 2) in vec3 lodLocalPosition;
-layout(location = 3) flat in uvec2 maskInfo;
-layout(location = 4) in float lodCylindricalDistance;
-layout(location = 5) flat in uvec3 materialInfo;
-layout(location = 6) in vec2 detailCorner;
-layout(location = 7) flat in uint lodTransition;
-layout(location = 8) in vec3 lodVertexLight;
-layout(location = 9) flat in ivec3 lodTileOrigin;
-#ifndef OIT_ALPHA_ONLY
+layout(location = LOD_LOC_0) in vec4 lodColor;
+layout(location = LOD_LOC_1) in float lodDistance;
+layout(location = LOD_LOC_2) in vec3 lodLocalPosition;
+layout(location = LOD_LOC_3) flat in uvec2 maskInfo;
+layout(location = LOD_LOC_4) in float lodCylindricalDistance;
+layout(location = LOD_LOC_5) flat in uvec3 materialInfo;
+layout(location = LOD_LOC_6) in vec2 detailCorner;
+layout(location = LOD_LOC_7) flat in uint lodTransition;
+layout(location = LOD_LOC_8) in vec3 lodVertexLight;
+layout(location = LOD_LOC_9) flat in ivec3 lodTileOrigin;
+#if !defined(OIT_ALPHA_ONLY) && !defined(FARFIELD_ABI_LIBRARY)
 layout(location = 0) out vec4 fragColor;
 #endif
 uniform usamplerBuffer SectionReadiness;
@@ -195,81 +193,36 @@ bool underlayCovers() {
     return (bits[section >> 5] & (1u << uint(section & 31))) != 0u;
 }
 
-void main() {
+/** Fragment-level clipping shared by every FarField surface program: range, transitions, layer and native coverage. */
+bool farfieldDiscards() {
     // Large parent quads may cross the boundary with all corners outside it.
     // Evaluate position per fragment, never interpolate vertex distances for clipping.
 #ifndef LOD_PACK_SHADOW
     uvec4 viewCamera = lodCameraBits(), viewOptions = lodCameraOptions();
     vec3 viewRelative = lodLocalPosition + vec3(lodTileOrigin - ivec3(viewCamera.xyz)) - uintBitsToFloat(viewOptions.xyz);
     float visibleRadius = float(viewOptions.w >> 1u);
-    if (dot(viewRelative.xz,viewRelative.xz) > visibleRadius*visibleRadius || abs(viewRelative.y) > visibleRadius) discard;
+    if (dot(viewRelative.xz,viewRelative.xz) > visibleRadius*visibleRadius || abs(viewRelative.y) > visibleRadius) return true;
 #endif
-    if (transitionRejects()) discard;
-    bool detail = (materialInfo.z & (1u << 10u)) != 0u;
-    // Each higher-level voxel carries one projected block model, so its shape
-    // and texture repeat scale together with the brick's cell size.
-    vec2 coordinates = detail ? detailCorner : faceCoordinates(materialInfo.y, lodLocalPosition) / float(maskInfo.y);
-    vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
+    if (transitionRejects()) return true;
     uint layer = (materialInfo.z >> 8u) & 3u;
 #ifdef LOD_TRANSLUCENT
-    if (layer != 2u) discard;
+    if (layer != 2u) return true;
 #else
-    if (layer == 2u) discard;
+    if (layer == 2u) return true;
 #endif
-    if (nativeTerrainCovers() || underlayCovers()) {
-        discard;
-    }
-#ifdef LOD_DEPTH_ONLY
-    // The depth pass needs the same silhouette as the color pass, but no RGB,
-    // lightmap, AO, overlay color, or fog work. Most distant opaque faces stop
-    // here, before sampling a texture at all.
-    if (materialInfo.x == 0u) {
-        if (layer == 1u && lodColor.a < 0.5) discard;
-        return;
-    }
-    int depthBase = int(materialInfo.x) * 7;
-    uvec4 depthMetadata = texelFetch(MaterialFaces, depthBase + 4);
-    uint depthBaked = depthMetadata.z & 16383u;
-    bool depthBakedColor = !detail && depthBaked != 0u && (depthMetadata.x & 16u) != 0u;
-    float depthProjectedAlpha = 1.0;
-    if (!detail && depthBaked != 0u) {
-        if ((depthMetadata.x & 64u) != 0u) discard;
-        vec2 repeated = fract(coordinates);
-        vec2 minimum = vec2((depthMetadata.z >> 14u) & 15u, (depthMetadata.z >> 18u) & 15u) / 16.0;
-        vec2 maximum = (vec2((depthMetadata.z >> 22u) & 15u, (depthMetadata.z >> 26u) & 15u) + 1.0) / 16.0;
-        if (any(lessThan(repeated, minimum)) || any(greaterThan(repeated, maximum))) discard;
-        uint slot = depthBaked - 1u;
-        vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
-        vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
-        depthProjectedAlpha = textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
-        if (depthProjectedAlpha < .01) discard;
-    }
-    if (layer == 1u) {
-        float alpha = depthBakedColor ? depthProjectedAlpha : sampleLayer(depthBase, coordinates, dx, dy, detail).a;
-        if (!depthBakedColor && (depthMetadata.x & 129u) == 129u)
-            alpha *= explicitTint(texelFetch(MaterialFaces, depthBase + 5).x).a;
-        if (!depthBakedColor && (depthMetadata.x & 2u) != 0u) {
-            float overlay = sampleLayer(depthBase + 2, coordinates, dx, dy, detail).a;
-            if ((depthMetadata.x & 132u) == 132u)
-                overlay *= explicitTint(texelFetch(MaterialFaces, depthBase + 5).y).a;
-            alpha = overlay + alpha * (1.0 - overlay);
-        }
-        if (!depthBakedColor) {
-            uvec4 extras = texelFetch(MaterialFaces, depthBase + 6);
-            for (uint index=0u;index<extras.y;index++) {
-                int extraBase=int(extras.x+index*3u);
-                float nextAlpha=sampleExtraLayer(extraBase,coordinates,dx,dy,detail).a;
-                uvec4 extraMeta=texelFetch(ExtraLayers,extraBase+2);
-                if ((depthMetadata.x & 128u) != 0u && extraMeta.y != 0u)
-                    nextAlpha*=explicitTint(extraMeta.x).a;
-                alpha=nextAlpha+alpha*(1.0-nextAlpha);
-            }
-        }
-        if (alpha * lodColor.a < 0.5) discard;
-    }
-    return;
-#endif
+    return nativeTerrainCovers() || underlayCovers();
+}
+
+// Each higher-level voxel carries one projected block model, so its shape
+// and texture repeat scale together with the brick's cell size.
+vec2 surfaceCoordinates(bool detail) {
+    return detail ? detailCorner : faceCoordinates(materialInfo.y, lodLocalPosition) / float(maskInfo.y);
+}
+
+/** Material color with captured tint and alpha, before light; shade receives the descriptor shade (1 for DETAIL). */
+vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float shade) {
     vec4 color = lodColor;
+    shade = 1.0;
     if (materialInfo.x != 0u) {
         int base = int(materialInfo.x) * 7;
         uvec4 metadata = texelFetch(MaterialFaces, base + 4);
@@ -329,35 +282,102 @@ void main() {
         }
         // Custom fluids may supply tint alpha even when their texture is untinted.
         color.a *= lodColor.a;
-        ivec2 light = ivec2(int(materialInfo.z & 15u), int((materialInfo.z >> 4u) & 15u)) * 16;
-#ifdef FARFIELD_PACK_SHADE
-        // The authored pack receives albedo, captured tint and static AO, then
-        // applies its own block/sky light and atmospheric response.
-        color.rgb *= detail ? vec3(1) : vec3(uintBitsToFloat(metadata.y));
+        if (!detail) shade = uintBitsToFloat(metadata.y);
+    }
+    return color;
+}
+
+#ifdef FARFIELD_ABI_LIBRARY
+const float FARFIELD_ALBEDO_SHADE[6] = float[6](0.6, 0.6, 0.5, 1.0, 0.8, 0.8);
+/**
+ * Unlit surface color for a shader-pack program, after farfieldDiscards. Directional shade and captured AO are
+ * left out (the vertex reports them), so DETAIL colors, which already contain vanilla shade, are divided by it.
+ */
+vec4 farfieldAlbedo() {
+    bool detail = (materialInfo.z & (1u << 10u)) != 0u;
+    vec2 coordinates = surfaceCoordinates(detail);
+    float shade;
+    vec4 color = surfaceAlbedo(coordinates, dFdx(coordinates), dFdy(coordinates), detail, shade);
+    if (detail) color.rgb /= FARFIELD_ALBEDO_SHADE[min(materialInfo.y, 5u)];
+    uint layer = (materialInfo.z >> 8u) & 3u;
+    if (layer == 1u && color.a < 0.5) discard;
+    if (layer == 0u) color.a = 1.0;
+    if (color.a < 0.01) discard;
+    return color;
+}
 #else
-        color.rgb *= detail ? lodVertexLight : uintBitsToFloat(metadata.y)
-            * ((materialInfo.z & (1u << 11u)) != 0u ? lodVertexLight : sample_lightmap(Lightmap, light).rgb);
+void main() {
+    if (farfieldDiscards()) discard;
+    bool detail = (materialInfo.z & (1u << 10u)) != 0u;
+    vec2 coordinates = surfaceCoordinates(detail);
+    vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
+    uint layer = (materialInfo.z >> 8u) & 3u;
+#ifdef LOD_DEPTH_ONLY
+    // The depth pass needs the same silhouette as the color pass, but no RGB,
+    // lightmap, AO, overlay color, or fog work. Most distant opaque faces stop
+    // here, before sampling a texture at all.
+    if (materialInfo.x == 0u) {
+        if (layer == 1u && lodColor.a < 0.5) discard;
+        return;
+    }
+    int depthBase = int(materialInfo.x) * 7;
+    uvec4 depthMetadata = texelFetch(MaterialFaces, depthBase + 4);
+    uint depthBaked = depthMetadata.z & 16383u;
+    bool depthBakedColor = !detail && depthBaked != 0u && (depthMetadata.x & 16u) != 0u;
+    float depthProjectedAlpha = 1.0;
+    if (!detail && depthBaked != 0u) {
+        if ((depthMetadata.x & 64u) != 0u) discard;
+        vec2 repeated = fract(coordinates);
+        vec2 minimum = vec2((depthMetadata.z >> 14u) & 15u, (depthMetadata.z >> 18u) & 15u) / 16.0;
+        vec2 maximum = (vec2((depthMetadata.z >> 22u) & 15u, (depthMetadata.z >> 26u) & 15u) + 1.0) / 16.0;
+        if (any(lessThan(repeated, minimum)) || any(greaterThan(repeated, maximum))) discard;
+        uint slot = depthBaked - 1u;
+        vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
+        vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
+        depthProjectedAlpha = textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
+        if (depthProjectedAlpha < .01) discard;
+    }
+    if (layer == 1u) {
+        float alpha = depthBakedColor ? depthProjectedAlpha : sampleLayer(depthBase, coordinates, dx, dy, detail).a;
+        if (!depthBakedColor && (depthMetadata.x & 129u) == 129u)
+            alpha *= explicitTint(texelFetch(MaterialFaces, depthBase + 5).x).a;
+        if (!depthBakedColor && (depthMetadata.x & 2u) != 0u) {
+            float overlay = sampleLayer(depthBase + 2, coordinates, dx, dy, detail).a;
+            if ((depthMetadata.x & 132u) == 132u)
+                overlay *= explicitTint(texelFetch(MaterialFaces, depthBase + 5).y).a;
+            alpha = overlay + alpha * (1.0 - overlay);
+        }
+        if (!depthBakedColor) {
+            uvec4 extras = texelFetch(MaterialFaces, depthBase + 6);
+            for (uint index=0u;index<extras.y;index++) {
+                int extraBase=int(extras.x+index*3u);
+                float nextAlpha=sampleExtraLayer(extraBase,coordinates,dx,dy,detail).a;
+                uvec4 extraMeta=texelFetch(ExtraLayers,extraBase+2);
+                if ((depthMetadata.x & 128u) != 0u && extraMeta.y != 0u)
+                    nextAlpha*=explicitTint(extraMeta.x).a;
+                alpha=nextAlpha+alpha*(1.0-nextAlpha);
+            }
+        }
+        if (alpha * lodColor.a < 0.5) discard;
+    }
+    return;
 #endif
+    float shade;
+    vec4 color = surfaceAlbedo(coordinates, dx, dy, detail, shade);
+    if (materialInfo.x != 0u) {
+        ivec2 light = ivec2(int(materialInfo.z & 15u), int((materialInfo.z >> 4u) & 15u)) * 16;
+        color.rgb *= detail ? lodVertexLight : shade
+            * ((materialInfo.z & (1u << 11u)) != 0u ? lodVertexLight : sample_lightmap(Lightmap, light).rgb);
     }
     if (layer == 1u && color.a < 0.5) discard;
     if (layer == 0u) color.a = 1.0;
     if (color.a < 0.01) discard;
-#if !defined(LOD_TRANSLUCENT) && !defined(FARFIELD_PACK_SHADE)
+#ifndef LOD_TRANSLUCENT
     // Native terrain has already been shaded. DETAIL captures native AO; only
     // shared model faces use SSAO, including level zero. Transparent passes never consume it.
     if (!detail) color.rgb *= ambientVisibility();
 #endif
-#ifdef FARFIELD_PACK_SHADE
-    uvec4 camera = lodCameraBits();
-    vec3 cameraFraction = uintBitsToFloat(lodCameraOptions().xyz);
-    vec3 relative = lodLocalPosition + vec3(lodTileOrigin - ivec3(camera.xyz)) - cameraFraction;
-    vec3 normal = materialInfo.y == 0u ? vec3(-1,0,0) : materialInfo.y == 1u ? vec3(1,0,0)
-                : materialInfo.y == 2u ? vec3(0,-1,0) : materialInfo.y == 3u ? vec3(0,1,0)
-                : materialInfo.y == 4u ? vec3(0,0,-1) : vec3(0,0,1);
-    vec2 lm = detail ? lodVertexLight.xy : vec2(float(materialInfo.z & 15u), float((materialInfo.z >> 4u) & 15u)) / 15.0;
-    uint stateId = materialInfo.x == 0u ? 0u : texelFetch(MaterialFaces, int(materialInfo.x) * 7 + 5).z;
-    fragColor = farfieldPackShade(color, relative, normal, lm, stateId, lodDistance);
-#elif defined(OIT_ALPHA_ONLY)
+#if defined(OIT_ALPHA_ONLY)
     executeAlphaOnlyPhase(gl_FragCoord.z, color.a);
 #else
 #ifdef OIT_ACCUMULATE
@@ -370,3 +390,4 @@ void main() {
         FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, fogColor);
 #endif
 }
+#endif

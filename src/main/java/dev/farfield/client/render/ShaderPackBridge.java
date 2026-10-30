@@ -12,12 +12,21 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.phys.AABB;
 
-/** Optional Vulkan shader-pack handshake. All frame methods run on the render thread. */
+/**
+ * Optional Vulkan shader-loader handshake. A loader shades distant geometry with the active pack's own terrain
+ * programs: FarField supplies the geometry bindings and two GLSL libraries, the loader maps their neutral values onto
+ * its terrain vertex ABI. All frame methods run on the render thread.
+ *
+ * <p>Vertex library ({@link #vertexLibrary}): defines {@code FarfieldVertex farfieldVertex()}, which also writes
+ * FarField's own varyings at {@code base..base+VARYINGS-1}. Fragment library ({@link #fragmentLibrary}): reads those
+ * varyings and defines {@code bool farfieldDiscards()} and {@code vec4 farfieldAlbedo()} (unlit, may discard).
+ */
 public final class ShaderPackBridge {
-    public static final int API_VERSION = 3;
+    public static final int API_VERSION = 4;
+    /** Interface locations FarField's varyings occupy after the caller's base location. */
+    public static final int VARYINGS = 10;
     private static volatile BooleanSupplier orderedTransparencyOwner = () -> false;
     private static boolean nativeWorldFrame;
-    private static float jitterPixelsX, jitterPixelsY;
     private static volatile String status = "shader loader unavailable";
     private static boolean reportedDraw;
     private static boolean reportedTranslucent;
@@ -29,16 +38,45 @@ public final class ShaderPackBridge {
 
     public static int apiVersion() { return API_VERSION; }
 
-    /** Geometry ABI stays in FarField; each package owns its shading pipeline and bindings. */
-    public record Program(CompiledRenderPipeline pipeline, Consumer<RenderPass> bind) {
+    /**
+     * A pack program over FarField geometry. {@code depth}, when present, writes the opaque depth first with the
+     * same vertex program, so the shading pass runs once per visible pixel. {@code indexed}/{@code indexedDepth} are
+     * the same programs compiled with {@link #indexedDefine}; frames with indexed commands draw four vertices per quad
+     * and skip back-facing face groups, others fall back to the plain pipelines.
+     */
+    public record Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
+                          CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth, Consumer<RenderPass> bind) {
         public Program { Objects.requireNonNull(pipeline); Objects.requireNonNull(bind); }
+        public Program(CompiledRenderPipeline pipeline, Consumer<RenderPass> bind) { this(pipeline, null, null, null, bind); }
+        Program depthOnly() { return depth == null ? null : new Program(depth, null, indexedDepth, null, bind); }
     }
 
-    public static boolean compactGeometry() { return LodRenderer.compactGeometry(); }
+    /** False when FarField's geometry encoding cannot feed the libraries (farfield.geometry=expanded). */
+    public static boolean supported() { return LodRenderer.compactGeometry(); }
     public static RenderPipeline.Builder pipelineBuilder(Identifier location) {
         return LodRenderer.distantPipelineBuilder(location);
     }
-    public static String vertexSource() { return LodRenderer.distantVertexSource(); }
+    /** Pipeline define for the shadow variants of both libraries. */
+    public static String shadowDefine() { return "LOD_PACK_SHADOW"; }
+    /** Pipeline define for the indexed variants of opaque programs, or null when FarField has no indexed quads. */
+    public static String indexedDefine() { return LodRenderer.indexedQuadsAvailable() ? "LOD_INDEXED_QUADS" : null; }
+    /** Pipeline define for programs that draw the translucent layer. */
+    public static String translucentDefine() { return "LOD_TRANSLUCENT"; }
+    public static String vertexLibrary(int base) { return library(base, "lod_compact_vertex.glsl"); }
+    public static String fragmentLibrary(int base) { return library(base, "lod_surface.glsl"); }
+    /** A complete fragment program for the depth pass that pairs with an adapted vertex program. */
+    public static String depthFragmentSource(int base) {
+        return "#version 450\n" + locations(base) + "#define LOD_DEPTH_ONLY\n#include <farfield:lod_surface.glsl>\n";
+    }
+    private static String library(int base, String file) {
+        return "#define FARFIELD_ABI_LIBRARY\n" + locations(base) + "#include <farfield:" + file + ">\n";
+    }
+    private static String locations(int base) {
+        if (base < 0) throw new IllegalArgumentException("Negative varying base");
+        var text = new StringBuilder();
+        for (int i = 0; i < VARYINGS; i++) text.append("#define LOD_LOC_").append(i).append(' ').append(base + i).append('\n');
+        return text.toString();
+    }
 
     public static void attach(LodRenderer value) { renderer = value; }
 
@@ -55,17 +93,16 @@ public final class ShaderPackBridge {
         return current == null ? 0 : current.shaderPackTerrainRangeBlocks();
     }
 
-    /** Brackets LevelRenderer.render, including its ordinary NeoForge stage callbacks. */
-    public static void beginFrame(boolean replacesWorld, boolean supported, float pixelOffsetX, float pixelOffsetY) {
+    /**
+     * Brackets LevelRenderer.render. {@code replacesWorld}: the loader draws the world itself, so FarField's own
+     * passes stay idle; {@code supported}: the active pack has programs for distant geometry.
+     */
+    public static void beginFrame(boolean replacesWorld, boolean supported) {
         nativeWorldFrame = replacesWorld;
-        if (!Float.isFinite(pixelOffsetX) || !Float.isFinite(pixelOffsetY))
-            throw new IllegalArgumentException("Non-finite distant terrain jitter");
-        jitterPixelsX = pixelOffsetX;
-        jitterPixelsY = pixelOffsetY;
-        status = !replacesWorld ? "standalone" : supported ? "native scene awaiting distant pass" : "native pack lacks distantTerrain-v1";
+        status = !replacesWorld ? "standalone" : supported ? "native scene awaiting distant pass" : "native pack without terrain programs";
         if (replacesWorld && !supported && !reportedUnsupported) {
             reportedUnsupported = true;
-            FarField.LOGGER.warn("Active native shader pack does not declare distantTerrain=farfield-v1; distant geometry is unavailable");
+            FarField.LOGGER.warn("Active shader pack has no terrain programs FarField can use; distant geometry is unavailable");
         }
     }
     public static void endFrame() { nativeWorldFrame = false; }
@@ -75,11 +112,11 @@ public final class ShaderPackBridge {
     /** The caller owns target lifetime and must have closed its own terrain render pass. */
     public static boolean renderOpaque(LevelRenderState state, RenderTarget target, Program program) {
         if (!nativeWorldFrame || renderer == null || program == null) return false;
-        boolean drawn = renderer.drawShaderPackOpaque(state, target, jitterPixelsX, jitterPixelsY, program);
+        boolean drawn = renderer.drawShaderPackOpaque(state, target, program);
         status = drawn ? "native opaque drawn" : "native pass invoked; no distant draw yet";
         if (drawn && !reportedDraw) {
             reportedDraw = true;
-            FarField.LOGGER.info("FarField distant geometry submitted into shader-pack HDR scene: {}x{}",
+            FarField.LOGGER.info("FarField distant geometry drawn with the shader pack's terrain program: {}x{}",
                     target.width, target.height);
         }
         return drawn;
@@ -87,22 +124,26 @@ public final class ShaderPackBridge {
 
     public static boolean renderTranslucent(LevelRenderState state, RenderTarget target, Program program) {
         if (!nativeWorldFrame || renderer == null || program == null) return false;
-        boolean drawn = renderer.drawShaderPackTranslucent(state, target, jitterPixelsX, jitterPixelsY, program);
+        boolean drawn = renderer.drawShaderPackTranslucent(state, target, program);
         if (drawn) status = "native opaque and translucent drawn";
         if (drawn && !reportedTranslucent) {
             reportedTranslucent = true;
-            FarField.LOGGER.info("FarField translucent geometry submitted into shader-pack scene");
+            FarField.LOGGER.info("FarField translucent geometry drawn with the shader pack's program");
         }
         return drawn;
     }
 
-    /** A package-owned light target; the program decides projection, alpha and caster policy. */
-    public static boolean renderShadow(LevelRenderState state, RenderTarget target, AABB bounds, Program program) {
+    /**
+     * Light-view casters inside {@code bounds} (world blocks). Positions reach the program relative to the integer
+     * light origin, the frame the loader's own terrain casters use.
+     */
+    public static boolean renderShadow(LevelRenderState state, RenderTarget target, AABB bounds,
+                                       double originX, double originY, double originZ, Program program) {
         if (!nativeWorldFrame || renderer == null || program == null) return false;
-        boolean drawn = renderer.drawShaderPackShadow(state, target, bounds, program);
+        boolean drawn = renderer.drawShaderPackShadow(state, target, bounds, originX, originY, originZ, program);
         if (drawn && !reportedShadow) {
             reportedShadow = true;
-            FarField.LOGGER.info("FarField distant geometry submitted into shader-pack shadow target");
+            FarField.LOGGER.info("FarField distant geometry drawn into the shader pack's shadow map");
         }
         return drawn;
     }

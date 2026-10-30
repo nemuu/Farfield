@@ -46,13 +46,9 @@ void main() {
     vec3 fraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relativePosition = position + vec3(TileOrigin - ivec3(camera.xyz)) - fraction;
     vec4 viewPosition = ModelViewMat * vec4(relativePosition, 1.0);
-#ifdef LOD_PACK_SHADOW
-    gl_Position = farfieldShadowClip(relativePosition);
-#else
     gl_Position = ProjMat * viewPosition;
 #ifdef LOD_SHADER_PACK
     gl_Position.xy += DistantFrameData.xy * gl_Position.w;
-#endif
 #endif
     lodColor = Color;
     lodDistance = length(viewPosition.xyz);
