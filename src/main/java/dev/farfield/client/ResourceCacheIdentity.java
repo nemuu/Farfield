@@ -48,8 +48,26 @@ public final class ResourceCacheIdentity {
     }
     /** Transport and diagnostics contribute no model interpretation; actual assets are always hashed separately. */
     static String modelMods(Map<String,String> mods){
+        return modelMods(mods,null);
+    }
+    /**
+     * Versions of the mods whose packs supply model inputs ({@code contributors}; null = all mods). A mod that ships
+     * no models, blockstates or textures (a renderer such as a shader loader) cannot change baked geometry through
+     * resources, so a new build of it keeps the cache; the assets themselves are hashed separately in any case.
+     */
+    static String modelMods(Map<String,String> mods,java.util.Set<String> contributors){
         return mods.entrySet().stream().filter(mod->!mod.getKey().equals("farfield_smoke")&&!mod.getKey().equals("farfield_server"))
+                .filter(mod->contributors==null||contributors.contains(mod.getKey()))
                 .map(mod->mod.getKey()+"="+modelVersion(mod.getKey(),mod.getValue())).sorted().collect(Collectors.joining("\n"));
+    }
+    /** Mod ids of {@code mod/<id>} packs; null when any input comes from a pack that cannot be attributed to one mod. */
+    static java.util.Set<String> contributors(java.util.Collection<String> packIds,java.util.Set<String> modIds){
+        var result=new java.util.TreeSet<String>();
+        for(String pack:packIds){
+            if(pack.startsWith("mod/")&&modIds.contains(pack.substring(4)))result.add(pack.substring(4));
+            else if(pack.startsWith("mod")||modIds.contains(pack))return null;
+        }
+        return result;
     }
 
     /** Called once after each model bake, before the next world tick can publish cached geometry. */
@@ -57,12 +75,14 @@ public final class ResourceCacheIdentity {
         try {
             var resources = Minecraft.getInstance().getResourceManager();
             var inputs = new HashMap<String, ResourceFingerprint.Source>();
+            var packs = new java.util.HashSet<String>();
             // Directory-backed packs reject an empty directory. Enumerate the
             // actual input roots so folder packs and vanilla are both included.
             for (String directory : RESOURCE_DIRECTORIES) {
                 resources.listResources(directory, id -> id.getPath().startsWith(directory + "/"))
                         .forEach((id, resource) -> {
                             inputs.put(id.toString(), resource::open);
+                            packs.add(resource.sourcePackId());
                             // Resource enumeration can hide sidecar metadata, which may change
                             // animation, tint or geometry handling even if the main bytes match.
                             if (!id.getPath().endsWith(".mcmeta")) resources.getResource(id.withSuffix(".mcmeta"))
@@ -78,10 +98,13 @@ public final class ResourceCacheIdentity {
                             for (int index = 0; index < stack.size(); index++) {
                                 var resource = stack.get(index);
                                 inputs.put("stack/" + id + "/" + index, resource::open);
+                                packs.add(resource.sourcePackId());
                             }
                         });
             }
-            String mods = modelMods(ModList.get().getMods().stream().collect(Collectors.toMap(mod->mod.getModId(),mod->mod.getVersion().toString())));
+            var versions = ModList.get().getMods().stream().collect(Collectors.toMap(mod->mod.getModId(),mod->mod.getVersion().toString()));
+            String mods = modelMods(versions, contributors(packs, versions.keySet()));
+            FarField.LOGGER.info("FarField model cache keyed by mods: {}", mods.replace('\n', ' '));
             current = ResourceFingerprint.compute("farfield-model-cache-0.7\n" + mods, inputs, 512L * 1024 * 1024);
         } catch (IOException | RuntimeException error) {
             // Never reuse an unverified geometry cache after an incomplete read.
