@@ -495,7 +495,7 @@ final class TerrainCache {
                 }
             }
         }
-        if (mc.player != null) {refreshWindow(mc);windowCatchUp(SPREAD_WINDOW_CATCH_UP);}
+        if (mc.player != null) {refreshWindow(mc);windowCatchUp(spreadWindowCatchUp());}
         for(var key:loadRetries.due(ticks)){
             failedLoads.remove(key);
             renderer.streamingSourceAvailable(List.of(key),true);
@@ -1272,7 +1272,7 @@ final class TerrainCache {
      * all-in-the-crossing-tick behaviour; farfield.windowCatchUpMs sets the per-tick budget.
      */
     private static final int CATCH_UP_DISK=1,CATCH_UP_PRIORITY=2,CATCH_UP_FACTS=4;
-    private static final boolean SPREAD_WINDOW_CATCH_UP=!"false".equals(System.getProperty("farfield.windowCatchUp"));
+    private static boolean spreadWindowCatchUp(){return !"false".equals(System.getProperty("farfield.windowCatchUp"));}
     private static final long CATCH_UP_BUDGET_NANOS=(long)(Double.parseDouble(System.getProperty("farfield.windowCatchUpMs","3"))*1e6);
     private int windowCatchUp;
     private long windowCatchUpAfter;

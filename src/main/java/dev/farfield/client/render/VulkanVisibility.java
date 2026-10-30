@@ -74,7 +74,9 @@ final class VulkanVisibility implements AutoCloseable {
     private Set<LodNodeKey> recentlyDrawn=Set.of();
     private final TableImage image=new TableImage();
     /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
-    private static final int KNOWN_STEP=Integer.getInteger("farfield.knownStep",512);
+    private static int knownStep(){return Integer.getInteger("farfield.knownStep",512);}
+    /** A larger disk-membership gap is a catch-up (join, teleport, cache reopen) and is applied at once. */
+    private static final int KNOWN_CATCH_UP=8192;
     private boolean knownLagging;
     private long knownStepFrames;
     /** Diagnostic: hierarchy updates over 5 ms and the node records they rewrote. */
@@ -248,8 +250,12 @@ final class VulkanVisibility implements AutoCloseable {
             var knownTarget=SceneSet.copyOf(known);var knownStep=knownTarget;
             // An index batch or window crossing changes thousands of disk keys at once, and the table update costs
             // ~10 us per changed node. Disk-only flags may lag a few frames; ready membership never does.
-            if(!firstTopology&&KNOWN_STEP>0&&topology.known() instanceof SceneSet<LodNodeKey> applied)
-                knownStep=applied.stepToward(knownTarget,KNOWN_STEP);
+            int stepLimit=knownStep();
+            // Spread only the trickle of a moving scene (index batches, window crossings). A join or teleport
+            // catches up thousands of keys per tick, and the GPU requests nothing it has not learned yet.
+            if(!firstTopology&&stepLimit>0&&topology.known() instanceof SceneSet<LodNodeKey> applied
+                    &&Math.abs(knownTarget.size()-applied.size())<=KNOWN_CATCH_UP)
+                knownStep=applied.stepToward(knownTarget,stepLimit);
             knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
             var changes=topology.update(SceneSet.copyOf(ready),knownStep,owners);
             long topologyNanos=System.nanoTime()-topologyStarted;topologyUpdateMaxNanos=Math.max(topologyUpdateMaxNanos,topologyNanos);
