@@ -133,6 +133,16 @@ public final class RocksDerivedStorage implements AutoCloseable {
         for(var node:nodes){keys.add(stampKey(node));keys.add(WorldDatabase.nodeStampKey(node));keys.add(remoteKey(node));}
         db().prefetchMetadata(keys);
     }
+    /** Warms what a cache-stamp check reads: contains(), contentVersion(), and the parent probes contains() schedules. */
+    void prefetchStamps(Collection<LodNodeKey> nodes,int maxLevel) throws IOException {
+        if(nodes.isEmpty())return;
+        var keys=new ArrayList<byte[]>(nodes.size()*7);
+        for(var node:nodes){
+            keys.add(stampKey(node));keys.add(WorldDatabase.nodeStampKey(node));keys.add(remoteKey(node));keys.add(contentKey(node));
+            if(node.level()<maxLevel){var parent=node.parent();keys.add(stampKey(parent));keys.add(WorldDatabase.nodeStampKey(parent));keys.add(remoteKey(parent));}
+        }
+        db().prefetchMetadata(keys);
+    }
     /** Warms the empty-flag, stamp, node-stamp and content-version reads a node load makes. */
     void prefetchLoads(Collection<LodNodeKey> nodes) throws IOException {
         if(nodes.isEmpty())return;

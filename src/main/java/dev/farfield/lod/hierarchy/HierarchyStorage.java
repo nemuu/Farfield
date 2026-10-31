@@ -55,6 +55,8 @@ public final class HierarchyStorage implements AutoCloseable {
         return previews!=null&&knownPreview(key)&&!isKnown(key)?previews.version(key):records.contentVersion(key);
     }
     public long revision()throws IOException{return records.revision();}
+    /** One batched read for the metadata that contains() and contentVersion() of these nodes will probe. */
+    public void prefetchStamps(java.util.Collection<LodNodeKey> nodes)throws IOException{records.prefetchStamps(nodes,maxLevel);}
     private boolean isKnown(LodNodeKey key)throws IOException{
         dependency(key);
         if(exterior(key))return true;

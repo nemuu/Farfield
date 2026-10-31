@@ -39,8 +39,17 @@ public final class WorldDatabase implements AutoCloseable {
      */
     static final boolean WRITE_BEHIND=!"false".equalsIgnoreCase(System.getProperty("farfield.writeBehind"));
     private static final long WRITE_BEHIND_BYTES=Math.max(16L,Long.getLong("farfield.writeBehindMiB",256L))*1024*1024;
-    /** farfield.dbMaxOpenFiles: RocksDB table-reader handles kept open (-1 keeps every SST open). */
-    static final int MAX_OPEN_FILES=Integer.getInteger("farfield.dbMaxOpenFiles",64);
+    /**
+     * farfield.dbMaxOpenFiles (read per open): RocksDB table-reader handles kept open (-1 keeps every SST open).
+     * A played world grows to hundreds of SSTs; with 64 handles most metadata reads reopened a table first.
+     */
+    static int maxOpenFiles(){return Integer.getInteger("farfield.dbMaxOpenFiles",-1);}
+    /**
+     * farfield.dbBlockCacheMiB (read per open): shared block cache for data, index and filter blocks. At 32 MiB the
+     * index and filter blocks of a 13 GB world no longer fit, so each point read fetched them again (~0.3 ms);
+     * a warm join then showed ~600 nodes after 10 s instead of ~20k.
+     */
+    static long blockCacheBytes(){return Math.max(8,Integer.getInteger("farfield.dbBlockCacheMiB",128))*1024L*1024;}
     /** farfield.metadataPrefetch (default on): window scans warm their per-key metadata with one sorted MultiGet. */
     public static final boolean METADATA_PREFETCH=!"false".equalsIgnoreCase(System.getProperty("farfield.metadataPrefetch"));
     /** Newest value not yet written to RocksDB; a null value marks a deletion. */
@@ -64,15 +73,15 @@ public final class WorldDatabase implements AutoCloseable {
         try{RocksDB.loadLibrary();}catch(LinkageError|RuntimeException failure){throw new IOException("Cannot load RocksDB native library",failure);}
         // This database has one serial owner. Default sharding divides this small cache
         // into isolated budgets that repeatedly evict large SST index/filter blocks.
-        // Share the full 32 MiB without changing record validation or cache capacity.
-        cache=new LRUCache(32L*1024*1024,0);
+        // Share the whole cache without changing record validation.
+        cache=new LRUCache(blockCacheBytes(),0);
         filter=new BloomFilter(10);
         options=new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
                 .setParanoidChecks(true).setWalRecoveryMode(WALRecoveryMode.TolerateCorruptedTailRecords)
                 // With only 64 file handles, the default 64 table-cache shards can
                 // evict colliding hot SST readers on every metadata lookup. This
                 // database has one I/O owner; share the same bounded table capacity.
-                .setMaxBackgroundJobs(2).setMaxOpenFiles(MAX_OPEN_FILES).setTableCacheNumshardbits(0).setMaxTotalWalSize(64L*1024*1024);
+                .setMaxBackgroundJobs(2).setMaxOpenFiles(maxOpenFiles()).setTableCacheNumshardbits(0).setMaxTotalWalSize(64L*1024*1024);
         reads=new ReadOptions().setVerifyChecksums(true);
         RocksDB opened=null;
         try{

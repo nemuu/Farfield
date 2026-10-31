@@ -149,6 +149,8 @@ final class TerrainCache {
             error->FarField.LOGGER.warn("Cannot save FarField working set directory",error));
     private long nextCheckpointTick;
     private boolean checkpointQueued;
+    /** Size and window of the working set this session restored; a partial reload must not replace it. */
+    private int restoredCheckpointNodes;private StreamingWindow restoredCheckpointWindow;
     private final dev.farfield.client.render.CheckpointIndex checkpointIndex=new dev.farfield.client.render.CheckpointIndex();
     private final SnapshotBudget checkpointBytes=new SnapshotBudget(64L*1024*1024,TerrainWorkExecutor.memoryBudget());
     private final it.unimi.dsi.fastutil.longs.LongSet loaded = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
@@ -1370,6 +1372,11 @@ final class TerrainCache {
             }
         });
     }
+    /** farfield.batchedStampChecks (default on, read per check): checkpoint stamp checks prefetch their reads in batches. */
+    private static boolean batchedStampChecks(){return !"false".equals(System.getProperty("farfield.batchedStampChecks"));}
+    private static void prefetchStamps(Session current,List<dev.farfield.client.cache.WorkingSetCheckpoint.Entry> entries)throws IOException{
+        current.storage.prefetchStamps(entries.stream().map(dev.farfield.client.cache.WorkingSetCheckpoint.Entry::key).toList());
+    }
     private static RenderTile.CacheStamp cacheStamp(Session current,LodNodeKey key)throws IOException {
         if(!current.storage.contains(key))return null;
         return new RenderTile.CacheStamp(current.facts.database().nodeStamp(key),current.storage.contentVersion(key));
@@ -1386,7 +1393,7 @@ final class TerrainCache {
         current.hotRead=HotReadStatus.of(result);return result;
     }
     private void queueHotSnapshot(PreloadedHot preloaded) {
-        var current=session;var requested=window;long epoch=windowEpoch;
+        var current=session;var requested=window;long epoch=windowEpoch;long queued=System.nanoTime();
         if(current==null||requested==null)return;
         indexQueued=submit(()->{
             HotTerrainSnapshot.Data hot=null;long started=System.nanoTime();
@@ -1394,18 +1401,26 @@ final class TerrainCache {
                 if(GeometryPageStore.enabled()){
                     var directory=dev.farfield.client.cache.WorkingSetCheckpoint.read(current.directory,requested);
                     if(directory!=null&&!directory.entries().isEmpty()){
-                        var admitted=dev.farfield.client.cache.WorkingSetCheckpoint.validatedAdmission(directory,
-                                entry->entry.stamp().equals(cacheStamp(current,entry.key())));
+                        var admittedEntries=directory.entries().stream().filter(dev.farfield.client.cache.WorkingSetCheckpoint.Entry::admitted).toList();
+                        int[] checked={0};
+                        var admitted=dev.farfield.client.cache.WorkingSetCheckpoint.validatedAdmission(directory,entry->{
+                            // A stamp check makes about seven metadata point reads; one at a time on a cold database they
+                            // cost ~0.3 ms each, so a 20k-node checkpoint held the restore for 30 s. Batch them per 512.
+                            if(batchedStampChecks()&&checked[0]%512==0)prefetchStamps(current,admittedEntries.subList(checked[0],Math.min(admittedEntries.size(),checked[0]+512)));
+                            checked[0]++;
+                            return entry.stamp().equals(cacheStamp(current,entry.key()));
+                        });
                         complete(()->{
                             if(session!=current)return;
                             indexQueued=false;if(windowEpoch!=epoch){queueIndex();return;}hotSnapshotRoute="paged-directory";
                             addDiskKeys(directory.entries().stream().map(dev.farfield.client.cache.WorkingSetCheckpoint.Entry::key).toList());
                             prewarmMaterials(directory.materials(),"working set",System.nanoTime());
                             if(!admitted.isEmpty())renderer.restoreGeometryWorkingSet(admitted,Set.of());
+                            restoredCheckpointNodes=directory.entries().size();restoredCheckpointWindow=requested;
                             savedReads.reset(directory.entries().stream().map(dev.farfield.client.cache.WorkingSetCheckpoint.Entry::key).filter(admitted::contains).toList());
                             // These are demand hints, not air proofs. Each page rechecks current source/derived versions.
                             preload(Minecraft.getInstance());select(Minecraft.getInstance());queueIndex();
-                            FarField.LOGGER.info("FarField working set directory restored: {} nodes, {} validated admission hints; geometry continues in bounded batches",directory.entries().size(),admitted.size());
+                            FarField.LOGGER.info("FarField working set directory restored: {} nodes, {} validated admission hints, waitedMs={}, readMs={}; geometry continues in bounded batches",directory.entries().size(),admitted.size(),(started-queued)/1_000_000,(System.nanoTime()-started)/1_000_000);
                         });
                         return;
                     }
@@ -1517,7 +1532,7 @@ final class TerrainCache {
         rebuildSourceChecks.clear();rebuildSourceCheckAfter.clear();rebuildDemandNodes=Set.of();
         nextCheckpointTick=ticks+200;checkpointQueued=false;
         window=null;diskPriority=null;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
-        hotSnapshotRoute="pending";hotSnapshotMissing=0;
+        hotSnapshotRoute="pending";hotSnapshotMissing=0;restoredCheckpointNodes=0;restoredCheckpointWindow=null;
         hotLoading=false;hotLoadingUntilTick=hotBackgroundResumeTick=0;
         pendingHotMaterials.clear();
         importColumnKnown.clear();pendingColumnChecks.clear();budgetDeferred.clear();admissionCamera=null;budgetDeferrals=0;
@@ -3946,10 +3961,23 @@ final class TerrainCache {
             }finally{retiringSessions.decrementAndGet();}
         }
     }
+    /** farfield.checkpointShrinkGuard (default on, read per write): keep a larger restored checkpoint for the same area. */
+    private static boolean checkpointShrinkGuard(){return !"false".equals(System.getProperty("farfield.checkpointShrinkGuard"));}
+    private static boolean sameCheckpointArea(StreamingWindow now,StreamingWindow restored){
+        return restored!=null&&now.distanceChunks()==restored.distanceChunks()&&now.maxLevel()==restored.maxLevel()
+                &&Math.abs(now.centerChunkX()-restored.centerChunkX())<=8&&Math.abs(now.centerChunkZ()-restored.centerChunkZ())<=8;
+    }
     private void queueWorkingSetCheckpoint(Session current,boolean retiring){
         if(current==null||window==null||resident.isEmpty()||diskUsage.overBudget())return;
         var metadata=checkpointIndex.snapshot();var savedWindow=window;var recent=renderer.recentGeometryUse();var admitted=renderer.geometryWorkingSet();
         if(metadata.entries().isEmpty())return;
+        // Checkpoints are written from 10 s after join and at exit. Until this session has reloaded most of the set it
+        // restored, writing would replace a good checkpoint with a partial one and the next join would start nearly cold.
+        int keepAbove=checkpointShrinkGuard()&&sameCheckpointArea(savedWindow,restoredCheckpointWindow)?restoredCheckpointNodes:0;
+        if(metadata.entries().size()*10L<keepAbove*9L){
+            if(!retiring)nextCheckpointTick=ticks+200;
+            return;
+        }
         // Source metadata, persistent trie versions, sorting workspace and bounded encoded output.
         // Neither this publication nor the worker captures the live resident map/meshes.
         var lease=SnapshotLease.tryAcquire(checkpointBytes,metadata.bytes()*2+(recent.size()+admitted.size())*64L+18L*1024*1024+65536);
@@ -3971,7 +3999,7 @@ final class TerrainCache {
                         try{HotTerrainSnapshot.writeRecent(current.directory,Long.parseLong(current.facts.revision()),current.storage.revision(),ready.window());}
                         catch(IOException error){FarField.LOGGER.warn("Cannot save recent working set pointer",error);}
                         FarField.LOGGER.info("FarField working set checkpoint saved: {} durable nodes, metadataBytes={}, retiring={}",ready.entries().size(),ready.retainedBytes(),retiring);
-                    }));
+                    },ready->ready.entries().size()*10L>=keepAbove*9L,slice->{if(batchedStampChecks())prefetchStamps(current,slice);}));
                 handedOff=true;
             }catch(RuntimeException error){FarField.LOGGER.warn("Cannot prepare FarField working set directory",error);}
             finally{if(!handedOff)release.run();}
