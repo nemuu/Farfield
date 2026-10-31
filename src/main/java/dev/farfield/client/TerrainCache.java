@@ -1399,7 +1399,7 @@ final class TerrainCache {
             HotTerrainSnapshot.Data hot=null;long started=System.nanoTime();
             try {
                 if(GeometryPageStore.enabled()){
-                    var directory=dev.farfield.client.cache.WorkingSetCheckpoint.read(current.directory,requested);
+                    var directory=skipWorkingSet()?null:dev.farfield.client.cache.WorkingSetCheckpoint.read(current.directory,requested);
                     if(directory!=null&&!directory.entries().isEmpty()){
                         var admittedEntries=directory.entries().stream().filter(dev.farfield.client.cache.WorkingSetCheckpoint.Entry::admitted).toList();
                         int[] checked={0};
@@ -1425,7 +1425,7 @@ final class TerrainCache {
                         return;
                     }
                 }
-                if(preloaded==null)hot=readHotSnapshot(current,requested).data();
+                if(preloaded==null)hot=skipWorkingSet()?null:readHotSnapshot(current,requested).data();
                 else {
                     boolean same=Long.parseLong(current.facts.revision())==preloaded.recent().sourceRevision()
                             &&current.storage.revision()==preloaded.recent().derivedRevision();
@@ -3967,7 +3967,10 @@ final class TerrainCache {
         return restored!=null&&now.distanceChunks()==restored.distanceChunks()&&now.maxLevel()==restored.maxLevel()
                 &&Math.abs(now.centerChunkX()-restored.centerChunkX())<=8&&Math.abs(now.centerChunkZ()-restored.centerChunkZ())<=8;
     }
+    /** farfield.skipWorkingSet (diagnostic, read per use): join without the saved working set and leave it unchanged. */
+    private static boolean skipWorkingSet(){return Boolean.getBoolean("farfield.skipWorkingSet");}
     private void queueWorkingSetCheckpoint(Session current,boolean retiring){
+        if(skipWorkingSet())return;
         if(current==null||window==null||resident.isEmpty()||diskUsage.overBudget())return;
         var metadata=checkpointIndex.snapshot();var savedWindow=window;var recent=renderer.recentGeometryUse();var admitted=renderer.geometryWorkingSet();
         if(metadata.entries().isEmpty())return;
