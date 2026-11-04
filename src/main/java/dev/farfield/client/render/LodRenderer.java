@@ -2747,18 +2747,53 @@ public final class LodRenderer implements AutoCloseable {
      * cast more, since its ancestors are less often ready.
      */
     private Set<LodNodeKey> shadowCut(Set<LodNodeKey> cut,int level) {
-        if(level<=0)return cut;
-        var result=new HashSet<LodNodeKey>(cut.size());
-        for(LodNodeKey key:cut){
-            LodNodeKey pick=key;
-            if(key.level()<level){
-                LodNodeKey ancestor=key;while(ancestor.level()<level)ancestor=ancestor.parent();
-                if(gpuReadyKeys.contains(ancestor)&&castsOpaque(ancestor))pick=ancestor;
-            }
-            result.add(pick);
+        if(level<=0){shadowSource=null;shadowPicks.clear();shadowPickCounts.clear();shadowCutSet=SceneSet.empty();return cut;}
+        SceneSet<LodNodeKey> source=SceneSet.copyOf(cut);
+        // Edit the persistent set through the cut's own changes: a rebuilt set shares no structure with the last one, so
+        // the caster diff below walked every node, and while terrain streams the cut changes almost every frame.
+        long now=System.nanoTime();
+        boolean refresh=shadowSource==null||shadowSourceLevel!=level
+                ||shadowReadyKeys!=gpuReadyKeys&&now-shadowRefreshNanos>2_000_000_000L;
+        if(refresh){
+            // Ancestors can become ready, or be evicted, without the cut changing: re-pick all, at most every 2 s.
+            shadowPicks.clear();shadowPickCounts.clear();
+            for(LodNodeKey key:source)addShadowPick(key,level);
+            for(LodNodeKey key:List.copyOf(shadowCutSet))if(!shadowPickCounts.containsKey(key))shadowCutSet=shadowCutSet.without(key);
+            for(LodNodeKey key:shadowPickCounts.keySet())if(!shadowCutSet.contains(key))shadowCutSet=shadowCutSet.with(key);
+            shadowReadyKeys=gpuReadyKeys;shadowRefreshNanos=now;shadowSourceLevel=level;
+        } else if(source!=shadowSource) {
+            source.changesFrom(shadowSource,(key,present)->{
+                if(present){if(addShadowPick(key,level))shadowCutSet=shadowCutSet.with(shadowPicks.get(key));}
+                else {
+                    LodNodeKey pick=shadowPicks.remove(key);
+                    if(pick!=null&&shadowPickCounts.merge(pick,-1,Integer::sum)==0){shadowPickCounts.remove(pick);shadowCutSet=shadowCutSet.without(pick);}
+                }
+            });
         }
-        return result;
+        shadowSource=source;
+        if(Boolean.getBoolean("farfield.validateGpuSubmissions")){
+            // Same picks from scratch, against the readiness the incremental set last refreshed with.
+            var expected=new HashSet<LodNodeKey>();
+            for(LodNodeKey key:source)expected.add(shadowPicks.get(key));
+            if(!expected.equals(new HashSet<>(shadowCutSet))||shadowPicks.size()!=source.size())
+                throw new IllegalStateException("Incremental shadow cut differs: "+expected.size()+" vs "+shadowCutSet.size());
+        }
+        return shadowCutSet;
     }
+    /** Records the caster for one cut node; true when its pick is newly cast. */
+    private boolean addShadowPick(LodNodeKey key,int level){
+        LodNodeKey pick=key;
+        if(key.level()<level){
+            LodNodeKey ancestor=key;while(ancestor.level()<level)ancestor=ancestor.parent();
+            if(gpuReadyKeys.contains(ancestor)&&castsOpaque(ancestor))pick=ancestor;
+        }
+        LodNodeKey previous=shadowPicks.put(key,pick);
+        if(previous!=null&&shadowPickCounts.merge(previous,-1,Integer::sum)==0)shadowPickCounts.remove(previous);
+        return shadowPickCounts.merge(pick,1,Integer::sum)==1;
+    }
+    private SceneSet<LodNodeKey> shadowSource,shadowCutSet=SceneSet.empty();private Set<LodNodeKey> shadowReadyKeys;
+    private long shadowRefreshNanos;private int shadowSourceLevel;
+    private final Map<LodNodeKey,LodNodeKey> shadowPicks=new HashMap<>();private final Map<LodNodeKey,Integer> shadowPickCounts=new HashMap<>();
     private boolean castsOpaque(LodNodeKey key) {
         List<Integer> parts=stableSlots.owners().get(key);
         if(parts==null)return false;
