@@ -22,7 +22,7 @@ import net.minecraft.world.phys.AABB;
  * varyings and defines {@code bool farfieldDiscards()} and {@code vec4 farfieldAlbedo()} (unlit, may discard).
  */
 public final class ShaderPackBridge {
-    public static final int API_VERSION = 4;
+    public static final int API_VERSION = 5;
     /** Interface locations FarField's varyings occupy after the caller's base location. */
     public static final int VARYINGS = 10;
     private static volatile BooleanSupplier orderedTransparencyOwner = () -> false;
@@ -42,13 +42,25 @@ public final class ShaderPackBridge {
      * A pack program over FarField geometry. {@code depth}, when present, writes the opaque depth first with the
      * same vertex program, so the shading pass runs once per visible pixel. {@code indexed}/{@code indexedDepth} are
      * the same programs compiled with {@link #indexedDefine}; frames with indexed commands draw four vertices per quad
-     * and skip back-facing face groups, others fall back to the plain pipelines.
+     * and skip back-facing face groups, others fall back to the plain pipelines. {@code equal}/{@code indexedEqual}
+     * (API 5) shade with depth EQUAL and no depth write after a complete depth pass: pack programs that discard
+     * never get early depth tests, so without them a depth pass saves no shading.
      */
     public record Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
-                          CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth, Consumer<RenderPass> bind) {
+                          CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
+                          CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual, Consumer<RenderPass> bind) {
         public Program { Objects.requireNonNull(pipeline); Objects.requireNonNull(bind); }
+        public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
+                       CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth, Consumer<RenderPass> bind) {
+            this(pipeline, depth, indexed, indexedDepth, null, null, bind);
+        }
         public Program(CompiledRenderPipeline pipeline, Consumer<RenderPass> bind) { this(pipeline, null, null, null, bind); }
         Program depthOnly() { return depth == null ? null : new Program(depth, null, indexedDepth, null, bind); }
+        /** The shading program for a pass whose depth is already complete, or null when the pack has none. */
+        Program equalShading() {
+            return equal == null || "false".equals(System.getProperty("farfield.packEqualShading")) ? null
+                    : new Program(equal, null, indexedEqual, null, bind);
+        }
     }
 
     /** False when FarField's geometry encoding cannot feed the libraries (farfield.geometry=expanded). */

@@ -441,7 +441,7 @@ public final class LodRenderer implements AutoCloseable {
     private float nativeCoverageRadius;
     private long shaderPackShadowSkips;
     /** Diagnostic: shader-pack opaque passes, those with a depth prepass, and frames without a GPU cull dispatch. */
-    private long shaderPackOpaquePasses, shaderPackDepthPasses, shaderPackUndispatched;
+    private long shaderPackOpaquePasses, shaderPackDepthPasses, shaderPackEqualPasses, shaderPackUndispatched;
     private CachedFramePreparation cachedGpuFramePreparation;
     private GpuFrameTemplate cachedGpuFrameTemplate;
     private long staticSceneEpoch;
@@ -967,6 +967,7 @@ public final class LodRenderer implements AutoCloseable {
         result.put("nearRingPatches", nearRingPatches);
         result.put("shaderPackOpaquePasses", shaderPackOpaquePasses);
         result.put("shaderPackDepthPasses", shaderPackDepthPasses);
+        result.put("shaderPackEqualPasses", shaderPackEqualPasses);
         result.put("shaderPackUndispatched", shaderPackUndispatched);
         result.put("shaderPackShadowSkips", shaderPackShadowSkips);
         result.put("sodiumSectionEvents", dev.farfield.client.SodiumBridge.sectionEvents());
@@ -1941,17 +1942,31 @@ public final class LodRenderer implements AutoCloseable {
                 && gpuVisibility.dispatch(frame.gpuFrame(), depth, projection, frame.transform());
         // The depth pass reuses the pack's vertex program, so its jitter and any displacement match the shading pass.
         ShaderPackBridge.Program depthProgram = program.depthOnly();
+        ShaderPackBridge.Program shading = program;
         if (!dispatched) shaderPackUndispatched++;
-        if (dispatched && secondPassOcclusionEnabled && depthProgram != null) {
+        // The final stage only prunes the first-stage cut. Pack programs discard, so neither the prepass nor an
+        // EQUAL pass gets early depth tests; at 1080p each extra pass rasterized 3-4M hidden fragments (+0.14 ms)
+        // while the final stage pruned nothing. farfield.packPrepass=true (read per frame) restores it.
+        if (dispatched && secondPassOcclusionEnabled && depthProgram != null && Boolean.getBoolean("farfield.packPrepass")) {
             shaderPackDepthPasses++;
             try (RenderPass preDepth = shaderPackPass(target)) {
                 drawFrame(state, preDepth, SurfacePass.PRE_DEPTH_HDR, depthProgram);
             }
             gpuVisibility.dispatchFinal(frame.gpuFrame(), depth, projection, frame.transform());
+            ShaderPackBridge.Program equal = program.equalShading();
+            if (equal != null) {
+                // EQUAL shading needs depth from exactly the commands it draws, and the prepass ran before the final
+                // cut; write depth for the final set again (unchanged pixels just fail the depth test).
+                try (RenderPass additions = shaderPackPass(target)) {
+                    drawFrame(state, additions, SurfacePass.PRE_DEPTH_HDR, depthProgram);
+                }
+                shading = equal;
+                shaderPackEqualPasses++;
+            }
         }
         shaderPackOpaquePasses++;
         try (RenderPass opaque = shaderPackPass(target)) {
-            drawFrame(state, opaque, SurfacePass.OPAQUE_HDR, program);
+            drawFrame(state, opaque, SurfacePass.OPAQUE_HDR, shading);
         } finally {
             long elapsed = System.nanoTime() - start;
             drawNanosLastFrame += elapsed;
