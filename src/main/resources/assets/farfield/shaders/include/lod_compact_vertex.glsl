@@ -131,6 +131,67 @@ vec3 gridPosition(uint packed, uint face, int corner) {
         float((packed>>15u)&31u),float((packed>>20u)&31u),float(1u<<((packed>>25u)&15u))/16.0,face,corner);
 }
 
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW)
+// Early rejection (farfield.earlyReject, DistantFrame.w): pack fragment programs discard, so a quad whose every
+// fragment farfieldDiscards() would remove is still rasterized and shaded up to that test. These are the same native
+// coverage and range rules, applied to the quad's bounds: when they remove all of it, the quad collapses to one point.
+// Shadow programs skip it: they draw six vertices per quad and their saved fragments are cheap (+0.1 ms measured).
+float farfieldSectionOffset(int section, int cameraInteger, float cameraFraction) {
+    int lower = section * 16 - cameraInteger - 1;
+    int upper = lower + 18;
+    return float(lower > 0 ? lower : min(upper, 0)) - cameraFraction;
+}
+bool farfieldColumnCovers(ivec2 chunk, int firstSection, int lastSection, int span, ivec3 cameraInteger, vec3 cameraFraction, float radius) {
+    ivec2 worldChunk = TileOrigin.xz / 16 + chunk;
+    vec2 horizontal = vec2(farfieldSectionOffset(worldChunk.x, cameraInteger.x, cameraFraction.x),
+                           farfieldSectionOffset(worldChunk.y, cameraInteger.z, cameraFraction.z));
+    if (dot(horizontal, horizontal) >= radius * radius) return false;
+    uvec4 ready = texelFetch(SectionReadiness, int(MaskInfo.x) + (chunk.y * span + chunk.x) * 2);
+    int brickSection = TileOrigin.y / 16 - 1;
+    for (int section = firstSection; section <= lastSection; section++) {
+        if (section < 0 || section >= 128 || (ready[section >> 5] & (1u << uint(section & 31))) == 0u
+                || abs(farfieldSectionOffset(brickSection + section, cameraInteger.y, cameraFraction.y)) >= radius) return false;
+    }
+    return true;
+}
+/**
+ * False when this corner alone proves the quad keeps a fragment: it lies well inside the visible range and outside
+ * native coverage (no ready column can contain it). Every corner of a quad that is rejected passes this, so all four
+ * still agree, and most quads skip decoding the other corners.
+ */
+bool farfieldQuadMayBeDiscarded(vec3 corner) {
+    uvec4 cameraBits = lodCameraBits(), cameraOptions = lodCameraOptions();
+    vec3 relative = corner + vec3(TileOrigin - ivec3(cameraBits.xyz)) - uintBitsToFloat(cameraOptions.xyz);
+    float horizontal = length(relative.xz), visible = float(cameraOptions.w >> 1u) - 48.0;
+    if (horizontal > visible || abs(relative.y) > visible) return true;
+    float native = uintBitsToFloat(cameraBits.w) + 48.0;
+    return MaskInfo.x != 0u && horizontal < native && abs(relative.y) < native;
+}
+/** True when farfieldDiscards() removes every fragment inside these local bounds. */
+bool farfieldQuadDiscarded(vec3 low, vec3 high) {
+    uvec4 cameraBits = lodCameraBits(), cameraOptions = lodCameraOptions();
+    ivec3 cameraInteger = ivec3(cameraBits.xyz);
+    vec3 cameraFraction = uintBitsToFloat(cameraOptions.xyz);
+    vec3 offset = vec3(TileOrigin - cameraInteger) - cameraFraction;
+    vec3 relativeLow = low + offset, relativeHigh = high + offset;
+    float visible = float(cameraOptions.w >> 1u) + 0.5;
+    vec2 nearest = clamp(vec2(0), relativeLow.xz, relativeHigh.xz);
+    if (dot(nearest, nearest) > visible * visible || relativeLow.y > visible || relativeHigh.y < -visible) return true;
+    if (MaskInfo.x == 0u) return false;
+    int span = int(MaskInfo.y & 0x3fffffffu);
+    // Widened bounds take in the neighbour columns and sections a boundary fragment also requires.
+    ivec2 firstChunk = clamp(ivec2(floor((low.xz - 0.01) / 16.0)), ivec2(0), ivec2(span - 1));
+    ivec2 lastChunk = clamp(ivec2(floor((high.xz + 0.01) / 16.0)), ivec2(0), ivec2(span - 1));
+    int firstSection = int(floor((low.y - 0.01) / 16.0)) + 1, lastSection = int(floor((high.y + 0.01) / 16.0)) + 1;
+    if (any(greaterThan(lastChunk - firstChunk, ivec2(2))) || lastSection - firstSection > 3) return false;
+    float radius = uintBitsToFloat(cameraBits.w);
+    for (int z = firstChunk.y; z <= lastChunk.y; z++)
+        for (int x = firstChunk.x; x <= lastChunk.x; x++)
+            if (!farfieldColumnCovers(ivec2(x, z), firstSection, lastSection, span, cameraInteger, cameraFraction, radius)) return false;
+    return true;
+}
+#endif
+
 #ifdef FARFIELD_ABI_LIBRARY
 /**
  * One distant vertex in loader-neutral terms. relative is camera-relative (plus DistantOrigin); light is
@@ -191,17 +252,41 @@ void main() {
 #endif
     position=rectangle?rectanglePosition(first,(metadata>>24u)&7u,corner):(metadata&(1u<<29u))!=0u
         ?precisePosition(first,second,corner):normalPosition(first,second,corner);
+    vec3 inwardShift = vec3(0);
     if ((metadata & 65535u) != 0u && (metadata & (1u << 29u)) == 0u) {
         uvec4 model = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 4);
         if ((model.z & 16383u) != 0u) {
             uint face = (metadata >> 24u) & 7u;
             float inward = uintBitsToFloat(model.w) * float(MaskInfo.y & 0x3fffffffu);
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
+            inwardShift[int(face / 2u)] = (face & 1u) == 0u ? inward : -inward;
         }
     }
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW)
+    bool rejected = false;
+    if (DistantFrameData.w > 0.5 && farfieldQuadMayBeDiscarded(position)) {
+        vec3 low = position, high = position;
+        for (int other = 0; other < 4; other++) {
+            if (other == corner) continue;
+            vec3 point;
+#ifdef LOD_PAGED_GEOMETRY
+            if(kind==2u)point=gridPosition(gridGeometry,(metadata>>24u)&7u,other);else
+#endif
+            point=rectangle?rectanglePosition(first,(metadata>>24u)&7u,other):(metadata&(1u<<29u))!=0u
+                ?precisePosition(first,second,other):normalPosition(first,second,other);
+            point += inwardShift;
+            low = min(low, point);high = max(high, point);
+        }
+        rejected = farfieldQuadDiscarded(low, high);
+    }
+#endif
     uvec4 camera = lodCameraBits();
     vec3 fraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relativePosition = position + vec3(TileOrigin - ivec3(camera.xyz)) - fraction;
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW)
+    // Every corner of a rejected quad lands on one point far below the camera: no area, beyond the far plane.
+    if (rejected) relativePosition = vec3(0.0, -1.0e7, 0.0);
+#endif
 #ifdef FARFIELD_ABI_LIBRARY
     // The pack's own vertex program projects; rotation-only view space keeps the same length.
     lodDistance = length(relativePosition);

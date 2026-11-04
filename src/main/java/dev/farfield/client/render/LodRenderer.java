@@ -2207,14 +2207,17 @@ public final class LodRenderer implements AutoCloseable {
         recentDraws.observe(used,System.nanoTime()/1_000_000L);
     }
 
-    /** DistantFrame: (unused jitter xy, range in blocks, 0), then the offset added to camera-relative positions. */
+    /**
+     * DistantFrame: (unused jitter xy, range in blocks, early rejection), then the offset added to camera-relative
+     * positions. farfield.earlyReject (default on, read per upload) collapses quads farfieldDiscards would remove whole.
+     */
     private void uploadDistantFrame(float originX, float originY, float originZ) {
         if (distantFrameUniform == null)
             distantFrameUniform = RenderSystem.getDevice().createBuffer(() -> "FarField native package frame",
                     GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST, 32);
         try (var stack = MemoryStack.stackPush()) {
             var bytes = stack.malloc(32).order(ByteOrder.nativeOrder());
-            bytes.putFloat(0).putFloat(0).putFloat(renderDistanceBlocks).putFloat(0)
+            bytes.putFloat(0).putFloat(0).putFloat(renderDistanceBlocks).putFloat("false".equals(System.getProperty("farfield.earlyReject")) ? 0 : 1)
                     .putFloat(originX).putFloat(originY).putFloat(originZ).putFloat(0).flip();
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(distantFrameUniform.slice(), bytes);
         }
