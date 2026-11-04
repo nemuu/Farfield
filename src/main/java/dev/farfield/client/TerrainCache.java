@@ -98,6 +98,9 @@ final class TerrainCache {
     private final AtomicLong liveNativeDeferred=new AtomicLong();
     private final AtomicLong liveUrgent=new AtomicLong();
     private long frameStartTraceCalls,frameStartTraceNanos,tickTraceCalls,tickTraceNanos;
+    /** Render-thread CPU, always on: frame start, tick, and the tick's capture/preload/evict+select (calls, nanos). */
+    private final long[] renderThreadNanos=new long[5];private long renderThreadTicks,renderThreadFrames;
+    private static final String[] RENDER_THREAD_STEPS={"frameStart","tick","tickCapture","tickPreload","tickSelect"};
     private volatile FarFieldConfig config;
     private final AtomicLong seedPreviewEpoch=new AtomicLong();
     private boolean previewClearRequested,previewClearing;
@@ -409,7 +412,8 @@ final class TerrainCache {
     private void frameStart(RenderFrameEvent.Pre event) {
         long started=System.nanoTime();
         try {frameStartWork(event);}
-        finally {long elapsed=System.nanoTime()-started;renderer.chargeClientFrameWork(elapsed);if(TRACE_FRAME_EVENTS){frameStartTraceCalls++;frameStartTraceNanos+=elapsed;}}
+        finally {long elapsed=System.nanoTime()-started;renderer.chargeClientFrameWork(elapsed);renderThreadNanos[0]+=elapsed;renderThreadFrames++;
+            if(TRACE_FRAME_EVENTS){frameStartTraceCalls++;frameStartTraceNanos+=elapsed;}}
     }
 
     private long frameStep(int index,long started){long now=System.nanoTime();frameStepNanos[index]+=now-started;return now;}
@@ -436,9 +440,10 @@ final class TerrainCache {
     }
 
     private void tick(ClientTickEvent.Post event) {
-        long started=TRACE_FRAME_EVENTS?System.nanoTime():0;
+        long started=System.nanoTime();
         try {tickWork(event);}
-        finally {if(TRACE_FRAME_EVENTS){tickTraceCalls++;tickTraceNanos+=System.nanoTime()-started;}}
+        finally {long elapsed=System.nanoTime()-started;renderThreadNanos[1]+=elapsed;renderThreadTicks++;
+            if(TRACE_FRAME_EVENTS){tickTraceCalls++;tickTraceNanos+=elapsed;}}
     }
 
     private void tickWork(ClientTickEvent.Post event) {
@@ -541,10 +546,14 @@ final class TerrainCache {
             // Rotate only when work is allowed: tick parity can lock to an overrun's recovery period.
             boolean liveFirst=captureFirst;
             if(clientWorkBudget.canStart())captureFirst=!captureFirst;
+            long captureStarted=System.nanoTime();
             if(liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
+            renderThreadNanos[2]+=System.nanoTime()-captureStarted;
             if(!hotLoading){warmResourceKeys();warmPreviewResources();processReadyBakes();}
             if(!hotLoading&&enabled&&!CACHE_REPLAY)rebakeSavedTerrain(false);
+            captureStarted=System.nanoTime();
             if(!liveFirst&&config.captureEnabled()&&!CACHE_REPLAY)capture(mc.level);
+            renderThreadNanos[2]+=System.nanoTime()-captureStarted;
         }
         if(ticks%20==0&&!maintenanceQueued)queueMaintenance();
         if(ticks>=nextCheckpointTick&&!checkpointQueued&&!CACHE_REPLAY&&GeometryPageStore.enabled()){
@@ -594,8 +603,12 @@ final class TerrainCache {
                 &&(!indexReady||desiredKeys.isEmpty()||needsRequiredCut);
         var preloadPlan=preloadService.latest();
         boolean needsVisibleRefinements=preloadPlan!=null&&!preloadPlan.candidates().isEmpty();
-        if (needsRequiredCut || needsVisibleRefinements || !gpuRequests.isEmpty() || !hotLoading&&(replayNeedsFastLoad || ticks % 10 == 0)) preload(mc);
-        if (ticks % 10 == 0 || cameraSectionChanged) { evict(mc); select(mc); }
+        if (needsRequiredCut || needsVisibleRefinements || !gpuRequests.isEmpty() || !hotLoading&&(replayNeedsFastLoad || ticks % 10 == 0)) {
+            long preloadStarted=System.nanoTime();preload(mc);renderThreadNanos[3]+=System.nanoTime()-preloadStarted;
+        }
+        if (ticks % 10 == 0 || cameraSectionChanged) {
+            long selectStarted=System.nanoTime();evict(mc); select(mc);renderThreadNanos[4]+=System.nanoTime()-selectStarted;
+        }
     }
 
     private String recoveryStage(LodNodeKey key){
@@ -3689,6 +3702,9 @@ final class TerrainCache {
             gate.put("directAir",directAir.get());gate.put("uniformSolid",dev.farfield.client.facts.TerrainRebaker.UNIFORM_SOLID_BAKES.get());
             {var steps=new LinkedHashMap<String,Long>();String[] names={"drain","publish","factsIndex","bakes","savedRebuilds"};
                 for(int i=0;i<names.length;i++)steps.put(names[i],frameStepNanos[i]);result.put("frameStepNanos",steps);}
+            {var cpu=new LinkedHashMap<String,Object>();cpu.put("frames",renderThreadFrames);cpu.put("ticks",renderThreadTicks);
+                for(int i=0;i<RENDER_THREAD_STEPS.length;i++)cpu.put(RENDER_THREAD_STEPS[i]+"Nanos",renderThreadNanos[i]);
+                result.put("renderThreadCpu",cpu);}
             gate.put("directBakes",directBakes.get());gate.put("directMisses",directMisses.get());gate.put("directMemoryFallbacks",directMemoryFallbacks.get());result.put("bakeGate",gate);}
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());

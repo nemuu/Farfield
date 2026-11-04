@@ -462,6 +462,8 @@ public final class LodRenderer implements AutoCloseable {
     private volatile long budgetReclaims;
     private volatile long residentQuads;
     private volatile long prepareNanosLastFrame;
+    /** Render-thread CPU totals since start, for per-frame averages while moving. */
+    private long prepareNanosTotal,prepareCalls;
     private volatile long drawNanosLastFrame;
     private volatile long shaderPackOpaqueNanosLastFrame;
     private volatile long shaderPackTranslucentNanosLastFrame;
@@ -964,6 +966,10 @@ public final class LodRenderer implements AutoCloseable {
                 RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount()));
         result.put("tileReadinessHits", tileReadinessHits);
         result.put("slowPrepare", slowPrepare.snapshot());
+        result.put("prepareCalls", prepareCalls);result.put("prepareNanosTotal", prepareNanosTotal);
+        for (int i = 0; i < PACK_PATH_STEPS.length; i++) result.put("packPath." + PACK_PATH_STEPS[i] + "Nanos", packPathNanos[i]);
+        result.put("shadowCasterBuilds", shadowCasterBuilds);result.put("shadowCasterNodes", shadowCasterNodes);
+        result.put("shadowCasterOverlapNodes", shadowCasterOverlapNodes);result.put("shadowCasterCutNodes", shadowCasterCutNodes);
         result.put("nearRingPatches", nearRingPatches);
         result.put("shaderPackOpaquePasses", shaderPackOpaquePasses);
         result.put("shaderPackDepthPasses", shaderPackDepthPasses);
@@ -1206,6 +1212,7 @@ public final class LodRenderer implements AutoCloseable {
             prepareFrame(event);
         } finally {
             prepareNanosLastFrame = System.nanoTime() - start;
+            prepareNanosTotal += prepareNanosLastFrame;prepareCalls++;
             frameWorkBudget.charge(prepareNanosLastFrame);
         }
     }
@@ -1927,8 +1934,17 @@ public final class LodRenderer implements AutoCloseable {
     /** Called after the native shader pack's opaque terrain pass has closed. The target is borrowed for this frame only. */
     // Live diagnostic switches for measuring FarField's share of a shader-pack frame (read every frame).
     private static boolean packDistantDisabled() { return "false".equals(System.getProperty("farfield.packDistant")); }
+    /** farfield.packSkip (diagnostic, read live): comma list of dispatch, opaque, translucent, shadow pack-path steps to skip. */
+    private static boolean packSkips(String step) {
+        String skip = System.getProperty("farfield.packSkip");
+        return skip != null && ("," + skip + ",").contains("," + step + ",");
+    }
+    /** Pack-path render-thread CPU since start, waits included: dispatch, opaque draw, opaque, translucent, shadow prepare/draw. */
+    private final long[] packPathNanos = new long[6];
+    private long shadowCasterBuilds,shadowCasterNodes,shadowCasterOverlapNodes,shadowCasterCutNodes;
+    private static final String[] PACK_PATH_STEPS = {"dispatch", "opaqueDraw", "opaque", "translucent", "shadowPrepare", "shadowDraw"};
     boolean drawShaderPackOpaque(LevelRenderState state, RenderTarget target, ShaderPackBridge.Program program) {
-        if (packDistantDisabled()) return false;
+        if (packDistantDisabled() || packSkips("opaque")) return false;
         PreparedFrame frame = state.getRenderData(PREPARED);
         if (closed || frame == null || target.getColorTextureView() == null || target.getDepthTextureView() == null
                 || frame.generation() != generation.get() || frame.revision() != input.revision()) return false;
@@ -1938,8 +1954,10 @@ public final class LodRenderer implements AutoCloseable {
         var projection = RenderSystem.getProjectionMatrixBuffer();
         var depth = target.getDepthTextureView();
         // The package owns scene AO. Its full-scene pass will read the depth written here.
-        boolean dispatched = projection != null && frame.gpuFrame() != null && gpuVisibility != null
+        long dispatchStart = System.nanoTime();
+        boolean dispatched = projection != null && frame.gpuFrame() != null && gpuVisibility != null && !packSkips("dispatch")
                 && gpuVisibility.dispatch(frame.gpuFrame(), depth, projection, frame.transform());
+        packPathNanos[0] += System.nanoTime() - dispatchStart;
         // The depth pass reuses the pack's vertex program, so its jitter and any displacement match the shading pass.
         ShaderPackBridge.Program depthProgram = program.depthOnly();
         ShaderPackBridge.Program shading = program;
@@ -1965,10 +1983,12 @@ public final class LodRenderer implements AutoCloseable {
             }
         }
         shaderPackOpaquePasses++;
+        long opaqueDrawStart = System.nanoTime();
         try (RenderPass opaque = shaderPackPass(target)) {
             drawFrame(state, opaque, SurfacePass.OPAQUE_HDR, shading);
         } finally {
             long elapsed = System.nanoTime() - start;
+            packPathNanos[1] += System.nanoTime() - opaqueDrawStart; packPathNanos[2] += elapsed;
             drawNanosLastFrame += elapsed;
             shaderPackOpaqueNanosLastFrame += elapsed;
         }
@@ -1977,7 +1997,7 @@ public final class LodRenderer implements AutoCloseable {
 
     /** Ordered translucent geometry uses the package's own target and shading program. */
     boolean drawShaderPackTranslucent(LevelRenderState state, RenderTarget target, ShaderPackBridge.Program program) {
-        if (packDistantDisabled()) return false;
+        if (packDistantDisabled() || packSkips("translucent")) return false;
         PreparedFrame frame = state.getRenderData(PREPARED);
         if (closed || frame == null || program == null || frame.translucentQuads() == 0
                 || target.getColorTextureView() == null || target.getDepthTextureView() == null
@@ -2002,7 +2022,7 @@ public final class LodRenderer implements AutoCloseable {
         } finally {
             long elapsed = System.nanoTime() - start;
             drawNanosLastFrame += elapsed;
-            shaderPackTranslucentNanosLastFrame += elapsed;
+            shaderPackTranslucentNanosLastFrame += elapsed; packPathNanos[3] += elapsed;
         }
         translucentDrawCalls += drawCalls - before;
         if(gpuVisibility!=null)gpuVisibility.beginPostTiming(frame.gpuFrame());
@@ -2012,7 +2032,7 @@ public final class LodRenderer implements AutoCloseable {
     /** Light-space selection is independent of the main camera's Hi-Z command list. */
     boolean drawShaderPackShadow(LevelRenderState state, RenderTarget target, AABB bounds,
                                  double originX, double originY, double originZ, ShaderPackBridge.Program program) {
-        if (packDistantDisabled() || "false".equals(System.getProperty("farfield.packShadowCasters"))) return false;
+        if (packDistantDisabled() || packSkips("shadow") || "false".equals(System.getProperty("farfield.packShadowCasters"))) return false;
         PreparedFrame shadowFrame = state.getRenderData(PREPARED);
         // Every distant surface inside the native radius yields to ready native sections, so a light volume within it
         // receives no distant casters: skip the pass (two chunks of margin for the per-chunk test).
@@ -2103,6 +2123,7 @@ public final class LodRenderer implements AutoCloseable {
         // Light-view programs expect positions relative to the integer light origin, like the loader's own casters.
         uploadDistantFrame((float) (frame.cameraX() - originX), (float) (frame.cameraY() - originY), (float) (frame.cameraZ() - originZ));
         shaderPackShadowPrepareNanosLastFrame += System.nanoTime() - shadowPrepareStart;
+        packPathNanos[4] += System.nanoTime() - shadowPrepareStart;
         int submitted = 0;
         long start = System.nanoTime();
         VulkanGpuTimings.Ticket shadowTiming=frame.gpuFrame()==null||frame.gpuFrame().shadowTimed?null:frame.gpuFrame().timing();
@@ -2176,7 +2197,7 @@ public final class LodRenderer implements AutoCloseable {
             if(frame.gpuFrame()!=null)frame.gpuFrame().shadowTimed=true;
             long elapsed = System.nanoTime() - start;
             drawNanosLastFrame += elapsed;
-            shaderPackShadowDrawNanosLastFrame += elapsed;
+            shaderPackShadowDrawNanosLastFrame += elapsed; packPathNanos[5] += elapsed;
         }
         if(submitted!=0)recordShadowUse(frame,bounds);
         return submitted != 0;
@@ -2717,9 +2738,40 @@ public final class LodRenderer implements AutoCloseable {
         return p.centers()!=null&&gpuVisibility.sortTranslucency(frame.gpuFrame(),p.centers(),p.count(),frame.view())?p.plan():null;
     }
 
+    /**
+     * farfield.shadowCasterLevel (read per rebuild, default 2, 0 = off): distant shadow casters finer than this level draw their
+     * GPU-ready ancestor at that level instead. Shadow casters lie beyond the native radius and are drawn in every
+     * direction around the camera, while moving the cut there grows 26-39% finer, and their shadows are far smaller on
+     * screen than the terrain itself. Siblings share the ancestor, so no surface is cast twice. Level 2 (4-block cells)
+     * halved distant shadow GPU while moving (0.47 -> 0.24 ms) with no visible change at noon or low sun; level 3
+     * cast more, since its ancestors are less often ready.
+     */
+    private Set<LodNodeKey> shadowCut(Set<LodNodeKey> cut,int level) {
+        if(level<=0)return cut;
+        var result=new HashSet<LodNodeKey>(cut.size());
+        for(LodNodeKey key:cut){
+            LodNodeKey pick=key;
+            if(key.level()<level){
+                LodNodeKey ancestor=key;while(ancestor.level()<level)ancestor=ancestor.parent();
+                if(gpuReadyKeys.contains(ancestor)&&castsOpaque(ancestor))pick=ancestor;
+            }
+            result.add(pick);
+        }
+        return result;
+    }
+    private boolean castsOpaque(LodNodeKey key) {
+        List<Integer> parts=stableSlots.owners().get(key);
+        if(parts==null)return false;
+        for(int instance:parts){LayoutPart geometry=instance<stableInstances.size()?stableInstances.get(instance):null;
+            if(geometry!=null&&(geometry.part().layerMask()&1)!=0)return true;}
+        return false;
+    }
     private SceneList<VulkanSubmission.Caster> shadowCasters(PreparedFrame frame) {
-        if(gpuShadowPlan!=null&&gpuShadowPlan.instances()==stableInstances&&gpuShadowPlan.cut()==frame.activeCut())return gpuShadowPlan.casters();
-        SceneSet<LodNodeKey> cut=SceneSet.copyOf(frame.activeCut());
+        int casterLevel=Integer.getInteger("farfield.shadowCasterLevel",2);
+        if(gpuShadowPlan!=null&&gpuShadowPlan.instances()==stableInstances&&gpuShadowSourceCut==frame.activeCut()&&gpuShadowLevel==casterLevel)
+            return gpuShadowPlan.casters();
+        gpuShadowSourceCut=frame.activeCut();gpuShadowLevel=casterLevel;
+        SceneSet<LodNodeKey> cut=SceneSet.copyOf(shadowCut(frame.activeCut(),casterLevel));
         SceneList<VulkanSubmission.Caster> data=gpuShadowPlan==null?SceneList.empty():gpuShadowPlan.casters();
         BitSet dirty=new BitSet();
         stableInstances.changesFrom(gpuShadowPlan==null?SceneList.empty():gpuShadowPlan.instances(),dirty::set);
@@ -2739,6 +2791,18 @@ public final class LodRenderer implements AutoCloseable {
             }
             if(instance>=data.size()||!java.util.Objects.equals(data.get(instance),caster))data=data.with(instance,caster);
         }
+        // farfield.shadowCasterStats (diagnostic, read per rebuild): caster nodes in the cut, and those also covered by
+        // a caster ancestor (drawn twice into the light map), to compare static and moving frames.
+        if(Boolean.getBoolean("farfield.shadowCasterStats")) {
+            var casterKeys=new HashSet<LodNodeKey>();
+            for(int instance=0;instance<data.size()&&instance<stableInstances.size();instance++){
+                LayoutPart geometry=stableInstances.get(instance);
+                if(data.get(instance)!=null&&geometry!=null)casterKeys.add(frame.frameNodes().get(geometry.nodeIndex()).resident().tile().key());
+            }
+            int overlaps=0;
+            for(var key:casterKeys)for(var a=key;a.level()<GpuHierarchy.ROOT_LEVEL;){a=a.parent();if(casterKeys.contains(a)){overlaps++;break;}}
+            shadowCasterBuilds++;shadowCasterNodes+=casterKeys.size();shadowCasterOverlapNodes+=overlaps;shadowCasterCutNodes+=cut.size();
+        }
         if(Boolean.getBoolean("farfield.validateGpuSubmissions")) {
             for(int batch=0;batch<frame.layout().size();batch++) {
                 int instance=frame.batches().get(batch).first();
@@ -2746,7 +2810,7 @@ public final class LodRenderer implements AutoCloseable {
                     VulkanSubmission.Caster expected=null;
                     if(part!=null&&(part.part().layerMask()&1)!=0) {
                         FrameNode node=frame.frameNodes().get(part.nodeIndex());AABB box=node.resident().bounds();
-                        if(frame.activeCut().contains(node.resident().tile().key()))expected=new VulkanSubmission.Caster(
+                        if(cut.contains(node.resident().tile().key()))expected=new VulkanSubmission.Caster(
                                 box.minX+node.x(),box.minY+node.y(),box.minZ+node.z(),box.maxX+node.x(),box.maxY+node.y(),box.maxZ+node.z());
                     }
                     if(!java.util.Objects.equals(expected,instance<data.size()?data.get(instance):null))
@@ -3920,6 +3984,7 @@ public final class LodRenderer implements AutoCloseable {
     }
     private record AlphaSort(SparseDepthOrder target,List<LayoutBatch> layout,int capacity,double x,double y,double z,SparseDepthOrder.Sorted order) {}
     private record GpuTranslucencyPlan(List<LayoutBatch> layout,byte[] centers,int count,TranslucencyPlan plan) {}
+    private Set<LodNodeKey> gpuShadowSourceCut;private int gpuShadowLevel;
     private record GpuShadowPlan(SceneList<LayoutPart> instances,SceneSet<LodNodeKey> cut,SceneList<VulkanSubmission.Caster> casters) {}
     private record FrameNode(ResidentMesh resident, int x, int y, int z,
                              int[] sectionMasks, int maskBase, boolean cpuSelected) {}

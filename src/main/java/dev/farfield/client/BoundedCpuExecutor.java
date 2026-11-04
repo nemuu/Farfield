@@ -41,13 +41,16 @@ public final class BoundedCpuExecutor implements AutoCloseable {
         for(;;) {
             int selected=-1;long best=Long.MAX_VALUE,oldest=Long.MAX_VALUE,now=System.nanoTime();
             int running=0;for(int count:active)running+=count;
-            for(int i=0;running<activeLimit&&i<queued.size();i++) {
+            for(int i=0;running<activeLimit&&!Boolean.getBoolean("farfield.holdBuilds")&&i<queued.size();i++) {
                 Job job=queued.get(i);if(active[job.kind.ordinal()]>=limits[job.kind.ordinal()])continue;
                 long rank=job.priority-(now-job.enqueued)/agingNanos;
                 if(rank<best||rank==best&&job.order<oldest){best=rank;oldest=job.order;selected=i;}
             }
             if(selected>=0){Job job=queued.remove(selected);waiting[job.kind.ordinal()]--;active[job.kind.ordinal()]++;return job;}
             if(closed&&queued.isEmpty())return null;
+            // farfield.holdBuilds (diagnostic, read live): start no new builds, to separate background CPU contention
+            // from render-thread cost in one run. Running jobs finish; queued ones wait.
+            if(selected<0&&!queued.isEmpty()&&Boolean.getBoolean("farfield.holdBuilds")){wait(50);continue;}
             wait();
         }
     }
