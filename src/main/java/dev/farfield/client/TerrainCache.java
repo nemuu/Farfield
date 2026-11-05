@@ -1674,6 +1674,11 @@ final class TerrainCache {
     private boolean hasNativePending(LodNodeKey key){
         return session!=null&&session.nativeCapture.pending(key);
     }
+    private static final int CAPTURE_REFRESH_PER_TICK=Math.max(1,Integer.getInteger("farfield.captureRefreshPerTick",8));
+    // Captures per client tick, including the copies made before a column unloads. Before the light layer read, the 2 ms time budget held this near 14;
+    // cheap copies would otherwise feed every new section's encode, compare and build work behind it while moving.
+    private static final int CAPTURE_PER_TICK=Math.max(1,Integer.getInteger("farfield.captureSectionsPerTick",16));
+    private long captureRefreshTick=-1;private final int[] captureRefreshLeft=new int[1];private int captureLeft;
     private void capture(ClientLevel level){capture(level,key->true,Math.min(2_000_000L,clientWorkBudget.remainingNanos()));}
     /** Called before native storage is replaced/dropped; never drains a whole ring in one frame. */
     void beforeNativeUnload(ClientLevel level,int x,int z){
@@ -1698,12 +1703,17 @@ final class TerrainCache {
             // Bound admission time; one indivisible section copy may finish after the deadline and incurs tick debt.
             int maximum=Math.min(2048,config.sectionsPerTick()*64),considered=0;
             boolean full=false;
+            // Periodic refreshes of unchanged sections are a safety net. Cheap section copies must not turn the time
+            // budget into a flood of redundant refreshes (and the encode/compare/build work behind them).
+            if(captureRefreshTick!=ticks){captureRefreshTick=ticks;captureRefreshLeft[0]=CAPTURE_REFRESH_PER_TICK;captureLeft=CAPTURE_PER_TICK;}
+            maximum=Math.min(maximum,captureLeft);
+            if(direct!=null&&direct.size()>maximum)direct=direct.subList(0,Math.max(0,maximum));
             do{
                 var candidates=direct!=null?direct:captures.select(player.getX(),player.getY(),player.getZ(),Math.min(64,maximum-considered),ticks,
                         key->wanted.test(key)&&loaded.contains(ChunkPos.pack(key.x(),key.z()))
                                 &&ticks>=captureAfter.getOrDefault(key,0L)&&snapshots.loadedChunk(key.x(),key.z())!=null,
-                        ()->System.nanoTime()<deadline);
-                if(candidates.isEmpty())break;considered+=candidates.size();
+                        ()->System.nanoTime()<deadline,captureRefreshLeft);
+                if(candidates.isEmpty())break;considered+=candidates.size();captureLeft-=candidates.size();
                 for(var key:candidates){
                     if(System.nanoTime()>=deadline)break;
                     var chunk=snapshots.loadedChunk(key.x(),key.z());if(chunk==null)continue;
@@ -3708,7 +3718,7 @@ final class TerrainCache {
             gate.put("directBakes",directBakes.get());gate.put("directMisses",directMisses.get());gate.put("directMemoryFallbacks",directMemoryFallbacks.get());result.put("bakeGate",gate);}
         result.put("bakeReady",readyBakes.size());result.put("preparingBake",activeBake!=null);
         result.put("inFlightSnapshots",session==null?0:session.inFlight.get());
-        result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
+        result.put("layerLightReads",dev.farfield.client.facts.TerrainFactsCapture.layerLightReads.get());result.put("columnLightReads",dev.farfield.client.facts.TerrainFactsCapture.columnLightReads.get());result.put("layerLightDense",dev.farfield.client.facts.TerrainFactsCapture.layerLightDense.get());result.put("layerLightMismatches",dev.farfield.client.facts.TerrainFactsCapture.layerLightMismatches.get());result.put("captureSnapshotBytes",captureBytes.used());result.put("meshSnapshotBytes",meshBytes.used());
         if(session!=null)result.putAll(session.sourcePages.stats());
         result.putAll(sharedFacts.stats());result.putAll(geometryWriteback.stats());result.put("geometrySaveNoBudget",geometrySaveNoBudget.get());
         result.put("preloadPasses",preloadPasses);result.put("preloadZeroLimit",preloadZeroLimit);result.put("preloadPressured",preloadPressured);

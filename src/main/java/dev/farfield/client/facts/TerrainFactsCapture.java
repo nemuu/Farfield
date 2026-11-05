@@ -199,7 +199,7 @@ public final class TerrainFactsCapture {
     private static CapturedNeighborhood.LightSection freezeLight(ClientLevel level, LightLayer kind, SectionPos section) {
         var listener = level.getChunkSource().getLightEngine().getLayerListener(kind);
         if (listener == LayerLightEventListener.DummyLightLayerEventListener.INSTANCE) return CapturedNeighborhood.LightSection.constant(0);
-        if (!(listener instanceof LightEngineAccessor engine)) return sampleDenseLight(listener, section);
+        if (!(listener instanceof LightEngineAccessor engine)) return sampleListenerLight(listener, section);
         var view = ((LayerLightSectionStorageAccessor) engine.farfield$storage()).farfield$visibleSectionData();
         return freezeVisibleLight(listener, view, kind, section);
     }
@@ -222,6 +222,89 @@ public final class TerrainFactsCapture {
             plane[index >> 1] |= (byte) (value << ((index & 1) * 4));
         }
         return CapturedNeighborhood.LightSection.column(plane);
+    }
+    private static final boolean LAYER_LIGHT=!"false".equalsIgnoreCase(System.getProperty("farfield.layerLightRead"));
+    private static final boolean LAYER_LIGHT_VALIDATE_ALL=Boolean.getBoolean("farfield.layerLightValidateAll");
+    private static final int LAYER_LIGHT_TRUST_AFTER=Math.max(0,Integer.getInteger("farfield.layerLightTrustAfter",64));
+    /** Per listener class, for the layer read [0..3] and the column read [4..7]: sections fully validated, checks,
+     *  mismatches, disabled flag. Client thread only. */
+    private static final IdentityHashMap<Class<?>,long[]> LAYER_TRUST=new IdentityHashMap<>();
+    public static final java.util.concurrent.atomic.AtomicLong layerLightReads=new java.util.concurrent.atomic.AtomicLong(),
+            columnLightReads=new java.util.concurrent.atomic.AtomicLong(),
+            layerLightDense=new java.util.concurrent.atomic.AtomicLong(),layerLightMismatches=new java.util.concurrent.atomic.AtomicLong();
+    // Spot checks after trust: corners, center and a few interior cells (x + z*16 + y*256).
+    private static final int[] SPOT={0,15,240,255,3840,3855,4080,4095,2184,1365,2730,819};
+    /**
+     * Non-vanilla light listener (for example a Starlight-based engine). Reading the whole section through
+     * getDataLayerData costs one chunk lookup instead of 4096. When the listener has no layer for the section (sky above
+     * or between stored sections), the light usually does not vary with local Y, so one 16x16 plane is read and used for
+     * every Y. Each read is trusted per listener class only after it matched getLightValue for every cell of the first
+     * sections; later sections are still spot-checked, and a mismatch falls back to per-cell sampling for that section.
+     * Repeated mismatches disable that read for the class.
+     */
+    private static CapturedNeighborhood.LightSection sampleListenerLight(LayerLightEventListener listener, SectionPos section) {
+        if(LAYER_LIGHT){
+            var trust=LAYER_TRUST.computeIfAbsent(listener.getClass(),ignored->new long[8]);
+            var layer=listener.getDataLayerData(section);
+            int slot=layer!=null?0:4;
+            if(trust[slot+3]==0){
+                boolean full=LAYER_LIGHT_VALIDATE_ALL||trust[slot]<LAYER_LIGHT_TRUST_AFTER;
+                trust[slot+1]++;
+                CapturedNeighborhood.LightSection result=null;
+                var pos=new BlockPos.MutableBlockPos();
+                if(layer!=null){
+                    if(layerMatches(listener,layer,section,full,pos)){
+                        layerLightReads.incrementAndGet();
+                        result=layer.isDefinitelyHomogenous()?CapturedNeighborhood.LightSection.constant(layer.get(0,0,0))
+                                :CapturedNeighborhood.LightSection.layer(layer.getData().clone());
+                    }
+                }else{
+                    var plane=new int[256];int first=-1;boolean uniform=true;
+                    for(int i=0;i<256;i++){
+                        plane[i]=listener.getLightValue(pos.set(section.x()*16+(i&15),section.y()*16,section.z()*16+(i>>4)));
+                        if(first<0)first=plane[i];else if(plane[i]!=first)uniform=false;
+                    }
+                    if(columnMatches(listener,plane,section,full,pos)){
+                        columnLightReads.incrementAndGet();
+                        if(uniform)result=CapturedNeighborhood.LightSection.constant(first);
+                        else{
+                            var packed=new byte[128];
+                            for(int i=0;i<256;i++)packed[i>>1]|=(byte)(plane[i]<<((i&1)*4));
+                            result=CapturedNeighborhood.LightSection.column(packed);
+                        }
+                    }
+                }
+                if(result!=null){if(full)trust[slot]++;return result;}
+                layerLightMismatches.incrementAndGet();
+                // Light can change between the two reads; only a persistent disagreement disables the read.
+                if(++trust[slot+2]>8&&trust[slot+2]*20>trust[slot+1]){
+                    trust[slot+3]=1;
+                    org.slf4j.LoggerFactory.getLogger(TerrainFactsCapture.class).warn(
+                            "FarField: {} light from {} disagrees with per-block light ({} of {} sections); sampling per block",
+                            slot==0?"Layer":"Column",listener.getClass().getName(),trust[slot+2],trust[slot+1]);
+                }
+            }
+        }
+        layerLightDense.incrementAndGet();
+        return sampleDenseLight(listener,section);
+    }
+    private static boolean layerMatches(LayerLightEventListener listener,net.minecraft.world.level.chunk.DataLayer layer,SectionPos section,
+                                        boolean full,BlockPos.MutableBlockPos pos){
+        int count=full?4096:SPOT.length;
+        for(int i=0;i<count;i++){
+            int index=full?i:SPOT[i],x=index&15,z=index>>4&15,y=index>>8;
+            if(listener.getLightValue(pos.set(section.x()*16+x,section.y()*16+y,section.z()*16+z))!=layer.get(x,y,z))return false;
+        }
+        return true;
+    }
+    private static boolean columnMatches(LayerLightEventListener listener,int[] plane,SectionPos section,boolean full,BlockPos.MutableBlockPos pos){
+        int count=full?4096:SPOT.length;
+        for(int i=0;i<count;i++){
+            int index=full?i:SPOT[i],x=index&15,z=index>>4&15,y=index>>8;
+            if(y==0)continue;
+            if(listener.getLightValue(pos.set(section.x()*16+x,section.y()*16+y,section.z()*16+z))!=plane[x+z*16])return false;
+        }
+        return true;
     }
     /** Conservative compatibility path for a non-vanilla light listener. */
     private static CapturedNeighborhood.LightSection sampleDenseLight(LayerLightEventListener listener, SectionPos section) {

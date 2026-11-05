@@ -73,6 +73,14 @@ public final class NativeSectionQueue {
     }
     public List<LodNodeKey> select(double x,double y,double z,int budget,long tick,Predicate<LodNodeKey> eligible,
                                    java.util.function.BooleanSupplier timeRemaining){
+        return select(x,y,z,budget,tick,eligible,timeRemaining,null);
+    }
+    /**
+     * refreshLeft, when given, holds how many periodic refreshes (captured before, not dirty) may still be returned;
+     * each returned refresh decrements it. First observations and edits are not limited by it.
+     */
+    public List<LodNodeKey> select(double x,double y,double z,int budget,long tick,Predicate<LodNodeKey> eligible,
+                                   java.util.function.BooleanSupplier timeRemaining,int[] refreshLeft){
         if(budget<1||size==0)return List.of();
         var result=new ArrayList<LodNodeKey>(Math.min(budget,size));
         // Reserve turns for edits/refreshes, but most turns receive first observations. FIFO rotation prevents
@@ -80,6 +88,7 @@ public final class NativeSectionQueue {
         int preferred=(turn++&7)==7?2:(turn&3)==3?1:0,visited=0;
         int[] order=preferred==0?new int[]{0,1,2}:preferred==1?new int[]{1,0,2}:new int[]{2,0,1};
         for(int lane:order){
+            if(lane==2&&refreshLeft!=null&&refreshLeft[0]<=0)continue;
             var rotated=new ArrayList<Column>();
             for(var c:lanes.get(lane)){
                 if(!timeRemaining.getAsBoolean())break;
@@ -89,8 +98,11 @@ public final class NativeSectionQueue {
                     int category=c.captured[i]==NEVER?0:c.dirty.get(i)?1:2;
                     if(category!=lane)continue;
                     if(c.dirty.get(i)&&tick-c.last[i]<2&&tick-c.first[i]<20)continue;
-                    var key=new LodNodeKey(0,c.x,min+i,c.z);if(eligible.test(key))result.add(key);if(result.size()==budget)break;
+                    var key=new LodNodeKey(0,c.x,min+i,c.z);
+                    if(eligible.test(key)){result.add(key);if(lane==2&&refreshLeft!=null)refreshLeft[0]--;}
+                    if(result.size()==budget||lane==2&&refreshLeft!=null&&refreshLeft[0]<=0)break;
                 }
+                if(lane==2&&refreshLeft!=null&&refreshLeft[0]<=0)break;
             }
             for(var c:rotated){lanes.get(lane).remove(c);lanes.get(lane).add(c);}
             if(visited>=128||result.size()==budget||!timeRemaining.getAsBoolean())break;
