@@ -60,13 +60,27 @@ public final class ServerStreams {
         var old=sessions.get(player.getUUID());
         if(old!=null&&old.level==player.level()&&tick-old.started<100)return;
         if(old==null&&sessions.size()>=generation.settings().maxClients())return;
-        var session=new Session(player,Math.clamp(radius,2,generation.settings().radius()),tick,generation.settings().perPlayerBytes(),v2,wirePool);
+        var session=new Session(player,Math.clamp(radius,2,generation.settings().radius()),tick,sendRate(player),v2,wirePool);
+        session.local=player.connection.getConnection().isMemoryConnection();
         if(player.connection.hasChannel(Packets.CoarseOffer.TYPE)&&player.connection.hasChannel(Packets.CoarseFragment.TYPE))
             // Fast mode gives coarse transfers their own slots instead of sharing the native column window.
             session.coarse=new CoarseStream(player,session.nonce,session.radius,coarse,preview,session.budget,global,
                     CoarseStream.FAST?new TransferBudget(wirePool,8,TransferBudget.PLAYER_BYTES):session.window,session.v2);
         sessions.put(player.getUUID(),session);retire(old);sendWorld(session);
     }
+    /**
+     * Bytes per second a player's stream may send. perPlayerKiB protects a real network link; a singleplayer client
+     * shares the server's process through an in-memory connection with no link to protect, and at 1 MiB/s that budget
+     * paced its whole LOD intake (~200 columns/s). Such a connection gets farfield.server.localKiB (default 65536)
+     * instead, never less than perPlayerKiB. Remote players, including LAN guests, keep perPlayerKiB.
+     */
+    private int sendRate(ServerPlayer player){
+        int perPlayer=generation.settings().perPlayerBytes();
+        return player.connection.getConnection().isMemoryConnection()?Math.max(perPlayer,LOCAL_BYTES):perPlayer;
+    }
+    /** Fragments a local session may send per tick (a column usually fits one); FRAGMENTS_PER_TICK held it to 320 columns/s. */
+    private static final int LOCAL_FRAGMENTS_PER_TICK=Math.clamp(Integer.getInteger("farfield.server.localFragmentsPerTick",128),1,1024);
+    private static final int LOCAL_BYTES=Math.clamp(Integer.getInteger("farfield.server.localKiB",65536),64,1<<20)*1024;
     private void sendWorld(Session s){
         var identity=generation.identity();
         var world=new Packets.World(s.nonce,identity.server(),identity.world(),identity.epoch(),s.level.dimension().identifier().toString(),
@@ -170,7 +184,7 @@ public final class ServerStreams {
             if(tick-t.started>1200||outside(s,t.key,t.detail)){
                 s.retry.put(t.key,tick+100);if(s.sent.containsKey(t.key))s.refresh.add(t.key);s.active.remove(t.id);t.lease.close();
                 if(s.v2)send(s,new Packets.Retire(s.nonce,t.id,false));
-            }else if(t.requested)for(int fragment=0;fragment<(s.v2?1:4)&&fragments<FRAGMENTS_PER_TICK&&t.offset<t.column.data().wireBytes();fragment++){
+            }else if(t.requested)for(int fragment=0;fragment<(s.v2?1:4)&&fragments<(s.local?LOCAL_FRAGMENTS_PER_TICK:FRAGMENTS_PER_TICK)&&t.offset<t.column.data().wireBytes();fragment++){
                 int length=Math.min(ColumnCodec.FRAGMENT_BYTES,t.column.data().wireBytes()-t.offset);long now=System.nanoTime();
                 if(!s.budget.available(length+128,now)||!global.available(length+128,now))break;
                 byte[] part=Arrays.copyOfRange(t.column.data().compressed(),t.offset,t.offset+length);
@@ -268,6 +282,8 @@ public final class ServerStreams {
     private record Change(ServerLevel level,int x,int z){}
     private static final class Session {
         final ServerPlayer player;final ServerLevel level;final UUID nonce=UUID.randomUUID();final int radius;final long started;final ByteBudget budget;
+        /** In-memory (singleplayer) connection: sendRate's local budget and LOCAL_FRAGMENTS_PER_TICK apply. */
+        boolean local;
         final Map<Long,Long> sent=new HashMap<>(),retry=new HashMap<>();final Set<Long> refresh=new LinkedHashSet<>();long admissions;
         final Set<Long> known=new HashSet<>();int hintsX,hintsZ;boolean hintsEnabled,hintsComplete;
         final DetailSourceRequests detailSources=new DetailSourceRequests();
