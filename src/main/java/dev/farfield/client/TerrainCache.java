@@ -1804,13 +1804,19 @@ final class TerrainCache {
         }finally{clientWorkBudget.charge(System.nanoTime()-started);}
         pumpNativeFacts(session);
     }
+    /**
+     * Accepted native cores are encoded in up to farfield.nativeJobs batches at once (each up to farfield.nativeBatch
+     * sections) and committed by the owner; together they bound sections in flight between the capture buffer and storage.
+     */
+    private static final int NATIVE_JOBS=Math.clamp(Integer.getInteger("farfield.nativeJobs",2),1,16),
+            NATIVE_BATCH=Math.clamp(Integer.getInteger("farfield.nativeBatch",128),16,1024);
     /** May run on either owner; buffer metadata and byte leases are synchronized, world access is absent. */
     private void pumpNativeFacts(Session current){
         if(current==null||current.cancelled||!current.nativeRestoreReady)return;
         for(;;){
-            int jobs=current.nativeJobs.get();if(jobs>=2||TerrainWorkExecutor.remainingCapacity()<1)return;
+            int jobs=current.nativeJobs.get();if(jobs>=NATIVE_JOBS||TerrainWorkExecutor.remainingCapacity()<1)return;
             if(!current.nativeJobs.compareAndSet(jobs,jobs+1))continue;
-            var batch=current.nativeCapture.claim(128);
+            var batch=current.nativeCapture.claim(NATIVE_BATCH);
             if(batch==null){current.nativeJobs.decrementAndGet();return;}
             long reservation=batch.workingBytes();
             var lease=reservation>nativeAssemblyBytes.limit()?null:SnapshotLease.tryAcquire(nativeAssemblyBytes,reservation);

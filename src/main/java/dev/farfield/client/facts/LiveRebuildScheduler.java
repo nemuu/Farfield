@@ -22,14 +22,6 @@ public final class LiveRebuildScheduler {
     public record Decision(LodNodeKey key,Kind kind,Map<LodNodeKey,CoreSectionSource> cores) {}
     @FunctionalInterface public interface StoredRevision { long of(LodNodeKey key)throws IOException; }
     private record Pending(LodNodeKey key,long deadline) {}
-    /**
-     * Neighbouring views share 26 of their 27 cores, so one call asks for each stored revision once. Storage does not
-     * change during a call (both run on the owner), so the answers are the same.
-     */
-    private static StoredRevision memo(StoredRevision stored){
-        var seen=new java.util.HashMap<LodNodeKey,Long>();
-        return key->{Long revision=seen.get(key);if(revision==null){revision=stored.of(key);seen.put(key,revision);}return revision;};
-    }
     private final LiveCoreWindow window;
     private final int minSection,maxSection;
     private final long timeoutNanos,cooldownNanos;
@@ -67,7 +59,7 @@ public final class LiveRebuildScheduler {
     }
     /** As {@link #touched(Collection,long,StoredRevision)}; views matching {@code urgent} do not wait for neighbors. */
     public List<Decision> touched(Collection<LodNodeKey> views,long now,StoredRevision stored,Predicate<LodNodeKey> urgent)throws IOException{
-        var decided=new ArrayList<Decision>();stored=memo(stored);
+        var decided=new ArrayList<Decision>();
         for(var view:views){
             if(view.level()!=0||!inside(view.y()))continue;
             if(!pending.containsKey(view))schedule(view,now+timeoutNanos);
@@ -89,7 +81,7 @@ public final class LiveRebuildScheduler {
     }
     /** Views whose deadline (debounce timeout or cooldown end) has passed, earliest first, at most {@code limit}. */
     public List<Decision> expired(long now,int limit,StoredRevision stored)throws IOException{
-        var decided=new ArrayList<Decision>();stored=memo(stored);
+        var decided=new ArrayList<Decision>();
         while(decided.size()<limit&&!order.isEmpty()){
             var head=order.peek();var deadline=pending.get(head.key());
             if(deadline==null||deadline!=head.deadline()){order.poll();continue;} // decided earlier, or rescheduled

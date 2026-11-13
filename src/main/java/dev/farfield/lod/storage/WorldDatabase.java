@@ -170,6 +170,21 @@ public final class WorldDatabase implements AutoCloseable {
         catch(RocksDBException failure){throw new IOException("Cannot read "+family,failure);}
     }
     /**
+     * As {@link #get} for a caller that only reads the value: {@code reader} sees the stored bytes (null when absent)
+     * without the defensive copy, and must neither keep nor modify them.
+     */
+    public long peek(Family family,byte[] key,java.util.function.ToLongFunction<byte[]> reader)throws IOException{
+        ensureOpen();Objects.requireNonNull(key);
+        if(overlay!=null){var pending=overlay.get(family.ordinal()).get(key);if(pending!=null){overlayHits++;return reader.applyAsLong(pending.value());}}
+        boolean cache=family==Family.META&&key.length<=256&&!METADATA_CACHE_DISABLED;
+        if(cache){var value=metadataReads.peek(key);if(value!=null)return reader.applyAsLong(value.data());}
+        byte[] value;
+        try{readCount++;value=db.get(handle(family),reads,key);}
+        catch(RocksDBException failure){throw new IOException("Cannot read "+family,failure);}
+        if(cache)metadataReads.put(key,value);
+        return reader.applyAsLong(value);
+    }
+    /**
      * Loads absent META cache entries with one native MultiGet, so the point reads that follow hit the read cache.
      * Keys the overlay holds stay uncached, exactly as get() leaves them.
      */
@@ -190,13 +205,25 @@ public final class WorldDatabase implements AutoCloseable {
         }catch(RocksDBException failure){throw new IOException("Cannot read "+Family.META,failure);}
     }
     public Batch newBatch(){ensureOpen();var batch=new Batch();batches.add(batch);return batch;}
+    /**
+     * Told of every META key it {@link #watches} once a batch writing it has committed (whatever wrote it), and of
+     * {@link #cleared} when a failed commit leaves stored values uncertain. Watched keys are tracked per batch without
+     * the metadata cache's 4096-key cap. One watcher; owner thread.
+     */
+    public interface MetadataWatcher{boolean watches(byte[] key);void changed(byte[] key);void cleared();}
+    private volatile MetadataWatcher metadataWatcher;
+    public void watchMetadata(MetadataWatcher watcher){metadataWatcher=watcher;}
     public final class Batch implements AutoCloseable {
         private final WriteBatch nativeBatch=new WriteBatch();private boolean done,mappingsChanged,clearMetadata;
         /** Write-behind only: the same changes in order, for the overlay. */
         private final List<Op> ops=writer==null?null:new ArrayList<>();
         private final List<byte[]> changedMetadata=new ArrayList<>();
+        private List<byte[]> watchedChanged;
         private void metadataChange(Family family,byte[] key){
-            if(family!=Family.META||clearMetadata)return;
+            if(family!=Family.META)return;
+            var watcher=metadataWatcher;
+            if(watcher!=null&&watcher.watches(key)){if(watchedChanged==null)watchedChanged=new ArrayList<>();watchedChanged.add(key.clone());}
+            if(clearMetadata)return;
             if(changedMetadata.size()>=4096){changedMetadata.clear();clearMetadata=true;}
             else if(key.length<=256)changedMetadata.add(key.clone());
         }
@@ -225,12 +252,13 @@ public final class WorldDatabase implements AutoCloseable {
             try(var writes=new WriteOptions().setDisableWAL(false).setSync(sync)){
                 db.write(writes,nativeBatch);
                 if(clearMetadata)metadataReads.clear();else changedMetadata.forEach(metadataReads::invalidate);
+                notifyWatched();
                 if(mappingsChanged)mappingVersion++;commits++;if(sync)syncCommits++;
             }catch(RocksDBException failure){
                 // An I/O error does not prove the WAL write never happened. Never reuse cached
                 // source epochs or mapping IDs after an ambiguous native commit outcome.
                 writeFailure=new IOException("Cannot commit world database batch; reopen required before further writes",failure);
-                metadataReads.clear();
+                metadataReads.clear();{var watcher=metadataWatcher;if(watcher!=null)watcher.cleared();}
                 throw writeFailure;
             }
             finally{
@@ -257,10 +285,15 @@ public final class WorldDatabase implements AutoCloseable {
                     bytes+=2L*(op.key().length+(op.value()==null?0:op.value().length))+96;
                 }
                 if(clearMetadata)metadataReads.clear();else changedMetadata.forEach(metadataReads::invalidate);
+                notifyWatched();
                 if(mappingsChanged)mappingVersion++;commits++;if(sync)syncCommits++;
                 done=true;batches.remove(this);
                 writer.enqueue(new Queued(nativeBatch,sequence,sync,applied,bytes));
             }finally{PerformanceMetrics.end(PerformanceMetrics.Stage.DATABASE_WRITE,started);}
+        }
+        private void notifyWatched(){
+            var watcher=metadataWatcher;if(watcher==null||watchedChanged==null)return;
+            for(var key:watchedChanged)watcher.changed(key);
         }
         private void check()throws IOException{
             ensureOpen();if(done)throw new IllegalStateException("Database batch is closed");

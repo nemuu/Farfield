@@ -23,6 +23,12 @@ final class MetadataReadCache {
         try{var value=values.get(lookup);if(value!=null){hits++;return value.copy();}return null;}
         finally{lookup.bytes=null;}
     }
+    /** As {@link #get} without copying: the caller only reads the value and does not keep it. */
+    Value peek(byte[] key){
+        lookup.pointTo(key);
+        try{var value=values.get(lookup);if(value!=null)hits++;return value;}
+        finally{lookup.bytes=null;}
+    }
     void put(byte[] key,byte[] value){
         if(key.length>256||value!=null&&value.length>256)return;
         var k=new Key(key);remove(k);var v=new Value(value==null?null:value.clone());long cost=cost(k,v);
