@@ -8,8 +8,13 @@ import static dev.farfield.client.BoundedCpuExecutor.Kind.*;
 public final class TerrainWorkExecutor {
     private static final int PROJECTION_WORKERS=Math.clamp(Runtime.getRuntime().availableProcessors()/2,2,8);
     private static final int WORKERS=Math.clamp(Integer.getInteger("farfield.buildWorkers",Runtime.getRuntime().availableProcessors()-2),2,PROJECTION_WORKERS+4);
-    /** Shared work memory; farfield.workMemoryMiB raises it (default 224). */
-    private static final SnapshotBudget MEMORY=new SnapshotBudget(Math.clamp(Long.getLong("farfield.workMemoryMiB",224L),224L,4096L)*1024*1024);
+    /**
+     * Shared work memory (farfield.workMemoryMiB): by default a twelfth of the maximum heap, 224 to 512 MiB. A fixed
+     * 224 MiB filled once live builds dispatched without the derived commit's pacing, and bakes fell back to the
+     * client thread; 512 MiB brought on-screen far sections from data to screen in ~0.5 s median.
+     */
+    private static final long DEFAULT_WORK_MIB=Math.clamp(Runtime.getRuntime().maxMemory()/12/(1024*1024),224L,512L);
+    private static final SnapshotBudget MEMORY=new SnapshotBudget(Math.clamp(Long.getLong("farfield.workMemoryMiB",DEFAULT_WORK_MIB),224L,4096L)*1024*1024);
     // Each pool worker plus the two preload owners can retain a bounded mesher scratch.
     public static final long SCRATCH_RESERVATION=(WORKERS+2L)*2*1024*1024;
     static {if(!MEMORY.tryAcquire(SCRATCH_RESERVATION))throw new ExceptionInInitializerError("Scratch exceeds work budget");}
@@ -22,12 +27,14 @@ public final class TerrainWorkExecutor {
      */
     public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
-            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",2),1,WORKERS),2},
-            new int[]{16,32,64,Math.max(8,ENCODE_IN_FLIGHT)},250_000_000L);
+            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",3),1,WORKERS),2},
+            new int[]{64,32,64,Math.max(8,ENCODE_IN_FLIGHT)},250_000_000L);
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}
     public static boolean tryExecute(Runnable task){return POOL.tryExecute(TERRAIN,1,task);}
     public static boolean tryExecuteCapture(Runnable task){return POOL.tryExecute(TERRAIN,0,task);}
+    /** An on-screen live build: ahead of ordinary terrain work, beside capture encoding. */
+    public static boolean tryExecuteUrgent(Runnable task){return POOL.tryExecute(TERRAIN,0,task);}
     public static boolean tryExecuteProjection(Runnable task){return POOL.tryExecute(PROJECTION,0,task);}
     public static boolean tryExecuteMesh(int priority,Runnable task){return POOL.tryExecute(MESH,priority,task);}
     public static boolean tryExecuteEncoding(Runnable task){return POOL.tryExecute(ENCODE,0,task);}

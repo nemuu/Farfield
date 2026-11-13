@@ -25,6 +25,12 @@ public class FactsAssembler {
         int light(int x, int y, int z, boolean sky);
         default int blockId(int x,int y,int z,Palette palette) {return palette.id(blockState(x,y,z));}
         default int biomeId(int x,int y,int z,Palette palette) {return palette.id(biome(x,y,z));}
+        /**
+         * Optional bulk fill of one 16-cubed page at origin (ox, oy, oz): exactly the arrays the per-cell loop in
+         * page() produces, with palette IDs assigned in the same first-use order. False: sample cell by cell.
+         */
+        default boolean fillPage(int ox,int oy,int oz,int minY,int height,boolean sky,int[] blocks,int[] biomes,
+                                 byte[] blockLight,byte[] skyLight,Palette blockPalette,Palette biomePalette){return false;}
     }
 
     /** Per-assembly canonical IDs; indexed sources memoize translations only for this instance. */
@@ -48,6 +54,13 @@ public class FactsAssembler {
         private final java.util.concurrent.ConcurrentHashMap<LodNodeKey,java.lang.ref.WeakReference<FactPage>> pages=new java.util.concurrent.ConcurrentHashMap<>();
         private final java.util.function.BiFunction<LodNodeKey,java.util.function.Supplier<FactPage>,FactPage> verifiedPages;
         public PageBatch(){verifiedPages=null;}
+        private boolean lazyHashes;
+        /**
+         * Pages of this batch compute their content hash on first use instead of right after assembly. For
+         * assemblies whose facts are only baked (core neighbourhoods), never stored or verified, that hash was
+         * computed and never read.
+         */
+        public PageBatch lazyHashes(){lazyHashes=true;return this;}
         /** The caller must include all sampled dependencies in its cache key and own retained page bytes. */
         public PageBatch(java.util.function.BiFunction<LodNodeKey,java.util.function.Supplier<FactPage>,FactPage> verifiedPages){
             this.verifiedPages=java.util.Objects.requireNonNull(verifiedPages);
@@ -72,25 +85,25 @@ public class FactsAssembler {
         FactPage[] pages=new FactPage[8];
         for(int p=0;p<8;p++){
             var pageKey=new LodNodeKey(0,key.x()+(p&1),key.y()+(p>>>2),key.z()+((p>>>1)&1));
-            pages[p]=batch.get(pageKey,()->page(pageKey,minY,height,sky,sources.get()));
+            pages[p]=batch.get(pageKey,()->page(pageKey,minY,height,sky,sources.get(),!batch.lazyHashes));
         }
         return WorldSectionFacts.fromPages(key,minY,height,sky,pages);
     }
-    private static FactPage page(LodNodeKey key,int minY,int height,boolean sky,Source source){
+    private static FactPage page(LodNodeKey key,int minY,int height,boolean sky,Source source,boolean hash){
         var cached=PAGE_SCRATCH.get();var scratch=cached.busy?new PageScratch():cached;scratch.busy=true;
-        try{return page(key,minY,height,sky,source,scratch);}finally{scratch.busy=false;}
+        try{return page(key,minY,height,sky,source,scratch,hash);}finally{scratch.busy=false;}
     }
-    private static FactPage page(LodNodeKey key,int minY,int height,boolean sky,Source source,PageScratch scratch){
+    private static FactPage page(LodNodeKey key,int minY,int height,boolean sky,Source source,PageScratch scratch,boolean hash){
         int[] blocks=scratch.blocks,biomes=scratch.biomes;byte[] bl=scratch.blockLight,sl=scratch.skyLight;
         var bp=new Palette("minecraft:air");var mp=new Palette("minecraft:plains");
         int ox=Math.subtractExact(Math.multiplyExact(key.x(),16),8),oy=Math.subtractExact(Math.multiplyExact(key.y(),16),8),oz=Math.subtractExact(Math.multiplyExact(key.z(),16),8);
-        for(int i=0;i<4096;i++){
+        if(!source.fillPage(ox,oy,oz,minY,height,sky,blocks,biomes,bl,sl,bp,mp))for(int i=0;i<4096;i++){
             int x=ox+(i&15),z=oz+((i>>>4)&15),y=oy+(i>>>8);boolean outside=y<minY||(long)y>=minY+(long)height;
             int block=outside?0:source.blockId(x,y,z,bp);blocks[i]=block;biomes[i]=source.biomeId(x,y,z,mp);
             bl[i]=(byte)(block<0?-1:outside?0:source.light(x,y,z,false));
             sl[i]=(byte)(block<0?-1:outside?sky&&y>=minY?15:0:source.light(x,y,z,true));
         }
-        var page=new FactPage(bp.keys(),blocks,mp.keys(),biomes,bl,sl);page.contentHash();return page;
+        var page=new FactPage(bp.keys(),blocks,mp.keys(),biomes,bl,sl);if(hash)page.contentHash();return page;
     }
 
     public static WorldSectionFacts assemble(LodNodeKey key, int minY, int height, boolean hasSky, Source source) {

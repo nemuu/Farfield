@@ -17,6 +17,7 @@ public final class NativeSectionQueue {
     private final List<LinkedHashSet<Column>> lanes=List.of(new LinkedHashSet<>(),new LinkedHashSet<>(),new LinkedHashSet<>());
     private int min=-4,height=24,size,dirtyCount,turn;
     private long revision,omitted,lostFirst;
+    private final long[] selected=new long[3];
     public void dimension(int minSection,int sectionCount){if(sectionCount<1||sectionCount>4096)throw new IllegalArgumentException();clear();min=minSection;height=sectionCount;}
     private static long pack(int x,int z){return (long)x<<32|z&0xffffffffL;}
     private int index(LodNodeKey key){int i=key.y()-min;if(key.level()!=0||i<0||i>=height)throw new IllegalArgumentException("Section outside dimension");return i;}
@@ -49,6 +50,8 @@ public final class NativeSectionQueue {
     public int historySize(){return columns.size()*height;}
     public long omitted(){return omitted;}
     public long lostFirst(){return lostFirst;}
+    /** Keys returned by select so far, per lane: first observations, edits, periodic refreshes. */
+    public long selected(int lane){return selected[lane];}
     public void setView(double x,double y,double z){} // Native arrival order already starts near the player.
     public int removeColumn(int x,int z){var c=columns.remove(pack(x,z));if(c==null)return 0;if(c.lane>=0)lanes.get(c.lane).remove(c);
         for(int i=c.pending.nextSetBit(0);i>=0;i=c.pending.nextSetBit(i+1))if(c.captured[i]==NEVER)lostFirst++;
@@ -76,11 +79,13 @@ public final class NativeSectionQueue {
         return select(x,y,z,budget,tick,eligible,timeRemaining,null);
     }
     /**
-     * refreshLeft, when given, holds how many periodic refreshes (captured before, not dirty) may still be returned;
-     * each returned refresh decrements it. First observations and edits are not limited by it.
+     * laneLeft, when given, holds per lane how many keys may still be returned: [0] first observations, [1] edits,
+     * [2] periodic refreshes (captured before, not dirty). Each returned key decrements its lane; an exhausted lane
+     * is skipped.
      */
     public List<LodNodeKey> select(double x,double y,double z,int budget,long tick,Predicate<LodNodeKey> eligible,
-                                   java.util.function.BooleanSupplier timeRemaining,int[] refreshLeft){
+                                   java.util.function.BooleanSupplier timeRemaining,int[] laneLeft){
+        if(laneLeft!=null&&laneLeft.length!=3)throw new IllegalArgumentException("laneLeft needs one entry per lane");
         if(budget<1||size==0)return List.of();
         var result=new ArrayList<LodNodeKey>(Math.min(budget,size));
         // Reserve turns for edits/refreshes, but most turns receive first observations. FIFO rotation prevents
@@ -88,7 +93,7 @@ public final class NativeSectionQueue {
         int preferred=(turn++&7)==7?2:(turn&3)==3?1:0,visited=0;
         int[] order=preferred==0?new int[]{0,1,2}:preferred==1?new int[]{1,0,2}:new int[]{2,0,1};
         for(int lane:order){
-            if(lane==2&&refreshLeft!=null&&refreshLeft[0]<=0)continue;
+            if(laneLeft!=null&&laneLeft[lane]<=0)continue;
             var rotated=new ArrayList<Column>();
             for(var c:lanes.get(lane)){
                 if(!timeRemaining.getAsBoolean())break;
@@ -99,10 +104,10 @@ public final class NativeSectionQueue {
                     if(category!=lane)continue;
                     if(c.dirty.get(i)&&tick-c.last[i]<2&&tick-c.first[i]<20)continue;
                     var key=new LodNodeKey(0,c.x,min+i,c.z);
-                    if(eligible.test(key)){result.add(key);if(lane==2&&refreshLeft!=null)refreshLeft[0]--;}
-                    if(result.size()==budget||lane==2&&refreshLeft!=null&&refreshLeft[0]<=0)break;
+                    if(eligible.test(key)){result.add(key);selected[lane]++;if(laneLeft!=null)laneLeft[lane]--;}
+                    if(result.size()==budget||laneLeft!=null&&laneLeft[lane]<=0)break;
                 }
-                if(lane==2&&refreshLeft!=null&&refreshLeft[0]<=0)break;
+                if(laneLeft!=null&&laneLeft[lane]<=0)break;
             }
             for(var c:rotated){lanes.get(lane).remove(c);lanes.get(lane).add(c);}
             if(visited>=128||result.size()==budget||!timeRemaining.getAsBoolean())break;

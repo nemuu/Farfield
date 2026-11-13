@@ -32,6 +32,12 @@ public final class VoxelTile {
     /** Accumulated reduction loss in block units, per octant; -1 is legacy/unknown. */
     private final float[] lodErrors;
     private final boolean knownEmpty;
+    /**
+     * Optional, 16³ unit-cell leaves only: for each face (WEST..SOUTH) and each of its 256 boundary cells, whether the
+     * block across the tile boundary fully covers that face (bit {@link #boundaryIndex}). Computed by the bake from its
+     * neighbour window, so it changes exactly when the leaf is rebaked. Null: every boundary face is exposed.
+     */
+    private final long[] boundaryCover;
     // Presence still selects directional reduction. The private negative tuple means six copies of scalar light.
     private static final long[] SCALAR_FACES={-1L};
     private static final long[] UNIFORM_SCALAR_FACES={-2L};
@@ -46,7 +52,7 @@ public final class VoxelTile {
         this.chunkX=chunkX;this.chunkZ=chunkZ;this.minY=minY;this.width=width;this.height=height;this.depth=depth;this.cellSize=cellSize;
         cells=count==4096?EMPTY_CELLS_4096:count==512?EMPTY_CELLS_512:new PackedVoxelCells(count);
         materialKeys=new String[]{""};detailCells=new int[0];detailed=new java.util.BitSet();detailMesh=QuadMesh.empty();
-        fluid=null;faceLights=null;lodErrors=EMPTY_ERRORS;knownEmpty=true;
+        fluid=null;faceLights=null;lodErrors=EMPTY_ERRORS;knownEmpty=true;boundaryCover=null;
     }
     private static boolean zeroErrors(float[] values){for(float value:values)if(value!=0)return false;return true;}
     public boolean isKnownEmpty(){return knownEmpty;}
@@ -124,7 +130,7 @@ public final class VoxelTile {
         }
         this.chunkX=chunkX;this.chunkZ=chunkZ;this.minY=minY;this.width=width;this.height=height;this.depth=depth;this.cellSize=cellSize;
         this.cells=cells;this.materialKeys=materialKeys;this.faceLights=faceLights;
-        this.fluid=null;this.knownEmpty=false;this.lodErrors=new float[8];
+        this.fluid=null;this.knownEmpty=false;this.lodErrors=new float[8];this.boundaryCover=null;
     }
 
     /** Decoder-only handoff of checked cells/palette/faces/errors. Detail indexes keep the original defensive copy. */
@@ -166,6 +172,12 @@ public final class VoxelTile {
             writable();cells.set(index,color,material,tint,light,layer,occlusion);
             maxMaterial=Math.max(maxMaterial,material);faces[index]=(light&255L)*0x010101010101L;
         }
+        /** A cell packed as {@code set} packs it, with its face lights (low 48 bits): the bake kernel's output. */
+        public void setPacked(int index,long appearance,int metadata,long faces){
+            writable();int material=metadata&65535,layer=(metadata>>>24)&3;
+            if(layer>2||(faces>>>48)!=0)throw new IllegalArgumentException("Invalid packed voxel cell");
+            cells.setPacked(index,appearance,metadata);maxMaterial=Math.max(maxMaterial,material);this.faces[index]=faces;
+        }
         public void faceLights(int index,long value){
             writable();if((value>>>48)!=0)throw new IllegalArgumentException("Invalid face light bits");faces[index]=value;
         }
@@ -188,6 +200,9 @@ public final class VoxelTile {
         this(solid,fluid,faceLights,solid.lodErrors);
     }
     private VoxelTile(VoxelTile solid, VoxelTile fluid, long[] faceLights,float[] lodErrors) {
+        this(solid,fluid,faceLights,lodErrors,solid.boundaryCover);
+    }
+    private VoxelTile(VoxelTile solid, VoxelTile fluid, long[] faceLights,float[] lodErrors,long[] boundaryCover) {
         if (fluid != null && (fluid.fluid != null || fluid.hasDetails()
                 || fluid.chunkX != solid.chunkX || fluid.chunkZ != solid.chunkZ || fluid.minY != solid.minY
                 || fluid.width != solid.width || fluid.height != solid.height || fluid.depth != solid.depth
@@ -202,6 +217,26 @@ public final class VoxelTile {
         this.fluid = fluid;
         this.lodErrors=lodErrors;
         this.knownEmpty=solid.knownEmpty&&fluid==null&&zeroErrors(lodErrors);
+        this.boundaryCover=boundaryCover;
+    }
+    public static final int BOUNDARY_COVER_WORDS=24;
+    /** Bit of a boundary cell inside its face's 256-bit plane: x faces by (y,z), y faces by (z,x), z faces by (y,x). */
+    public static int boundaryIndex(int face,int x,int y,int z){
+        int plane=face<2?y*16+z:face<4?z*16+x:y*16+x;return face*256+plane;
+    }
+    /** This leaf with its boundary cover (24 words), or without one when null. */
+    public VoxelTile withBoundaryCover(long[] words){
+        if(words==null)return boundaryCover==null?this:new VoxelTile(this,fluid,faceLights,lodErrors,null);
+        if(words.length!=BOUNDARY_COVER_WORDS||width!=16||height!=16||depth!=16||cellSize!=1)
+            throw new IllegalArgumentException("Boundary cover needs a 16³ unit-cell leaf and 24 words");
+        return new VoxelTile(this,fluid,faceLights,lodErrors,words.clone());
+    }
+    public boolean hasBoundaryCover(){return boundaryCover!=null;}
+    public long[] boundaryCoverWords(){return boundaryCover==null?null:boundaryCover.clone();}
+    /** Whether the boundary face {@code face} of cell (x,y,z) is covered by the neighbouring block; false without a cover. */
+    public boolean boundaryCovered(int face,int x,int y,int z){
+        if(boundaryCover==null)return false;int bit=boundaryIndex(face,x,y,z);
+        return (boundaryCover[bit>>>6]&(1L<<bit))!=0;
     }
 
     public float[] lodErrors(){return lodErrors.clone();}
@@ -450,12 +485,14 @@ public final class VoxelTile {
         }
         long key(int index,int face){
             int metadata=cells.metadata[index],material=metadata&65535;
-            int value=material==0?cells.color(index):cells.tint(index);
-            int light=dense!=null?(int)(dense[index]>>>(face*8))&255:constant>=0?(int)(constant>>>(face*8))&255:(metadata>>>16)&255;
+            int value=material==0?cells.color(index):MERGE_IGNORE_TINT?0:cells.tint(index);
+            int light=MERGE_IGNORE_LIGHT?0:dense!=null?(int)(dense[index]>>>(face*8))&255:constant>=0?(int)(constant>>>(face*8))&255:(metadata>>>16)&255;
             return Integer.toUnsignedLong(value)|((long)((metadata&0x0300ffff)|(light<<16))<<32);
         }
     }
     SurfaceView surfaceView(){return new SurfaceView(cells,faceLights);}
+    /** Measurement only (farfield.meshMergeIgnoreTint / IgnoreLight): greedy merging ignores tint or face light, so a merged quad takes its first cell's values. */
+    static final boolean MERGE_IGNORE_TINT=Boolean.getBoolean("farfield.meshMergeIgnoreTint"),MERGE_IGNORE_LIGHT=Boolean.getBoolean("farfield.meshMergeIgnoreLight");
     int colorAt(int index) { return cells.color(index); }
     int materialIdAt(int index) { return cells.material(index); }
     int tintAt(int index) { return cells.tint(index); }

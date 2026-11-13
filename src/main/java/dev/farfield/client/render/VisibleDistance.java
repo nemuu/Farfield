@@ -18,5 +18,8 @@ public final class VisibleDistance {
         return Math.max(Math.max(minimum,-minimum-span),0);
     }
     /** Reuse the readiness header: low bit is texture filtering, remaining bits are draw radius in blocks. */
-    public static int packedOptions(int radius,boolean rgss) { return radius<<1 | (rgss?1:0); }
+    /** Radius (bits 1..23), RGSS (bit 0) and the measurement-only farfield.fragDebug mode (bits 24..31, read each frame). */
+    public static int packedOptions(int radius,boolean rgss) {
+        return (Math.min(radius,0x7FFFFF)<<1) | (rgss?1:0) | (Integer.getInteger("farfield.fragDebug",0)&255)<<24;
+    }
 }

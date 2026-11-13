@@ -19,6 +19,8 @@ final class PackedVoxelCells {
         appearance[i]=Integer.toUnsignedLong(color)|((long)tint<<32);
         metadata[i]=material|((light&255)<<16)|(layer<<24)|(occlusion<<26);
     }
+    /** Already packed words, as set() packs them; the caller has validated the fields. */
+    void setPacked(int i,long appearance,int metadata){this.appearance[i]=appearance;this.metadata[i]=metadata;}
     static PackedVoxelCells copy(int count,String[] keys,int[] colors,int[] ids,int[] tints,byte[] lights,byte[] layers,byte[] occlusion,boolean colorOnly){
         Objects.requireNonNull(keys,"materialKeys");Objects.requireNonNull(colors,"colors");
         if(colors.length!=count)throw new IllegalArgumentException("Every voxel channel must match the cell count");

@@ -35,11 +35,61 @@ public final class WorldSectionFacts {
     private final FactPage[] pages;
     private final int[][] blockRemaps,biomeRemaps;
     private volatile String contentHash;
+    /** Non-null for a deferred neighbourhood: pages are assembled only when something reads them. */
+    private final Deferred deferred;
+    private static final java.util.concurrent.atomic.LongAdder DEFERRED=new java.util.concurrent.atomic.LongAdder(),MATERIALIZED=new java.util.concurrent.atomic.LongAdder();
+    private static final class Deferred {
+        final CapturedNeighborhood direct;final java.util.function.Supplier<WorldSectionFacts> assemble;
+        final boolean knownAirCore;final long estimatedBytes;
+        volatile WorldSectionFacts value;
+        Deferred(CapturedNeighborhood direct,java.util.function.Supplier<WorldSectionFacts> assemble,boolean knownAirCore,long estimatedBytes){
+            this.direct=direct;this.assemble=assemble;this.knownAirCore=knownAirCore;this.estimatedBytes=estimatedBytes;
+        }
+    }
+    /**
+     * A pure core neighbourhood whose pages are not assembled yet (farfield.directBakeWindow). A bake reads its numeric
+     * window from {@link #directSource()}; every other read of sample data assembles the pages once, through
+     * {@code assemble}, and answers from them, so results are those of the assembled facts.
+     * <ul>
+     * <li>blockKeys and biomeKeys are supersets: every key of the copied palettes and noise biomes, with repeats.</li>
+     * <li>estimatedBytes is the fixed {@code estimatedBytes} given here, assembled or not, so leases stay stable.</li>
+     * <li>paged() is false until assembled: no shared page is charged for pages that may never exist.</li>
+     * </ul>
+     */
+    public static WorldSectionFacts deferred(LodNodeKey key,int minY,int height,boolean sky,CapturedNeighborhood direct,
+                                             java.util.function.Supplier<WorldSectionFacts> assemble,boolean knownAirCore,long estimatedBytes){
+        DEFERRED.increment();
+        return new WorldSectionFacts(key,minY,height,sky,new Deferred(Objects.requireNonNull(direct),Objects.requireNonNull(assemble),knownAirCore,estimatedBytes));
+    }
+    private WorldSectionFacts(LodNodeKey key,int minY,int height,boolean sky,Deferred deferred){
+        validateDimension(minY,height);this.key=Objects.requireNonNull(key);
+        if(key.level()!=0||key.originBlockY()<minY||(long)key.originBlockY()+16>(long)minY+height)throw new IllegalArgumentException("Invalid deferred neighborhood");
+        dimensionMinY=minY;dimensionHeight=height;hasSky=sky;this.deferred=deferred;
+        pages=null;blockIds=biomeIds=null;blockLight=skyLight=null;blockRemaps=biomeRemaps=null;
+    }
+    /** The copied sections of a deferred neighbourhood; null for assembled facts. */
+    public CapturedNeighborhood directSource(){return deferred==null?null:deferred.direct;}
+    /** False only for a deferred neighbourhood whose pages have not been assembled. */
+    public boolean materialized(){return deferred==null||deferred.value!=null;}
+    public static Map<String,Long> deferredStats(){return Map.of("deferredFacts",DEFERRED.sum(),"deferredFactsAssembled",MATERIALIZED.sum());}
+    private WorldSectionFacts real(){
+        var value=deferred.value;
+        if(value==null)synchronized(deferred){
+            value=deferred.value;
+            if(value==null){
+                value=Objects.requireNonNull(deferred.assemble.get());
+                if(!value.key.equals(key)||value.dimensionMinY!=dimensionMinY||value.dimensionHeight!=dimensionHeight||value.hasSky!=hasSky)
+                    throw new IllegalStateException("Deferred facts assembled a different neighbourhood");
+                deferred.value=value;MATERIALIZED.increment();
+            }
+        }
+        return value;
+    }
 
     public WorldSectionFacts(LodNodeKey key,int dimensionMinY,int dimensionHeight,boolean hasSky,
                              String[] blockStates,int[] blockIds,String[] biomes,int[] biomeIds,
                              byte[] blockLight,byte[] skyLight) {
-        this.pages=null;this.blockRemaps=this.biomeRemaps=null;
+        this.pages=null;this.blockRemaps=this.biomeRemaps=null;this.deferred=null;
         this.key=Objects.requireNonNull(key);
         validateDimension(dimensionMinY,dimensionHeight);
         if(key.level()!=0 || key.originBlockY()<dimensionMinY
@@ -59,7 +109,7 @@ public final class WorldSectionFacts {
         validateDimension(minY,height);this.key=Objects.requireNonNull(key);
         if(key.level()!=0||key.originBlockY()<minY||(long)key.originBlockY()+16>(long)minY+height||input.length!=8)
             throw new IllegalArgumentException("Invalid paged neighborhood");
-        dimensionMinY=minY;dimensionHeight=height;hasSky=sky;pages=input.clone();
+        dimensionMinY=minY;dimensionHeight=height;hasSky=sky;pages=input.clone();deferred=null;
         blockIds=biomeIds=null;blockLight=skyLight=null;blockRemaps=new int[8][];biomeRemaps=new int[8][];
         for(var page:pages)Objects.requireNonNull(page);
         if(states!=null||biomes!=null){
@@ -77,10 +127,10 @@ public final class WorldSectionFacts {
             if(blockStates==null){allocateRemaps();var blocks=palette(false,null);this.biomes=palette(true,null);this.blockStates=blocks;}
         }
     }
-    public boolean hasCanonicalPalettes(){return blockStates!=null;}
+    public boolean hasCanonicalPalettes(){if(deferred!=null)return deferred.value!=null&&real().hasCanonicalPalettes();return blockStates!=null;}
     /** Preparation needs names, not neighborhood IDs. Duplicates across pages are allowed. */
-    public Iterable<String> blockKeys(){return sourceKeys(false);}
-    public Iterable<String> biomeKeys(){return sourceKeys(true);}
+    public Iterable<String> blockKeys(){if(deferred!=null)return deferred.direct.blockKeySuperset();return sourceKeys(false);}
+    public Iterable<String> biomeKeys(){if(deferred!=null)return deferred.direct.biomeKeySuperset();return sourceKeys(true);}
     private Iterable<String> sourceKeys(boolean biome){
         if(pages==null)return java.util.Arrays.asList(biome?biomes:blockStates);
         return ()->new java.util.Iterator<String>(){
@@ -98,7 +148,7 @@ public final class WorldSectionFacts {
         };
     }
     /** Direct numeric view of shared pages, independent of canonical per-neighborhood palettes. */
-    public MappedView mappedView(NumericFactRegistry registry){return new MappedView(registry);}
+    public MappedView mappedView(NumericFactRegistry registry){if(deferred!=null)return real().mappedView(registry);return new MappedView(registry);}
     public final class MappedView {
         private final NumericFactRegistry.Binding[] bindings;
         private MappedView(NumericFactRegistry registry){
@@ -168,7 +218,7 @@ public final class WorldSectionFacts {
      * NumericFactRegistry.sample defines the transient layout. Unknown light is zero. Dimension
      * and missing-neighbor policies remain the bake caller's responsibility.
      */
-    public void copyBakeRow(int x,int y,int z,int count,long[] output,int offset){
+    public void copyBakeRow(int x,int y,int z,int count,long[] output,int offset){if(deferred!=null){real().copyBakeRow(x,y,z,count,output,offset);return;}
         if(count<1||count>EXTENT)throw new IllegalArgumentException("Invalid bake row length");
         int from=index(x,y,z);index(x+count-1,y,z);
         Objects.checkFromIndexSize(offset,count,output.length);
@@ -187,13 +237,13 @@ public final class WorldSectionFacts {
             }
         }
     }
-    public boolean paged(){return pages!=null;}
-    public FactPage[] pages(){return asPaged().pages.clone();}
-    public long pageBytes(){
+    public boolean paged(){if(deferred!=null)return deferred.value!=null&&real().paged();return pages!=null;}
+    public FactPage[] pages(){if(deferred!=null)return real().pages();return asPaged().pages.clone();}
+    public long pageBytes(){if(deferred!=null)return real().pageBytes();
         if(pages==null)return 0;long bytes=0;var unique=new java.util.IdentityHashMap<FactPage,Boolean>();
         for(int i=0;i<8;i++){bytes+=64L+4L*(pages[i].states().length+pages[i].biomes().length);if(unique.put(pages[i],true)==null)bytes+=pages[i].estimatedBytes();}return bytes;
     }
-    public WorldSectionFacts asPaged(){
+    public WorldSectionFacts asPaged(){if(deferred!=null)return real().asPaged();
         if(pages!=null)return this;
         var result=new FactPage[8];
         for(int p=0;p<8;p++){
@@ -208,7 +258,7 @@ public final class WorldSectionFacts {
         }
         var resultFacts=new WorldSectionFacts(key,dimensionMinY,dimensionHeight,hasSky,result,blockStates,biomes);resultFacts.contentHash=contentHash;return resultFacts;
     }
-    void writePageManifest(DataOutput out,MappingWriter mappings)throws IOException{
+    void writePageManifest(DataOutput out,MappingWriter mappings)throws IOException{if(deferred!=null){real().writePageManifest(out,mappings);return;}
         ensurePalettes();
         if(pages==null)throw new IllegalStateException("Expected shared pages");
         writeHeader(out);writeMappedPalette(out,blockStates,false,mappings);writeMappedPalette(out,biomes,true,mappings);
@@ -228,22 +278,41 @@ public final class WorldSectionFacts {
                 || (long)minY+height>(long)Integer.MAX_VALUE+1)
             throw new IllegalArgumentException("Unsupported facts dimension bounds");
     }
+    private static final java.util.regex.Pattern REGISTRY_IDENTIFIER=java.util.regex.Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
+    /**
+     * Encoded sizes of entries that passed every per-entry check, by kind (block, biome). The checks depend only on
+     * the entry and its kind, and palettes reuse a few hundred keys: every read used to recompile the identifier
+     * pattern and allocate a charset encoder per entry. Duplicate and total-size checks still run per palette.
+     */
+    @SuppressWarnings("unchecked")
+    private static final java.util.concurrent.ConcurrentHashMap<String,Integer>[] VALID_ENTRIES=new java.util.concurrent.ConcurrentHashMap[]{
+            new java.util.concurrent.ConcurrentHashMap<String,Integer>(),new java.util.concurrent.ConcurrentHashMap<String,Integer>()};
+    private static final int VALID_ENTRY_LIMIT=1<<16;
     static String[] validatedPalette(String[] values,boolean biome) {
         Objects.requireNonNull(values);if(values.length<1||values.length>MAX_PALETTE_ENTRIES)
             throw new IllegalArgumentException("Invalid facts palette size");
         String[] result=values.clone();long bytes=0;var unique=new HashSet<String>();
+        var valid=VALID_ENTRIES[biome?1:0];
         for(String value:result){
-            if(value==null||value.isBlank()||!unique.add(value)||value.length()>MAX_STRING_BYTES
-                    ||!StandardCharsets.UTF_8.newEncoder().canEncode(value))
-                throw new IllegalArgumentException("Invalid facts palette entry");
-            for(int i=0;i<value.length();i++)if(Character.isISOControl(value.charAt(i)))
-                throw new IllegalArgumentException("Control character in facts key");
-            int bracket=value.indexOf('[');String identifier=bracket<0?value:value.substring(0,bracket);
-            if(!identifier.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")
-                    ||biome&&bracket>=0||bracket>=0&&(!value.endsWith("]")||value.indexOf('[',bracket+1)>=0))
-                throw new IllegalArgumentException("Invalid facts registry key");
-            int size=value.getBytes(StandardCharsets.UTF_8).length;bytes+=size;
-            if(size>MAX_STRING_BYTES||bytes>MAX_PALETTE_BYTES)throw new IllegalArgumentException("Facts palette byte limit exceeded");
+            if(value==null||!unique.add(value))throw new IllegalArgumentException("Invalid facts palette entry");
+            Integer known=valid.get(value);int size;
+            if(known!=null)size=known;
+            else{
+                if(value.isBlank()||value.length()>MAX_STRING_BYTES||!StandardCharsets.UTF_8.newEncoder().canEncode(value))
+                    throw new IllegalArgumentException("Invalid facts palette entry");
+                for(int i=0;i<value.length();i++)if(Character.isISOControl(value.charAt(i)))
+                    throw new IllegalArgumentException("Control character in facts key");
+                int bracket=value.indexOf('[');String identifier=bracket<0?value:value.substring(0,bracket);
+                if(!REGISTRY_IDENTIFIER.matcher(identifier).matches()
+                        ||biome&&bracket>=0||bracket>=0&&(!value.endsWith("]")||value.indexOf('[',bracket+1)>=0))
+                    throw new IllegalArgumentException("Invalid facts registry key");
+                size=value.getBytes(StandardCharsets.UTF_8).length;
+                if(size>MAX_STRING_BYTES)throw new IllegalArgumentException("Facts palette byte limit exceeded");
+                if(valid.size()>=VALID_ENTRY_LIMIT)valid.clear();
+                valid.put(value,size);
+            }
+            bytes+=size;
+            if(bytes>MAX_PALETTE_BYTES)throw new IllegalArgumentException("Facts palette byte limit exceeded");
         }
         return result;
     }
@@ -264,18 +333,18 @@ public final class WorldSectionFacts {
     public int dimensionMinY(){return dimensionMinY;}
     public int dimensionHeight(){return dimensionHeight;}
     public boolean hasSky(){return hasSky;}
-    public String[] blockStates(){ensurePalettes();return blockStates.clone();}
-    public int[] blockIds(){return blockIds==null?expandedIds(false):blockIds.clone();}
-    public String[] biomes(){ensurePalettes();return biomes.clone();}
-    public int[] biomeIds(){return biomeIds==null?expandedIds(true):biomeIds.clone();}
-    public byte[] blockLight(){return blockLight==null?expandedLights(false):blockLight.clone();}
-    public byte[] skyLight(){return skyLight==null?expandedLights(true):skyLight.clone();}
-    public boolean known(int x,int y,int z){int at=index(x,y,z);return pages==null?blockIds[at]>=0:pages[pageIndex(at)].blockId(localIndex(at))>=0;}
+    public String[] blockStates(){if(deferred!=null)return real().blockStates();ensurePalettes();return blockStates.clone();}
+    public int[] blockIds(){if(deferred!=null)return real().blockIds();return blockIds==null?expandedIds(false):blockIds.clone();}
+    public String[] biomes(){if(deferred!=null)return real().biomes();ensurePalettes();return biomes.clone();}
+    public int[] biomeIds(){if(deferred!=null)return real().biomeIds();return biomeIds==null?expandedIds(true):biomeIds.clone();}
+    public byte[] blockLight(){if(deferred!=null)return real().blockLight();return blockLight==null?expandedLights(false):blockLight.clone();}
+    public byte[] skyLight(){if(deferred!=null)return real().skyLight();return skyLight==null?expandedLights(true):skyLight.clone();}
+    public boolean known(int x,int y,int z){if(deferred!=null)return real().known(x,y,z);int at=index(x,y,z);return pages==null?blockIds[at]>=0:pages[pageIndex(at)].blockId(localIndex(at))>=0;}
     /** Index into blockStates(), or UNKNOWN. Does not allocate or expose mutable storage. */
-    public int blockIdAt(int x,int y,int z){return id(index(x,y,z),false);}
-    public String blockStateAt(int x,int y,int z){int at=index(x,y,z);if(pages!=null)return pages[pageIndex(at)].blockAt(localIndex(at));int id=blockIds[at];return id<0?null:blockStates[id];}
+    public int blockIdAt(int x,int y,int z){if(deferred!=null)return real().blockIdAt(x,y,z);return id(index(x,y,z),false);}
+    public String blockStateAt(int x,int y,int z){if(deferred!=null)return real().blockStateAt(x,y,z);int at=index(x,y,z);if(pages!=null)return pages[pageIndex(at)].blockAt(localIndex(at));int id=blockIds[at];return id<0?null:blockStates[id];}
     /** Only explicit vanilla air in every core cell proves emptiness; unknown halo cells are irrelevant. */
-    public boolean hasKnownAirCore(){
+    public boolean hasKnownAirCore(){if(deferred!=null)return deferred.knownAirCore;
         if(pages!=null){
             for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){
                 String name=blockStateAt(x,y,z);
@@ -295,14 +364,14 @@ public final class WorldSectionFacts {
         }
         return true;
     }
-    public int biomeIdAt(int x,int y,int z){return id(index(x,y,z),true);}
-    public String biomeAt(int x,int y,int z){int at=index(x,y,z);if(pages!=null)return pages[pageIndex(at)].biomeAt(localIndex(at));int id=biomeIds[at];return id<0?null:biomes[id];}
-    public int blockLightAt(int x,int y,int z){return light(index(x,y,z),false);}
-    public int skyLightAt(int x,int y,int z){return light(index(x,y,z),true);}
+    public int biomeIdAt(int x,int y,int z){if(deferred!=null)return real().biomeIdAt(x,y,z);return id(index(x,y,z),true);}
+    public String biomeAt(int x,int y,int z){if(deferred!=null)return real().biomeAt(x,y,z);int at=index(x,y,z);if(pages!=null)return pages[pageIndex(at)].biomeAt(localIndex(at));int id=biomeIds[at];return id<0?null:biomes[id];}
+    public int blockLightAt(int x,int y,int z){if(deferred!=null)return real().blockLightAt(x,y,z);return light(index(x,y,z),false);}
+    public int skyLightAt(int x,int y,int z){if(deferred!=null)return real().skyLightAt(x,y,z);return light(index(x,y,z),true);}
     /** The immutable snapshot is cheap to publish; storage computes its identity on first use. */
     /** Storage only: the stored hash of a (key, revision) whose decoded content was already verified against it. */
-    void assumeContentHash(String hash){if(contentHash==null)contentHash=hash;}
-    public String contentHash(){
+    void assumeContentHash(String hash){if(deferred!=null){real().assumeContentHash(hash);return;}if(contentHash==null)contentHash=hash;}
+    public String contentHash(){if(deferred!=null)return real().contentHash();
         String value=contentHash;
         if(value==null)synchronized(this){
             value=contentHash;
@@ -310,7 +379,7 @@ public final class WorldSectionFacts {
         }
         return value;
     }
-    public long estimatedBytes(){
+    public long estimatedBytes(){if(deferred!=null)return deferred.estimatedBytes;
         long bytes=512L+(pages==null?SAMPLE_COUNT*10L:pageBytes());
         if(pages!=null){
             for(var page:pages)for(String[] palette:new String[][]{page.states(),page.biomes()}){
@@ -328,13 +397,13 @@ public final class WorldSectionFacts {
         }catch(NoSuchAlgorithmException|IOException impossible){throw new IllegalStateException(impossible);}
     }
     /** Streaming compact hash input: no full serialized snapshot is materialized by hash(). */
-    void writeTo(DataOutput out)throws IOException{
+    void writeTo(DataOutput out)throws IOException{if(deferred!=null){real().writeTo(out);return;}
         ensurePalettes();
         writeHeader(out);writePalette(out,blockStates);writePalette(out,biomes);writeSamples(out);
     }
     @FunctionalInterface interface MappingWriter { int id(boolean biome,String value)throws IOException; }
     @FunctionalInterface interface MappingReader { String value(boolean biome,int id)throws IOException; }
-    void writeMapped(DataOutput out,MappingWriter mappings)throws IOException{
+    void writeMapped(DataOutput out,MappingWriter mappings)throws IOException{if(deferred!=null){real().writeMapped(out,mappings);return;}
         ensurePalettes();
         writeHeader(out);writeMappedPalette(out,blockStates,false,mappings);writeMappedPalette(out,biomes,true,mappings);writeSamples(out);
     }

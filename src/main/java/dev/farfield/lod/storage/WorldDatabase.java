@@ -51,6 +51,8 @@ public final class WorldDatabase implements AutoCloseable {
      */
     static long blockCacheBytes(){return Math.max(8,Integer.getInteger("farfield.dbBlockCacheMiB",128))*1024L*1024;}
     /** farfield.metadataPrefetch (default on): window scans warm their per-key metadata with one sorted MultiGet. */
+    /** Read once: a property lookup on every metadata get was ~2% of the storage owner. */
+    private static final boolean METADATA_CACHE_DISABLED=Boolean.getBoolean("farfield.disableMetadataCache");
     public static final boolean METADATA_PREFETCH=!"false".equalsIgnoreCase(System.getProperty("farfield.metadataPrefetch"));
     /** Newest value not yet written to RocksDB; a null value marks a deletion. */
     private record Pending(byte[] value,long sequence) {}
@@ -162,7 +164,7 @@ public final class WorldDatabase implements AutoCloseable {
     public byte[] get(Family family,byte[] key)throws IOException{
         ensureOpen();Objects.requireNonNull(key);
         if(overlay!=null){var pending=overlay.get(family.ordinal()).get(key);if(pending!=null){overlayHits++;return pending.value()==null?null:pending.value().clone();}}
-        boolean cache=family==Family.META&&key.length<=256&&!Boolean.getBoolean("farfield.disableMetadataCache");
+        boolean cache=family==Family.META&&key.length<=256&&!METADATA_CACHE_DISABLED;
         if(cache){var value=metadataReads.get(key);if(value!=null)return value.data();}
         try{readCount++;var value=db.get(handle(family),reads,key);if(cache)metadataReads.put(key,value);return value;}
         catch(RocksDBException failure){throw new IOException("Cannot read "+family,failure);}
@@ -173,7 +175,7 @@ public final class WorldDatabase implements AutoCloseable {
      */
     public void prefetchMetadata(List<byte[]> keys)throws IOException{
         ensureOpen();
-        if(Boolean.getBoolean("farfield.disableMetadataCache"))return;
+        if(METADATA_CACHE_DISABLED)return;
         var misses=new ArrayList<byte[]>(keys.size());
         var overlayMeta=overlay==null?null:overlay.get(Family.META.ordinal());
         for(byte[] key:keys){

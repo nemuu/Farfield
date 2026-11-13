@@ -166,6 +166,7 @@ public final class TileMesher {
     /** The bit path changes candidate enumeration, not greedy order or surface equivalence. */
     private static void packedRectangles(VoxelTile tile, VoxelTile owner, Scratch out,
                                          java.util.function.BooleanSupplier cancelled) {
+        out.empty.tile=null; // masks are read once per call: the source only grows
         var surfaces=tile.surfaceView();
         boolean bits=tile==owner && tile.width()<=64 && tile.height()<=64 && tile.depth()<=64;
         if(bits)out.buildMasks(tile,cancelled);
@@ -181,7 +182,7 @@ public final class TileMesher {
                 if(!bits)for(int v=0;v<height;v++)for(int u=0;u<width;u++) {
                     int x=axis==0?slice:uAxis==0?u:v,y=axis==1?slice:uAxis==1?u:v,z=axis==2?slice:uAxis==2?u:v;
                     int cell=slice*ds+u*du+v*dv;
-                    out.mask[u+v*width]=!owner.isDetailedCell(cell)&&tile.colorAt(cell)!=0
+                    out.mask[u+v*width]=!owner.isDetailedCell(cell)&&tile.colorAt(cell)!=0&&!emptyFace(out.empty,tile,cell,face)
                             &&!solidOccludesFluid(tile,owner,cell,face)&&exposedMaterial(tile,owner,x,y,z,cell,face)?cell+1:0;
                 }
                 long[] rows=out.faces[face];
@@ -203,6 +204,8 @@ public final class TileMesher {
                         spanV++;
                     }
                     out.emit(tile,owner,face,slice,u,v,spanU,spanV,cell,surfaces);
+                    if(MESH_STATS&&tile.cellSize()==1){meshStat(face,spanU*spanV,u==0||v==0||u+spanU==width||v+spanV==height,tile.layerAt(cell));
+                        int material=tile.materialIdAt(cell);if(material!=0)materialStat(tile.materialKeys()[material],face,spanU*spanV);}
                     for(int y=0;y<spanV;y++) {
                         if(bits)rows[row+y]&=~range;
                         else Arrays.fill(out.mask,u+(v+y)*width,u+(v+y)*width+spanU,0);
@@ -213,8 +216,36 @@ public final class TileMesher {
         }
     }
 
+    /**
+     * Measurement only (farfield.meshStats): L0 quads by face, by area (1, 2-3, 4-15, 16-63, 64+), touching the tile edge,
+     * and by layer (0 opaque, 1 cutout, 2 translucent).
+     */
+    static final boolean MESH_STATS=Boolean.getBoolean("farfield.meshStats");
+    private static final java.util.concurrent.atomic.LongAdder[] STATS=new java.util.concurrent.atomic.LongAdder[6+5+1+3+1];
+    static{for(int i=0;i<STATS.length;i++)STATS[i]=new java.util.concurrent.atomic.LongAdder();}
+    private static void meshStat(int face,int area,boolean edge,int layer){
+        STATS[face].increment();STATS[6+(area==1?0:area<4?1:area<16?2:area<64?3:4)].increment();if(edge)STATS[11].increment();
+        STATS[12+Math.min(layer,2)].increment();STATS[15].add(area);
+    }
+    private static final java.util.concurrent.ConcurrentHashMap<String,long[]> MATERIAL_STATS=new java.util.concurrent.ConcurrentHashMap<>();
+    /** Per material key and face: {quads, single-cell quads, cells}. */
+    private static void materialStat(String key,int face,int area){
+        if(MATERIAL_STATS.size()>200000)return;
+        long[] values=MATERIAL_STATS.computeIfAbsent(key+"|"+face,ignored->new long[3]);
+        synchronized(values){values[0]++;if(area==1)values[1]++;values[2]+=area;}
+    }
+    /** Snapshot of per-material counts (measurement only, farfield.meshStats). */
+    public static java.util.Map<String,long[]> materialStats(){
+        var out=new java.util.HashMap<String,long[]>();
+        MATERIAL_STATS.forEach((key,values)->{synchronized(values){out.put(key,values.clone());}});return out;
+    }
+    public static java.util.Map<String,Long> meshStats(){
+        String[] names={"faceW","faceE","faceDown","faceUp","faceN","faceS","area1","area2to3","area4to15","area16to63","area64plus","edge","opaque","cutout","translucent","areaSum"};
+        var out=new java.util.LinkedHashMap<String,Long>();for(int i=0;i<names.length;i++)out.put(names[i],STATS[i].sum());return out;
+    }
     /** Thread-owned buffers, with a fixed retention ceiling even after a pathological tile. */
     private static final class Scratch {
+        final EmptyMasks empty=new EmptyMasks();
         int[] words=new int[2048],lights=new int[256],mask=new int[0];
         boolean[] used=new boolean[0]; boolean lit; int count;
         CompactQuadSource.Builder direct,reusable;int[] remap;
@@ -264,6 +295,7 @@ public final class TileMesher {
                     for(int f=0;f<6;f++)if((obstruction&(1<<f))!=0)occlusion[f][row]|=bit;
                 }
             }
+            var cover=cover(tile);
             for(int f=0;f<6;f++)for(int y=0;y<h;y++)for(int z=0;z<d;z++) {
                 int row=z+y*d;
                 long hidden=switch(f) {
@@ -274,11 +306,13 @@ public final class TileMesher {
                     case 4 -> z==0?0:occlusion[5][row-1];
                     default -> z+1==d?0:occlusion[4][row+1];
                 };
+                if(cover!=null)hidden|=coveredBoundary(cover,f,y,z,w,h,d);
                 long visible=occupied[row]&~hidden;
                 while(visible!=0) {
                     int x=Long.numberOfTrailingZeros(visible);visible&=visible-1;
                     int cell=x+row*w;
                     if(tile.layerAt(cell)==2&&!exposedMaterial(tile,tile,x,y,z,cell,f))continue;
+                    if(emptyFace(empty,tile,cell,f))continue;
                     int slice=f/2==0?x:f/2==1?y:z;
                     int u=f/2==0?y:f/2==1?z:x;
                     int v=f/2==0?z:f/2==1?x:y;
@@ -341,7 +375,65 @@ public final class TileMesher {
      */
     private static final boolean FLUID_SEAMS = Boolean.parseBoolean(System.getProperty("farfield.fluidSeams","true"));
     private static boolean boundaryExposed(VoxelTile tile, VoxelTile detailOwner, int index, int face) {
-        return tile == detailOwner || !FLUID_SEAMS || face == 3 && (tile.occlusionAt(index) & 8) == 0;
+        if (tile == detailOwner) {
+            var cover = cover(tile);
+            if (cover == null) return true;
+            int x = index % tile.width(), z = index / tile.width() % tile.depth(), y = index / (tile.width() * tile.depth());
+            return !cover.covers(face, x, y, z);
+        }
+        return !FLUID_SEAMS || face == 3 && (tile.occlusionAt(index) & 8) == 0;
+    }
+    /**
+     * Whether the block across a solid-channel tile boundary fully covers that face (a full opaque face of the
+     * neighbouring leaf). Without one, every boundary face is drawn. Set per thread around a mesh call.
+     */
+    @FunctionalInterface public interface BoundaryCover { boolean covers(int face, int x, int y, int z); }
+    /**
+     * Faces a material draws nothing on (a projected model whose projection on that face is empty: the shader discards
+     * every fragment). Supplied by the client from resolved materials; returns a six-bit face mask, 0 when unknown.
+     */
+    @FunctionalInterface public interface EmptyFaces { int mask(String materialKey); }
+    private static volatile EmptyFaces emptyFaces;
+    /** farfield.emptyFaceCulling (default on): skip faces a material draws nothing on. */
+    static boolean emptyFaceCulling = !"false".equalsIgnoreCase(System.getProperty("farfield.emptyFaceCulling"));
+    public static void emptyFaces(EmptyFaces source) { emptyFaces = source; }
+    private static boolean emptyFace(EmptyMasks cache, VoxelTile tile, int cell, int face) {
+        var source = emptyFaces;
+        if (source == null || !emptyFaceCulling) return false;
+        int material = tile.materialIdAt(cell);
+        if (material == 0) return false;
+        // Per material ID, not per face: a source lookup hashes the material key string.
+        if (cache.tile != tile) {
+            String[] keys = tile.materialKeys();
+            if (cache.masks.length < keys.length) cache.masks = new int[Math.max(keys.length, cache.masks.length * 2)];
+            java.util.Arrays.fill(cache.masks, 0, keys.length, -1);
+            cache.tile = tile;
+        }
+        int mask = cache.masks[material];
+        if (mask < 0) cache.masks[material] = mask = source.mask(tile.materialKeys()[material]) & 63;
+        return (mask & (1 << face)) != 0;
+    }
+    private static final class EmptyMasks { VoxelTile tile; int[] masks = new int[64]; }
+    public static final ThreadLocal<BoundaryCover> BOUNDARY_COVER = new ThreadLocal<>();
+    /** farfield.boundaryCulling (default on; =false draws every boundary face): use a leaf's baked boundary cover. The thread-local (benches) wins. */
+    static boolean boundaryCulling = !"false".equalsIgnoreCase(System.getProperty("farfield.boundaryCulling"));
+    private static BoundaryCover cover(VoxelTile tile) {
+        var local = BOUNDARY_COVER.get();
+        if (local != null) return local;
+        return boundaryCulling && tile.hasBoundaryCover() ? tile::boundaryCovered : null;
+    }
+    /** Bits of one row (fixed y, z; x along the row) whose boundary face {@code face} is covered. */
+    private static long coveredBoundary(BoundaryCover cover, int face, int y, int z, int w, int h, int d) {
+        long bits = 0;
+        switch (face) {
+            case 0 -> { if (cover.covers(0, 0, y, z)) bits = 1L; }
+            case 1 -> { if (cover.covers(1, w - 1, y, z)) bits = 1L << (w - 1); }
+            case 2 -> { if (y == 0) for (int x = 0; x < w; x++) if (cover.covers(2, x, y, z)) bits |= 1L << x; }
+            case 3 -> { if (y == h - 1) for (int x = 0; x < w; x++) if (cover.covers(3, x, y, z)) bits |= 1L << x; }
+            case 4 -> { if (z == 0) for (int x = 0; x < w; x++) if (cover.covers(4, x, y, z)) bits |= 1L << x; }
+            default -> { if (z == d - 1) for (int x = 0; x < w; x++) if (cover.covers(5, x, y, z)) bits |= 1L << x; }
+        }
+        return bits;
     }
 
     private static boolean exposedMaterial(VoxelTile tile, VoxelTile detailOwner, int x, int y, int z, int index, int face) {

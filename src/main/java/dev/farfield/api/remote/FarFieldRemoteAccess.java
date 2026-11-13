@@ -30,6 +30,16 @@ public final class FarFieldRemoteAccess {
     public static CompletableFuture<RemoteCommitResult> offer(RemoteSession session, RemoteFactsBatch batch) {
         return FarFieldClient.offerRemote(session, batch);
     }
+    /**
+     * Optional extension: one remote column's complete native sections, admitted like the client's own native copies
+     * (no fact pages or halo needed; neighbours are joined when LOD is built). COMMITTED means accepted for persistence.
+     * LOCAL_PRIORITY when the column is natively loaded, RETRY under backpressure. Client thread only.
+     */
+    public static RemoteCommitResult.Status offerCores(RemoteSession session,int x,int z,java.util.List<dev.farfield.client.facts.NativeSectionSnapshot> cores){
+        return FarFieldClient.offerRemoteCores(session,x,z,cores);
+    }
+    /** Optional extension: false while the client's build backlog is deep; admit no new cores until it drains. */
+    public static boolean coreIntakeReady(RemoteSession session){return FarFieldClient.remoteCoreIntakeReady(session);}
     public static CompletableFuture<RemoteCommitResult> offerCoarse(RemoteSession session,RemoteCoarseBatch batch){return FarFieldClient.offerRemoteCoarse(session,batch);}
     /** Opt-in display estimates. Never authoritative facts or ordinary coarse records. */
     public static CompletableFuture<RemoteCommitResult> offerPreview(RemoteSession session,RemoteCoarseBatch batch){return FarFieldClient.offerRemotePreview(session,batch);}

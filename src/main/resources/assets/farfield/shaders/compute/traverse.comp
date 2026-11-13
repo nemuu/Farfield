@@ -75,7 +75,8 @@ float faceArea(vec2 a,vec2 b,vec2 c,vec2 d) { return triangleArea(a,b,c)+triangl
 // Conservative current-frame test, shared by root traversal and final selected-cut pass.
 bool visible(Node n,out float screenArea) {
     vec3 minimum=vec3(n.origin.xyz-p.camera.xyz)-p.fractional.xyz-vec3(1);
-    vec3 maximum=minimum+vec3(float(16<<n.origin.w)+2.0);
+    // A mesh-group owner (farfield.meshGroups, flag 32) draws its whole 32³ group: cull with the doubled box.
+    vec3 maximum=minimum+vec3(float((16<<n.origin.w)*((n.data.z&32u)!=0u?2:1))+2.0);
     vec3 nearestPoint=max(max(minimum,-maximum),vec3(0));
     if(dot(nearestPoint.xz,nearestPoint.xz)>p.range.x*p.range.x || nearestPoint.y>p.range.x) {
         diagnostic(1u); return false;
@@ -156,7 +157,7 @@ void emit(uint id,Node node,uint blend) {
         uvec4 draw=c.draw;uint transition=blend;uvec3 faceCounts=uvec3(0u);
         if((c.batch.w&0x80000000u)!=0u){
             vec3 relative=vec3(node.origin.xyz-p.camera.xyz)-p.fractional.xyz;
-            float size=float(16<<node.origin.w),margin=max(2.0,float(1<<node.origin.w));
+            float size=float((16<<node.origin.w)*((node.data.z&32u)!=0u?2:1)),margin=max(2.0,float(1<<node.origin.w));
             uint mask=63u;
             if(relative.x+size < -margin)mask&=~1u;
             if(relative.x > margin)mask&=~2u;

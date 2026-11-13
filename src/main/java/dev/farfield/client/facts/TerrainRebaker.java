@@ -100,6 +100,350 @@ public final class TerrainRebaker {
     /** Diagnostic nanoseconds per bake stage: setup, model scan, cell capture, native detail, tile assembly; and bake count. */
     private static final java.util.concurrent.atomic.AtomicLongArray BAKE_STAGE_NANOS=new java.util.concurrent.atomic.AtomicLongArray(6);
     public static final java.util.concurrent.atomic.LongAdder SHARED_MODEL_BAKES=new java.util.concurrent.atomic.LongAdder();
+    /**
+     * farfield.bakeCensus (default off): how many baked cells could be produced from
+     * tables alone. Per bake: sections, visible cells, then cells that need CPU-only work: native detail geometry,
+     * fluid, block-entity proxy, missing source, and position-dependent material capture (tint callbacks).
+     */
+    public static final boolean BAKE_CENSUS=Boolean.getBoolean("farfield.bakeCensus");
+    private static final String[] CENSUS_NAMES={"bakes","sections","visible","detail","fluid","entityProxy","missing","positionDependent",
+            "cpuCells","sectionsWithCpu","cpuCellsNoTint","sectionsWithCpuNoTint","detailBakes","uniformBakes","uniformSections"};
+    private static final java.util.concurrent.atomic.AtomicLongArray CENSUS=new java.util.concurrent.atomic.AtomicLongArray(CENSUS_NAMES.length);
+    public static Map<String,Long> bakeCensus(){var out=new java.util.LinkedHashMap<String,Long>();for(int i=0;i<CENSUS_NAMES.length;i++)out.put(CENSUS_NAMES[i],CENSUS.get(i));return out;}
+    private static final byte CENSUS_VISIBLE=1,CENSUS_FLUID=2,CENSUS_ENTITY=4,CENSUS_MISSING=8,CENSUS_POSITION=16;
+    private static void census(byte[] flags,VoxelTile tile,int sections,boolean detail){
+        long visible=0,detailed=0,fluid=0,entity=0,missing=0,position=0,cpu=0,cpuNoTint=0,withCpu=0,withCpuNoTint=0;
+        for(int section=0;section<sections;section++){
+            long sectionCpu=0,sectionCpuNoTint=0;
+            for(int i=section*4096;i<section*4096+4096;i++){
+                int f=flags[i];if(f==0)continue;
+                boolean isDetail=tile.isDetailedCell(i);
+                if((f&CENSUS_VISIBLE)!=0)visible++;
+                if(isDetail)detailed++;if((f&CENSUS_FLUID)!=0)fluid++;if((f&CENSUS_ENTITY)!=0)entity++;if((f&CENSUS_MISSING)!=0)missing++;if((f&CENSUS_POSITION)!=0)position++;
+                boolean hard=isDetail||(f&(CENSUS_FLUID|CENSUS_ENTITY|CENSUS_MISSING))!=0;
+                if(hard||(f&CENSUS_POSITION)!=0)sectionCpu++;if(hard)sectionCpuNoTint++;
+            }
+            cpu+=sectionCpu;cpuNoTint+=sectionCpuNoTint;if(sectionCpu>0)withCpu++;if(sectionCpuNoTint>0)withCpuNoTint++;
+        }
+        long[] add={1,sections,visible,detailed,fluid,entity,missing,position,cpu,withCpu,cpuNoTint,withCpuNoTint,detail?1:0};
+        for(int i=0;i<add.length;i++)CENSUS.addAndGet(i,add[i]);
+    }
+    /**
+     * Exact bake shortcuts (default on; both keep the tile byte-identical):
+     * farfield.fluidNumericLight takes fluid face lights from the numeric light window, as solid cells already do;
+     * farfield.tintPlaneReuse keeps a resolver's tint integral across Y layers whose biome IDs are identical;
+     * farfield.tintCorePlane sizes that integral to the core plus the blend radius instead of a fixed 32x32 plane.
+     * farfield.bakeDiff=N re-bakes every Nth numeric bake without them and counts byte differences.
+     */
+    private static final boolean FLUID_NUMERIC_LIGHT=Boolean.parseBoolean(System.getProperty("farfield.fluidNumericLight","true"));
+    private static final boolean TINT_PLANE_REUSE=Boolean.parseBoolean(System.getProperty("farfield.tintPlaneReuse","true"));
+    private static final boolean TINT_CORE_PLANE=Boolean.parseBoolean(System.getProperty("farfield.tintCorePlane","true"));
+    /**
+     * farfield.bakeStateTable (default on; the GPU-bake design's state table, 6.1): per-state constants of the cell loop
+     * are read once per state per bake instead of once per cell. Values reached through block hooks a block class can
+     * override (light emission, map colour) and the collision shape of dynamic-shape blocks stay per cell.
+     */
+    private static final boolean STATE_TABLE=Boolean.parseBoolean(System.getProperty("farfield.bakeStateTable","true"));
+    /** Per block class: bit 0, getLightEmission(state,level,pos) is NeoForge's default; bit 1, getMapColor(...) is. */
+    private static final ClassValue<Integer> DEFAULT_HOOKS=new ClassValue<>(){
+        @Override protected Integer computeValue(Class<?> type){
+            int hooks=0;
+            try{
+                if(type.getMethod("getLightEmission",BlockState.class,net.minecraft.world.level.BlockGetter.class,BlockPos.class).getDeclaringClass()
+                        ==net.neoforged.neoforge.common.extensions.IBlockExtension.class)hooks|=1;
+                if(type.getMethod("getMapColor",BlockState.class,net.minecraft.world.level.BlockGetter.class,BlockPos.class,MapColor.class).getDeclaringClass()
+                        ==net.neoforged.neoforge.common.extensions.IBlockExtension.class)hooks|=2;
+            }catch(NoSuchMethodException|SecurityException ignored){}
+            return hooks;
+        }
+    };
+    /**
+     * farfield.bakeKernel (default on): single-section numeric bakes run {@link BakeKernel} over the window first, the
+     * GPU kernel's contract in Java; the cell loop then takes kernel cells as packed words and runs per cell only for the
+     * rest. farfield.bakeDiff compares against the per-cell bake.
+     */
+    private static final boolean BAKE_KERNEL=Boolean.parseBoolean(System.getProperty("farfield.bakeKernel","true"));
+    private static final java.util.concurrent.atomic.LongAdder GPU_KERNEL_BAKES=new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder KERNEL_BAKES=new java.util.concurrent.atomic.LongAdder(),KERNEL_CELLS=new java.util.concurrent.atomic.LongAdder(),
+            KERNEL_CPU_CELLS=new java.util.concurrent.atomic.LongAdder();
+    private static final int BAKE_DIFF=Integer.getInteger("farfield.bakeDiff",0);
+    private static final java.util.concurrent.atomic.AtomicLong DIFF_SEQUENCE=new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.LongAdder TINT_PLANES_FILLED=new java.util.concurrent.atomic.LongAdder(),TINT_PLANES_REUSED=new java.util.concurrent.atomic.LongAdder(),
+            DIFF_CHECKED=new java.util.concurrent.atomic.LongAdder(),DIFF_MISMATCHED=new java.util.concurrent.atomic.LongAdder(),DIFF_ERRORS=new java.util.concurrent.atomic.LongAdder();
+    public static Map<String,Long> bakeExactStats(){
+        var out=new java.util.LinkedHashMap<String,Long>();out.putAll(NumericBakeInput.windowStats());
+        out.put("kernelBakes",KERNEL_BAKES.sum());out.put("gpuKernelBakes",GPU_KERNEL_BAKES.sum());out.put("kernelCells",KERNEL_CELLS.sum());out.put("kernelCpuCells",KERNEL_CPU_CELLS.sum());out.putAll(WorldSectionFacts.deferredStats());
+        out.put("tintPlanesFilled",TINT_PLANES_FILLED.sum());out.put("tintPlanesReused",TINT_PLANES_REUSED.sum());
+        if(BAKE_DIFF>0){out.put("diffChecked",DIFF_CHECKED.sum());out.put("diffMismatched",DIFF_MISMATCHED.sum());out.put("diffErrors",DIFF_ERRORS.sum());}
+        return out;
+    }
+    /**
+     * Direct path: the ID pyramid class of a state key ({@link dev.farfield.lod.ids.IdPalette} flags), from the parsed
+     * state alone so it works on any thread before the key was ever prepared. Visible states (and block-entity proxies)
+     * are solid, states with a fluid are fluid, both for waterlogged blocks; invisible states without fluid are air.
+     */
+    public static int idClass(String key){
+        BlockState state;
+        try{state=BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK,key,false).blockState();}
+        catch(CommandSyntaxException|RuntimeException unknown){return dev.farfield.lod.ids.IdPalette.SOLID;}
+        if(state.isAir())return dev.farfield.lod.ids.IdPalette.AIR;
+        boolean entityProxy=state.hasBlockEntity()&&state.getRenderShape()==RenderShape.INVISIBLE;
+        boolean visible=entityProxy||state.getRenderShape()!=RenderShape.INVISIBLE;
+        int flags=(visible?dev.farfield.lod.ids.IdPalette.SOLID:0)|(state.getFluidState().isEmpty()?0:dev.farfield.lod.ids.IdPalette.FLUID);
+        return flags==0?dev.farfield.lod.ids.IdPalette.AIR:flags;
+    }
+    /** A block position's biome key in the ID world (vanilla zoom over stored noise biomes), or null when unknown. */
+    public interface IdBiomes{
+        String biomeAt(int x,int y,int z);
+        /**
+         * The one biome every zoomed position in x0..x1, z0..z1 at height y must have, because every quart the zoom can
+         * choose there holds it; null when they differ or are unknown (then each position is zoomed).
+         */
+        default String uniformAround(int x0,int x1,int y,int z0,int z1){return null;}
+        /**
+         * Palette biome IDs (negative unknown) of every position x0..x1, z0..z1 at height y into out[(x-x0)+(z-z0)*(x1-x0+1)],
+         * each equal to {@link #biomeAt}'s; false when not supported (then {@link #biomeAt} is used per position).
+         */
+        default boolean biomeIdsAround(int x0,int x1,int y,int z0,int z1,int[] out){return false;}
+        default String biomeName(int id){return null;}
+    }
+    private static final java.util.concurrent.atomic.LongAdder ID_COARSE_FALLBACKS=new java.util.concurrent.atomic.LongAdder();
+    static final java.util.concurrent.atomic.LongAdder BOUNDARY_COVERS=new java.util.concurrent.atomic.LongAdder();
+    private static final java.util.concurrent.atomic.LongAdder ID_COARSE_TILES=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_MISSING=new java.util.concurrent.atomic.LongAdder(),
+            ID_COARSE_TINTED=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_NANOS=new java.util.concurrent.atomic.LongAdder();
+    public static Map<String,Long> idCoarseStats(){
+        return Map.of("boundaryCovers",BOUNDARY_COVERS.sum(),"idCoarseFallbacks",ID_COARSE_FALLBACKS.sum(),"idCoarseTiles",ID_COARSE_TILES.sum(),"idCoarseMissing",ID_COARSE_MISSING.sum(),"idCoarseTinted",ID_COARSE_TINTED.sum(),"idCoarseNanos",ID_COARSE_NANOS.sum());
+    }
+    /**
+     * Direct coarse path (farfield.idCoarse): a coarse brick from the ID pyramid's
+     * solid and fluid channel nodes, instead of merging baked children.
+     * <ul>
+     * <li>An occupied cell takes its representative state's map colour, material, layer and occlusion from the state's
+     * capture template, and the cell's light (the maximum of its candidates).</li>
+     * <li>A position-dependent material (biome tint) is captured at the cell's centre block, where the tint is vanilla's
+     * blended tint over the biome blend radius ({@link IdBiomes} supplies zoomed biomes).</li>
+     * <li>The fluid channel uses the state's fluid block. Unknown and empty cells stay empty. LOD errors are zero.</li>
+     * </ul>
+     * Null when resources are not published yet.
+     */
+    public VoxelTile coarseFromIds(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
+                                   dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,int minY,int height){
+        return coarseFromIds(key,solid,fluid,palette,biomes,null,minY,height);
+    }
+    /** A same-level ID node of one channel (IdWorld.SOLID or FLUID), or null when absent. */
+    @FunctionalInterface public interface IdNeighbours{dev.farfield.lod.ids.IdNode node(dev.farfield.lod.hierarchy.LodNodeKey key,int channel);}
+    /** As above; {@code neighbours} (nullable) supplies the six adjacent nodes so border faces take the adjacent cell's light. */
+    public VoxelTile coarseFromIds(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
+                                   dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours,int minY,int height){
+        var r=resources;if(r==null||key.level()==0)return null;
+        // Only a complete ID node replaces the merge: a missing node, or unknown cells (sources this pyramid has not seen,
+        // such as sections stored by an earlier session), keep the merged parent.
+        if(solid==null||fluid==null||unknownInside(key,solid,minY,height)||unknownInside(key,fluid,minY,height)){ID_COARSE_FALLBACKS.increment();return null;}
+        return idTile(r,key,solid,fluid,palette,biomes,neighbours,minY,height);
+    }
+    /**
+     * Measurement only (farfield.idL0Diff): the L0 tile {@link #idChannel} builds at cell
+     * size 1 from the ID cells of a bake's committed cores (the centre and its six face neighbours; the biome zoom reads
+     * all of them), to compare with the bake. Null without resources or the centre core.
+     */
+    public VoxelTile l0FromCores(dev.farfield.lod.hierarchy.LodNodeKey key,Map<dev.farfield.lod.hierarchy.LodNodeKey,dev.farfield.lod.facts.CoreSectionSource> cores,int minY,int height){
+        var r=resources;var center=cores.get(key);if(r==null||center==null||key.level()!=0)return null;
+        var palette=L0_PALETTE;var solid=new HashMap<dev.farfield.lod.hierarchy.LodNodeKey,dev.farfield.lod.ids.IdNode>();var fluid=new HashMap<dev.farfield.lod.hierarchy.LodNodeKey,dev.farfield.lod.ids.IdNode>();
+        for(int face=-1;face<6;face++){
+            int axis=face<0?0:face>>>1,step=face<0?0:(face&1)==0?-1:1;
+            var at=new dev.farfield.lod.hierarchy.LodNodeKey(0,key.x()+(axis==0?step:0),key.y()+(axis==1?step:0),key.z()+(axis==2?step:0));
+            var core=cores.get(at);if(core==null)continue;
+            int[] cells=core.idCells(palette),s=new int[4096],f=new int[4096];
+            for(int i=0;i<4096;i++){
+                int value=cells[i],flags=palette.flags(value>>>8),empty=dev.farfield.lod.ids.IdWorld.EMPTY_STATE<<8|value&255;
+                s[i]=(flags&dev.farfield.lod.ids.IdPalette.SOLID)!=0?value:empty;f[i]=(flags&dev.farfield.lod.ids.IdPalette.FLUID)!=0?value:empty;
+            }
+            solid.put(at,dev.farfield.lod.ids.IdNode.of(s));fluid.put(at,dev.farfield.lod.ids.IdNode.of(f));
+        }
+        long seed=center.biomeSeed();int low=minY>>2,high=(int)(((long)minY+height-1)>>2);
+        IdBiomes biomes=(x,y,z)->{
+            int qx=(x-2)>>2,qy=(y-2)>>2,qz=(z-2)>>2;
+            int index=new dev.farfield.lod.facts.BiomeZoomSampler(seed,qx,qy,qz,2).index(x,y,z);
+            int sx=qx+index%2,sz=qz+index/2%2,sy=Math.clamp(qy+index/4,low,high);
+            var core=cores.get(new dev.farfield.lod.hierarchy.LodNodeKey(0,sx>>2,sy>>2,sz>>2));
+            return core==null?null:core.noiseBiome(sx&3,sy&3,sz&3);
+        };
+        IdNeighbours neighbours=(at,channel)->(channel==dev.farfield.lod.ids.IdWorld.SOLID?solid:fluid).get(at);
+        return idTile(r,key,solid.get(key),fluid.get(key),palette,biomes,neighbours,minY,height);
+    }
+    private static final dev.farfield.lod.ids.IdPalette L0_PALETTE=new dev.farfield.lod.ids.IdPalette(TerrainRebaker::idClass);
+    private VoxelTile idTile(Resources r,dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
+                             dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours,int minY,int height){
+        long started=System.nanoTime();
+        int cellSize=1<<key.level(),originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
+        var world=new IdTintWorld(r,biomes,cardinal,blend,fallback,minY,height);
+        var solidTile=idChannel(key,solid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),palette,r,world,false,cellSize,originX,originY,originZ);
+        var fluidTile=fluid==null?null:idChannel(key,fluid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),palette,r,world,true,cellSize,originX,originY,originZ);
+        VoxelTile result=solidTile==null?VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize):solidTile;
+        if(fluidTile!=null){
+            if(solidTile==null)result=idChannelEmpty(key,cellSize);
+            result=result.withFluid(fluidTile);
+        }
+        ID_COARSE_TILES.increment();ID_COARSE_NANOS.add(System.nanoTime()-started);
+        return result;
+    }
+    /** The six adjacent nodes in face order (-x, +x, -y, +y, -z, +z), each null when absent. */
+    private static dev.farfield.lod.ids.IdNode[] around(dev.farfield.lod.hierarchy.LodNodeKey key,IdNeighbours neighbours,int channel){
+        var out=new dev.farfield.lod.ids.IdNode[6];if(neighbours==null)return out;
+        for(int face=0;face<6;face++){
+            int axis=face>>>1,step=(face&1)==0?-1:1;
+            out[face]=neighbours.node(new dev.farfield.lod.hierarchy.LodNodeKey(key.level(),key.x()+(axis==0?step:0),key.y()+(axis==1?step:0),key.z()+(axis==2?step:0)),channel);
+        }
+        return out;
+    }
+    /**
+     * Face lights of an occupied cell, as ChunkCapture.captureFaceLights does for a full block: each face takes the light
+     * of the adjacent cell (its children's maximum when empty), with the cell's own light as the floor. A face whose
+     * neighbour is unknown or in an absent node keeps the cell's own light.
+     */
+    private static long idFaceLights(int[] cells,dev.farfield.lod.ids.IdNode[] around,int index){
+        int own=cells[index]&255,x=index&15,z=(index>>>4)&15,y=index>>>8;long packed=0;
+        for(int face=0;face<6;face++){
+            int axis=face>>>1,step=(face&1)==0?-1:1;
+            int nx=x+(axis==0?step:0),ny=y+(axis==1?step:0),nz=z+(axis==2?step:0),value;
+            if((nx|ny|nz)>>>4==0)value=cells[nx+nz*16+ny*256];
+            else{var node=around[face];value=node==null?dev.farfield.lod.ids.IdNode.UNKNOWN:node.cell((nx&15)+(nz&15)*16+(ny&15)*256);}
+            int light=value==dev.farfield.lod.ids.IdNode.UNKNOWN?own:Math.max(own&15,value&15)|Math.max(own>>>4,(value>>>4)&15)<<4;
+            packed|=(long)light<<(face*8);
+        }
+        return packed;
+    }
+    /** Whether a node has an unknown cell inside the dimension; cells wholly above or below it are empty, as exterior children are. */
+    private static boolean unknownInside(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,int minY,int height){
+        if(!node.hasUnknown())return false;
+        int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
+        for(int y=0;y<16;y++){
+            long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
+            if(top<=minY||bottom>=(long)minY+height)continue;
+            for(int i=y*256;i<y*256+256;i++)if(node.cell(i)==dev.farfield.lod.ids.IdNode.UNKNOWN)return true;
+        }
+        return false;
+    }
+    private static VoxelTile idChannelEmpty(dev.farfield.lod.hierarchy.LodNodeKey key,int cellSize){
+        return new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,new int[4096],new String[]{""},new int[4096],new int[4096],
+                new byte[4096],new byte[4096],new int[0],dev.farfield.lod.QuadMesh.empty(),new byte[4096]).withLodErrors(new float[8]);
+    }
+    private record IdAppearance(int color,String key,int tint,int layer,int occlusion,boolean tinted,BlockState state,MaterialResolver.CaptureTemplate template){}
+    /** One channel of a coarse ID brick, or null when no cell is occupied. */
+    private VoxelTile idChannel(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,dev.farfield.lod.ids.IdNode[] around,dev.farfield.lod.ids.IdPalette palette,Resources r,
+                                IdTintWorld world,boolean fluid,int cellSize,int originX,int originY,int originZ){
+        if(node==null)return null;
+        int[] colors=new int[4096],ids=new int[4096],tints=new int[4096];byte[] lights=new byte[4096],layers=new byte[4096],occlusion=new byte[4096];
+        var appearances=new HashMap<Integer,IdAppearance>();var keyIds=new java.util.TreeMap<String,Integer>();keyIds.put("",0);
+        String[] cellKeys=new String[4096];boolean any=false;var pos=new BlockPos.MutableBlockPos();
+        int[] cells=node.cells();long[] faceLights=new long[4096];boolean exposed=false;
+        for(int i=0;i<4096;i++){
+            int value=cells[i];
+            if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
+            int state=value>>>8;
+            var look=appearances.computeIfAbsent(state,id->idAppearance(palette.stateName(id),r,fluid));
+            if(look==null){ID_COARSE_MISSING.increment();continue;}
+            int tint=look.tint();String material=look.key();
+            if(look.tinted()){
+                int x=i&15,z=(i>>>4)&15,y=i>>>8;
+                pos.set(originX+x*cellSize+cellSize/2,originY+y*cellSize+cellSize/2,originZ+z*cellSize+cellSize/2);
+                var captured=look.template().capture(look.state(),world,pos);tint=captured.tint();material=captured.key();ID_COARSE_TINTED.increment();
+            }
+            colors[i]=look.color();tints[i]=tint;lights[i]=(byte)(value&255);layers[i]=(byte)look.layer();occlusion[i]=(byte)look.occlusion();
+            faceLights[i]=idFaceLights(cells,around,i);if(!exposed)exposed=idExposed(cells,around,i);
+            cellKeys[i]=material;keyIds.putIfAbsent(material,0);any=true;
+        }
+        if(!any)return null;
+        String[] keys=keyIds.keySet().toArray(String[]::new);
+        for(int i=0;i<4096;i++)if(colors[i]!=0)ids[i]=java.util.Arrays.binarySearch(keys,cellKeys[i]);
+        return new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,colors,keys,ids,tints,lights,layers,
+                new int[0],dev.farfield.lod.QuadMesh.empty(),occlusion).withFaceLights(faceLights).withLodErrors(idErrors(exposed,cellSize));
+    }
+    /**
+     * LOD error of an ID brick, which the selector reads as the tile maximum. A merged brick with a surface (an occupied
+     * cell beside an empty one) accumulates the occupancy-dilation loss of every level below, 1.733 × child cell size,
+     * so 1.733 × (cellSize - 1); a buried or empty brick has none. Without it every ID brick claimed zero error and the
+     * selector drew much coarser levels close to the camera.
+     */
+    private static float[] idErrors(boolean exposed,int cellSize){
+        var errors=new float[8];if(exposed)java.util.Arrays.fill(errors,1.733f*(cellSize-1));return errors;
+    }
+    /** Whether an occupied cell has a known empty neighbour (in this node or an adjacent one). */
+    private static boolean idExposed(int[] cells,dev.farfield.lod.ids.IdNode[] around,int index){
+        int x=index&15,z=(index>>>4)&15,y=index>>>8;
+        for(int face=0;face<6;face++){
+            int axis=face>>>1,step=(face&1)==0?-1:1;
+            int nx=x+(axis==0?step:0),ny=y+(axis==1?step:0),nz=z+(axis==2?step:0),value;
+            if((nx|ny|nz)>>>4==0)value=cells[nx+nz*16+ny*256];
+            else{var node=around[face];value=node==null?dev.farfield.lod.ids.IdNode.UNKNOWN:node.cell((nx&15)+(nz&15)*16+(ny&15)*256);}
+            if(value!=dev.farfield.lod.ids.IdNode.UNKNOWN&&(value>>>8)==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)return true;
+        }
+        return false;
+    }
+    /** Appearance of a state for one channel, or null when the state cannot be drawn there or is not prepared yet. */
+    private static IdAppearance idAppearance(String name,Resources r,boolean fluid){
+        var resolution=r.keys.get(name);var state=resolution==null?null:resolution.state();
+        if(state==null)return null;
+        if(fluid){if(state.getFluidState().isEmpty())return null;state=state.getFluidState().createLegacyBlock();}
+        else{
+            boolean entityProxy=state.hasBlockEntity()&&state.getRenderShape()==RenderShape.INVISIBLE;
+            if(entityProxy){var map=state.getMapColor(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,BlockPos.ZERO);
+                return new IdAppearance(0xff000000|(map==MapColor.NONE?0x858585:map.col),"",-1,0,0,false,state,null);}
+            if(state.getRenderShape()==RenderShape.INVISIBLE)return null;
+        }
+        var resources=r.states.get(state);var template=resources==null?null:resources.template();
+        if(template==null)return null;
+        var map=state.getMapColor(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,BlockPos.ZERO);int color=0xff000000|(map==MapColor.NONE?0x858585:map.col);
+        if(!template.positionIndependent())return new IdAppearance(color,template.key(),-1,template.layer(),Byte.toUnsignedInt(template.occlusion()),true,state,template);
+        var material=template.capture(state,null,BlockPos.ZERO);
+        return new IdAppearance(color,material.key(),material.tint(),Byte.toUnsignedInt(material.layer()),Byte.toUnsignedInt(material.occlusion()),false,state,template);
+    }
+    /** Only biome tint is answered: vanilla's blended average over the blend radius at the asked block position. */
+    private static final class IdTintWorld implements BlockAndTintGetter {
+        private final Resources resources;private final IdBiomes biomes;private final CardinalLighting cardinal;private final int blend;
+        private final Biome fallback;private final int minY,height;
+        IdTintWorld(Resources resources,IdBiomes biomes,CardinalLighting cardinal,int blend,Biome fallback,int minY,int height){
+            this.resources=resources;this.biomes=biomes;this.cardinal=cardinal;this.blend=blend;this.fallback=fallback;this.minY=minY;this.height=height;
+        }
+        private int[] ids=new int[0];private Biome[] byId=new Biome[0];
+        private Biome biome(int id){
+            if(id<0)return fallback;
+            if(id>=byId.length)byId=java.util.Arrays.copyOf(byId,Math.max(id+1,byId.length*2));
+            var biome=byId[id];
+            if(biome==null){var key=biomes.biomeName(id);biome=key==null?null:resources.biomes().get(key);byId[id]=biome=biome==null?fallback:biome;}
+            return biome;
+        }
+        @Override public int getBlockTint(BlockPos pos,ColorResolver resolver){
+            int red=0,green=0,blue=0,side=blend*2+1,count=side*side;
+            if(ids.length<count)ids=new int[count];
+            // Batched: one lookup of the quarts around the window, then the zoom per position (same biomes as biomeAt).
+            if(biomes.biomeIdsAround(pos.getX()-blend,pos.getX()+blend,pos.getY(),pos.getZ()-blend,pos.getZ()+blend,ids)){
+                for(int dz=0,i=0;dz<side;dz++)for(int dx=0;dx<side;dx++,i++){
+                    int color=resolver.getColor(biome(ids[i]),pos.getX()-blend+dx,pos.getZ()-blend+dz);
+                    red+=color>>16&255;green+=color>>8&255;blue+=color&255;
+                }
+                return 0xff000000|red/count<<16|green/count<<8|blue/count;
+            }
+            // Exact shortcut: when every candidate quart holds one biome, every zoomed position is that biome.
+            String uniform=biomes.uniformAround(pos.getX()-blend,pos.getX()+blend,pos.getY(),pos.getZ()-blend,pos.getZ()+blend);
+            Biome uniformBiome=uniform==null?null:resources.biomes().get(uniform);
+            for(int z=pos.getZ()-blend;z<=pos.getZ()+blend;z++)for(int x=pos.getX()-blend;x<=pos.getX()+blend;x++){
+                String key=uniformBiome!=null?uniform:biomes.biomeAt(x,pos.getY(),z);Biome biome=uniformBiome!=null?uniformBiome:key==null?null:resources.biomes().get(key);
+                int color=resolver.getColor(biome==null?fallback:biome,x,z);
+                red+=color>>16&255;green+=color>>8&255;blue+=color&255;
+            }
+            return 0xff000000|red/count<<16|green/count<<8|blue/count;
+        }
+        @Override public CardinalLighting cardinalLighting(){return cardinal;}
+        @Override public LevelLightEngine getLightEngine(){return LevelLightEngine.EMPTY;}
+        @Override public int getBrightness(LightLayer layer,BlockPos pos){return layer==LightLayer.SKY?15:0;}
+        @Override public int getRawBrightness(BlockPos pos,int darkening){return Math.max(0,15-darkening);}
+        @Override public BlockEntity getBlockEntity(BlockPos pos){return null;}
+        @Override public BlockState getBlockState(BlockPos pos){return Blocks.AIR.defaultBlockState();}
+        @Override public FluidState getFluidState(BlockPos pos){return Blocks.AIR.defaultBlockState().getFluidState();}
+        @Override public int getHeight(){return height;}
+        @Override public int getMinY(){return minY;}
+    }
     public static long[] bakeStageNanos(){var out=new long[6];for(int i=0;i<6;i++)out[i]=BAKE_STAGE_NANOS.get(i);return out;}
     private static final Class<?> WATER_TINT=FluidTintSources.water().getClass();
     private static final Class<?> CONSTANT_FLUID_TINT=FluidTintSources.constant(0).getClass();
@@ -439,6 +783,21 @@ public final class TerrainRebaker {
         }
     }
 
+    /** A bake's kernel input and output arrays, between {@link PreparedBake#kernelInput} and {@link PreparedBake#bake(KernelInput)}. */
+    public static final class KernelInput implements dev.farfield.client.render.VulkanBakeKernel.Work {
+        final NumericBakeInput numeric;final BakeKernel.Snapshot snapshot;final BakeKernel.Output output=new BakeKernel.Output();
+        private volatile boolean gpu;private volatile Runnable resume;
+        KernelInput(NumericBakeInput numeric,BakeKernel.Snapshot snapshot){this.numeric=numeric;this.snapshot=snapshot;}
+        /** Runs once the GPU has answered (or declined): on the render thread. */
+        public void onDone(Runnable resume){this.resume=resume;}
+        @Override public long[] window(){return numeric.cells();}
+        @Override public int[] entries(){return snapshot.entries();}
+        @Override public int[] kind(){return output.kind;}
+        @Override public int[] metadata(){return output.metadata;}
+        @Override public long[] appearance(){return output.appearance;}
+        @Override public long[] faces(){return output.faces;}
+        @Override public void done(boolean gpu){this.gpu=gpu;var next=resume;if(next!=null)next.run();}
+    }
     public static final class PreparedBake {
         private final List<WorldSectionFacts> sections;
         private final long generation;
@@ -489,14 +848,64 @@ public final class TerrainRebaker {
             return bake(false,false,false);
         }
         private VoxelTile bake(boolean detail,boolean preview,boolean numeric) {
+            var tile=bake(detail,preview,numeric,true,null);
+            if(BAKE_DIFF>0&&numeric&&(FLUID_NUMERIC_LIGHT||TINT_PLANE_REUSE||TINT_CORE_PLANE||STATE_TABLE||BAKE_KERNEL)&&DIFF_SEQUENCE.incrementAndGet()%BAKE_DIFF==0)
+                diff(tile,bake(detail,preview,numeric,false,null));
+            return tile;
+        }
+        /**
+         * farfield.gpuBake, first half: the kernel input of this bake (its own numeric window and the table entries it
+         * needs), for {@link dev.farfield.client.render.VulkanBakeKernel}. Null when the bake would not run the kernel.
+         * The bake itself is then {@link #bake(KernelInput)}, with the GPU's words or, without them, the Java kernel.
+         */
+        public KernelInput kernelInput(){
+            if(!BAKE_KERNEL||!backgroundSafe||numericRegistry==null||sections.size()!=1||scale!=1||ENCLOSED_DARK||PROFILE_CELLS||BAKE_CENSUS||UNIFORM_SOLID
+                    ||!dev.farfield.client.ModelBakeMode.sharedFor(backgroundSafe)||!Boolean.parseBoolean(System.getProperty("farfield.sharedNumeric","true"))
+                    ||!Boolean.parseBoolean(System.getProperty("farfield.globalBakeIds","true"))||!Boolean.parseBoolean(System.getProperty("farfield.paletteCapture","true"))
+                    ||generation!=MaterialResolver.generation())return null;
+            var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback,scale);world.corePlane=TINT_CORE_PLANE;
+            var numeric=new NumericBakeInput(sections,LIT_FRONTIER,numericRegistry,world.tintMargin(),false);
+            return new KernelInput(numeric,kernelSnapshot(numeric,world));
+        }
+        /** As bake(), with the kernel words of {@code input} (the GPU's when it wrote them). */
+        public VoxelTile bake(KernelInput input){
+            var tile=bake(false,false,true,true,input);SHARED_MODEL_BAKES.increment();
+            if(BAKE_DIFF>0&&DIFF_SEQUENCE.incrementAndGet()%BAKE_DIFF==0)diff(tile,bake(false,false,true,false,null));
+            return tile;
+        }
+        /** Table entries for every state of the window's core, added to the registry's table if missing. */
+        private BakeKernel.Snapshot kernelSnapshot(NumericBakeInput numeric,FactsWorld world){
+            var table=numericRegistry.kernel();var snapshot=table.current();
+            int[] missing=null;int count=0;
+            for(int i=0;i<4096;i++){
+                int id=NumericBakeInput.block(numeric.cell(NumericBakeInput.coreIndex(i&15,i>>>8,(i>>>4)&15)));
+                if(id<0||snapshot.has(id))continue;
+                if(missing==null)missing=new int[16];
+                boolean seen=false;for(int k=0;k<count;k++)if(missing[k]==id){seen=true;break;}
+                if(seen)continue;
+                if(count==missing.length)missing=java.util.Arrays.copyOf(missing,count*2);
+                missing[count++]=id;
+            }
+            return count>0?table.ensure(missing,count,id->kernelEntry(id,world)):snapshot;
+        }
+        private void diff(VoxelTile fast,VoxelTile reference){
+            try{
+                DIFF_CHECKED.increment();
+                if(!java.util.Arrays.equals(dev.farfield.lod.TileStorage.encode(fast),dev.farfield.lod.TileStorage.encode(reference))){
+                    DIFF_MISMATCHED.increment();
+                    if(DIFF_MISMATCHED.sum()<=5)dev.farfield.FarField.LOGGER.warn("FarField bake shortcut differs from the reference bake at {}",sections.getFirst().key());
+                }
+            }catch(java.io.IOException|RuntimeException failure){DIFF_ERRORS.increment();}
+        }
+        private VoxelTile bake(boolean detail,boolean preview,boolean numeric,boolean fast,KernelInput input) {
             if(!backgroundSafe)requireClientThread();
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed before bake");
             long stage=System.nanoTime(),detailNanos=0;
             var world=new FactsWorld(sections,states,biomes,cardinal,blend,fallback,scale);
-            world.extrapolateUnknownLight=preview;
+            world.extrapolateUnknownLight=preview;world.reuseTintPlanes=fast&&TINT_PLANE_REUSE;world.corePlane=fast&&TINT_CORE_PLANE;
             if(numeric&&numericRegistry!=null&&Boolean.parseBoolean(System.getProperty("farfield.sharedTintPages","true")))world.sharedTints=numericRegistry.tints();
             if(numeric&&numericRegistry!=null&&Boolean.parseBoolean(System.getProperty("farfield.globalBakeIds","true")))
-                world.numeric=new NumericBakeInput(sections,LIT_FRONTIER,numericRegistry);
+                world.numeric=input!=null?input.numeric:new NumericBakeInput(sections,LIT_FRONTIER,numericRegistry,fast?world.tintMargin():-1);
             else {
                 world.resolvePalettes();
                 if(numeric)world.numeric=new NumericBakeInput(sections,LIT_FRONTIER,(section,id)->world.palettes[section][id]!=null);
@@ -514,7 +923,7 @@ public final class TerrainRebaker {
             stage=bakeStage(1,stage);
             if(UNIFORM_SOLID&&backgroundSafe&&scale==1&&sections.size()==1&&(!detail||deferredModels==null)){
                 var uniform=uniformSolid(world,originX,minY,originZ);
-                if(uniform!=null){bakeStage(2,stage);BAKE_STAGE_NANOS.incrementAndGet(5);UNIFORM_SOLID_BAKES.incrementAndGet();return uniform;}
+                if(uniform!=null){if(BAKE_CENSUS){CENSUS.incrementAndGet(13);CENSUS.addAndGet(14,height/16);}bakeStage(2,stage);BAKE_STAGE_NANOS.incrementAndGet(5);UNIFORM_SOLID_BAKES.incrementAndGet();return withCover(uniform,world);}
             }
             // The fluid channel is created on its first fluid cell: most sections hold none.
             var solid=new ChunkCapture.Channel(height*256);ChunkCapture.Channel fluid=null;
@@ -539,7 +948,27 @@ public final class TerrainRebaker {
             try {
             var captures=bindCaptures?(captureWork!=null?captureWork.rows:capturePalettes(world.palettes)):null;
             var pos=new BlockPos.MutableBlockPos();var neighbour=new BlockPos.MutableBlockPos();
+            byte[] censusFlags=BAKE_CENSUS&&fast?new byte[height*256]:null;boolean fluidLight=fast&&FLUID_NUMERIC_LIGHT&&numeric;
+            BakeKernel.Output kernel=null;String[] kernelKeys=null;long kernelCells=0,kernelCpuCells=0;
+            boolean kernelReady=fast&&BAKE_KERNEL&&backgroundSafe&&captureWork!=null&&height==16&&scale==1&&details==null&&!ENCLOSED_DARK&&!PROFILE_CELLS&&censusFlags==null;
+            if(kernelReady&&input!=null){
+                if(input.gpu)GPU_KERNEL_BAKES.increment();else BakeKernel.run(input.numeric.cells(),input.snapshot.entries(),input.output);
+                kernel=input.output;kernelKeys=input.snapshot.materialKeys();KERNEL_BAKES.increment();
+            }else if(kernelReady){
+                var snapshot=kernelSnapshot(world.numeric,world);
+                kernel=BakeKernel.Output.local();BakeKernel.run(world.numeric.cells(),snapshot.entries(),kernel);kernelKeys=snapshot.materialKeys();
+                if(dev.farfield.client.render.VulkanBakeKernel.sample())dev.farfield.client.render.VulkanBakeKernel.offer(new dev.farfield.client.render.VulkanBakeKernel.Job(
+                        java.util.Arrays.copyOf(world.numeric.cells(),5832),snapshot.entries(),kernel.kind.clone(),kernel.metadata.clone(),kernel.appearance.clone(),kernel.faces.clone()));
+                KERNEL_BAKES.increment();
+            }
+            boolean stateTable=fast&&STATE_TABLE&&backgroundSafe;
             for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
+                if(kernel!=null){
+                    int at=x+z*16+y*256,kind=kernel.kind[at];
+                    if(kind==BakeKernel.SKIP)continue;
+                    if(kind==BakeKernel.CELL){solid.setKernel(at,kernel.appearance[at],kernel.metadata[at],kernel.faces[at],kernelKeys);kernelCells++;continue;}
+                    kernelCpuCells++;
+                }
                 pos.set(originX+x,minY+y,originZ+z);
                 int numericIndex=numeric?NumericBakeInput.coreIndex(x,y,z):-1;
                 var state=numeric?world.coreState(numericIndex,y>>4):world.resolvedState(pos);String key=null;
@@ -558,18 +987,28 @@ public final class TerrainRebaker {
                         captures[section][sourceId]=capture;
                         if(!state.getFluidState().isEmpty()){
                             var legacy=state.getFluidState().createLegacyBlock();capture.fluid=new CaptureState(legacy,templates.get(legacy));
+                            if(stateTable)capture.fluid.table();
                         }
+                        if(stateTable)capture.table();
                     }
                 }
-                boolean entityProxy=state!=null && state.hasBlockEntity() && state.getRenderShape()==RenderShape.INVISIBLE;
-                boolean visible=state==null || entityProxy || state.getRenderShape()!=RenderShape.INVISIBLE;
-                boolean hasFluid=state!=null && !state.getFluidState().isEmpty();
+                boolean tabled=capture!=null&&capture.tabled;
+                boolean entityProxy=tabled?capture.entityProxy:state!=null && state.hasBlockEntity() && state.getRenderShape()==RenderShape.INVISIBLE;
+                boolean visible=tabled?capture.visible:state==null || entityProxy || state.getRenderShape()!=RenderShape.INVISIBLE;
+                boolean hasFluid=tabled?capture.hasFluid:state!=null && !state.getFluidState().isEmpty();
                 if(!visible && !hasFluid)continue;
+                if(censusFlags!=null){
+                    int f=(visible?CENSUS_VISIBLE:0)|(hasFluid?CENSUS_FLUID:0)|(entityProxy?CENSUS_ENTITY:0)|(state==null?CENSUS_MISSING:0);
+                    if(state!=null&&visible&&!entityProxy){var template=templates.get(state);if(template==null||!template.positionIndependent())f|=CENSUS_POSITION;}
+                    censusFlags[x+z*16+y*256]=(byte)f;
+                }
                 boolean dark=ENCLOSED_DARK&&backgroundSafe&&state!=null&&!entityProxy&&!hasFluid&&enclosed(world,state,pos,neighbour);
                 int index=x+z*16+y*256;
                 boolean observe=PROFILE_CELLS&&(index&63)==((first.key().x()*31+first.key().y()*7+first.key().z())&63);
                 long lightStarted=observe?dev.farfield.diagnostics.PerformanceMetrics.start():0;
-                long sampled=!dark&&numeric&&state!=null&&!entityProxy?world.numeric.combinedLight(numericIndex,state.getLightEmission(world,pos),state.isCollisionShapeFullBlock(world,pos)):0;
+                long sampled=!dark&&numeric&&state!=null&&!entityProxy?world.numeric.combinedLight(numericIndex,
+                        tabled&&capture.emission>=0?capture.emission:state.getLightEmission(world,pos),
+                        tabled&&capture.full>=0?capture.full==1:state.isCollisionShapeFullBlock(world,pos)):0;
                 int light=dark?0:numeric&&state!=null&&!entityProxy?(int)(sampled>>>48):ChunkCapture.captureLight(world,pos);
                 if(observe)dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.CELL_LIGHT_SAMPLE,lightStarted);
                 long materialStarted=observe?dev.farfield.diagnostics.PerformanceMetrics.start():0;
@@ -578,7 +1017,14 @@ public final class TerrainRebaker {
                     if(entityProxy)solid.setEntityProxy(index,state,world,pos,light);
                     else if(visible)set(solid,index,state,world,pos,light,dark,numeric?sampled:-1,capture);
                     if(hasFluid){
-                        if(fluid==null)fluid=new ChunkCapture.Channel(height*256);set(fluid,index,state.getFluidState().createLegacyBlock(),world,pos,light,false,-1,capture==null?null:capture.fluid);
+                        if(fluid==null)fluid=new ChunkCapture.Channel(height*256);
+                        var fluidTable=tabled?capture.fluid:null;
+                        var legacy=fluidTable!=null?fluidTable.state:state.getFluidState().createLegacyBlock();
+                        // Same window and combine rule as the solid cell's sampled light, with the fluid block's own emission and shape.
+                        long fluidSampled=fluidLight?world.numeric.combinedLight(numericIndex,
+                                fluidTable!=null&&fluidTable.emission>=0?fluidTable.emission:legacy.getLightEmission(world,pos),
+                                fluidTable!=null&&fluidTable.full>=0?fluidTable.full==1:legacy.isCollisionShapeFullBlock(world,pos)):-1;
+                        set(fluid,index,legacy,world,pos,light,false,fluidSampled,capture==null?null:capture.fluid);
                         if(FLUID_SEAMS&&y==height-1){
                             var above=world.resolvedState(neighbour.set(pos.getX(),pos.getY()+1,pos.getZ()));
                             if(above!=null&&above.getFluidState().getType().isSame(state.getFluidState().getType()))fluid.continues(index,3);
@@ -588,14 +1034,64 @@ public final class TerrainRebaker {
                 }
                 if(observe)dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.CELL_MATERIAL_SAMPLE,materialStarted);
             }
+            if(kernel!=null){KERNEL_CELLS.add(kernelCells);KERNEL_CPU_CELLS.add(kernelCpuCells);}
             long cells=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(2,cells-stage-detailNanos);BAKE_STAGE_NANOS.addAndGet(3,detailNanos);stage=cells;
             var tile=solid.tile(first.key().x(),first.key().z(),minY,height,details);
             if(fluid!=null&&fluid.any())tile=tile.withFluid(fluid.tile(first.key().x(),first.key().z(),minY,height,null));
+            if(censusFlags!=null)census(censusFlags,tile,height/16,details!=null);
+            if(details==null)tile=withCover(tile,world);
             bakeStage(4,stage);BAKE_STAGE_NANOS.incrementAndGet(5);
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during bake");
             return tile;
             } finally {if(captureWork!=null)captureWork.close();}
             } finally {if(world.numeric!=null)world.numeric.close();}
+        }
+        /**
+         * A 16³ leaf with its boundary cover (VoxelTile#boundaryIndex): for each boundary cell and face, whether the
+         * block across the boundary, read from this bake's own neighbour window, fully covers that face, with the
+         * occlusion its own bake would record. Unknown or outside cells never cover. Leaves without a global numeric
+         * window keep no cover (every boundary face drawn).
+         */
+        private VoxelTile withCover(VoxelTile tile,FactsWorld world){
+            var numeric=world.numeric;
+            if(numeric==null||!numeric.global()||scale!=1||sections.size()!=1||tile.width()!=16||tile.height()!=16||tile.cellSize()!=1)return tile;
+            long[] words=new long[VoxelTile.BOUNDARY_COVER_WORDS];var occlusion=new java.util.IdentityHashMap<BlockState,Integer>();
+            for(int face=0;face<6;face++)for(int a=0;a<16;a++)for(int b=0;b<16;b++){
+                int x,y,z;
+                switch(face){
+                    case 0->{x=0;y=a;z=b;} case 1->{x=15;y=a;z=b;}
+                    case 2->{y=0;z=a;x=b;} case 3->{y=15;z=a;x=b;}
+                    case 4->{z=0;y=a;x=b;} default->{z=15;y=a;x=b;}
+                }
+                int nx=x+(face==0?-1:face==1?1:0),ny=y+(face==2?-1:face==3?1:0),nz=z+(face==4?-1:face==5?1:0);
+                int id=NumericBakeInput.block(numeric.cell(NumericBakeInput.coreIndex(nx,ny,nz)));
+                if(id<0)continue;
+                var state=numeric.state(id);if(state==null)continue;
+                int mask=occlusion.computeIfAbsent(state,this::coverOcclusion);
+                if((mask&(1<<(face^1)))!=0){int bit=VoxelTile.boundaryIndex(face,x,y,z);words[bit>>>6]|=1L<<bit;}
+            }
+            BOUNDARY_COVERS.increment();
+            return tile.withBoundaryCover(words);
+        }
+        /** The six-face occlusion a solid cell of this state records, or 0 when the state draws no occluding solid cell. */
+        private int coverOcclusion(BlockState state){
+            if(state.isAir()||state.getRenderShape()==RenderShape.INVISIBLE)return 0;
+            var template=templates.get(state);
+            return template==null?0:Byte.toUnsignedInt(template.occlusion());
+        }
+        /** The kernel table entry of a global state ID, from this bake's templates; see BakeKernel.Entry. */
+        private BakeKernel.Entry kernelEntry(int id,FactsWorld world){
+            var all=numericRegistry.states();var state=id<all.length?all[id]:null;
+            if(state==null)return BakeKernel.Entry.CPU_ONLY;
+            if(state.isAir())return BakeKernel.Entry.SKIPPED;
+            var capture=new CaptureState(state,templates.get(state));capture.table();
+            if(!capture.visible&&!capture.hasFluid)return BakeKernel.Entry.SKIPPED;
+            if(!capture.visible||capture.entityProxy||capture.hasFluid||capture.template==null||!capture.constant
+                    ||capture.emission<0||capture.full<0||capture.mapColor==Integer.MIN_VALUE)return BakeKernel.Entry.CPU_ONLY;
+            // A position-independent template reads neither world nor position.
+            var material=capture.template.capture(state,world,BlockPos.ZERO);
+            return BakeKernel.Entry.kernel(capture.emission,capture.full==1,capture.mapColor,material.tint(),material.key(),
+                    Byte.toUnsignedInt(material.layer()),Byte.toUnsignedInt(material.occlusion()));
         }
         private static long bakeStage(int index,long started){long now=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(index,now-started);return now;}
         /**
@@ -644,8 +1140,22 @@ public final class TerrainRebaker {
             final BlockState state;final MaterialResolver.CaptureTemplate template;final boolean constant;
             MaterialResolver.CaptureMaterial material;CaptureState fluid;
             String boundKey;int materialId;
+            /** State table (STATE_TABLE): valid when tabled. emission -1 and full -1 are per cell; mapColor MIN_VALUE is per cell. */
+            boolean tabled,entityProxy,visible,hasFluid;int emission=-1,full=-1,mapColor=Integer.MIN_VALUE;
             CaptureState(BlockState state,MaterialResolver.CaptureTemplate template){
                 this.state=state;this.template=template;constant=template!=null&&template.positionIndependent();
+            }
+            void table(){
+                entityProxy=state.hasBlockEntity()&&state.getRenderShape()==RenderShape.INVISIBLE;
+                visible=entityProxy||state.getRenderShape()!=RenderShape.INVISIBLE;
+                hasFluid=!state.getFluidState().isEmpty();
+                int hooks=DEFAULT_HOOKS.get(state.getBlock().getClass());
+                var empty=net.minecraft.world.level.EmptyBlockGetter.INSTANCE;
+                if((hooks&1)!=0)emission=state.getLightEmission();
+                // Without a dynamic shape the state's cache answers, whatever the position.
+                if(!state.getBlock().hasDynamicShape())full=state.isCollisionShapeFullBlock(empty,BlockPos.ZERO)?1:0;
+                if((hooks&2)!=0){var map=state.getMapColor(empty,BlockPos.ZERO);mapColor=map==MapColor.NONE?0x858585:map.col;}
+                tabled=true;
             }
             void write(ChunkCapture.Channel channel,int index,int color,FactsWorld world,BlockPos pos,int light){
                 var captured=material;
@@ -661,7 +1171,9 @@ public final class TerrainRebaker {
         }
         private void set(ChunkCapture.Channel channel,int index,BlockState state,FactsWorld world,BlockPos pos,int light,boolean dark,long sampled,CaptureState capture) {
             if(!backgroundSafe) {channel.set(index,state,world,pos,light);return;}
-            var map=state.getMapColor(world,pos);int color=map==MapColor.NONE?0x858585:map.col;
+            int color;
+            if(capture!=null&&capture.tabled&&capture.mapColor!=Integer.MIN_VALUE)color=capture.mapColor;
+            else {var map=state.getMapColor(world,pos);color=map==MapColor.NONE?0x858585:map.col;}
             // Position-dependent tint callbacks still run for every cell.
             if(capture!=null)capture.write(channel,index,color,world,pos,light);
             else {
@@ -723,8 +1235,11 @@ public final class TerrainRebaker {
         private final Map<BlockState,MaterialResolver.CaptureMaterial> constantMaterials=new IdentityHashMap<>();
         private final Map<ColorResolver,Map<Biome,RawTintPlane>> rawTints=new IdentityHashMap<>();
         private final Map<ColorResolver,TintSlice> tintSlices=new IdentityHashMap<>();
+        private boolean reuseTintPlanes,corePlane;
         private static final class TintSlice {
             int y,queries;boolean built;TintIntegral integral;
+            /** Biome registry IDs the integral was filled from; valid while keyed. */
+            int[] key;boolean keyed;
             final int[] colors=new int[256];final long[] valid=new long[4];
             TintSlice(int y){this.y=y;}
             void reset(int y){this.y=y;queries=0;built=false;java.util.Arrays.fill(valid,0);}
@@ -816,10 +1331,11 @@ public final class TerrainRebaker {
         private Biome resolvedBiome(BlockPos pos){
             if(numeric!=null){
                 int index=numeric.index(pos.getX(),pos.getY(),pos.getZ());
-                if(index>=0){int id=NumericBakeInput.biome(numeric.cell(index));return id==NumericBakeInput.UNKNOWN?null:numeric.global()?numeric.resolvedBiome(id):biomePalettes[numeric.sectionAt(pos.getY())][id];}
+                if(index>=0){int id=numeric.biomeAt(index);return id==NumericBakeInput.UNKNOWN?null:numeric.global()?numeric.resolvedBiome(id):biomePalettes[numeric.sectionAt(pos.getY())][id];}
             }
             int section=sectionIndex(pos);var facts=sections.get(section);
             if(!contains(facts,pos))return null;
+            if(numeric!=null&&numeric.global()){int id=numeric.planeBiome(pos.getX(),pos.getY(),pos.getZ());if(id!=Integer.MIN_VALUE)return numeric.resolvedBiome(id);}
             if(numeric!=null&&numeric.global())return numeric.resolvedBiome(NumericBakeInput.biome(numeric.mappedSample(section,pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16)));
             resolvePalettes();
             int id=facts.biomeIdAt(pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16);
@@ -859,16 +1375,48 @@ public final class TerrainRebaker {
         private long integralTint(BlockPos pos,ColorResolver resolver,TintSlice slice){
             if(blend==0||++slice.queries<16)return -1;
             if(!slice.built){
-                var sample=new BlockPos.MutableBlockPos();int ox=first.key().x()*16-8,oz=first.key().z()*16-8,y=pos.getY();
-                java.util.function.IntToLongFunction source=index->{
-                    int x=ox+(index&31),z=oz+(index>>>5);var b=resolvedBiome(sample.set(x,y,z));
-                    return b==null?-1:Integer.toUnsignedLong(rawTint(resolver,b,x,z));
-                };
-                if(slice.integral==null)slice.integral=new TintIntegral(32,source);else slice.integral.fill(source);
-                slice.built=true;
+                // Core cells read at most blend samples past the core, so the plane needs only that margin.
+                int margin=tintMargin(),side=16+2*margin,area=side*side;
+                var sample=new BlockPos.MutableBlockPos();int ox=first.key().x()*16-margin,oz=first.key().z()*16-margin,y=pos.getY();
+                java.util.function.IntToLongFunction source;
+                if(reuseTintPlanes&&numeric!=null&&numeric.global()){
+                    // The integral is a function of the plane's biome IDs alone: the same IDs at another Y give the same sums.
+                    boolean same=slice.integral!=null&&slice.keyed;
+                    if(same)for(int index=0;index<area;index++)if(globalBiomeId(sample.set(ox+index%side,y,oz+index/side))!=slice.key[index]){same=false;break;}
+                    if(same){TINT_PLANES_REUSED.increment();slice.built=true;}
+                    if(slice.key==null)slice.key=new int[1024];
+                    int[] key=slice.key;slice.keyed=true;
+                    source=index->{
+                        int x=ox+index%side,z=oz+index/side,id=globalBiomeId(sample.set(x,y,z));key[index]=id;
+                        var b=id<0?null:numeric.resolvedBiome(id);
+                        return b==null?-1:Integer.toUnsignedLong(rawTint(resolver,b,x,z));
+                    };
+                }else{
+                    slice.keyed=false;
+                    source=index->{
+                        int x=ox+index%side,z=oz+index/side;var b=resolvedBiome(sample.set(x,y,z));
+                        return b==null?-1:Integer.toUnsignedLong(rawTint(resolver,b,x,z));
+                    };
+                }
+                if(!slice.built){
+                    TINT_PLANES_FILLED.increment();
+                    if(slice.integral==null)slice.integral=new TintIntegral(side,source);else slice.integral.fill(source);
+                    slice.built=true;
+                }
             }
-            int x=pos.getX()-first.key().x()*16+8,z=pos.getZ()-first.key().z()*16+8;
+            int margin=tintMargin(),x=pos.getX()-first.key().x()*16+margin,z=pos.getZ()-first.key().z()*16+margin;
             return slice.integral.tint(x-blend,z-blend,x+blend+1,z+blend+1);
+        }
+        /** Plane margin around the core: blend with farfield.tintCorePlane (same sums, fewer samples), else the original 8. */
+        private int tintMargin(){return corePlane&&blend<=8?blend:8;}
+        /** resolvedBiome for a global numeric input, as a registry ID; negative is no biome. */
+        private int globalBiomeId(BlockPos pos){
+            int index=numeric.index(pos.getX(),pos.getY(),pos.getZ());
+            if(index>=0)return numeric.biomeAt(index);
+            int section=sectionIndex(pos);var facts=sections.get(section);
+            if(!contains(facts,pos))return -3;
+            int id=numeric.planeBiome(pos.getX(),pos.getY(),pos.getZ());if(id!=Integer.MIN_VALUE)return id;
+            return NumericBakeInput.biome(numeric.mappedSample(section,pos.getX()-facts.key().x()*16,pos.getY()-facts.key().originBlockY(),pos.getZ()-facts.key().z()*16));
         }
         private String sourceBiome(BlockPos pos) {
             var facts = section(pos);

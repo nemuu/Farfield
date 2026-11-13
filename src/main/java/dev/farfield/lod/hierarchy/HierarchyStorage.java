@@ -42,6 +42,132 @@ public final class HierarchyStorage implements AutoCloseable {
         this.records=records;this.maxLevel=maxLevel;dimensionMinY=minY;dimensionHeight=height;
     }
     public int maxLevel(){return maxLevel;}
+    /**
+     * Direct coarse path (farfield.idCoarseDirect): levels above 0 come only from {@link #commitCoarse} (built from the
+     * ID pyramid), so leaf commits no longer patch, combine, delete or repair ancestors. Without this a leaf group that is
+     * incomplete because its siblings are outside the L0 radius would delete the coarse nodes above it.
+     */
+    private volatile boolean coarseFromIds;
+    public void coarseFromIds(boolean owned){coarseFromIds=owned;}
+    /**
+     * Background parent repair (missing parents with eight known children) stays on with the ID path: a stamp-stale or
+     * missing ancestor is rebuilt when needed. Only skipping leaves outside the L0 radius (farfield.idLeafSkip) turns it
+     * off, since those groups never become complete.
+     */
+    private volatile boolean repairsOff;
+    public void repairsOff(boolean off){repairsOff=off;if(off)upperRepairs.clear();}
+    public boolean coarseFromIds(){return coarseFromIds;}
+    /**
+     * farfield.coalescedMerges: leaf commits store leaves only and mark their parents dirty. {@link #mergeDirty} later
+     * rebuilds each dirty parent once from its eight current children (RegionPyramid.combine, equal to patching every
+     * changed octant), lowest level first, after its children have been quiet; a changed parent marks its own parent.
+     * Many leaf commits under one ancestor then cost one rebuild instead of a decode, patch and commit each.
+     */
+    static final boolean COALESCED_MERGES=Boolean.getBoolean("farfield.coalescedMerges");
+    private boolean coalesced=COALESCED_MERGES;
+    public void coalescedMerges(boolean enabled){coalesced=enabled;}
+    /** Dirty parents this predicate accepts are left to another builder (the ID path, for complete ID nodes). */
+    private java.util.function.Predicate<LodNodeKey> builtElsewhere=key->false;
+    public void coalescedSkip(java.util.function.Predicate<LodNodeKey> skip){builtElsewhere=skip==null?key->false:skip;}
+    /**
+     * Where a missing parent the other builder owns ({@link #coalescedSkip}) is sent instead of being merged here by
+     * {@link #repairUpper}: the owner thread then neither merges it nor rebuilds it twice. Owner thread.
+     */
+    private java.util.function.Consumer<LodNodeKey> elsewhereRequest=null;
+    public void repairElsewhere(java.util.function.Consumer<LodNodeKey> request){elsewhereRequest=request;}
+    private long repairsHandedOff;
+    private long coalescedSkipped;
+    /** Leaf commits leave ancestors to another builder (ID coarse or coalesced merges). */
+    private boolean deferAncestors(){return coarseFromIds||coalesced;}
+    /** Owner only: dirty ancestors by the time they last became dirty, oldest first. */
+    private final LinkedHashMap<LodNodeKey,long[]> dirtyParents=new LinkedHashMap<>();
+    /** A parent whose children keep changing is rebuilt at most this long after it was first marked. */
+    static final long MERGE_MAX_DELAY_NANOS=Long.getLong("farfield.mergeMaxDelayMillis",10_000L)*1_000_000L;
+    private long coalescedRebuilds,coalescedUnchanged,coalescedDeleted,coalescedDeferred;
+    private void markLeavesDirty(java.util.Collection<LodNodeKey> leaves){
+        if(!coalesced||maxLevel==0)return;
+        long now=System.nanoTime();
+        for(var leaf:leaves)if(leaf.level()==0)markDirty(leaf.parent(),now);
+    }
+    /** First-mark order; a further mark only moves the last-change time. */
+    private void markDirty(LodNodeKey key,long now){var times=dirtyParents.get(key);if(times==null)dirtyParents.put(key,new long[]{now,now});else times[1]=now;}
+    public int dirtyParentCount(){return dirtyParents.size();}
+    /** Queue a parent for an immediate coalesced rebuild (a node the renderer wants but storage lacks). */
+    public void requestRebuild(LodNodeKey key){
+        if(!coalesced||key.level()==0||dirtyParents.containsKey(key))return;
+        long now=System.nanoTime();dirtyParents.put(key,new long[]{now-MERGE_MAX_DELAY_NANOS,now-MERGE_MAX_DELAY_NANOS});
+    }
+    public Map<String,Long> coalescedStats(){
+        return Map.of("coalescedRebuilds",coalescedRebuilds,"coalescedUnchanged",coalescedUnchanged,"coalescedDeleted",coalescedDeleted,
+                "coalescedDeferred",coalescedDeferred,"coalescedSkipped",coalescedSkipped,"coalescedDirty",(long)dirtyParents.size(),
+                "repairsHandedOff",repairsHandedOff);
+    }
+    /**
+     * Rebuilds dirty parents quiet for at least {@code quietNanos}, oldest first, until {@code budgetNanos} is spent.
+     * A parent whose children are still dirty waits for them. Returns the number rebuilt or deleted.
+     */
+    public int mergeDirty(long quietNanos,long budgetNanos)throws IOException{
+        if(dirtyParents.isEmpty())return 0;
+        long started=System.nanoTime();int done=0;var waiting=new ArrayList<LodNodeKey>();
+        // Oldest first; rebuilding a parent re-marks its own parent, so the quiet prefix is copied before any work.
+        var batch=new ArrayList<LodNodeKey>();
+        for(var entry:dirtyParents.entrySet()){
+            long[] times=entry.getValue();if(started-times[0]<quietNanos||batch.size()>=4096)break;
+            if(started-times[1]<quietNanos&&started-times[0]<MERGE_MAX_DELAY_NANOS)continue;
+            batch.add(entry.getKey());
+        }
+        for(var key:batch){
+            long now=System.nanoTime();if(now-started>budgetNanos)break;
+            if(!dirtyParents.containsKey(key))continue;
+            boolean childDirty=false;if(key.level()>1)for(var child:key.children())if(dirtyParents.containsKey(child)){childDirty=true;break;}
+            dirtyParents.remove(key);
+            if(childDirty){waiting.add(key);coalescedDeferred++;continue;}
+            mergeOne(key);done++;
+        }
+        long now=System.nanoTime();for(var key:waiting)markDirty(key,now);
+        return done;
+    }
+    private void mergeOne(LodNodeKey key)throws IOException{
+        // A remote parent is replaced once all its children are local, as a leaf commit's planLeaves does.
+        if(exterior(key))return;
+        if(builtElsewhere.test(key)){coalescedSkipped++;return;}
+        var previous=locallyKnown(key)?loadReal(key):Optional.<VoxelTile>empty();
+        var children=knownChildren(key,Map.of());
+        if(children==null){
+            // As a leaf commit did: an incomplete group cannot keep a parent built from children that changed.
+            if(previous.isEmpty())return;
+            var deletions=new HashSet<LodNodeKey>();deletions.add(key);addAncestors(key,deletions);
+            retainRemoteCoverage(deletions);deletions.removeIf(k->{try{return !records.contains(k);}catch(IOException e){return false;}});
+            if(deletions.isEmpty())return;
+            records.commit(Map.of(),deletions);publish(Map.of(),deletions);coalescedDeleted++;return;
+        }
+        var parent=RegionPyramid.combine(key,children);patchedOctants+=8;
+        if(previous.isPresent()&&same(previous.get(),parent)){coalescedUnchanged++;return;}
+        records.commit(Map.of(key,parent),Set.of());publish(Map.of(key,parent),Set.of());
+        upperRepairs.remove(key);repairedKeys.add(key);coalescedRebuilds++;
+        if(key.level()<maxLevel)markDirty(key.parent(),System.nanoTime());
+    }
+    /**
+     * Stores coarse nodes built outside the hierarchy (direct path) and publishes them like merged parents
+     * ({@link #drainRepairedKeys}). Level 0, exterior nodes and nodes holding remote coverage are skipped. Returns the
+     * keys stored.
+     */
+    public Set<LodNodeKey> commitCoarse(Map<LodNodeKey,VoxelTile> tiles)throws IOException{
+        var updates=new LinkedHashMap<LodNodeKey,VoxelTile>();
+        for(var entry:tiles.entrySet()){
+            var key=entry.getKey();checkLevel(key);
+            // Built from a complete ID node: like a leaf commit's merge, it replaces a remote parent.
+            if(key.level()==0||exterior(key))continue;
+            RegionPyramid.validate(key,entry.getValue());updates.put(key,entry.getValue());
+        }
+        if(updates.isEmpty())return Set.of();
+        if(previews!=null){records.claimReal(updates.keySet());removeOverlappingPreviews(updates.keySet());}
+        records.commit(updates,Set.of());publish(updates,Set.of());
+        repairedKeys.addAll(updates.keySet());
+        // A parent the ID path cannot build yet (incomplete ID node) is rebuilt from its children by the coalesced queue.
+        if(coalesced){long now=System.nanoTime();for(var key:updates.keySet())if(key.level()<maxLevel)markDirty(key.parent(),now);}
+        return Set.copyOf(updates.keySet());
+    }
     /** The physical database directory, never a fabricated per-node or region file. */
     public Path storageFile(LodNodeKey key){checkLevel(key);return records.directory();}
     public long decodedCacheBytes(){return cacheBytes;}
@@ -172,6 +298,71 @@ public final class HierarchyStorage implements AutoCloseable {
         }
         catch(RocksDerivedStorage.CorruptRecordException corrupt){discardCorrupt(key,corrupt);return Optional.empty();}
     }
+    /**
+     * The results and effects of loadReal for each key in order, with the payloads decoded on helper threads
+     * (OwnerHelpers). Every read, stamp check and cache or coverage change stays on the owner in key order. A record
+     * that is corrupt or fails to decode ends the batch: it and every later key take loadReal one by one, so discarding
+     * it and its ancestors happens exactly where the serial loop would, before any later key is answered.
+     */
+    private List<Optional<VoxelTile>> loadRealAll(List<LodNodeKey> keys)throws IOException{
+        var results=new ArrayList<Optional<VoxelTile>>(keys.size());
+        if(!dev.farfield.lod.OwnerHelpers.ENABLED||keys.size()<2){for(var key:keys)results.add(loadReal(key));return results;}
+        var pending=new ArrayList<Integer>();var payloads=new ArrayList<byte[]>();
+        int serialFrom=keys.size();
+        for(int i=0;i<keys.size();i++){
+            var key=keys.get(i);
+            dependency(key);
+            if(exterior(key)){checkLevel(key);results.add(Optional.of(VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),1<<key.level())));continue;}
+            checkLevel(key);if(blockedKeys.contains(key)){results.add(Optional.empty());continue;}
+            Cached cached=decoded.get(key);
+            if(cached!=null){
+                if(cached.stamp==records.nodeStamp(key)||remoteCoverage.contains(key)){results.add(Optional.of(cached.tile));continue;}
+                uncache(key);invalidatedKeys.add(key);
+            }
+            byte[] record;
+            try{record=remoteCoverage.contains(key)?records.readRetainedCoverageRecord(key):records.readRecord(key,false);}
+            catch(RocksDerivedStorage.CorruptRecordException corrupt){serialFrom=i;break;}
+            results.add(record==null?Optional.empty():null);
+            if(record!=null){pending.add(i);payloads.add(record);}
+        }
+        var decodedTiles=dev.farfield.lod.OwnerHelpers.map(pending.size(),n->RocksDerivedStorage.decodeRecord(keys.get(pending.get(n)),payloads.get(n)));
+        for(int n=0;n<pending.size();n++){
+            int i=pending.get(n);if(i>=serialFrom)break;
+            var outcome=decodedTiles.get(n);
+            if(outcome.failure()!=null){serialFrom=i;break;}
+            var key=keys.get(i);var tile=outcome.value();
+            if(key.level()>0&&records.remoteReceipt(key)!=null)remoteCoverage.add(key);
+            cache(key,tile);results.set(i,Optional.of(tile));
+        }
+        while(results.size()>serialFrom)results.removeLast();
+        for(int i=serialFrom;i<keys.size();i++)results.add(loadReal(keys.get(i)));
+        return results;
+    }
+    /**
+     * Cache warm-up for keys loadReal will read soon: what loadReal would cache for them, with the payloads decoded
+     * together. Keys already cached are skipped, and a record that is corrupt or fails to decode is skipped too, so
+     * loadReal itself still finds and discards it at its own turn.
+     */
+    /** Well inside the 1024-entry decoded cache, so a warm-up never evicts its own tiles. */
+    private static final int PRELOAD_LIMIT=256;
+    private void preloadReal(Collection<LodNodeKey> keys)throws IOException{
+        if(!dev.farfield.lod.OwnerHelpers.ENABLED||keys.size()<2)return;
+        var wanted=new ArrayList<LodNodeKey>();var payloads=new ArrayList<byte[]>();
+        for(var key:keys){
+            if(key.level()<0||key.level()>maxLevel||exterior(key)||blockedKeys.contains(key)||decoded.containsKey(key))continue;
+            byte[] record;
+            try{record=remoteCoverage.contains(key)?records.readRetainedCoverageRecord(key):records.readRecord(key,false);}
+            catch(RocksDerivedStorage.CorruptRecordException corrupt){continue;}
+            if(record!=null){wanted.add(key);payloads.add(record);}
+        }
+        var tiles=dev.farfield.lod.OwnerHelpers.map(wanted.size(),n->RocksDerivedStorage.decodeRecord(wanted.get(n),payloads.get(n)));
+        for(int n=0;n<wanted.size();n++){
+            var outcome=tiles.get(n);if(outcome.failure()!=null)continue;
+            var key=wanted.get(n);
+            if(key.level()>0&&records.remoteReceipt(key)!=null)remoteCoverage.add(key);
+            cache(key,outcome.value());
+        }
+    }
     private void discardCorrupt(LodNodeKey key,IOException cause)throws IOException{
         var removed=new HashSet<LodNodeKey>();removed.add(key);addAncestors(key,removed);
         for(var invalid:removed){remoteCoverage.remove(invalid);refreshCoverage.remove(invalid);uncache(invalid);invalidatedKeys.add(invalid);discardedKeys.add(invalid);blockedKeys.add(invalid);}
@@ -245,28 +436,98 @@ public final class HierarchyStorage implements AutoCloseable {
                 throw new IllegalArgumentException("Invalid empty source certificate");
             var old=loadReal(key);if(old.isEmpty()||!old.get().isKnownEmpty())changed.put(key,tile);
         }
-        var parents=new HashSet<LodNodeKey>();
-        for(var tile:bricks)if(maxLevel>0)parents.add(new LodNodeKey(0,tile.chunkX(),tile.minY()>>4,tile.chunkZ()).parent());
+        var parents=new HashSet<LodNodeKey>();var mixed=new LinkedHashMap<LodNodeKey,Map<LodNodeKey,VoxelTile>>();
+        for(var tile:bricks)if(maxLevel>0&&!coarseFromIds)parents.add(new LodNodeKey(0,tile.chunkX(),tile.minY()>>4,tile.chunkZ()).parent());
         for(int level=1;level<=maxLevel&&!parents.isEmpty();level++){
             var next=new HashSet<LodNodeKey>();
             for(var parent:parents){
-                boolean empty=true;
+                boolean empty=true,known=true;
                 for(var child:parent.children()){
                     var pending=changed.get(child);
-                    if(pending!=null){if(!pending.isKnownEmpty()){empty=false;break;}}
-                    else if(!locallyKnown(child)||!isKnownEmpty(child)){empty=false;break;}
+                    if(pending!=null){if(!pending.isKnownEmpty())empty=false;}
+                    else if(!locallyKnown(child)){empty=false;known=false;break;}
+                    else if(!isKnownEmpty(child))empty=false;
                 }
-                if(!empty){upperRepairs.add(parent);continue;}
+                // A complete mixed group (the terrain surface) merges right after this commit, not in the bounded
+                // background pass, which falls far behind while new coverage keeps the owner busy.
+                if(!empty){
+                    if(!known||!MERGE_MIXED_NOW){upperRepairs.add(parent);continue;}
+                    var updates=new LinkedHashMap<LodNodeKey,VoxelTile>();
+                    for(var child:parent.children()){var tile=changed.get(child);if(tile!=null)updates.put(child,tile);}
+                    // An unchanged group whose parent already exists needs no work.
+                    if(!updates.isEmpty()||!locallyKnown(parent))mixed.put(parent,updates);
+                    continue;
+                }
                 upperRepairs.remove(parent);
                 if(!locallyKnown(parent)||!isKnownEmpty(parent))changed.put(parent,VoxelTile.emptyBrick(parent.originChunkX(),parent.originChunkZ(),parent.originBlockY(),1<<parent.level()));
                 if(level<maxLevel)next.add(parent.parent());
             }
             parents=next;
         }
-        if(changed.isEmpty())return Map.of();
-        if(previews!=null){records.claimReal(changed.keySet());removeOverlappingPreviews(changed.keySet());}
-        records.commit(changed,Set.of());publish(changed,Set.of());
-        return Collections.unmodifiableMap(changed);
+        if(!changed.isEmpty()){
+            if(previews!=null){records.claimReal(changed.keySet());removeOverlappingPreviews(changed.keySet());}
+            records.commit(changed,Set.of());publish(changed,Set.of());
+        }
+        // Merged parents publish like background repairs (drainRepairedKeys), whichever caller wrote these bricks.
+        if(!mixed.isEmpty()){
+            if(coalesced){long now=System.nanoTime();for(var parent:mixed.keySet())markDirty(parent,now);}
+            else mergeComplete(mixed);
+        }
+        return changed.isEmpty()?Map.of():Collections.unmodifiableMap(changed);
+    }
+    private static final boolean MERGE_MIXED_NOW=!"false".equalsIgnoreCase(System.getProperty("farfield.mergeMixedParents"));
+    /**
+     * Merges parents whose eight children are all locally known, then continues upward. An existing parent is patched
+     * from its changed children alone, as on the leaf path; an absent one is combined from all eight. Parents still
+     * incomplete are queued for the background pass as before.
+     */
+    private void mergeComplete(Map<LodNodeKey,Map<LodNodeKey,VoxelTile>> start)throws IOException{
+        var pending=new LinkedHashMap<LodNodeKey,Map<LodNodeKey,VoxelTile>>();
+        for(var entry:start.entrySet())pending.put(entry.getKey(),new LinkedHashMap<>(entry.getValue()));
+        var warmed=new HashSet<LodNodeKey>();
+        while(!pending.isEmpty()){
+            if(!warmed.contains(pending.firstEntry().getKey())){
+                // Decode the existing parents still queued together; each is read again below through the cache.
+                var parents=new ArrayList<LodNodeKey>();
+                for(var queued:pending.keySet()){
+                    if(parents.size()>=PRELOAD_LIMIT)break;
+                    if(warmed.add(queued)&&!exterior(queued)&&records.remoteReceipt(queued)==null&&locallyKnown(queued))parents.add(queued);
+                }
+                preloadReal(parents);
+            }
+            var iterator=pending.entrySet().iterator();var entry=iterator.next();iterator.remove();
+            var key=entry.getKey();var updates=entry.getValue();
+            if(exterior(key)||records.remoteReceipt(key)!=null)continue;
+            var previous=locallyKnown(key)?loadReal(key):Optional.<VoxelTile>empty();
+            VoxelTile parent;
+            if(previous.isPresent()){
+                if(updates.isEmpty())continue;
+                parent=RegionPyramid.patch(key,previous.get(),updates);patchedOctants+=updates.size();
+            }else{
+                var children=knownChildren(key,updates);
+                if(children==null){upperRepairs.add(key);continue;}
+                parent=RegionPyramid.combine(key,children);patchedOctants+=8;
+            }
+            if(previous.isPresent()&&same(previous.get(),parent))continue;
+            records.commit(Map.of(key,parent),Set.of());publish(Map.of(key,parent),Set.of());
+            upperRepairs.remove(key);repairedKeys.add(key);
+            if(key.level()<maxLevel)pending.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,parent);
+        }
+    }
+    /**
+     * All eight children of key, each from updates or else loaded (decoded together), or null if any is not locally
+     * known or has no current tile. Child order is key.children().
+     */
+    private List<VoxelTile> knownChildren(LodNodeKey key,Map<LodNodeKey,VoxelTile> updates)throws IOException{
+        var stored=new ArrayList<LodNodeKey>(8);
+        for(var child:key.children())if(!updates.containsKey(child)){if(!locallyKnown(child))return null;stored.add(child);}
+        var loaded=loadRealAll(stored);
+        var children=new ArrayList<VoxelTile>(8);int next=0;
+        for(var child:key.children()){
+            var tile=updates.containsKey(child)?Optional.of(updates.get(child)):loaded.get(next++);
+            if(tile.isEmpty())return null;children.add(tile.get());
+        }
+        return children;
     }
     public Map<LodNodeKey,VoxelTile> importMissing(VoxelTile column)throws IOException{return updateLeaves(new LinkedHashMap<>(splitColumn(column)),true);}
     private Map<LodNodeKey,VoxelTile> updateLeaves(Map<LodNodeKey,VoxelTile> leaves,boolean missingOnly)throws IOException{
@@ -278,7 +539,7 @@ public final class HierarchyStorage implements AutoCloseable {
         if(previews!=null){records.claimReal(leaves.keySet());removeOverlappingPreviews(leaves.keySet());}
         var plan=planLeaves(leaves,missingOnly);
         records.commit(plan.changed,plan.deletions);refreshCoverage.addAll(plan.refresh);publish(plan.changed,plan.deletions);
-        patchedOctants+=plan.patches;
+        patchedOctants+=plan.patches;markLeavesDirty(plan.changed.keySet());markLeavesDirty(plan.deletions);
         return Collections.unmodifiableMap(plan.changed);
     }
     private record LeafChanges(Map<LodNodeKey,VoxelTile> changed,Set<LodNodeKey> deletions,Set<LodNodeKey> refresh,long patches) {}
@@ -310,7 +571,7 @@ public final class HierarchyStorage implements AutoCloseable {
             var key=entry.getKey();var tile=entry.getValue();var old=view.load(key);
             boolean same=old.isPresent()&&(missingOnly||same(old.get(),tile));
             if(!same)changed.put(key,tile);
-            if(maxLevel>0&&(!same||view.repair(key)))affected.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,same?old.orElseThrow():tile);
+            if(maxLevel>0&&!deferAncestors()&&(!same||view.repair(key)))affected.computeIfAbsent(key.parent(),ignored->new LinkedHashMap<>()).put(key,same?old.orElseThrow():tile);
         }
         for(int level=1;level<=maxLevel&&!affected.isEmpty();level++){
             var next=new LinkedHashMap<LodNodeKey,Map<LodNodeKey,VoxelTile>>();
@@ -401,6 +662,17 @@ public final class HierarchyStorage implements AutoCloseable {
             if(tile!=null)charge(dev.farfield.lod.VoxelMemory.estimatedBytes(tile));
             input.put(key,new SnapshotNode(tile,value.known,value.remote,value.stored,value.retained,true));
         }
+        /** load() for each key in order, the payloads decoded together. */
+        void loadAll(Collection<LodNodeKey> keys)throws IOException{
+            var wanted=new ArrayList<LodNodeKey>(keys.size());var seen=new HashSet<LodNodeKey>();
+            for(var key:keys)if(!metadata(key).loaded&&seen.add(key))wanted.add(key);
+            var tiles=loadRealAll(wanted);
+            for(int i=0;i<wanted.size();i++){
+                var key=wanted.get(i);var value=input.get(key);var tile=tiles.get(i).orElse(null);
+                if(tile!=null)charge(dev.farfield.lod.VoxelMemory.estimatedBytes(tile));
+                input.put(key,new SnapshotNode(tile,value.known,value.remote,value.stored,value.retained,true));
+            }
+        }
         void ancestors(LodNodeKey key)throws IOException{while(key.level()<maxLevel){key=key.parent();metadata(key);}}
     }
     private static final class SnapshotPressure extends IOException {}
@@ -428,19 +700,30 @@ public final class HierarchyStorage implements AutoCloseable {
                 leaves.put(key,tile);}
             long retained=0;for(var tile:leaves.values())retained=Math.addExact(retained,dev.farfield.lod.VoxelMemory.estimatedBytes(tile));
             var capture=new SnapshotCapture(retained,reserve);
-            for(var key:leaves.keySet()){capture.load(key);capture.ancestors(key);}
-            Set<LodNodeKey> potential=leaves.keySet();
+            capture.loadAll(leaves.keySet());
+            for(var key:leaves.keySet())capture.ancestors(key);
+            // Deferred ancestors: planLeaves reads leaves only, so no ancestor or sibling is captured.
+            Set<LodNodeKey> potential=deferAncestors()?Set.of():leaves.keySet();
             for(int level=1;level<=maxLevel&&!potential.isEmpty();level++){
                 var parents=new HashSet<LodNodeKey>();for(var key:potential)parents.add(key.parent());
                 var next=new HashSet<LodNodeKey>();
+                // Metadata first, then each level's loads as two batches (parents, then the siblings an absent or remote
+                // parent needs), so their payloads decode together. Reads are memoized and nothing is written meanwhile.
+                var complete=new ArrayList<LodNodeKey>();var localParents=new ArrayList<LodNodeKey>();
                 for(var parent:parents){
-                    capture.metadata(parent);boolean complete=true;
-                    for(var child:parent.children())if(!capture.metadata(child).known&&!potential.contains(child))complete=false;
-                    if(!complete){capture.ancestors(parent);continue;}
-                    for(var child:parent.children())if(!potential.contains(child))capture.load(child);
-                    if(!capture.metadata(parent).remote)capture.load(parent);
-                    capture.ancestors(parent);next.add(parent);
+                    capture.metadata(parent);boolean known=true;
+                    for(var child:parent.children())if(!capture.metadata(child).known&&!potential.contains(child))known=false;
+                    if(!known){capture.ancestors(parent);continue;}
+                    complete.add(parent);if(!capture.metadata(parent).remote)localParents.add(parent);
                 }
+                capture.loadAll(localParents);
+                // An existing local parent is patched from the changed octants alone (planLeaves); only an absent
+                // or remote parent is combined from all eight children, so only then are the siblings decoded.
+                var siblings=new ArrayList<LodNodeKey>();
+                for(var parent:complete)if(capture.metadata(parent).remote||capture.input.get(parent).tile==null)
+                    for(var child:parent.children())if(!potential.contains(child))siblings.add(child);
+                capture.loadAll(siblings);
+                for(var parent:complete){capture.ancestors(parent);next.add(parent);}
                 potential=next;
             }
             return new PreparedUpdate(this,leaves,capture.input,capture.stamps);
@@ -459,6 +742,7 @@ public final class HierarchyStorage implements AutoCloseable {
             }
             var changes=encoded.changes;
             records.commitEncoded(encoded.encoded,changes.deletions,null);refreshCoverage.addAll(changes.refresh);publish(changes.changed,changes.deletions);patchedOctants+=changes.patches;
+            markLeavesDirty(changes.changed.keySet());markLeavesDirty(changes.deletions);
             return Optional.of(Map.copyOf(changes.changed));
         }finally{dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.DERIVED_COMMIT,started);}
     }
@@ -518,23 +802,21 @@ public final class HierarchyStorage implements AutoCloseable {
     public Set<LodNodeKey> drainRepairedKeys(){var result=Set.copyOf(repairedKeys);repairedKeys.clear();return result;}
     public int pendingRepairCount(){return upperRepairs.size();}
     private void scheduleUpper(LodNodeKey key)throws IOException {
+        if(repairsOff)return;
         if(key.level()<maxLevel&&!exterior(key)&&records.remoteReceipt(key)==null&&!locallyKnown(key.parent()))upperRepairs.add(key.parent());
     }
     /** Resume missing local parents at any level; every merge still requires eight current known children. */
     public void repairUpper(int count)throws IOException {
+        if(repairsOff)return;
         for(int n=0;n<count&&!upperRepairs.isEmpty();n++) {
             var key=upperRepairs.iterator().next();upperRepairs.remove(key);
             if(locallyKnown(key)){
                 if(key.level()<maxLevel&&!locallyKnown(key.parent()))upperRepairs.add(key.parent());
                 continue;
             }
-            var children=new ArrayList<VoxelTile>(8);boolean complete=true;
-            for(var child:key.children())if(!locallyKnown(child)){complete=false;break;}
-            if(!complete)continue;
-            for(var child:key.children()) {
-                var tile=loadReal(child);if(tile.isEmpty()){complete=false;break;}children.add(tile.get());
-            }
-            if(!complete)continue;
+            if(elsewhereRequest!=null&&builtElsewhere.test(key)){elsewhereRequest.accept(key);repairsHandedOff++;continue;}
+            var children=knownChildren(key,Map.of());
+            if(children==null)continue;
             var parent=RegionPyramid.combine(key,children);
             records.commit(Map.of(key,parent),Set.of());publish(Map.of(key,parent),Set.of());
             repairedKeys.add(key);
@@ -555,7 +837,9 @@ public final class HierarchyStorage implements AutoCloseable {
     private static boolean same(VoxelTile a,VoxelTile b){
         if(!Arrays.equals(a.colors(),b.colors())||!Arrays.equals(a.materialKeys(),b.materialKeys())||!Arrays.equals(a.materialIds(),b.materialIds())
                 ||!Arrays.equals(a.tints(),b.tints())||!Arrays.equals(a.lights(),b.lights())||!Arrays.equals(a.layers(),b.layers())
-                ||!Arrays.equals(a.occlusionMasks(),b.occlusionMasks())||!Arrays.equals(a.detailCells(),b.detailCells()))return false;
+                ||!Arrays.equals(a.occlusionMasks(),b.occlusionMasks())||!Arrays.equals(a.detailCells(),b.detailCells())
+                // A neighbour change alters only the boundary cover; keeping the old one would hide now-exposed faces.
+                ||!Arrays.equals(a.boundaryCoverWords(),b.boundaryCoverWords()))return false;
         if(a.hasDetails()&&(a.detailMesh().contentHash()!=b.detailMesh().contentHash()||!Arrays.equals(a.detailMesh().words(),b.detailMesh().words())||!Arrays.equals(a.detailMesh().materialKeys(),b.detailMesh().materialKeys())))return false;
         return a.hasFluid()==b.hasFluid()&&(!a.hasFluid()||same(a.fluid(),b.fluid()));
     }

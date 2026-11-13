@@ -25,12 +25,28 @@ public final class SourceNeighborhood {
         return new SourceNeighborhood(key,revision,cores,Map.of());
     }
     public long revision(){return revision;}
+    /** The committed cores of this neighbourhood (empty for legacy sources). */
+    public Map<LodNodeKey,CoreSectionSource> cores(){return cores;}
     public long estimatedBytes(){return bytes;}
     public boolean needsAssembly(){return !cores.isEmpty();}
     public boolean hasKnownAirCore(){
         var center=cores.get(key);return center!=null?center.hasKnownAirCore():legacy.get(key).hasKnownAirCore();
     }
     public WorldSectionFacts assemble(){return assemble(null);}
+    /**
+     * farfield.directBakeWindow: for a pure core neighbourhood, the facts {@link #assemble(SourcePageCache)} returns, but
+     * deferred: no page is built unless something reads page data (a bake reads its window from the cores instead).
+     * Null for a mixed neighbourhood or one without a center core.
+     */
+    public WorldSectionFacts deferred(SourcePageCache cache){
+        var center=cores.get(key);
+        if(center==null||!legacy.isEmpty())return null;
+        var batch=cache!=null?new FactsAssembler.PageBatch((page,create)->cache.get(page,center,cores,create)):new FactsAssembler.PageBatch();
+        batch.lazyHashes();
+        var captured=center.captureNeighborhood(cores,batch);
+        long bytes=captured.estimatedBytes()+CapturedNeighborhood.bakeWindowBytes(WorldSectionFacts.HALO)+64L*1024;
+        return WorldSectionFacts.deferred(key,center.minY(),center.height(),center.hasSky(),captured,captured::assemble,center.hasKnownAirCore(),bytes);
+    }
     /** Only pure core inputs use cross-neighborhood reuse; mixed legacy ownership retains its existing semantics. */
     public WorldSectionFacts assemble(SourcePageCache cache){
         var center=cores.get(key);var oldCenter=legacy.get(key);
@@ -44,6 +60,8 @@ public final class SourceNeighborhood {
                 CapturedNeighborhood.LightSection.constant(0),CapturedNeighborhood.LightSection.constant(0),new String[64]);
         var batch=cache!=null&&legacy.isEmpty()
                 ?new FactsAssembler.PageBatch((page,create)->cache.get(page,root,cores,create)):new FactsAssembler.PageBatch();
+        // A pure core neighbourhood is baked, not stored: its page hashes are computed only if something asks.
+        if(legacy.isEmpty())batch.lazyHashes();
         var captured=root.captureNeighborhood(cores,batch);
         if(legacy.isEmpty())return captured.assemble();
         var nativeSources=captured.sources();
@@ -63,6 +81,16 @@ public final class SourceNeighborhood {
                     if(oldCenter!=null)return oldCenter;
                     for(var fact:oldSections)if(fact!=null&&contains(fact,x,y,z))return fact;
                     return null;
+                }
+                // Native cells take the native source's cached ids: first-use order of each key, so the same ids as
+                // looking every sample up by name. Legacy cells keep the by-name lookup.
+                @Override public int blockId(int x,int y,int z,FactsAssembler.Palette palette){
+                    if(nativeSections[section(x,y,z)]!=null)return nativeSource.blockId(x,y,z,palette);
+                    return palette.id(blockState(x,y,z));
+                }
+                @Override public int biomeId(int x,int y,int z,FactsAssembler.Palette palette){
+                    if(nativeSections[section(x,Math.clamp(y,minY,minY+height-1),z)]!=null)return nativeSource.biomeId(x,y,z,palette);
+                    return palette.id(biome(x,y,z));
                 }
                 @Override public String blockState(int x,int y,int z){
                     if(nativeSections[section(x,y,z)]!=null)return nativeSource.blockState(x,y,z);

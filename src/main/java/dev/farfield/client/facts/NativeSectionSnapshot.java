@@ -14,6 +14,12 @@ public final class NativeSectionSnapshot extends CoreSectionSource {
         super(key,minY,height,sky,seed,blocks,blockLight,skyLight,biomes);
         this.blocks=blocks;this.blockLight=blockLight;this.skyLight=skyLight;
     }
+    /** A section copied by another trusted source of native terrain, such as the FarField server's saved columns. */
+    public static NativeSectionSnapshot of(LodNodeKey key,int minY,int height,boolean sky,long seed,
+                                           CapturedNeighborhood.BlockSection blocks,CapturedNeighborhood.LightSection blockLight,
+                                           CapturedNeighborhood.LightSection skyLight,String[] biomes){
+        return new NativeSectionSnapshot(key,minY,height,sky,seed,blocks,blockLight,skyLight,biomes);
+    }
     private NativeSectionSnapshot(CoreSectionSource source){super(source);blocks=super.blocks;blockLight=super.blockLight;skyLight=super.skyLight;}
     public static NativeSectionSnapshot read(java.io.DataInput in,boolean legacyBiomes)throws java.io.IOException{
         return new NativeSectionSnapshot(CoreSectionSource.read(in,legacyBiomes));

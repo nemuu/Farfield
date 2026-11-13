@@ -17,6 +17,8 @@ public final class ActiveRebuilds<K> {
         }
     }
     public long preemptions(){return preemptions.get();}
+    /** No rebuild of this key is admitted at all. */
+    public boolean idle(K key){return !versions.containsKey(key);}
     public boolean current(K key,long revision){return Long.valueOf(revision).equals(versions.get(key));}
     public void invalidate(Iterable<K> keys){for(var key:keys)versions.remove(key);}
     public void complete(K key,long revision){versions.remove(key,revision);}

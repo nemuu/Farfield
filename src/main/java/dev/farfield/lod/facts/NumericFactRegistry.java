@@ -30,6 +30,9 @@ public final class NumericFactRegistry {
     Binding bind(String[] blocks,String[] biomes){
         return new Binding(java.util.Arrays.stream(blocks).mapToInt(blockIds).toArray(),java.util.Arrays.stream(biomes).mapToInt(biomeIds).toArray());
     }
+    /** The ID a page binding gives this block key (-1 unknown); for samples read without a page. */
+    int blockId(String key){return blockIds.applyAsInt(key);}
+    int biomeId(String key){return biomeIds.applyAsInt(key);}
     public synchronized long builds(){return builds;}
     public synchronized long hits(){return hits;}
     public synchronized int entries(){return pages.size();}

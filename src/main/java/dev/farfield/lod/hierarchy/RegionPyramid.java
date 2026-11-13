@@ -9,7 +9,63 @@ import java.util.*;
 public final class RegionPyramid {
     public static final int GRID_WIDTH=16,BASE_CELL_SIZE=1,MAX_STORED_LEVEL=16;
     private RegionPyramid(){}
+    /**
+     * farfield.idCoarse: when set, a parent brick comes from this function (the ID pyramid) instead
+     * of merging its children; a null answer keeps the merge. One client session owns it at a time.
+     */
+    private static volatile java.util.function.Function<LodNodeKey,VoxelTile> idCoarse;
+    public static void setIdCoarse(java.util.function.Function<LodNodeKey,VoxelTile> source){idCoarse=source;}
+    /** Clears the source only if it is still {@code source}, so a newer session's source survives an old one's retirement. */
+    public static synchronized void clearIdCoarse(java.util.function.Function<LodNodeKey,VoxelTile> source){if(idCoarse==source)idCoarse=null;}
+    private static VoxelTile fromIds(LodNodeKey parent){var source=idCoarse;return source==null||COMPARE?null:source.apply(parent);}
+    /**
+     * farfield.idCoarseCompare (diagnostic): the merge is used, and each parent is also built from IDs and compared
+     * cell by cell (occupancy per channel); differences are logged per level.
+     */
+    private static final boolean COMPARE=Boolean.getBoolean("farfield.idCoarseCompare");
+    private static final java.util.concurrent.atomic.AtomicLongArray DIFFS=new java.util.concurrent.atomic.AtomicLongArray(8*6);
+    private static final java.util.concurrent.atomic.AtomicLong COMPARED=new java.util.concurrent.atomic.AtomicLong();
+    /** solid [colour, tint, light, layer, occlusion, both], fluid [same], merged with face lights, ids with face lights. */
+    private static final java.util.concurrent.atomic.AtomicLongArray FIELDS=new java.util.concurrent.atomic.AtomicLongArray(14);
+    private static VoxelTile compared(LodNodeKey parent,VoxelTile merged){
+        var source=idCoarse;if(!COMPARE||source==null||merged==null)return merged;
+        VoxelTile ids;try{ids=source.apply(parent);}catch(RuntimeException failure){org.slf4j.LoggerFactory.getLogger("FarField").warn("ID coarse failed for {}",parent,failure);return merged;}
+        if(ids==null)return merged;
+        long[] d=new long[6];int[] fluidOnlyIdY=new int[16];
+        int[] mc=merged.colors(),ic=ids.colors(),mf=merged.hasFluid()?merged.fluid().colors():null,idf=ids.hasFluid()?ids.fluid().colors():null;
+        int[] mm=merged.materialIds(),im=ids.materialIds();String[] mk=merged.materialKeys(),ik=ids.materialKeys();
+        for(int i=0;i<4096;i++){
+            boolean os=mc[i]!=0,is=ic[i]!=0,of=mf!=null&&mf[i]!=0,iff=idf!=null&&idf[i]!=0;
+            if(os&&!is)d[0]++;if(is&&!os)d[1]++;if(of&&!iff)d[2]++;if(iff&&!of){d[3]++;fluidOnlyIdY[i>>>8]++;}
+            if(os&&is&&!mk[mm[i]].equals(ik[im[i]]))d[4]++;
+            if(os)d[5]++;
+        }
+        int level=Math.min(7,parent.level());for(int k=0;k<6;k++)DIFFS.addAndGet(level*6+k,d[k]);
+        // Every attribute the mesher reads, per channel, for cells occupied in both: colour, tint, light, layer, occlusion.
+        for(int channel=0;channel<2;channel++){
+            var m=channel==0?merged:merged.hasFluid()?merged.fluid():null;var t=channel==0?ids:ids.hasFluid()?ids.fluid():null;
+            if(m==null||t==null)continue;
+            int[] a1=m.colors(),a2=t.colors(),t1=m.tints(),t2=t.tints();byte[] l1=m.lights(),l2=t.lights(),y1=m.layers(),y2=t.layers(),o1=m.occlusionMasks(),o2=t.occlusionMasks();
+            for(int i=0;i<4096;i++){
+                if(a1[i]==0||a2[i]==0)continue;
+                if(a1[i]!=a2[i])FIELDS.incrementAndGet(channel*6);if(t1[i]!=t2[i])FIELDS.incrementAndGet(channel*6+1);
+                if(l1[i]!=l2[i])FIELDS.incrementAndGet(channel*6+2);if(y1[i]!=y2[i])FIELDS.incrementAndGet(channel*6+3);
+                if(o1[i]!=o2[i])FIELDS.incrementAndGet(channel*6+4);FIELDS.incrementAndGet(channel*6+5);
+            }
+        }
+        if(merged.hasFaceLights())FIELDS.incrementAndGet(12);if(ids.hasFaceLights())FIELDS.incrementAndGet(13);
+        long n=COMPARED.incrementAndGet();
+        if(n<=40||n%500==0)org.slf4j.LoggerFactory.getLogger("FarField").info(
+                "ID coarse compare {}: solid old-only {} id-only {} fluid old-only {} id-only {} (by y {}) material differs {} of {} solid; totals {} fields {}",
+                parent,d[0],d[1],d[2],d[3],java.util.Arrays.toString(fluidOnlyIdY),d[4],d[5],DIFFS,FIELDS);
+        return merged;
+    }
     public static VoxelTile combine(LodNodeKey parent,List<VoxelTile> children){
+        if(COMPARE)return compared(parent,combineMerged(parent,children));
+        var ids=fromIds(parent);if(ids!=null)return ids;
+        return combineMerged(parent,children);
+    }
+    private static VoxelTile combineMerged(LodNodeKey parent,List<VoxelTile> children){
         if(children.size()!=8)throw new IllegalArgumentException("A parent requires all eight known child bricks");
         var updates=new LinkedHashMap<LodNodeKey,VoxelTile>();
         for(var child:children){
@@ -24,23 +80,51 @@ public final class RegionPyramid {
             }
             return VoxelTile.emptyBrick(parent.originChunkX(),parent.originChunkZ(),parent.originBlockY(),cellSize(parent.level()));
         }
-        return patch(parent,null,updates);
+        return patchMerged(parent,null,updates);
     }
     /** Existing parent supplies unchanged octants; absent parent requires all eight children. */
     public static VoxelTile patch(LodNodeKey parent,VoxelTile previous,Map<LodNodeKey,VoxelTile> updates){
         if(parent.level()==0||parent.level()>MAX_STORED_LEVEL)throw new IllegalArgumentException("Unsupported parent");
+        if(COMPARE)return compared(parent,patchMerged(parent,previous,updates));
+        var ids=fromIds(parent);if(ids!=null)return ids;
+        return patchMerged(parent,previous,updates);
+    }
+    private static VoxelTile patchMerged(LodNodeKey parent,VoxelTile previous,Map<LodNodeKey,VoxelTile> updates){
         if(previous!=null)validate(parent,previous);
         if(previous==null&&updates.size()!=8)throw new IllegalArgumentException("Unknown octants cannot be filled with air");
-        var reduced=new LinkedHashMap<LodNodeKey,VoxelTile>();
-        for(var entry:updates.entrySet()){
-            if(!entry.getKey().parent().equals(parent))throw new IllegalArgumentException("Child outside parent");
-            validate(entry.getKey(),entry.getValue());reduced.put(entry.getKey(),entry.getValue().coarsen());
-        }
+        var reduced=coarsenAll(parent,updates);
         VoxelTile solid=CoarseSurfaces.combine(parent,channel(parent,previous,reduced,false),previous,reduced);
         boolean hasFluid=previous!=null&&previous.hasFluid()||reduced.values().stream().anyMatch(VoxelTile::hasFluid);
         if(!hasFluid)return solid;
         VoxelTile fluid=channel(parent,previous,reduced,true);
         return Arrays.stream(fluid.colors()).anyMatch(c->c!=0)?solid.withFluid(fluid):solid;
+    }
+    /**
+     * Each updated child, checked and coarsened, in update order. Coarsening was about two thirds of every parent
+     * update, run one child after another on the single derived-encoding thread; the children are independent, so
+     * they coarsen on decode helpers (OwnerHelpers). Checks run first in order, and the first failure in update order
+     * (a failed check, or a coarsening error before it) is thrown, as the serial loop threw it.
+     */
+    private static LinkedHashMap<LodNodeKey,VoxelTile> coarsenAll(LodNodeKey parent,Map<LodNodeKey,VoxelTile> updates){
+        var entries=List.copyOf(updates.entrySet());int invalidAt=entries.size();RuntimeException invalid=null;
+        for(int i=0;i<entries.size();i++){
+            var entry=entries.get(i);
+            try{
+                if(!entry.getKey().parent().equals(parent))throw new IllegalArgumentException("Child outside parent");
+                validate(entry.getKey(),entry.getValue());
+            }catch(RuntimeException failure){invalidAt=i;invalid=failure;break;}
+        }
+        var coarse=dev.farfield.lod.OwnerHelpers.map(invalidAt,i->entries.get(i).getValue().coarsen());
+        var reduced=new LinkedHashMap<LodNodeKey,VoxelTile>();
+        for(int i=0;i<invalidAt;i++){
+            var failure=coarse.get(i).failure();
+            if(failure instanceof RuntimeException runtime)throw runtime;
+            if(failure instanceof Error error)throw error;
+            if(failure!=null)throw new IllegalStateException(failure);
+            reduced.put(entries.get(i).getKey(),coarse.get(i).value());
+        }
+        if(invalid!=null)throw invalid;
+        return reduced;
     }
     private static VoxelTile channel(LodNodeKey key,VoxelTile previous,Map<LodNodeKey,VoxelTile> reduced,boolean fluid){
         VoxelTile old=previous==null?null:fluid?previous.fluid():previous;

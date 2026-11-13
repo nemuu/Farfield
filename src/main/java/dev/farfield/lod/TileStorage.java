@@ -26,7 +26,7 @@ import java.util.zip.GZIPOutputStream;
 /** Versioned, bounded gzip storage. Call disk operations on a worker thread. */
 public final class TileStorage {
     static final int MAGIC = 0x46464c44; // FFLD
-    static final int VERSION = 11;
+    static final int VERSION = 12;
     private static final int BUFFER_BYTES = 32 * 1024;
     private static final Pattern TILE_NAME = Pattern.compile("(-?[0-9]+)_(-?[0-9]+)\\.fflod\\.gz");
     private final Path root;
@@ -155,7 +155,7 @@ public final class TileStorage {
         if (com.github.luben.zstd.Zstd.isError(size)) throw new IOException("Zstd decompression failed: " + com.github.luben.zstd.Zstd.getErrorName(size));
         if (size != content) throw new IOException("Zstd frame size mismatch");
         // The codec copies every value out; the reused buffer never escapes the returned tile.
-        try (var in = new DataInputStream(new ByteArrayInputStream(plain, 0, (int) size))) {
+        try (var in = new DataInputStream(new UnsyncByteInput(plain, 0, (int) size))) {
             return TilePayloadCodec.read(in, chunkX, chunkZ, "database record");
         }
     }

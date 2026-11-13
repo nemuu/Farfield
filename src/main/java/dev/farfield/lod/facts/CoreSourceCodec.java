@@ -52,7 +52,7 @@ public final class CoreSourceCodec {
     }
     static CoreSectionSource decode(byte[] raw,String expectedHash)throws IOException {
         if(raw.length<1||raw.length>MAX_BYTES||!hash(raw).equals(expectedHash))throw new IOException("Core content hash mismatch");
-        try(var in=new DataInputStream(new ByteArrayInputStream(raw))){
+        try(var in=new DataInputStream(new dev.farfield.lod.UnsyncByteInput(raw))){
             var core=CoreSectionSource.read(in,false);
             if(in.read()!=-1||core.estimatedBytes()>8L*1024*1024)throw new IOException("Invalid core ownership/length");
             return core;

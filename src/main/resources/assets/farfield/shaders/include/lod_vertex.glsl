@@ -36,9 +36,9 @@ void main() {
     vec3 position = Position;
     if ((metadata & 65535u) != 0u && (metadata & (1u << 29u)) == 0u) {
         uvec4 model = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 4);
-        if ((model.z & 16383u) != 0u) {
+        if ((model.z & 16383u) != 0u && (model.x & 1024u) == 0u) {
             uint face = (metadata >> 24u) & 7u;
-            float inward = uintBitsToFloat(model.w) * float(MaskInfo.y);
+            float inward = uintBitsToFloat(model.w) * float(MaskInfo.y & 0x1fffffffu);
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
         }
     }

@@ -36,9 +36,14 @@ public final class LatestRebuildQueue<T> {
     /** Executor rejection restores the same age; an already newer payload always wins. */
     public Request<T> restore(Request<T> request){if(entries.containsKey(request.key()))return null;if(entries.size()>=capacity)return request;insert(request);return null;}
     private void insert(Request<T> request){entries.put(request.key(),request);ranked.add(request);aged.add(request);}
+    /** Re-ranks entries whose priority changed; unchanged ones keep their place (age and order are unaffected). */
     public void prioritize(ToLongFunction<LodNodeKey> priority){
-        var current=new ArrayList<>(entries.values());entries.clear();ranked.clear();aged.clear();
-        for(var item:current)insert(new Request<>(item.key(),item.value(),priority.applyAsLong(item.key()),item.since(),item.sequence()));
+        for(var item:List.copyOf(entries.values())){
+            long next=priority.applyAsLong(item.key());if(next==item.priority())continue;
+            ranked.remove(item);aged.remove(item);
+            var updated=new Request<>(item.key(),item.value(),next,item.since(),item.sequence());
+            entries.put(item.key(),updated);ranked.add(updated);aged.add(updated);
+        }
     }
     public void clear(){entries.clear();ranked.clear();aged.clear();sequence=0;}
 }

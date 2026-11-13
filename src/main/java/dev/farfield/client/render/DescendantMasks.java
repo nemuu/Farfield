@@ -31,7 +31,7 @@ final class DescendantMasks {
     private void set(LodNodeKey key,boolean present){if(present)index.put(key,true);else index.remove(key);}
     void clear(){ready=Set.of();index.clear();}
     int[] compose(LodNodeKey key,int[] nativeMask,boolean underlay){
-        int span=key.spanChunks(),area=span*span;
+        int span=dev.farfield.lod.MeshGroups.maskSpan(key),area=span*span;
         final int[][] result={nativeMask.length==0?null:new int[area*8]};
         if(result[0]!=null)for(int i=0;i<area;i++)System.arraycopy(nativeMask,i*4,result[0],i*8,4);
         if(underlay)index.frontierBelow(key,(below,ignored)->{

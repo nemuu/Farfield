@@ -137,6 +137,22 @@ public final class ChunkCapture {
             occupied=true;cells.set(index,0xff000000|color,materialId,tint,light,Byte.toUnsignedInt(layer),Byte.toUnsignedInt(occludes));
         }
         public void setFaceLights(int index, long value) { cells.faceLights(index,value); }
+        private int[] kernelMaterials;
+        /**
+         * A bake-kernel cell: metadata carries a global material ID ({@code keys}), bound to this channel's palette here,
+         * in cell order like every other cell, so the palette is the one per-cell binding builds.
+         */
+        public void setKernel(int index,long appearance,int metadata,long faces,String[] keys) {
+            int global=metadata&65535;
+            if(kernelMaterials==null||kernelMaterials.length<keys.length){
+                int old=kernelMaterials==null?0:kernelMaterials.length;
+                kernelMaterials=kernelMaterials==null?new int[keys.length]:java.util.Arrays.copyOf(kernelMaterials,keys.length);
+                java.util.Arrays.fill(kernelMaterials,old,keys.length,-1);
+            }
+            int local=kernelMaterials[global];
+            if(local<0)kernelMaterials[global]=local=bindMaterial(keys[global]);
+            occupied=true;cells.setPacked(index,appearance,(metadata&~65535)|local,faces);
+        }
         /** Fluid channel only: the same fluid continues across this outward tile face, which is then no surface. */
         public void continues(int index, int face) { cells.continues(index,face); }
         public void setMissing(int index, String key, int light) {

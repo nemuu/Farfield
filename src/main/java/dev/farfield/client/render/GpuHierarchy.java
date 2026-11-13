@@ -7,6 +7,8 @@ import java.util.*;
 final class GpuHierarchy {
     static final int ROOT_LEVEL = dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL;
     static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4, TERMINAL_EMPTY = 8, UNDERLAY = 16;
+    /** farfield.meshGroups: this leaf draws its whole 32³ group; traversal culls it with the doubled box. */
+    static final int GROUP_OWNER = 32;
     private static final List<Integer> LEAF_CHILDREN=List.of(-1,-1,-1,-1,-1,-1,-1,-1);
     record Node(LodNodeKey key, List<Integer> children, int firstPart, int partCount,
                 int flags, int childrenReady, long historyVersion) {
@@ -184,7 +186,7 @@ final class GpuHierarchy {
                     children=List.copyOf(children);
                 }
                 int flags=(resident.contains(key)?READY:0)|(disk.contains(key)?ON_DISK:0)|(entry.coverage>0?HAS_READY_DESCENDANT:0)
-                        |(entry.terminalEmpty?TERMINAL_EMPTY:0)|(entry.underlay?UNDERLAY:0)|(entry.errorCode<<8);
+                        |(entry.terminalEmpty?TERMINAL_EMPTY:0)|(entry.underlay?UNDERLAY:0)|(dev.farfield.lod.MeshGroups.isOwner(key)?GROUP_OWNER:0)|(entry.errorCode<<8);
                 // Invalidate a completed cut when coverage is lost, even if this
                 // node is offscreen throughout the eviction and later refill.
                 // Adding finer coverage or moving unrelated part slots is safe.
@@ -305,7 +307,7 @@ final class GpuHierarchy {
             int offset = partIndices.size();
             partIndices.addAll(nodeParts);
             int flags = (resident.contains(key) ? READY : 0) | (knownDisk.contains(key) ? ON_DISK : 0)
-                    | (hasCoverage.contains(key) ? HAS_READY_DESCENDANT : 0);
+                    | (hasCoverage.contains(key) ? HAS_READY_DESCENDANT : 0) | (dev.farfield.lod.MeshGroups.isOwner(key) ? GROUP_OWNER : 0);
             nodes.add(new Node(key, children, offset, nodeParts.size(), flags, mask));
             if (key.level() == ROOT_LEVEL) roots.add(indices.get(key));
         }

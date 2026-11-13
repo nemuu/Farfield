@@ -58,6 +58,35 @@ public class CoreSectionSource {
     public String noiseBiome(int x,int y,int z){return biomes[x+z*4+y*16];}
     public String[] blockPalette(){return blocks.palette();}
     public String[] noiseBiomes(){return biomes.clone();}
+    /**
+     * Direct path: the core's 4096 cells as {@code state << 8 | light} (x fastest, then z, then y), state IDs from
+     * {@code ids}. Same states and light as {@link #blockState} and {@link #light} per cell.
+     */
+    public int[] idCells(dev.farfield.lod.ids.IdPalette ids){
+        int[] out=new int[4096];int[] mapping=new int[blocks.palette().length];Arrays.fill(mapping,-1);
+        String[] names=blocks.palette();int[] raws=new int[8];int lastRaw=-1,lastState=0;
+        byte[] block=new byte[8],sky=new byte[8];
+        for(int base=0;base<4096;base+=8){
+            blocks.raw8(base,raws);
+            CapturedNeighborhood.LightSection.fill8(blockLight,base,block,0);CapturedNeighborhood.LightSection.fill8(skyLight,base,sky,0);
+            for(int k=0;k<8;k++){
+                int raw=raws[k];
+                if(raw!=lastRaw){
+                    int index=blocks.paletteIndex(raw);
+                    if(mapping[index]<0)mapping[index]=ids.state(names[index]);
+                    lastRaw=raw;lastState=mapping[index];
+                }
+                out[base+k]=lastState<<8|block[k]|sky[k]<<4;
+            }
+        }
+        return out;
+    }
+    /** Direct path: the 64 noise biomes (quart x fastest, then z, then y) as IDs; -1 where unknown. */
+    public int[] noiseBiomeIds(dev.farfield.lod.ids.IdPalette ids){
+        int[] out=new int[64];
+        for(int i=0;i<64;i++)out[i]=biomes[i]==null?-1:ids.biome(biomes[i]);
+        return out;
+    }
     private volatile byte knownAir;
     /** Positive proof from all 4096 authoritative cells; unused palette entries are harmless. */
     public boolean hasKnownAirCore(){

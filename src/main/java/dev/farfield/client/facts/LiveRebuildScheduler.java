@@ -22,6 +22,14 @@ public final class LiveRebuildScheduler {
     public record Decision(LodNodeKey key,Kind kind,Map<LodNodeKey,CoreSectionSource> cores) {}
     @FunctionalInterface public interface StoredRevision { long of(LodNodeKey key)throws IOException; }
     private record Pending(LodNodeKey key,long deadline) {}
+    /**
+     * Neighbouring views share 26 of their 27 cores, so one call asks for each stored revision once. Storage does not
+     * change during a call (both run on the owner), so the answers are the same.
+     */
+    private static StoredRevision memo(StoredRevision stored){
+        var seen=new java.util.HashMap<LodNodeKey,Long>();
+        return key->{Long revision=seen.get(key);if(revision==null){revision=stored.of(key);seen.put(key,revision);}return revision;};
+    }
     private final LiveCoreWindow window;
     private final int minSection,maxSection;
     private final long timeoutNanos,cooldownNanos;
@@ -35,6 +43,14 @@ public final class LiveRebuildScheduler {
     /** Eagerly built views still pending a refresh, with how many cores their eager build had. */
     private final HashMap<LodNodeKey,Integer> eager=new HashMap<>();
     private long eagerBuilds,unchangedRefreshes;
+    private boolean previewEager;
+    /**
+     * Eager partial builds are previews that are drawn but not stored: a view whose eager build is still pending is
+     * then always decided at its timeout, even with no neighbour added, so its stored result is built after all.
+     */
+    public void previewEager(boolean preview){previewEager=preview;}
+    /** Whether the view's last decision was an eager partial build still awaiting its complete or timed-out rebuild. */
+    public boolean eagerPending(LodNodeKey view){return eager.containsKey(view);}
 
     public LiveRebuildScheduler(LiveCoreWindow window,int minY,int height,long timeoutNanos){this(window,minY,height,timeoutNanos,0);}
     /** {@code cooldownNanos} 0 rebuilds a complete neighborhood on every commit that touches it. */
@@ -51,7 +67,7 @@ public final class LiveRebuildScheduler {
     }
     /** As {@link #touched(Collection,long,StoredRevision)}; views matching {@code urgent} do not wait for neighbors. */
     public List<Decision> touched(Collection<LodNodeKey> views,long now,StoredRevision stored,Predicate<LodNodeKey> urgent)throws IOException{
-        var decided=new ArrayList<Decision>();
+        var decided=new ArrayList<Decision>();stored=memo(stored);
         for(var view:views){
             if(view.level()!=0||!inside(view.y()))continue;
             if(!pending.containsKey(view))schedule(view,now+timeoutNanos);
@@ -73,14 +89,14 @@ public final class LiveRebuildScheduler {
     }
     /** Views whose deadline (debounce timeout or cooldown end) has passed, earliest first, at most {@code limit}. */
     public List<Decision> expired(long now,int limit,StoredRevision stored)throws IOException{
-        var decided=new ArrayList<Decision>();
+        var decided=new ArrayList<Decision>();stored=memo(stored);
         while(decided.size()<limit&&!order.isEmpty()){
             var head=order.peek();var deadline=pending.get(head.key());
             if(deadline==null||deadline!=head.deadline()){order.poll();continue;} // decided earlier, or rescheduled
             if(now<deadline)break;
             order.poll();pending.remove(head.key());
             var built=eager.remove(head.key());
-            if(built!=null&&built==presentInWindow(head.key())){unchangedRefreshes++;continue;} // the eager build is still current
+            if(built!=null&&!previewEager&&built==presentInWindow(head.key())){unchangedRefreshes++;continue;} // the eager build is still current
             decided.add(built(decide(head.key(),stored),now));
         }
         while(!builtOrder.isEmpty()&&now-builtOrder.peekFirst().deadline()>=cooldownNanos){

@@ -1,0 +1,51 @@
+#version 450
+// FarField GPU bake kernel (GPU-bake design 6.3): the exact port of dev.farfield.client.facts.BakeKernel.run.
+// One invocation per core cell of one job's 18-cube NumericBakeInput window. 64-bit values travel as (low, high) words.
+layout(local_size_x=256) in;
+// Window samples (NumericFactRegistry.sample): x = block ID (signed), y = biome (24 bits) | light << 24.
+layout(std430,binding=0) readonly buffer Windows { uvec2 windows[]; };
+// BakeKernel table: 4 words per global state ID.
+layout(std430,binding=1) readonly buffer Entries { uint entries[]; };
+// Per job, 4096 cells of 6 words: kind, metadata, appearance low/high, face lights low/high.
+layout(std430,binding=2) writeonly buffer Cells { uint cells[]; };
+layout(push_constant) uniform Parameters { uint jobs; uint entryWords; };
+
+const uint WIDTH=18u, PLANE=324u, WINDOW=5832u;
+const uint SKIP=0u, CELL=1u, CPU=2u;
+const uint VALID=1u, SKIP_STATE=2u, KERNEL=4u, FULL=4096u;
+
+uint lightAt(uint base,uint at){ return windows[base+at].y>>24u; }
+uint face(uint emission,uint value){ return (value&240u)|max(emission,value&15u); }
+// CellLight.max: block light and sky light nibbles take their maxima separately.
+uint nibbleMax(uint a,uint b){ return max(a&15u,b&15u)|(max(a>>4u,b>>4u)<<4u); }
+
+void main(){
+    uint global=gl_GlobalInvocationID.x;
+    uint job=global>>12u,i=global&4095u;
+    if(job>=jobs)return;
+    uint out0=global*6u;
+    uint base=job*WINDOW;
+    uint x=i&15u,z=(i>>4u)&15u,y=i>>8u;
+    uint at=x+1u+(z+1u)*WIDTH+(y+1u)*PLANE;
+    uint id=windows[base+at].x;
+    // Negative IDs (unknown, outside) and IDs past the table go to the CPU, as in BakeKernel.run.
+    if(id>=0x80000000u||id*4u>=entryWords){cells[out0]=CPU;return;}
+    uint flags=entries[id*4u];
+    if((flags&VALID)==0u||(flags&(SKIP_STATE|KERNEL))==0u){cells[out0]=CPU;return;}
+    if((flags&SKIP_STATE)!=0u){cells[out0]=SKIP;return;}
+    uint emission=(flags>>8u)&15u;bool full=(flags&FULL)!=0u;
+    // CellLight.combine: west, east, down, up, north, south; the uniform shortcut gives the same words.
+    uint c=lightAt(base,at),w=lightAt(base,at-1u),e=lightAt(base,at+1u),d=lightAt(base,at-PLANE),u=lightAt(base,at+PLANE);
+    uint n=lightAt(base,at-WIDTH),s=lightAt(base,at+WIDTH);
+    uint aggregate=nibbleMax(nibbleMax(nibbleMax(c,w),nibbleMax(e,d)),nibbleMax(nibbleMax(u,n),s));
+    uint fw,fe,fd,fu,fn,fs;
+    if(!full){uint f=face(emission,c);fw=f;fe=f;fd=f;fu=f;fn=f;fs=f;}
+    else{fw=face(emission,w);fe=face(emission,e);fd=face(emission,d);fu=face(emission,u);fn=face(emission,n);fs=face(emission,s);}
+    uint material=entries[id*4u+3u];
+    cells[out0]=CELL;
+    cells[out0+1u]=(material&65535u)|((aggregate&255u)<<16u)|(((material>>16u)&3u)<<24u)|(((material>>18u)&63u)<<26u);
+    cells[out0+2u]=0xff000000u|entries[id*4u+1u];
+    cells[out0+3u]=entries[id*4u+2u];
+    cells[out0+4u]=fw|(fe<<8u)|(fd<<16u)|(fu<<24u);
+    cells[out0+5u]=fn|(fs<<8u);
+}

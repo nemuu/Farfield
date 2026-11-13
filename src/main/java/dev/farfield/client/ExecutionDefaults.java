@@ -4,5 +4,9 @@ package dev.farfield.client;
 public final class ExecutionDefaults {
     private ExecutionDefaults() {}
     public static boolean enabled(String option){return Boolean.parseBoolean(System.getProperty(option,"true"));}
-    public static int terrainWorkers(int total){return Math.clamp(Integer.getInteger("farfield.terrainWorkers",Math.max(2,total/2)),1,total);}
+    /**
+     * Terrain assembly/bake concurrency (farfield.terrainWorkers). It was half the pool: with the pool's other threads
+     * idle, five concurrent builds plus a 16-entry queue paced on-screen live builds while new terrain arrived.
+     */
+    public static int terrainWorkers(int total){return Math.clamp(Integer.getInteger("farfield.terrainWorkers",Math.max(2,total*4/5)),1,total);}
 }

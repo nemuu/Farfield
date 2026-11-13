@@ -268,6 +268,7 @@ public final class HierarchySelector {
     public static Set<LodNodeKey> selectSet(Index index, View view,java.util.function.Predicate<LodNodeKey> refine) {
         return Set.copyOf(select(index,view,false,false,Objects.requireNonNull(refine)));
     }
+    /** Immutable on purpose: consumers such as the scene input service Set.copyOf it again, which is then free. */
     public static Set<LodNodeKey> coarsestCoverSet(Index index, View view) { return Set.copyOf(select(index, view, true, false)); }
     /** Available refinements can load before sibling closure; this never asserts complete coverage. */
     public static void addVisibleRefinements(Index index,View view,java.util.function.Predicate<LodNodeKey> refine,

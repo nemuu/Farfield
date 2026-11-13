@@ -34,18 +34,38 @@ final class TilePayloadCodec {
         writeMesh(out, detail);
         out.writeByte(tile.hasFluid() ? 1 : 0);
         if (tile.hasFluid()) writeChannel(out, palette, tile.fluid(), count);
+        // Version 12: optional boundary cover of a 16³ leaf.
+        long[] cover = tile.boundaryCoverWords();
+        out.writeBoolean(cover != null);
+        if (cover != null) for (long word : cover) out.writeLong(word);
     }
 
+    private static final ThreadLocal<int[]> CHANNEL_SCRATCH = ThreadLocal.withInitial(() -> new int[4096]);
+    private static final ThreadLocal<long[]> FACE_SCRATCH = ThreadLocal.withInitial(() -> new long[4096]);
     static void writeChannel(DataOutputStream out, MaterialPaletteCodec.Writer palette, VoxelTile tile, int count) throws IOException {
         palette.writePalette(out, tile.materialKeyCount(), tile::materialKeyAt);
-        IntVectorCodec.write(out, count, 32, tile::colorAt);
-        IntVectorCodec.write(out, count, IntVectorCodec.bits(tile.materialKeyCount() - 1), tile::materialIdAt);
-        IntVectorCodec.write(out, count, 32, tile::tintAt);
-        IntVectorCodec.write(out, count, 16, index -> tile.lightAt(index) | tile.layerAt(index) << 8 | tile.occlusionAt(index) << 10);
+        // Each vector is filled in one direct loop (no callback per element); the bytes are those of IntVectorCodec.write.
+        int[] values = CHANNEL_SCRATCH.get();
+        if (values.length < count) { values = new int[count]; if (count <= 4096 * 8) CHANNEL_SCRATCH.set(values); }
+        for (int i = 0; i < count; i++) values[i] = tile.colorAt(i);
+        IntVectorCodec.writeValues(out, values, count, 32);
+        for (int i = 0; i < count; i++) values[i] = tile.materialIdAt(i);
+        IntVectorCodec.writeValues(out, values, count, IntVectorCodec.bits(tile.materialKeyCount() - 1));
+        for (int i = 0; i < count; i++) values[i] = tile.tintAt(i);
+        IntVectorCodec.writeValues(out, values, count, 32);
+        for (int i = 0; i < count; i++) values[i] = tile.lightAt(i) | tile.layerAt(i) << 8 | tile.occlusionAt(i) << 10;
+        IntVectorCodec.writeValues(out, values, count, 16);
         out.writeBoolean(tile.hasFaceLights());
-        if (tile.hasFaceLights()) for (int face = 0; face < 6; face++) {
-            final int direction = face;
-            IntVectorCodec.write(out, count, 8, index -> tile.faceLight(index, direction));
+        if (tile.hasFaceLights()) {
+            // One unpack per cell for all six faces.
+            long[] packed = FACE_SCRATCH.get();
+            if (packed.length < count) { packed = new long[count]; if (count <= 4096 * 8) FACE_SCRATCH.set(packed); }
+            for (int i = 0; i < count; i++) packed[i] = tile.packedFaceLights(i);
+            for (int face = 0; face < 6; face++) {
+                int shift = face * 8;
+                for (int i = 0; i < count; i++) values[i] = (int) (packed[i] >>> shift) & 255;
+                IntVectorCodec.writeValues(out, values, count, 8);
+            }
         }
         for(float error:tile.lodErrors())out.writeFloat(error);
     }
@@ -53,7 +73,7 @@ final class TilePayloadCodec {
     static VoxelTile read(DataInputStream in, int chunkX, int chunkZ, String source) throws IOException {
         if (in.readInt() != TileStorage.MAGIC) throw new IOException("Unrecognized tile format: " + source);
         int version = in.readInt();
-        if (version != TileStorage.VERSION && version != 10 && version != 9) throw new IOException("Unsupported tile version: " + version + "; expected "
+        if (version != TileStorage.VERSION && version != 11 && version != 10 && version != 9) throw new IOException("Unsupported tile version: " + version + "; expected "
                 + TileStorage.VERSION + ". Recapture or reimport this cache.");
         int storedX = in.readInt(), storedZ = in.readInt();
         if (storedX != chunkX || storedZ != chunkZ) throw new IOException("Tile coordinates do not match filename: " + source);
@@ -90,6 +110,11 @@ final class TilePayloadCodec {
             if (fluidPresent > 1) throw new IOException("Invalid fluid channel flag");
             if (fluidPresent == 1) tile = tile.withFluid(readChannel(in, palette, count, version)
                     .tile(storedX, storedZ, minY, width, height, depth, cellSize, new int[0], QuadMesh.empty()));
+            if (version >= 12 && in.readBoolean()) {
+                long[] cover = new long[VoxelTile.BOUNDARY_COVER_WORDS];
+                for (int i = 0; i < cover.length; i++) cover[i] = in.readLong();
+                tile = tile.withBoundaryCover(cover);
+            }
             // Reaching EOF also validates GZIP checksum/trailer. Extra members with
             // nonempty decompressed payload are rejected like any other trailing bytes.
             if (in.read() != -1) throw new IOException("Unexpected trailing tile data: " + source);

@@ -80,6 +80,13 @@ public final class FarFieldClient {
         return activeTerrain==null?java.util.concurrent.CompletableFuture.completedFuture(dev.farfield.api.remote.RemoteCommitResult.of(
                 dev.farfield.api.remote.RemoteCommitResult.Status.UNAVAILABLE)):activeTerrain.offerRemote(session,batch,true);
     }
+    public static dev.farfield.api.remote.RemoteCommitResult.Status offerRemoteCores(dev.farfield.api.remote.RemoteSession session,int x,int z,
+            java.util.List<dev.farfield.client.facts.NativeSectionSnapshot> cores){
+        return activeTerrain==null?dev.farfield.api.remote.RemoteCommitResult.Status.UNAVAILABLE:activeTerrain.offerRemoteCores(session,x,z,cores);
+    }
+    public static boolean remoteCoreIntakeReady(dev.farfield.api.remote.RemoteSession session){
+        return activeTerrain!=null&&activeTerrain.remoteCoreIntakeReady(session);
+    }
     public static long remoteColumnEpoch(dev.farfield.api.remote.RemoteSession session,int x,int z){
         return activeTerrain==null?0:activeTerrain.remoteColumnEpoch(session,x,z);
     }

@@ -184,12 +184,25 @@ public final class RocksDerivedStorage implements AutoCloseable {
         return key.level()>0&&remoteReceipt(key)!=null?load(key,true):Optional.empty();
     }
     private Optional<VoxelTile> load(LodNodeKey key,boolean retainedCoverage)throws IOException{
-        byte[] record = currentRecord(key,retainedCoverage); if (record == null) return Optional.empty();
-        loads++;
-        if(record.length==HEADER){emptyReads++;return Optional.of(VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),1<<key.level()));}
+        byte[] record=readRecord(key,retainedCoverage);
+        return record==null?Optional.empty():Optional.of(decodeRecord(key,record));
+    }
+    /** Owner: every read and check load() makes, short of decoding the payload. Null where load() is empty. */
+    byte[] readRecord(LodNodeKey key,boolean retainedCoverage)throws IOException{
+        byte[] record = currentRecord(key,retainedCoverage); if (record == null) return null;
+        loads++;if(record.length==HEADER)emptyReads++;
+        return record;
+    }
+    /** As loadRetainedCoverage(), short of decoding the payload. */
+    byte[] readRetainedCoverageRecord(LodNodeKey key)throws IOException{
+        return key.level()>0&&remoteReceipt(key)!=null?readRecord(key,true):null;
+    }
+    /** Any thread: the payload of a record readRecord() returned. Touches no storage state. */
+    static VoxelTile decodeRecord(LodNodeKey key,byte[] record)throws CorruptRecordException{
+        if(record.length==HEADER)return VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),1<<key.level());
         try {
             VoxelTile tile = TileStorage.decodeZstd(record, HEADER, record.length - HEADER, key.originChunkX(), key.originChunkZ());
-            RegionPyramid.validate(key, tile);return Optional.of(tile);
+            RegionPyramid.validate(key, tile);return tile;
         }catch(IOException|IllegalArgumentException invalid){throw new CorruptRecordException("Invalid derived payload for "+key,invalid);}
     }
     /**

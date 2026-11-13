@@ -162,7 +162,7 @@ bool farfieldColumnCovers(ivec2 chunk, int firstSection, int lastSection, int sp
 bool farfieldQuadMayBeDiscarded(vec3 corner) {
     uvec4 cameraBits = lodCameraBits(), cameraOptions = lodCameraOptions();
     vec3 relative = corner + vec3(TileOrigin - ivec3(cameraBits.xyz)) - uintBitsToFloat(cameraOptions.xyz);
-    float horizontal = length(relative.xz), visible = float(cameraOptions.w >> 1u) - 48.0;
+    float horizontal = length(relative.xz), visible = float(((cameraOptions.w >> 1u) & 0x7FFFFFu)) - 48.0;
     if (horizontal > visible || abs(relative.y) > visible) return true;
     float native = uintBitsToFloat(cameraBits.w) + 48.0;
     return MaskInfo.x != 0u && horizontal < native && abs(relative.y) < native;
@@ -174,11 +174,12 @@ bool farfieldQuadDiscarded(vec3 low, vec3 high) {
     vec3 cameraFraction = uintBitsToFloat(cameraOptions.xyz);
     vec3 offset = vec3(TileOrigin - cameraInteger) - cameraFraction;
     vec3 relativeLow = low + offset, relativeHigh = high + offset;
-    float visible = float(cameraOptions.w >> 1u) + 0.5;
+    float visible = float(((cameraOptions.w >> 1u) & 0x7FFFFFu)) + 0.5;
     vec2 nearest = clamp(vec2(0), relativeLow.xz, relativeHigh.xz);
     if (dot(nearest, nearest) > visible * visible || relativeLow.y > visible || relativeHigh.y < -visible) return true;
     if (MaskInfo.x == 0u) return false;
-    int span = int(MaskInfo.y & 0x3fffffffu);
+    // Bit 29 marks a mesh-group owner: its readiness mask spans twice its cell scale.
+    int span = int((MaskInfo.y & 0x1fffffffu) << ((MaskInfo.y >> 29u) & 1u));
     // Widened bounds take in the neighbour columns and sections a boundary fragment also requires.
     ivec2 firstChunk = clamp(ivec2(floor((low.xz - 0.01) / 16.0)), ivec2(0), ivec2(span - 1));
     ivec2 lastChunk = clamp(ivec2(floor((high.xz + 0.01) / 16.0)), ivec2(0), ivec2(span - 1));
@@ -255,9 +256,9 @@ void main() {
     vec3 inwardShift = vec3(0);
     if ((metadata & 65535u) != 0u && (metadata & (1u << 29u)) == 0u) {
         uvec4 model = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 4);
-        if ((model.z & 16383u) != 0u) {
+        if ((model.z & 16383u) != 0u && (model.x & 1024u) == 0u) {
             uint face = (metadata >> 24u) & 7u;
-            float inward = uintBitsToFloat(model.w) * float(MaskInfo.y & 0x3fffffffu);
+            float inward = uintBitsToFloat(model.w) * float(MaskInfo.y & 0x1fffffffu);
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
             inwardShift[int(face / 2u)] = (face & 1u) == 0u ? inward : -inward;
         }

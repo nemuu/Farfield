@@ -15,21 +15,56 @@ final class IntVectorCodec {
 
     static int bits(int maximum) { return maximum == 0 ? 0 : 32 - Integer.numberOfLeadingZeros(maximum); }
 
+    /** Per-thread value scratch; vectors above the retention bound use a temporary array. */
+    private static final ThreadLocal<int[]> SCRATCH = ThreadLocal.withInitial(() -> new int[4096]);
+    private static final int RETAINED_SCRATCH = 1 << 18;
+
+    /**
+     * The source is evaluated once per element (it was evaluated two or three times), and the encoded vector is
+     * assembled in one array instead of byte-at-a-time stream calls. The bytes written are unchanged.
+     */
     static void write(DataOutput out, int count, int bits, IntUnaryOperator source) throws IOException {
         if (count < 1 || count > VoxelTile.MAX_CELLS || bits < 0 || bits > 32) throw new IOException("Invalid vector shape");
+        int[] values = SCRATCH.get();
+        if (values.length < count) {
+            values = new int[count > RETAINED_SCRATCH ? count : Math.min(RETAINED_SCRATCH, Math.max(count, values.length * 2))];
+            if (values.length <= RETAINED_SCRATCH) SCRATCH.set(values);
+        }
+        for (int index = 0; index < count; index++) values[index] = source.applyAsInt(index);
+        writeValues(out, values, count, bits);
+    }
+
+    /**
+     * As {@link #write(DataOutput,int,int,IntUnaryOperator)} for values already in {@code values[0..count)}, which this
+     * call may overwrite (palette indices). Callers filling whole channels in one loop avoid a callback per element.
+     */
+    static void writeValues(DataOutput out, int[] values, int count, int bits) throws IOException {
+        if (count < 1 || count > values.length || count > VoxelTile.MAX_CELLS || bits < 0 || bits > 32) throw new IOException("Invalid vector shape");
+        // Constant vectors (all-zero face lights, tints, fluids) skip the size statistics: same bytes as below.
+        int head = values[0], run = 1;
+        while (run < count && values[run] == head) run++;
+        if (run == count) {
+            checkScalar(head, bits);
+            if (head == 0) out.writeByte(ZERO); else { out.writeByte(CONSTANT); writeScalar(out, head, bits); }
+            return;
+        }
         Palette palette = null;
         boolean constant = true, paletteFits = true;
-        int first = source.applyAsInt(0), nonzero = 0, previous = -1;
+        int first = values[0], nonzero = 0, previous = -1;
         long sparseBytes = 0;
+        int scalarSize = scalarBytes(bits), last = 0; boolean seen = false;
         for (int index = 0; index < count; index++) {
-            int value = source.applyAsInt(index);
-            checkScalar(value, bits);
-            constant &= value == first;
+            int value = values[index];
             if (value != 0) {
                 nonzero++;
-                sparseBytes += varSize(index - previous - 1) + scalarBytes(bits);
+                sparseBytes += varSize(index - previous - 1) + scalarSize;
                 previous = index;
             }
+            // A value equal to the previous element was checked already, and is in the palette (or none exists yet).
+            if (seen && value == last) continue;
+            seen = true; last = value;
+            checkScalar(value, bits);
+            constant &= value == first;
             if(paletteFits&&value!=first&&palette==null){palette=new Palette();palette.add(first);}
             if (paletteFits && palette!=null && palette.find(value)<0) {
                 if (palette.size == MAX_PALETTE) { paletteFits = false; palette=null; }
@@ -42,22 +77,58 @@ final class IntVectorCodec {
         sparseBytes += varSize(nonzero);
         long paletteBytes = paletteFits ? varSize(palette.size) + (long) palette.size * scalarBytes(bits)
                 + packedBytes(count, bits(palette.size - 1)) : Long.MAX_VALUE;
+        int scalar = scalarBytes(bits);
         if (sparseBytes < packedBytes && sparseBytes < paletteBytes) {
-            out.writeByte(SPARSE); writeVarInt(out, nonzero); previous = -1;
+            var bytes = new Bytes((int) Math.min(Integer.MAX_VALUE - 16, sparseBytes + 1));
+            bytes.put(SPARSE); bytes.varInt(nonzero); previous = -1;
             for (int index = 0; index < count; index++) {
-                int value = source.applyAsInt(index);
-                if (value != 0) {
-                    writeVarInt(out, index - previous - 1); writeScalar(out, value, bits); previous = index;
-                }
+                int value = values[index];
+                if (value != 0) { bytes.varInt(index - previous - 1); bytes.scalar(value, scalar); previous = index; }
             }
+            bytes.flush(out);
         } else if (paletteBytes < packedBytes) {
-            out.writeByte(PALETTE); writeVarInt(out, palette.size);
-            for (int i=0;i<palette.size;i++) writeScalar(out, palette.values[i], bits);
-            Palette selected=palette;
-            writePacked(out, count, bits(palette.size - 1), index -> selected.find(source.applyAsInt(index)));
+            var bytes = new Bytes((int) Math.min(Integer.MAX_VALUE - 16, paletteBytes + 1));
+            bytes.put(PALETTE); bytes.varInt(palette.size);
+            for (int i = 0; i < palette.size; i++) bytes.scalar(palette.values[i], scalar);
+            int indexBits = bits(palette.size - 1);
+            int lastValue = values[0], lastIndex = palette.find(lastValue);
+            for (int index = 0; index < count; index++) {
+                int value = values[index];
+                if (value != lastValue) { lastValue = value; lastIndex = palette.find(value); }
+                values[index] = lastIndex;
+            }
+            bytes.packed(values, count, indexBits);
+            bytes.flush(out);
         } else {
-            out.writeByte(PACKED); writePacked(out, count, bits, source);
+            var bytes = new Bytes((int) Math.min(Integer.MAX_VALUE - 16, packedBytes + 1));
+            bytes.put(PACKED); bytes.packed(values, count, bits);
+            bytes.flush(out);
         }
+    }
+
+    /** Unsynchronized byte assembly with the stream encodings used above. */
+    private static final class Bytes {
+        private byte[] data; private int size;
+        Bytes(int capacity) { data = new byte[Math.max(16, capacity)]; }
+        private void ensure(int more) { if (size + more > data.length) data = Arrays.copyOf(data, Math.max(size + more, data.length * 2)); }
+        void put(int value) { ensure(1); data[size++] = (byte) value; }
+        void scalar(int value, int bytes) { ensure(bytes); for (int index = 0; index < bytes; index++) data[size++] = (byte) (value >>> (index * 8)); }
+        void varInt(int value) throws IOException {
+            if (value < 0) throw new IOException("Negative unsigned integer");
+            ensure(5); while (value >= 128) { data[size++] = (byte) ((value & 127) | 128); value >>>= 7; } data[size++] = (byte) value;
+        }
+        /** Same little-endian bit order as writePacked. */
+        void packed(int[] values, int count, int bits) {
+            if (bits == 0) return;
+            ensure((int) packedBytes(count, bits));
+            long buffer = 0; int buffered = 0;
+            for (int index = 0; index < count; index++) {
+                buffer |= Integer.toUnsignedLong(values[index]) << buffered; buffered += bits;
+                while (buffered >= 8) { data[size++] = (byte) buffer; buffer >>>= 8; buffered -= 8; }
+            }
+            if (buffered > 0) data[size++] = (byte) buffer;
+        }
+        void flush(DataOutput out) throws IOException { out.write(data, 0, size); }
     }
 
     /** Small primitive first-use dictionary. No boxing per voxel and no allocation for constant channels. */
@@ -115,24 +186,6 @@ final class IntVectorCodec {
             }
             default -> throw new AssertionError();
         }
-    }
-
-    private static void writePacked(DataOutput out, int count, int bits, IntUnaryOperator source) throws IOException {
-        if (bits == 0) return;
-        byte[] bytes = new byte[(int)Math.min(8192, packedBytes(count, bits))];
-        int cursor = 0;
-        long buffer = 0;
-        int buffered = 0;
-        for (int index = 0; index < count; index++) {
-            buffer |= Integer.toUnsignedLong(source.applyAsInt(index)) << buffered;
-            buffered += bits;
-            while (buffered >= 8) {
-                bytes[cursor++] = (byte) buffer; buffer >>>= 8; buffered -= 8;
-                if (cursor == bytes.length) { out.write(bytes); cursor = 0; }
-            }
-        }
-        if (buffered > 0) bytes[cursor++] = (byte) buffer;
-        if (cursor != 0) out.write(bytes, 0, cursor);
     }
 
     private static void readPacked(DataInput in, int[] values, int bits) throws IOException {

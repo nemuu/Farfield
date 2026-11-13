@@ -29,6 +29,12 @@ public final class WorldFactsStorage implements AutoCloseable {
     private long pageCacheVersion=-1;
     private long pageCacheBytes,pagesWritten,pagesReused,pageReadHits;
     private static final long PAGE_CACHE_BYTES=8L*1024*1024;
+    /**
+     * Decoded cores kept for rebuild neighbourhoods (farfield.coreCacheMiB). Each rebuild reads its 27 neighbouring
+     * cores and adjacent rebuilds share most of them; 4 MiB (~50 columns) missed almost every time while new coverage
+     * streamed in, and decoding them was the largest part of the serial owner's storage-path rebuilds.
+     */
+    private static final long CORE_CACHE_BYTES=Math.max(4,Long.getLong("farfield.coreCacheMiB",64L))*1024*1024;
     private final int minY,height;
     private long epoch,savedSections,skippedUnchanged,committedBatches,encodedBytes;
     private boolean closed;
@@ -46,7 +52,7 @@ public final class WorldFactsStorage implements AutoCloseable {
     private final LinkedHashMap<LodNodeKey,Long> verifiedRevisions=new LinkedHashMap<>(1024,.75f,true){
         @Override protected boolean removeEldestEntry(Map.Entry<LodNodeKey,Long> eldest){return size()>65536;}
     };
-    private long coreCacheBytes,coresWritten,coresReused,coreReadHits;
+    private long coreCacheBytes,coresWritten,coresReused,coreReadHits,prefetchedCores;
     private long coreSections,coreCompleteColumns;
 
 
@@ -200,23 +206,10 @@ public final class WorldFactsStorage implements AutoCloseable {
         byte[] file=database.get(Family.FACTS,sectionKey(key));
         if(file==null&&meta==null)return null;
         if(file==null||meta==null)throw new IOException("Incomplete facts record: "+key);
-        if(file.length<HEADER_BYTES||file.length>HEADER_BYTES+(long)MAX_PAYLOAD_BYTES)throw new IOException("Invalid facts payload size");
-        var header=ByteBuffer.wrap(file);int magic=header.getInt(),version=header.getInt(),rawLength=header.getInt(),compressedLength=header.getInt(),crc=header.getInt();long revision=header.getLong();
-        if(magic!=MAGIC||(version!=1&&version!=VERSION&&version!=CoreSourceCodec.VERSION)||revision!=meta.revision
-                ||meta.core!=(version==CoreSourceCodec.VERSION))throw new IOException("Unsupported/inconsistent facts record");
-        int limit=meta.core?CoreSourceCodec.MAX_BYTES:MAX_PAYLOAD_BYTES;
-        if(rawLength<1||rawLength>limit||compressedLength<1||compressedLength>limit
-                ||HEADER_BYTES+(long)compressedLength!=file.length)throw new IOException("Invalid facts payload bounds");
-        byte[] body;
-        try{body=Zstd.decompress(Arrays.copyOfRange(file,HEADER_BYTES,file.length),rawLength);}
-        catch(RuntimeException|LinkageError failure){throw new IOException("Invalid Zstd facts payload",failure);}
-        if(body.length!=rawLength||checksum(body)!=crc)throw new IOException("Facts checksum/size mismatch");
-        if(meta.core){
-            var core=CoreSourceCodec.decode(body,meta.hash);
-            if(!core.key().equals(key)||core.minY()!=minY||core.height()!=height)throw new IOException("Core identity mismatch");
-            var stored=new StoredSource(meta.revision,core,null);cacheCore(key,stored);return stored;
-        }
-        try(var input=new DataInputStream(new ByteArrayInputStream(body))){
+        if(meta.core){var stored=new StoredSource(meta.revision,decodeCore(key,meta,file),null);cacheCore(key,stored);return stored;}
+        byte[] body=payload(meta,file);
+        int version=ByteBuffer.wrap(file).getInt(4);
+        try(var input=new DataInputStream(new dev.farfield.lod.UnsyncByteInput(body))){
             var facts=version==1?WorldSectionFacts.readMapped(input,this::mapping):WorldSectionFacts.readPageManifest(input,this::mapping,this::readPage);
             if(input.read()!=-1)throw new IOException("Trailing facts data");
             boolean verified=HASH_MEMO&&Objects.equals(verifiedRevisions.get(key),meta.revision);
@@ -231,20 +224,107 @@ public final class WorldFactsStorage implements AutoCloseable {
             return new StoredSource(meta.revision,null,facts);
         }catch(IllegalArgumentException invalid){throw new IOException("Invalid facts data",invalid);}
     }
+    /** Any thread: a record's checked, decompressed payload. Touches no storage state. */
+    private static byte[] payload(SourceMeta meta,byte[] file)throws IOException{
+        if(file.length<HEADER_BYTES||file.length>HEADER_BYTES+(long)MAX_PAYLOAD_BYTES)throw new IOException("Invalid facts payload size");
+        var header=ByteBuffer.wrap(file);int magic=header.getInt(),version=header.getInt(),rawLength=header.getInt(),compressedLength=header.getInt(),crc=header.getInt();long revision=header.getLong();
+        if(magic!=MAGIC||(version!=1&&version!=VERSION&&version!=CoreSourceCodec.VERSION)||revision!=meta.revision
+                ||meta.core!=(version==CoreSourceCodec.VERSION))throw new IOException("Unsupported/inconsistent facts record");
+        int limit=meta.core?CoreSourceCodec.MAX_BYTES:MAX_PAYLOAD_BYTES;
+        if(rawLength<1||rawLength>limit||compressedLength<1||compressedLength>limit
+                ||HEADER_BYTES+(long)compressedLength!=file.length)throw new IOException("Invalid facts payload bounds");
+        byte[] body;
+        try{body=Zstd.decompress(Arrays.copyOfRange(file,HEADER_BYTES,file.length),rawLength);}
+        catch(RuntimeException|LinkageError failure){throw new IOException("Invalid Zstd facts payload",failure);}
+        if(body.length!=rawLength||checksum(body)!=crc)throw new IOException("Facts checksum/size mismatch");
+        return body;
+    }
+    /** Any thread: the core a core record holds, checked against its key and this dimension. */
+    private CoreSectionSource decodeCore(LodNodeKey key,SourceMeta meta,byte[] file)throws IOException{
+        var core=CoreSourceCodec.decode(payload(meta,file),meta.hash);
+        if(!core.key().equals(key)||core.minY()!=minY||core.height()!=height)throw new IOException("Core identity mismatch");
+        return core;
+    }
+    /**
+     * Owner: cache warm-up for the rebuild neighbourhoods of these centres. Records are read here; their payloads are
+     * decompressed, hashed and parsed on decode helpers (OwnerHelpers). Every later read still checks the record's
+     * revision, and a record that fails here is left for that read to reject. A centre whose core is known air takes
+     * the empty shortcut, so its neighbours are not read.
+     */
+    public void prefetchRebuildNeighborhoods(Collection<LodNodeKey> centers)throws IOException{
+        ensureOpen();
+        if(!dev.farfield.lod.OwnerHelpers.ENABLED||!database.coreRecordsEnabled()||centers.isEmpty())return;
+        var inside=new ArrayList<LodNodeKey>();for(var key:centers)if(inside(key))inside.add(key);
+        prefetchCores(inside);
+        var around=new LinkedHashSet<LodNodeKey>();
+        for(var key:inside){
+            var meta=metadata(key);if(meta==null)continue;
+            if(meta.core){var cached=coreCache.get(key);if(cached==null||cached.revision!=meta.revision||cached.core.hasKnownAirCore())continue;}
+            for(int y=-1;y<=1;y++)for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++){
+                if(x==0&&y==0&&z==0)continue;
+                var at=new LodNodeKey(0,key.x()+x,key.y()+y,key.z()+z);if(inside(at))around.add(at);
+            }
+        }
+        prefetchCores(around);
+    }
+    private boolean inside(LodNodeKey key){return key.level()==0&&key.originBlockY()>=minY&&(long)key.originBlockY()+16<=(long)minY+height;}
+    private void prefetchCores(Collection<LodNodeKey> keys)throws IOException{
+        var wanted=new ArrayList<LodNodeKey>();var metas=new ArrayList<SourceMeta>();var files=new ArrayList<byte[]>();
+        for(var key:keys){
+            if(rejectedKeys.contains(key))continue;
+            var meta=metadata(key);if(meta==null||!meta.core)continue;
+            var cached=coreCache.get(key);if(cached!=null&&cached.revision==meta.revision)continue;
+            byte[] file=database.get(Family.FACTS,sectionKey(key));if(file==null)continue;
+            wanted.add(key);metas.add(meta);files.add(file);
+        }
+        if(wanted.size()<2)return; // a single record gains nothing from helpers; its own read decodes it
+        var cores=dev.farfield.lod.OwnerHelpers.map(wanted.size(),n->decodeCore(wanted.get(n),metas.get(n),files.get(n)));
+        for(int n=0;n<wanted.size();n++){
+            var outcome=cores.get(n);if(outcome.failure()!=null)continue;
+            cacheCore(wanted.get(n),new StoredSource(metas.get(n).revision,outcome.value(),null));prefetchedCores++;
+        }
+    }
     private void cacheCore(LodNodeKey key,StoredSource stored){
         var previous=coreCache.put(key,stored);if(previous!=null)coreCacheBytes-=previous.core.estimatedBytes();
         coreCacheBytes+=stored.core.estimatedBytes();
-        while(!coreCache.isEmpty()&&(coreCacheBytes>4L*1024*1024||coreCacheBytes+pageCacheBytes>PAGE_CACHE_BYTES))
+        while(!coreCache.isEmpty()&&coreCacheBytes>CORE_CACHE_BYTES)
             coreCacheBytes-=coreCache.pollFirstEntry().getValue().core.estimatedBytes();
     }
     private void evictCore(LodNodeKey key){var previous=coreCache.remove(key);if(previous!=null)coreCacheBytes-=previous.core.estimatedBytes();}
     /** Native cores are authoritative only for their own cells; affected views have distinct stamps. */
+    /**
+     * farfield.narrowViews (default on): a re-captured core that changed only in some blocks (kelp growing, a player
+     * edit) invalidates the centres whose [-8,24) observation holds a changed block or light value
+     * (FactDependencies.block), not its whole 3x3x3 neighbourhood. Changed noise biomes, or more than
+     * {@link #NARROW_LIMIT} changed cells, keep the full neighbourhood.
+     */
+    static final boolean NARROW_VIEWS=!"false".equalsIgnoreCase(System.getProperty("farfield.narrowViews"));
+    static final int NARROW_LIMIT=512;
+    private final Map<LodNodeKey,Set<LodNodeKey>> narrowedViews=new HashMap<>();
+    private long narrowedCores,narrowedFallbacks;
+    private void narrowViews(CoreSourceCodec.Encoded core)throws IOException{
+        narrowedViews.remove(core.key());
+        var before=loadCore(core.key()).orElse(null);var after=core.source();
+        if(before==null){narrowedFallbacks++;return;}
+        for(int i=0;i<64;i++)if(!Objects.equals(before.noiseBiome(i&3,i>>4,(i>>2)&3),after.noiseBiome(i&3,i>>4,(i>>2)&3))){narrowedFallbacks++;return;}
+        var key=core.key();var views=new HashSet<LodNodeKey>();int cells=0;
+        for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){
+            if(Objects.equals(before.blockState(x,y,z),after.blockState(x,y,z))&&before.light(x,y,z,false)==after.light(x,y,z,false)
+                    &&before.light(x,y,z,true)==after.light(x,y,z,true))continue;
+            if(++cells>NARROW_LIMIT){narrowedFallbacks++;return;}
+            FactDependencies.block(key.x()*16+x,key.y()*16+y,key.z()*16+z,views::add);
+        }
+        views.add(key);narrowedViews.put(key,views);narrowedCores++;
+    }
+    public Map<String,Long> narrowStats(){return Map.of("narrowedCores",narrowedCores,"narrowedFallbacks",narrowedFallbacks);}
     public Set<LodNodeKey> affectedSourceKeys(Collection<LodNodeKey> changed)throws IOException{
         if(!database.coreRecordsEnabled())return Set.copyOf(changed);
         var targets=new LinkedHashSet<LodNodeKey>();
-        for(var key:changed)FactDependencies.section(key.x(),key.y(),key.z(),at->{
-            if(at.originBlockY()>=minY&&(long)at.originBlockY()+16<=(long)minY+height)targets.add(at);
-        });
+        for(var key:changed){
+            var narrow=narrowedViews.get(key);
+            java.util.function.Consumer<LodNodeKey> accept=at->{if(at.originBlockY()>=minY&&(long)at.originBlockY()+16<=(long)minY+height)targets.add(at);};
+            if(narrow!=null)narrow.forEach(accept);else FactDependencies.section(key.x(),key.y(),key.z(),accept);
+        }
         // A proven air center has no geometry whose faces/light depend on its halo.
         // Keep its derived stamp stable until that center itself changes. Unknown
         // or rejected proofs still take the conservative neighborhood path.
@@ -294,11 +374,17 @@ public final class WorldFactsStorage implements AutoCloseable {
     public Set<LodNodeKey> saveCores(Collection<CoreSourceCodec.Encoded> input)throws IOException {
         ensureOpen();if(legacyWrite||input.size()>MAX_BATCH_SECTIONS)throw new IllegalArgumentException("Invalid core batch");
         var changed=new LinkedHashMap<LodNodeKey,CoreSourceCodec.Encoded>();var seen=new HashSet<LodNodeKey>();long bytes=0,skipped=0;
+        narrowedViews.clear(); // only this batch's changes; affectedSourceKeys falls back to the full halo otherwise
         for(var core:input){
             validateKey(core.key());if(core.minY()!=minY||core.height()!=height||!seen.add(core.key()))throw new IllegalArgumentException("Core identity/duplicate");
             bytes=Math.addExact(bytes,core.estimatedBytes());if(bytes>MAX_BATCH_BYTES)throw new IOException("Encoded core batch exceeds byte bound");
             var previous=rejectedKeys.contains(core.key())?null:metadata(core.key());
-            if(previous!=null&&previous.core&&previous.hash.equals(core.hash()))skipped++;else changed.put(core.key(),core);
+            if(previous!=null&&previous.core&&previous.hash.equals(core.hash()))skipped++;
+            else{
+                changed.put(core.key(),core);
+                // Before the stored core is replaced: the centres that actually observe the changed blocks.
+                if(NARROW_VIEWS&&previous!=null&&previous.core)narrowViews(core);
+            }
         }
         if(changed.isEmpty()){coresReused+=skipped;return Set.of();}
         database.enableCoreRecords();
@@ -411,7 +497,7 @@ public final class WorldFactsStorage implements AutoCloseable {
     private void cachePage(String hash,FactPage page){
         checkPageCache();
         var previous=pageCache.put(hash,page);if(previous!=null)pageCacheBytes-=previous.estimatedBytes();pageCacheBytes+=page.estimatedBytes();
-        while(pageCacheBytes+coreCacheBytes>PAGE_CACHE_BYTES&&!pageCache.isEmpty())pageCacheBytes-=pageCache.pollFirstEntry().getValue().estimatedBytes();
+        while(pageCacheBytes>PAGE_CACHE_BYTES&&!pageCache.isEmpty())pageCacheBytes-=pageCache.pollFirstEntry().getValue().estimatedBytes();
     }
     private FactPage readPage(String hash)throws IOException{
         checkPageCache();
@@ -423,7 +509,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         try{
             byte[] raw=Zstd.decompress(Arrays.copyOfRange(record,12,record.length),length);
             if(checksum(raw)!=crc)throw new IOException("Fact page checksum mismatch");
-            try(var in=new DataInputStream(new ByteArrayInputStream(raw))){var page=FactPage.read(in,this::mapping);
+            try(var in=new DataInputStream(new dev.farfield.lod.UnsyncByteInput(raw))){var page=FactPage.read(in,this::mapping);
                 if(in.read()!=-1||!page.contentHash().equals(hash))throw new IOException("Fact page content mismatch");cachePage(hash,page);return page;}
         }catch(IllegalArgumentException|LinkageError error){throw new IOException("Invalid fact page",error);}
     }
@@ -511,7 +597,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         try{return new LodNodeKey(0,Math.addExact(Math.multiplyExact(x,16),local&15),Math.addExact(Math.multiplyExact(y,16),local>>>8),Math.addExact(Math.multiplyExact(z,16),(local>>>4)&15));}
         catch(IllegalArgumentException|ArithmeticException invalid){throw new IOException("Invalid facts coordinates",invalid);}
     }
-    public Map<String,Long> storageStats(){var stats=new LinkedHashMap<String,Long>(Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes,"factPagesWritten",pagesWritten,"factPagesReused",pagesReused,"factPageReadHits",pageReadHits,"factPageCacheBytes",pageCacheBytes));stats.put("coresWritten",coresWritten);stats.put("coresReused",coresReused);stats.put("coreReadHits",coreReadHits);stats.put("coreCacheBytes",coreCacheBytes);stats.put("coreStoredSections",coreSections);stats.put("coreCompleteColumns",coreCompleteColumns);return stats;}
+    public Map<String,Long> storageStats(){var stats=new LinkedHashMap<String,Long>(Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes,"factPagesWritten",pagesWritten,"factPagesReused",pagesReused,"factPageReadHits",pageReadHits,"factPageCacheBytes",pageCacheBytes));stats.put("coresWritten",coresWritten);stats.put("coresReused",coresReused);stats.put("coreReadHits",coreReadHits);stats.put("corePrefetches",prefetchedCores);stats.put("coreCacheBytes",coreCacheBytes);stats.put("coreStoredSections",coreSections);stats.put("coreCompleteColumns",coreCompleteColumns);return stats;}
     public void flush()throws IOException{ensureOpen();database.flush();}
     @Override public void close()throws IOException{if(closed)return;for(var scan:List.copyOf(scans))scan.close();closed=true;pageCache.clear();pageCacheBytes=0;coreCache.clear();coreCacheBytes=0;verifiedRevisions.clear();database.close();}
     private void validateKey(LodNodeKey key){Objects.requireNonNull(key);if(key.level()!=0||key.originBlockY()<minY||(long)key.originBlockY()+16>(long)minY+height)throw new IllegalArgumentException("Facts key outside dimension");}

@@ -9,6 +9,12 @@ import java.util.Objects;
 /** Owned immutable input for a background facts assembler. It retains no Minecraft objects. */
 public class CapturedNeighborhood {
     public static final int NOISE_EXTENT = WorldSectionFacts.EXTENT / 4 + 2;
+    /**
+     * farfield.bulkPages (default on): pages are filled half-row by half-row (8 contiguous cells of one section) with
+     * one packed-word lookup per half-row, instead of four virtual per-cell lookups that each divide to find a word.
+     * Output, including palette first-use order, is identical; about 70% of each live build was this assembly.
+     */
+    private static final boolean BULK_PAGES=dev.farfield.client.ExecutionDefaults.enabled("farfield.bulkPages");
     private final LodNodeKey key;
     private final int minY, height;
     private final boolean hasSky;
@@ -83,22 +89,160 @@ public class CapturedNeighborhood {
     public java.util.function.Supplier<FactsAssembler.Source> sources() {
         // A page-cache hit never asks for a source. Defer the seeded zoom table
         // and uniform-biome scan until the first miss, then share one immutable table.
-        return new java.util.function.Supplier<>() {
-            private boolean initialized;private BiomeZoomSampler zoom;
-            @Override public synchronized FactsAssembler.Source get(){
-                if(!initialized){
-                    int originX=key.x()*16,originY=key.originBlockY(),originZ=key.z()*16;
-                    int quartMinX=(originX-WorldSectionFacts.HALO-2)>>2;
-                    int quartMinY=(originY-WorldSectionFacts.HALO-2)>>2;
-                    int quartMinZ=(originZ-WorldSectionFacts.HALO-2)>>2;
-                    boolean uniform=true;
-                    for(int i=1;i<noiseBiomes.length;i++)if(!Objects.equals(noiseBiomes[0],noiseBiomes[i])){uniform=false;break;}
-                    zoom=uniform?null:new BiomeZoomSampler(biomeSeed,quartMinX,quartMinY,quartMinZ,NOISE_EXTENT);
-                    initialized=true;
-                }
-                return source(zoom);
+        return ()->source(zoom());
+    }
+    private boolean zoomReady;private BiomeZoomSampler zoom;
+    /** The seeded zoom table for this neighbourhood, or null when every noise biome is the same. Built once. */
+    private synchronized BiomeZoomSampler zoom(){
+        if(!zoomReady){
+            int originX=key.x()*16,originY=key.originBlockY(),originZ=key.z()*16;
+            int quartMinX=(originX-WorldSectionFacts.HALO-2)>>2;
+            int quartMinY=(originY-WorldSectionFacts.HALO-2)>>2;
+            int quartMinZ=(originZ-WorldSectionFacts.HALO-2)>>2;
+            boolean uniform=true;
+            for(int i=1;i<noiseBiomes.length;i++)if(!Objects.equals(noiseBiomes[0],noiseBiomes[i])){uniform=false;break;}
+            zoom=uniform?null:new BiomeZoomSampler(biomeSeed,quartMinX,quartMinY,quartMinZ,NOISE_EXTENT);
+            zoomReady=true;
+        }
+        return zoom;
+    }
+    /** Every block key any page of this neighbourhood can hold: whole copied palettes plus air, duplicates allowed. */
+    public java.util.List<String> blockKeySuperset(){
+        var keys=new java.util.ArrayList<String>();keys.add("minecraft:air");
+        for(var section:blocks)if(section!=null)java.util.Collections.addAll(keys,section.palette);
+        return keys;
+    }
+    /** Every biome key any page of this neighbourhood can hold: the copied noise biomes, duplicates allowed. */
+    public java.util.List<String> biomeKeySuperset(){
+        var keys=new java.util.ArrayList<String>();String last=null;
+        for(var biome:noiseBiomes)if(biome!=null&&biome!=last){keys.add(biome);last=biome;}
+        return keys;
+    }
+    /** Bytes of a bake window for {@link #fillBakeWindow}: the cell window and a biome plane of {@code margin}. */
+    public static long bakeWindowBytes(int margin){int side=16+2*margin;return 18L*18*18*8+side*side*16L*4;}
+    /**
+     * The bake's numeric window read straight from the copied sections (farfield.directBakeWindow). Every cell is the
+     * sample a page-backed {@link WorldSectionFacts.MappedView} row copy returns for this neighbourhood, so no page, page
+     * palette or binding is built.
+     * <ul>
+     * <li>{@code cells}: x and z in [-1,16], y in [-1,16] around the core; x fastest, then z, then y.</li>
+     * <li>{@code biomes}: global biome IDs (-1 for none) for x and z in [-margin,16+margin) and core y in [0,16); x
+     * fastest.</li>
+     * </ul>
+     */
+    public void fillBakeWindow(NumericFactRegistry registry,long[] cells,int[] biomes,int margin){
+        fillBakeBlocks(registry,cells);fillBakeBiomes(registry,cells,biomes,margin);
+    }
+    /**
+     * The window's block IDs and light (as {@link #fillBakeWindow}); every biome field is left unknown (-1) for
+     * {@link #fillBakeBiomes}. A bake whose cells never ask for a biome skips the zoom entirely.
+     */
+    public void fillBakeBlocks(NumericFactRegistry registry,long[] cells){
+        int ox=key.x()*16,oy=key.originBlockY(),oz=key.z()*16;
+        Objects.checkFromIndexSize(0,18*18*18,cells.length);
+        var rows=new WindowRows(registry);int air=registry.blockId("minecraft:air");int[] biome=new int[18];Arrays.fill(biome,-1);
+        for(int dy=-1;dy<=16;dy++){
+            int y=oy+dy;boolean outside=y<minY||(long)y>=minY+(long)height;int outsideLight=(hasSky&&y>=minY?15:0)<<4;
+            for(int dz=-1;dz<=16;dz++){
+                int z=oz+dz,at=(dz+1)*18+(dy+1)*324;
+                // A page writes air and zero block light outside the dimension; unknown neighbours are -1 with light 0.
+                if(outside){for(int k=0;k<18;k++)cells[at+k]=NumericFactRegistry.sample(air,-1,outsideLight);continue;}
+                int sections=((z-oz+16)>>4)*3+((y-oy+16)>>4)*9,local=(z&15)*16+(y&15)*256;
+                cells[at]=rows.cell(sections,local+15,-1);
+                rows.center(sections+1,local,biome,cells,at+1);
+                cells[at+17]=rows.cell(sections+2,local,-1);
             }
-        };
+        }
+    }
+    /** Fills the biome plane and writes each window cell's biome field, leaving its block and light as they are. */
+    public void fillBakeBiomes(NumericFactRegistry registry,long[] cells,int[] biomes,int margin){
+        if(margin<0||margin>WorldSectionFacts.HALO)throw new IllegalArgumentException("Invalid biome margin");
+        int ox=key.x()*16,oy=key.originBlockY(),oz=key.z()*16,side=16+2*margin;
+        Objects.checkFromIndexSize(0,18*18*18,cells.length);Objects.checkFromIndexSize(0,side*side*16,biomes.length);
+        var lookup=new BiomeRows(registry);
+        // The plane first: with a margin, the window's core rows are a slice of it.
+        for(int dy=0;dy<16;dy++)for(int dz=-margin;dz<16+margin;dz++)
+            lookup.row(ox-margin,oy+dy,oz+dz,side,biomes,(dz+margin)*side+dy*side*side);
+        int[] biome=new int[18];
+        for(int dy=-1;dy<=16;dy++)for(int dz=-1;dz<=16;dz++){
+            int at=(dz+1)*18+(dy+1)*324;
+            if(margin>=1&&dy>=0&&dy<16)System.arraycopy(biomes,(dz+margin)*side+dy*side*side+margin-1,biome,0,18);
+            else lookup.row(ox-1,oy+dy,oz+dz,18,biome,0);
+            for(int k=0;k<18;k++)cells[at+k]=(cells[at+k]&~BIOME_FIELD)|(long)(biome[k]<0?0xffffff:biome[k])<<32;
+        }
+    }
+    private static final long BIOME_FIELD=0xffffffL<<32;
+    /** Window cells of one call: global block IDs per section, and the core row through bulk reads like fillPage. */
+    private final class WindowRows {
+        private final NumericFactRegistry registry;
+        private final int[][] ids=new int[27][];
+        private final int[] lastRaw=new int[27],lastIndex=new int[27],raws=new int[8];
+        private final byte[] blockOut=new byte[16],skyOut=new byte[16];
+        WindowRows(NumericFactRegistry registry){this.registry=registry;Arrays.fill(lastRaw,-1);}
+        private int block(int section,BlockSection source,int raw){
+            int index;
+            if(raw==lastRaw[section])index=lastIndex[section];
+            else{index=source.paletteIndex(raw);lastRaw[section]=raw;lastIndex[section]=index;}
+            int[] mapping=ids[section];if(mapping==null)ids[section]=mapping=source.boundIds(registry);
+            return mapping[index];
+        }
+        long cell(int section,int local,int biome){
+            var source=blocks[section];if(source==null)return NumericFactRegistry.sample(-1,biome,0);
+            int block=block(section,source,BlockSection.packedId(source.bits,source.storage,local));
+            int x=local&15,z=(local>>>4)&15,y=local>>>8;
+            return NumericFactRegistry.sample(block,biome,lightAt(blockLight[section],x,y,z)|lightAt(skyLight[section],x,y,z)<<4);
+        }
+        /** The 16 core-column cells of a window row (x 0..15), from {@code local}: two packed half-rows and two light fills. */
+        void center(int section,int local,int[] biome,long[] cells,int at){
+            var source=blocks[section];
+            if(source==null){for(int k=0;k<16;k++)cells[at+k]=NumericFactRegistry.sample(-1,biome[k+1],0);return;}
+            LightSection.fill8(blockLight[section],local,blockOut,0);LightSection.fill8(blockLight[section],local+8,blockOut,8);
+            LightSection.fill8(skyLight[section],local,skyOut,0);LightSection.fill8(skyLight[section],local+8,skyOut,8);
+            for(int half=0;half<2;half++){
+                source.raw8(local+half*8,raws);
+                for(int k=0;k<8;k++){
+                    int i=half*8+k;
+                    cells[at+i]=NumericFactRegistry.sample(block(section,source,raws[k]),biome[i+1],Math.max(0,blockOut[i])|Math.max(0,skyOut[i])<<4);
+                }
+            }
+        }
+    }
+    /** A page's light for a present section: an absent layer is unknown, which a bake sample reads as zero. */
+    private static int lightAt(LightSection layer,int x,int y,int z){return layer==null?0:layer.value(x&15,y&15,z&15);}
+    /** fillPage's biome rows, mapped to global IDs instead of page palette IDs. */
+    private final class BiomeRows {
+        private final BiomeZoomSampler zoom=zoom();
+        private final NumericFactRegistry registry;
+        private final int[] ids;
+        private final byte[] uniformCorners;
+        private final double[][] squares;
+        BiomeRows(NumericFactRegistry registry){
+            this.registry=registry;ids=new int[zoom==null?1:noiseBiomes.length];Arrays.fill(ids,-2);
+            uniformCorners=zoom==null?null:new byte[zoom.cells()];squares=zoom==null?null:new double[zoom.cells()][];
+        }
+        private int id(int index){
+            int value=ids[index];
+            if(value==-2){String name=noiseBiomes[index];ids[index]=value=name==null?-1:registry.biomeId(name);}
+            return value;
+        }
+        void row(int x,int y,int z,int count,int[] out,int at){
+            if(zoom==null){Arrays.fill(out,at,at+count,id(0));return;}
+            for(int i=0;i<count;){
+                int cx=x+i,run=Math.min(4-((cx-2)&3),count-i);
+                int base=zoom.baseIndex(cx,y,z);
+                if(base<0)for(int k=0;k<run;k++)out[at+i+k]=id(zoom.index(cx+k,y,z));
+                else{
+                    byte uniform=uniformCorners[base];
+                    if(uniform==0)uniformCorners[base]=uniform=zoom.cornersEqual(base,noiseBiomes)?(byte)1:(byte)2;
+                    if(uniform==1)Arrays.fill(out,at+i,at+i+run,id(base));
+                    else{
+                        var terms=squares[base];if(terms==null)squares[base]=terms=zoom.cornerSquares(base);
+                        for(int k=0;k<run;k++)out[at+i+k]=id(zoom.index(base,terms,cx+k,y,z));
+                    }
+                }
+                i+=run;
+            }
+        }
     }
 
     private FactsAssembler.Source source(BiomeZoomSampler zoom) {
@@ -150,6 +294,70 @@ public class CapturedNeighborhood {
                 var source = (sky ? skyLight : blockLight)[section(x, y, z)];
                 return source == null ? -1 : source.value(x & 15, y & 15, z & 15);
             }
+            private final int[] raws=new int[8];
+            /** biomeId()'s palette step for a noise-biome index: first use assigns the next ID. */
+            private int mappedBiome(int index,FactsAssembler.Palette palette){
+                int mapped=biomeRemap[index];
+                if(mapped==-2)biomeRemap[index]=mapped=palette.id(noiseBiomes[index]);
+                return mapped;
+            }
+            @Override public boolean fillPage(int ox,int oy,int oz,int minY,int height,boolean sky,int[] out,int[] biomeOut,
+                                              byte[] bl,byte[] sl,FactsAssembler.Palette bp,FactsAssembler.Palette mp){
+                if(!BULK_PAGES)return false;
+                // Page order is x fastest, then z, then y; each 16-cell row is two half-rows in two sections.
+                for(int ly=0;ly<16;ly++){
+                    int y=oy+ly;boolean outside=y<minY||(long)y>=minY+(long)height;byte outsideSky=(byte)(sky&&y>=minY?15:0);
+                    for(int lz=0;lz<16;lz++){
+                        int z=oz+lz;
+                        for(int half=0;half<2;half++){
+                            int x0=ox+half*8,at=half*8+lz*16+ly*256;
+                            if(outside){
+                                Arrays.fill(out,at,at+8,0);Arrays.fill(bl,at,at+8,(byte)0);Arrays.fill(sl,at,at+8,outsideSky);continue;
+                            }
+                            int section=section(x0,y,z);var source=blocks[section];
+                            if(source==null){Arrays.fill(out,at,at+8,-1);Arrays.fill(bl,at,at+8,(byte)-1);Arrays.fill(sl,at,at+8,(byte)-1);continue;}
+                            int base=(x0&15)+(z&15)*16+(y&15)*256;
+                            int[] mapping=blockRemaps[section];
+                            if(mapping==null){mapping=new int[source.palette.length];Arrays.fill(mapping,-1);blockRemaps[section]=mapping;}
+                            source.raw8(base,raws);
+                            for(int k=0;k<8;k++){
+                                int raw=raws[k],id;
+                                if(raw==lastRaw[section])id=lastIndex[section];
+                                else{id=source.paletteIndex(raw);lastRaw[section]=raw;lastIndex[section]=id;}
+                                int mapped=mapping[id];
+                                if(mapped<0)mapping[id]=mapped=bp.id(source.palette[id]);
+                                out[at+k]=mapped;
+                            }
+                            LightSection.fill8(blockLight[section],base,bl,at);LightSection.fill8(skyLight[section],base,sl,at);
+                        }
+                    }
+                }
+                if(zoom==null)Arrays.fill(biomeOut,biomeId(ox,oy,oz,mp)); // one noise biome: every cell maps to it
+                else{
+                    // As biomeId() per cell, but a mixed quart's corner terms are computed once for the page instead of
+                    // eight distances per cell (the largest single cost of assembly in mixed-biome terrain).
+                    // Cells run along x in page order; up to four consecutive cells share one quart (and so one base),
+                    // and a quart whose eight corners agree gives every one of them the same biome.
+                    var squares=new double[zoom.cells()][];
+                    for(int i=0;i<4096;){
+                        int x=ox+(i&15),y=oy+(i>>>8),z=oz+((i>>>4)&15);
+                        int run=Math.min(4-((x-2)&3),16-(i&15));
+                        int base=zoom.baseIndex(x,y,z);
+                        if(base<0)for(int k=0;k<run;k++)biomeOut[i+k]=mappedBiome(zoom.index(x+k,y,z),mp);
+                        else{
+                            byte uniform=uniformCorners[base];
+                            if(uniform==0)uniformCorners[base]=uniform=zoom.cornersEqual(base,noiseBiomes)?(byte)1:(byte)2;
+                            if(uniform==1)Arrays.fill(biomeOut,i,i+run,mappedBiome(base,mp));
+                            else{
+                                var terms=squares[base];if(terms==null)squares[base]=terms=zoom.cornerSquares(base);
+                                for(int k=0;k<run;k++)biomeOut[i+k]=mappedBiome(zoom.index(base,terms,x+k,y,z),mp);
+                            }
+                        }
+                        i+=run;
+                    }
+                }
+                return true;
+            }
         };
     }
 
@@ -159,6 +367,17 @@ public class CapturedNeighborhood {
         private final String[] palette;
         private final long[] storage;
         private final int[] globalIds;
+        /** Global block IDs of the palette for one registry; kept only when every entry is bound. */
+        private record Bound(NumericFactRegistry registry,int[] ids){}
+        private volatile Bound bound;
+        int[] boundIds(NumericFactRegistry registry){
+            var value=bound;if(value!=null&&value.registry==registry)return value.ids;
+            int[] ids=new int[palette.length];boolean complete=true;
+            for(int i=0;i<ids.length;i++){ids[i]=registry.blockId(palette[i]);complete&=ids[i]>=0;}
+            // An unbound key may be bound later in the same registry; such palettes are mapped again on each use.
+            if(complete)bound=new Bound(registry,ids);
+            return ids;
+        }
         public BlockSection(int bits, String[] palette, long[] storage, int[] globalIds) {
             if (bits < 0 || bits > 31 || palette.length < 1 || bits == 0 && palette.length != 1)
                 throw new IllegalArgumentException("Invalid block snapshot palette");
@@ -183,6 +402,16 @@ public class CapturedNeighborhood {
         public int raw(int x,int y,int z) {
             return packedId(bits, storage, x + z * 16 + y * 256);
         }
+        /** raw() of the 8 cells from {@code base} (same y and z, ascending x), one packed-word lookup in all. */
+        void raw8(int base,int[] out){
+            if(bits==0){Arrays.fill(out,0,8,0);return;}
+            int per=64/bits,word=base/per,offset=base-word*per;long mask=(1L<<bits)-1,value=storage[word]>>>(offset*bits);
+            for(int k=0;;){
+                out[k]=(int)(value&mask);
+                if(++k==8)return;
+                if(++offset==per){offset=0;value=storage[++word];}else value>>>=bits;
+            }
+        }
         public int paletteIndex(int raw) {
             int id = globalIds != null ? Arrays.binarySearch(globalIds, raw) : raw;
             if (id < 0 || id >= palette.length) throw new IllegalArgumentException("Missing copied block palette entry");
@@ -204,13 +433,29 @@ public class CapturedNeighborhood {
             int bits=in.readUnsignedByte(),count=in.readInt();if(bits>31||count<1||count>4096)throw new java.io.IOException("Invalid native palette");
             var palette=new String[count];for(int i=0;i<count;i++)palette[i]=in.readUTF();
             int size=in.readInt(),expected=bits==0?0:(4096+64/bits-1)/(64/bits);if(size!=expected)throw new java.io.IOException("Invalid native words");
-            var words=new long[size];for(int i=0;i<size;i++)words[i]=in.readLong();
+            // One bulk read (big-endian, as writeLong wrote them) instead of eight single-byte stream reads per word.
+            var words=new long[size];
+            if(size>0){var bytes=new byte[size*8];in.readFully(bytes);java.nio.ByteBuffer.wrap(bytes).asLongBuffer().get(words);}
             int[] global=null;if(in.readBoolean()){global=new int[count];for(int i=0;i<count;i++)global[i]=in.readInt();}
             try{
                 var result=new BlockSection(bits,palette,words,global);
-                if(bits!=0)for(int i=0;i<4096;i++)result.index(i&15,i>>>8,(i>>>4)&15);
+                if(bits!=0)result.validateCells();
                 return result;
             }catch(IllegalArgumentException error){throw new java.io.IOException("Invalid native blocks",error);}
+        }
+        /** Every one of the 4096 cells must name a palette entry, exactly as {@link #index} requires, in one pass. */
+        void validateCells(){
+            int perLong=64/bits;long mask=(1L<<bits)-1;
+            if(globalIds==null&&bits<13&&palette.length>=(1<<bits))return; // every packed value addresses an entry
+            int last=-1;
+            for(int i=0,w=0;i<4096;w++){
+                long word=storage[w];
+                for(int j=0;j<perLong&&i<4096;j++,i++){
+                    int raw=(int)(word>>>(j*bits)&mask);
+                    if(globalIds==null){if(raw>=palette.length)throw new IllegalArgumentException("Missing copied block palette entry");}
+                    else if(raw!=last){if(Arrays.binarySearch(globalIds,raw)<0)throw new IllegalArgumentException("Missing copied block palette entry");last=raw;}
+                }
+            }
         }
         public static int packedId(int bits, long[] storage, int index) {
             if (bits == 0) return 0;
@@ -240,6 +485,13 @@ public class CapturedNeighborhood {
             return values[index >> 1] >> ((index & 1) * 4) & 15;
         }
         public long estimatedBytes() { return values == null ? 32 : 48 + values.length; }
+        /** value() of the 8 cells from section index {@code base} (ascending x) into out[at..at+8); -1 for no layer. */
+        static void fill8(LightSection layer,int base,byte[] out,int at){
+            if(layer==null){Arrays.fill(out,at,at+8,(byte)-1);return;}
+            if(layer.values==null){Arrays.fill(out,at,at+8,(byte)layer.constant);return;}
+            int first=layer.column?base&255:base;
+            for(int k=0;k<8;k++){int index=first+k;out[at+k]=(byte)(layer.values[index>>1]>>((index&1)*4)&15);}
+        }
         public boolean same(LightSection other){return constant==other.constant&&column==other.column&&Arrays.equals(values,other.values);}
         public void write(java.io.DataOutput out)throws java.io.IOException{out.writeByte(constant);out.writeBoolean(column);out.writeInt(values==null?0:values.length);if(values!=null)out.write(values);}
         public static LightSection read(java.io.DataInput in)throws java.io.IOException{

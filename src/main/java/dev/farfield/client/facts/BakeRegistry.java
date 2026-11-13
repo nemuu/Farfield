@@ -18,13 +18,14 @@ final class BakeRegistry {
     private Biome[] biomeTable=new Biome[0];
     private final NumericFactRegistry facts=new NumericFactRegistry(key->blocks.getOrDefault(key,-1),key->biomes.getOrDefault(key,-1));
     private final TintPageCache tints=new TintPageCache();
-    record View(NumericFactRegistry facts,BlockState[] states,Biome[] biomes,TintPageCache tints){}
+    private final BakeKernel.Table kernel=new BakeKernel.Table();
+    record View(NumericFactRegistry facts,BlockState[] states,Biome[] biomes,TintPageCache tints,BakeKernel.Table kernel){}
     BakeRegistry(long generation){this.generation=generation;}
     synchronized View view(Map<String,BlockState> states,Map<String,Biome> sourceBiomes){
         states.forEach((key,state)->blocks.putIfAbsent(key,state==null?-1:stateIds.computeIfAbsent(state,value->{int id=stateValues.size();stateValues.add(value);return id;})));
         sourceBiomes.forEach((key,biome)->biomes.putIfAbsent(key,biome==null?-1:biomeIds.computeIfAbsent(biome,value->{int id=biomeValues.size();biomeValues.add(value);return id;})));
         if(stateTable.length!=stateValues.size())stateTable=stateValues.toArray(BlockState[]::new);
         if(biomeTable.length!=biomeValues.size())biomeTable=biomeValues.toArray(Biome[]::new);
-        return new View(facts,stateTable,biomeTable,tints);
+        return new View(facts,stateTable,biomeTable,tints,kernel);
     }
 }

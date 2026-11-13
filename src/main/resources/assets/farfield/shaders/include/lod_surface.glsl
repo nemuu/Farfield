@@ -128,7 +128,7 @@ bool sectionIsReady(uvec4 ready, int section, int firstSectionY,
 }
 
 bool columnIsReady(ivec2 chunk, ivec3 cameraInteger, vec3 cameraFraction, float radius) {
-    int span = int(maskInfo.y);
+    int span = int((maskInfo.y & 0x1fffffffu) << ((maskInfo.y >> 29u) & 1u));
     chunk = clamp(chunk, ivec2(0), ivec2(span - 1));
     ivec2 worldChunk = lodTileOrigin.xz / 16 + chunk;
     vec2 horizontal = vec2(sectionDistance(worldChunk.x, cameraInteger.x, cameraFraction.x),
@@ -185,7 +185,7 @@ bool underlayCovers() {
                 : face == 2u ? vec3(0.0, 0.01, 0.0) : face == 3u ? vec3(0.0, -0.01, 0.0)
                 : face == 4u ? vec3(0.0, 0.0, 0.01) : vec3(0.0, 0.0, -0.01);
     vec3 owner = lodLocalPosition + inward;
-    int span = int(maskInfo.y);
+    int span = int((maskInfo.y & 0x1fffffffu) << ((maskInfo.y >> 29u) & 1u));
     ivec2 chunk = clamp(ivec2(floor(owner.xz / 16.0)), ivec2(0), ivec2(span - 1));
     int section = int(floor(owner.y / 16.0));
     if (section < 0 || section >= 128) return false;
@@ -200,23 +200,25 @@ bool farfieldDiscards() {
 #ifndef LOD_PACK_SHADOW
     uvec4 viewCamera = lodCameraBits(), viewOptions = lodCameraOptions();
     vec3 viewRelative = lodLocalPosition + vec3(lodTileOrigin - ivec3(viewCamera.xyz)) - uintBitsToFloat(viewOptions.xyz);
-    float visibleRadius = float(viewOptions.w >> 1u);
+    float visibleRadius = float((viewOptions.w >> 1u) & 0x7FFFFFu);
     if (dot(viewRelative.xz,viewRelative.xz) > visibleRadius*visibleRadius || abs(viewRelative.y) > visibleRadius) return true;
 #endif
-    if (transitionRejects()) return true;
+    if ((lodCameraOptions().w >> 24u & 1u) == 0u && transitionRejects()) return true;
     uint layer = (materialInfo.z >> 8u) & 3u;
 #ifdef LOD_TRANSLUCENT
     if (layer != 2u) return true;
 #else
     if (layer == 2u) return true;
 #endif
+    // farfield.fragDebug bit 1 (measurement only): skip the per-fragment coverage lookups.
+    if ((lodCameraOptions().w >> 24u & 1u) != 0u) return false;
     return nativeTerrainCovers() || underlayCovers();
 }
 
 // Each higher-level voxel carries one projected block model, so its shape
 // and texture repeat scale together with the brick's cell size.
 vec2 surfaceCoordinates(bool detail) {
-    return detail ? detailCorner : faceCoordinates(materialInfo.y, lodLocalPosition) / float(maskInfo.y);
+    return detail ? detailCorner : faceCoordinates(materialInfo.y, lodLocalPosition) / float(maskInfo.y & 0x1fffffffu);
 }
 
 /** Material color with captured tint and alpha, before light; shade receives the descriptor shade (1 for DETAIL). */
@@ -226,11 +228,25 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
     if (materialInfo.x != 0u) {
         int base = int(materialInfo.x) * 7;
         uvec4 metadata = texelFetch(MaterialFaces, base + 4);
-        uint baked = metadata.z & 16383u;
+        // farfield.fragDebug bit 128 (measurement only) takes the full layout even for fast descriptors.
+        if (!detail && (metadata.x & 1024u) != 0u && ((lodCameraOptions().w >> 24u) & 128u) == 0u) {
+            // Fast descriptor (MaterialTable.FAST): one axis-aligned base layer whose exact corners are in this texel.
+            vec2 scale = 1.0 / vec2(float(1u << ((metadata.x >> 11u) & 31u)), float(1u << ((metadata.x >> 16u) & 31u)));
+            vec2 low = vec2(float(metadata.z & 65535u), float(metadata.z >> 16u)) * scale;
+            vec2 high = vec2(float(metadata.w & 65535u), float(metadata.w >> 16u)) * scale;
+            color = sampleLayerData(vec4(low, high.x, low.y), vec4(high, low.x, high.y), coordinates, dx, dy, false);
+            if ((metadata.x & 1u) != 0u) color.rgb *= lodColor.rgb;
+            color.a *= lodColor.a;
+            shade = uintBitsToFloat(metadata.y);
+            return color;
+        }
+        uint baked = (metadata.x & 1024u) != 0u ? 0u : metadata.z & 16383u;
         bool bakedColor = !detail && baked != 0u && (metadata.x & 16u) != 0u;
         vec4 projectedBase = vec4(0);
         vec3 projectedTint = vec3(0);
         float projectedAlpha = 1.0;
+        // farfield.fragDebug bit 32 (measurement only): projected-model faces skip their samples and draw the vertex colour.
+        if (!detail && baked != 0u && ((lodCameraOptions().w >> 24u) & 32u) != 0u) { shade = uintBitsToFloat(metadata.y); return vec4(lodColor.rgb, 1.0); }
         if (!detail && baked != 0u) {
             if ((metadata.x & 64u) != 0u) discard;
             vec2 repeated = fract(coordinates);
@@ -240,9 +256,13 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
             uint slot = baked - 1u;
             vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
             vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
-            projectedAlpha = textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
+            // MaterialTable.ALPHA_ONE: every level-0 texel is opaque, so this nearest sample would return exactly 1.0.
+            // farfield.fragDebug bit 64 (measurement only) samples it anyway.
+            projectedAlpha = (metadata.x & 4194304u) != 0u && ((lodCameraOptions().w >> 24u) & 64u) == 0u ? 1.0 : textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
             projectedBase = textureGrad(ModelBakeAtlas, (origin + pixel) / 2048.0, dx / 128.0, dy / 128.0);
-            projectedTint = textureGrad(ModelBakeAtlas, (origin + vec2(16,0) + pixel) / 2048.0, dx / 128.0, dy / 128.0).rgb;
+            // MaterialTable.UNTINTED: zero tint at every mip, so skipping the sample leaves base + tint * colour unchanged.
+            projectedTint = (metadata.x & 2097152u) != 0u ? vec3(0.0)
+                    : textureGrad(ModelBakeAtlas, (origin + vec2(16,0) + pixel) / 2048.0, dx / 128.0, dy / 128.0).rgb;
             // Also required for opaque models: their projected silhouette is
             // not necessarily a full square, regardless of render layer.
             if (projectedAlpha < .01) discard;
@@ -322,7 +342,7 @@ void main() {
     }
     int depthBase = int(materialInfo.x) * 7;
     uvec4 depthMetadata = texelFetch(MaterialFaces, depthBase + 4);
-    uint depthBaked = depthMetadata.z & 16383u;
+    uint depthBaked = (depthMetadata.x & 1024u) != 0u ? 0u : depthMetadata.z & 16383u;
     bool depthBakedColor = !detail && depthBaked != 0u && (depthMetadata.x & 16u) != 0u;
     float depthProjectedAlpha = 1.0;
     if (!detail && depthBaked != 0u) {
@@ -334,7 +354,7 @@ void main() {
         uint slot = depthBaked - 1u;
         vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
         vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
-        depthProjectedAlpha = textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
+        depthProjectedAlpha = (depthMetadata.x & 4194304u) != 0u ? 1.0 : textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
         if (depthProjectedAlpha < .01) discard;
     }
     if (layer == 1u) {
@@ -362,8 +382,13 @@ void main() {
     }
     return;
 #endif
-    float shade;
-    vec4 color = surfaceAlbedo(coordinates, dx, dy, detail, shade);
+    // farfield.fragDebug (measurement only, 0 = normal): 16 flat colour, 4 no material sampling, 2 no AO, 8 no fog.
+    uint fragDebug = lodCameraOptions().w >> 24u;
+#if !defined(LOD_TRANSLUCENT) && !defined(OIT_ALPHA_ONLY)
+    if ((fragDebug & 16u) != 0u) { fragColor = vec4(lodColor.rgb, 1.0); return; }
+#endif
+    float shade = 1.0;
+    vec4 color = (fragDebug & 4u) != 0u ? vec4(lodColor.rgb, 1.0) : surfaceAlbedo(coordinates, dx, dy, detail, shade);
     if (materialInfo.x != 0u) {
         ivec2 light = ivec2(int(materialInfo.z & 15u), int((materialInfo.z >> 4u) & 15u)) * 16;
         color.rgb *= detail ? lodVertexLight : shade
@@ -375,7 +400,7 @@ void main() {
 #ifndef LOD_TRANSLUCENT
     // Native terrain has already been shaded. DETAIL captures native AO; only
     // shared model faces use SSAO, including level zero. Transparent passes never consume it.
-    if (!detail) color.rgb *= ambientVisibility();
+    if (!detail && (fragDebug & 2u) == 0u) color.rgb *= ambientVisibility();
 #endif
 #if defined(OIT_ALPHA_ONLY)
     executeAlphaOnlyPhase(gl_FragCoord.z, color.a);
@@ -386,6 +411,7 @@ void main() {
 #else
     vec4 fogColor = FogColor;
 #endif
+    if ((fragDebug & 8u) != 0u) { fragColor = color; return; }
     fragColor = apply_fog(color, lodDistance, lodCylindricalDistance,
         FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, fogColor);
 #endif

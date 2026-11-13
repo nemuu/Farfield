@@ -71,6 +71,9 @@ final class MaterialTable implements AutoCloseable {
             faceBakes.add(registerBake(descriptor.projection()));
             descriptors.put(descriptorKey, id);
         }
+        // The shader discards every fragment of a baked, empty projection: meshes may leave the face out.
+        var resolved=entries.get(id);
+        if(resolved!=null&&faceBakes.get(id)!=0&&resolved.projection()!=null&&resolved.projection().empty())EMPTY_FACES.merge(state,1<<face,(x,y)->x|y);
         // Descriptor identity remains stable; overflow/many equivalent keys cannot grow the CPU cache forever.
         if (keys.size() < MAX_KEY_CACHE) keys.put(key, id);
         return id;
@@ -171,6 +174,7 @@ final class MaterialTable implements AutoCloseable {
                 | (material.layer() << 8);
         int packed=bakeId;
         float depth=0;
+        int[] fast=bakeId==0?fastRectangle(material):null;
         if(bakeId!=0) {
             var projection=material.projection();int bounds=projection.bounds();
             flags|=projection.geometryOnly()?32:16;
@@ -178,11 +182,72 @@ final class MaterialTable implements AutoCloseable {
             else packed|=(bounds&31)<<14 | ((bounds>>>5)&31)<<18
                     | (((bounds>>>10)&31)-1)<<22 | (((bounds>>>15)&31)-1)<<26;
             depth=projection.depth();
+            if(untinted(projection))flags|=UNTINTED;
+            if(opaqueAlpha(projection))flags|=ALPHA_ONE;
         }
-        out.putInt(flags).putFloat(material.shade()).putInt(packed).putFloat(depth);
+        if(fast!=null)out.putInt(flags|FAST|fast[0]<<11|fast[1]<<16).putFloat(material.shade()).putInt(fast[2]).putInt(fast[3]);
+        else out.putInt(flags).putFloat(material.shade()).putInt(packed).putFloat(depth);
         out.putInt(material.explicitTint() ? material.baseTint() : 0)
                 .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(stateId).putInt(stateFlags(stateId));
         out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(0).putInt(0);
+    }
+
+    /**
+     * Descriptor flag 1024: a plain material (one axis-aligned base layer, no overlay, extra layers, explicit tint or
+     * projected model) whose texel 4 holds its texture rectangle in place of the unused model slot and depth, so the
+     * fragment shader reads one texel instead of four. Bits 11..15 and 16..20 hold k for U and V: every corner
+     * coordinate times 2^k is an integer below 65536, stored as 16-bit halves of texel 4's z (u00,v00) and w (u11,v11);
+     * dividing by 2^k gives back the exact float.
+     */
+    static final int FAST = 1024;
+    /**
+     * State key to the faces whose descriptor is a baked, empty projection (TileMesher.EmptyFaces). Only grows: a
+     * descriptor once empty stays empty for these resources; cleared with the table (resource reload).
+     */
+    static final java.util.concurrent.ConcurrentHashMap<String,Integer> EMPTY_FACES=new java.util.concurrent.ConcurrentHashMap<>();
+    static{dev.farfield.lod.TileMesher.emptyFaces(key->{Integer mask=EMPTY_FACES.get(key);return mask==null?0:mask;});}
+    /**
+     * Descriptor flag 1<<21 on a projected model: its tint coefficients are zero at every mip level, so the fragment
+     * shader's base + tint * colour equals base exactly and the tint sample is skipped (seagrass, kelp, flowers).
+     */
+    static final int UNTINTED = 1 << 21;
+    /**
+     * Descriptor flag 1<<22 on a projected model: every level-0 texel has alpha 255, so the fragment shader's level-0
+     * alpha sample (nearest) is exactly 1.0 wherever it lands and is skipped. Full cubes (stone, deepslate) qualify. That
+     * sample reads level 0 even far away, where it scatters across the atlas.
+     */
+    static final int ALPHA_ONE = 1 << 22;
+    static boolean opaqueAlpha(ProjectedModel.Face face){
+        for(int value:face.base())if((value>>>24)!=255)return false;
+        return true;
+    }
+    static boolean untinted(ProjectedModel.Face face){
+        for(var level:dev.farfield.client.material.ProjectedMipmaps.create(face.base(),face.tint()))
+            for(int value:level.tint())if((value&0xffffff)!=0)return false;
+        return true;
+    }
+    /** {kU, kV, z, w} for a fast descriptor, or null when the material needs the full layout. */
+    static int[] fastRectangle(MaterialResolver.FaceMaterial material){
+        var base=material.base();
+        if(base==null||material.overlay()!=null||!material.extraLayers().isEmpty()||material.explicitTint())return null;
+        if(base.v10()!=base.v00()||base.u01()!=base.u00()||base.u11()!=base.u10()||base.v01()!=base.v11())return null;
+        int ku=Math.max(exponent(base.u00()),exponent(base.u10())),kv=Math.max(exponent(base.v00()),exponent(base.v11()));
+        if(ku<0||kv<0||exponent(base.u00())<0||exponent(base.u10())<0||exponent(base.v00())<0||exponent(base.v11())<0)return null;
+        int u0=fixed(base.u00(),ku),u1=fixed(base.u10(),ku),v0=fixed(base.v00(),kv),v1=fixed(base.v11(),kv);
+        if(u0<0||u1<0||v0<0||v1<0)return null;
+        return new int[]{ku,kv,u0|v0<<16,u1|v1<<16};
+    }
+    /** Smallest k in 0..16 with value * 2^k an integer, or -1. */
+    private static int exponent(float value){
+        if(!(value>=0)||value>1)return -1;
+        for(int k=0;k<=16;k++){float scaled=value*(1<<k);if(scaled==(float)Math.rint(scaled))return k;}
+        return -1;
+    }
+    /** value * 2^k as an integer below 65536 that converts back exactly, or -1. */
+    private static int fixed(float value,int k){
+        float scaled=value*(1<<k);int whole=(int)scaled;
+        if(whole!=scaled||whole>65535||(float)whole/(float)(1<<k)!=value)return -1;
+        return whole;
     }
 
     private void uploadExtraLayers() {
@@ -252,6 +317,7 @@ final class MaterialTable implements AutoCloseable {
         extraLayers.clear();
         descriptors.clear();
         keys.clear();
+        EMPTY_FACES.clear();
         overflowFaces = missingFaces = 0;
     }
 }

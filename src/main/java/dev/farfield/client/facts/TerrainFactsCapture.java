@@ -199,7 +199,7 @@ public final class TerrainFactsCapture {
     private static CapturedNeighborhood.LightSection freezeLight(ClientLevel level, LightLayer kind, SectionPos section) {
         var listener = level.getChunkSource().getLightEngine().getLayerListener(kind);
         if (listener == LayerLightEventListener.DummyLightLayerEventListener.INSTANCE) return CapturedNeighborhood.LightSection.constant(0);
-        if (!(listener instanceof LightEngineAccessor engine)) return sampleListenerLight(listener, section);
+        if (!(listener instanceof LightEngineAccessor engine)) return sampleListenerLight(listener, kind, section, level.getMaxSectionY());
         var view = ((LayerLightSectionStorageAccessor) engine.farfield$storage()).farfield$visibleSectionData();
         return freezeVisibleLight(listener, view, kind, section);
     }
@@ -237,12 +237,15 @@ public final class TerrainFactsCapture {
     /**
      * Non-vanilla light listener (for example a Starlight-based engine). Reading the whole section through
      * getDataLayerData costs one chunk lookup instead of 4096. When the listener has no layer for the section (sky above
-     * or between stored sections), the light usually does not vary with local Y, so one 16x16 plane is read and used for
-     * every Y. Each read is trusted per listener class only after it matched getLightValue for every cell of the first
+     * or between stored sections), light does not vary with local Y: like vanilla, a missing sky section takes the
+     * bottom plane of the nearest stored section above it, or full sky, so that plane is read from the layer above
+     * (a few section lookups instead of 256 cell lookups). Each read is trusted per listener class only after it
+     * matched getLightValue for every cell of the first
      * sections; later sections are still spot-checked, and a mismatch falls back to per-cell sampling for that section.
      * Repeated mismatches disable that read for the class.
      */
-    private static CapturedNeighborhood.LightSection sampleListenerLight(LayerLightEventListener listener, SectionPos section) {
+    private static CapturedNeighborhood.LightSection sampleListenerLight(LayerLightEventListener listener, LightLayer kind,
+                                                                         SectionPos section, int maxSectionY) {
         if(LAYER_LIGHT){
             var trust=LAYER_TRUST.computeIfAbsent(listener.getClass(),ignored->new long[8]);
             var layer=listener.getDataLayerData(section);
@@ -259,11 +262,8 @@ public final class TerrainFactsCapture {
                                 :CapturedNeighborhood.LightSection.layer(layer.getData().clone());
                     }
                 }else{
-                    var plane=new int[256];int first=-1;boolean uniform=true;
-                    for(int i=0;i<256;i++){
-                        plane[i]=listener.getLightValue(pos.set(section.x()*16+(i&15),section.y()*16,section.z()*16+(i>>4)));
-                        if(first<0)first=plane[i];else if(plane[i]!=first)uniform=false;
-                    }
+                    var plane=missingLayerPlane(listener,kind,section,maxSectionY,pos);int first=plane[0];boolean uniform=true;
+                    for(int i=1;i<256&&uniform;i++)uniform=plane[i]==first;
                     if(columnMatches(listener,plane,section,full,pos)){
                         columnLightReads.incrementAndGet();
                         if(uniform)result=CapturedNeighborhood.LightSection.constant(first);
@@ -297,11 +297,29 @@ public final class TerrainFactsCapture {
         }
         return true;
     }
+    /** The light of a section the listener stores no layer for: one value per (x,z), the same for every local Y. */
+    private static int[] missingLayerPlane(LayerLightEventListener listener,LightLayer kind,SectionPos section,int maxSectionY,
+                                           BlockPos.MutableBlockPos pos){
+        var plane=new int[256];
+        if(kind==LightLayer.SKY&&MISSING_SKY_FROM_ABOVE){
+            for(int y=section.y()+1;y<=maxSectionY;y++){
+                var above=listener.getDataLayerData(SectionPos.of(section.x(),y,section.z()));
+                if(above==null)continue;
+                for(int i=0;i<256;i++)plane[i]=above.get(i&15,0,i>>4);
+                return plane;
+            }
+            java.util.Arrays.fill(plane,15);return plane;
+        }
+        if(kind==LightLayer.BLOCK&&MISSING_SKY_FROM_ABOVE)return plane;
+        for(int i=0;i<256;i++)plane[i]=listener.getLightValue(pos.set(section.x()*16+(i&15),section.y()*16,section.z()*16+(i>>4)));
+        return plane;
+    }
+    private static final boolean MISSING_SKY_FROM_ABOVE=!"false".equalsIgnoreCase(System.getProperty("farfield.missingLightFromAbove"));
     private static boolean columnMatches(LayerLightEventListener listener,int[] plane,SectionPos section,boolean full,BlockPos.MutableBlockPos pos){
         int count=full?4096:SPOT.length;
         for(int i=0;i<count;i++){
             int index=full?i:SPOT[i],x=index&15,z=index>>4&15,y=index>>8;
-            if(y==0)continue;
+            if(y==0&&!MISSING_SKY_FROM_ABOVE)continue;
             if(listener.getLightValue(pos.set(section.x()*16+x,section.y()*16+y,section.z()*16+z))!=plane[x+z*16])return false;
         }
         return true;

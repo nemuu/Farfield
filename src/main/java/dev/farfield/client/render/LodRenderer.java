@@ -932,6 +932,15 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     /** Completed GPU counters, read without waiting from fenced frame slots. */
+    /** GPU stage timings (farfield.gpuTimestamps), or empty when the probe is off or the visibility pass is not built. */
+    @SuppressWarnings("unchecked")
+    /** GPU visibility counters (submitted quads need farfield.gpuDiagnostics), for measurement probes. */
+    public Map<String, Object> gpuVisibilityDiagnostics() { return gpuVisibility == null ? Map.of() : gpuVisibility.diagnostics(); }
+    public Map<String, Object> gpuTimingSnapshot() {
+        if (gpuVisibility == null) return Map.of();
+        var timings = gpuVisibility.diagnostics().get("gpuTimings");
+        return timings instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of();
+    }
     public Map<String, Object> debugGpuCulling() {
         RenderSystem.assertOnRenderThread();
         var result = new LinkedHashMap<String, Object>();
@@ -1156,8 +1165,13 @@ public final class LodRenderer implements AutoCloseable {
         finally {if(TRACE_FRAME_EVENTS){endFrameTraceCalls++;endFrameTraceNanos+=System.nanoTime()-started;}}
     }
 
+    private VulkanBakeKernel bakeKernel;private boolean bakeKernelAttempted;
     private void endFrameWork(RenderFrameEvent.Post event) {
         if (gpuVisibility != null) gpuVisibility.endFrame();
+        if ((VulkanBakeKernel.CHECK_EVERY > 0 || VulkanBakeKernel.GPU_BAKE) && !closed) {
+            if (!bakeKernelAttempted) { bakeKernelAttempted = true; bakeKernel = VulkanBakeKernel.create(); }
+            if (bakeKernel != null) bakeKernel.frame();
+        }
         if(pagedGeometry!=null)pagedGeometry.endFrame();
         if (frameStreamUsed && frameStream != null) {
             // Vanilla's three-buffer ring supplies fences before CPU reuse.
@@ -1233,7 +1247,7 @@ public final class LodRenderer implements AutoCloseable {
             ResidentMesh old = before < 0 ? null : gpuResidentOrder.get(before);
             boolean admitted = stableSlots.replace(key,now == null || now.bytes() == 0 ? List.of() : now.parts());
             int index = stableSlots.nodeId(key);
-            if (now != null && admitted) {gpuReadyKeys = gpuReadyKeys.with(key);if(now.receipt()!=null)now.receipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.GPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);}
+            if (now != null && admitted) {gpuReadyKeys = gpuReadyKeys.with(key);if(now.receipt()!=null)now.receipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.GPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);dev.farfield.diagnostics.DisplayTrace.gpuReady(key);}
             else gpuReadyKeys = gpuReadyKeys.without(key);
             if (before >= 0) {
                 dirtyFrameNodes.add(before);
@@ -1690,7 +1704,7 @@ public final class LodRenderer implements AutoCloseable {
                     // alone is insufficient, and underground sections need not be built.
                     int[] sectionMasks = new int[0];
                     int maskBase = 0;
-                    int area = key.spanChunks() * key.spanChunks();
+                    int area = dev.farfield.lod.MeshGroups.maskSpan(key) * dev.farfield.lod.MeshGroups.maskSpan(key);
                     // Sodium uses a horizontal cylinder plus an independent Y bound;
                     // the bridge checks each section's actual vertical readiness.
                     if (key.distanceSquaredTo(camera.pos.x, camera.pos.z) <= readinessRadius * readinessRadius
@@ -2859,8 +2873,10 @@ public final class LodRenderer implements AutoCloseable {
 
     private static int firstVertex(MeshPart part){return PAGED?0:GEOMETRY_MODE.firstVertex(part.offset(),part.rectangle(),part.detailAttributes());}
 
+    /** Instance bit 29 (shaders): a mesh-group owner, whose readiness mask spans two chunks per side at cell scale one. */
+    private static final int GROUP_MASK_FLAG = 1 << 29;
     private static int instanceFlags(LodNodeKey key, MeshPart part) {
-        return key.spanChunks()
+        return key.spanChunks() | (dev.farfield.lod.MeshGroups.isOwner(key) ? GROUP_MASK_FLAG : 0)
                 | (part.rectangle() ? GeometryEncoder.RECTANGLE_FLAG : 0)
                 | (part.detailAttributes() ? GeometryEncoder.DETAIL_ATTRIBUTES_FLAG : 0);
     }
@@ -3460,7 +3476,7 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private static int[] readinessForTile(FrameReadinessCache readiness,RenderTile tile) {
-        int span = tile.key().spanChunks();
+        int span = dev.farfield.lod.MeshGroups.maskSpan(tile.key());
         int[] masks = new int[span * span * 4];
         boolean anyReady = false;
         int chunkX = tile.chunkX(), chunkZ = tile.chunkZ();
@@ -3816,6 +3832,8 @@ public final class LodRenderer implements AutoCloseable {
         RenderSystem.assertOnRenderThread();
         if (gpuVisibility != null) { gpuVisibility.close(); gpuVisibility = null; }
         gpuVisibilityAttempted = false;
+        if (bakeKernel != null) { bakeKernel.close(); bakeKernel = null; }
+        bakeKernelAttempted = false;
         if (ssao != null) { ssao.close(); ssao = null; }
         if (disabledAo != null) { disabledAo.close(); disabledAo = null; }
         if (distantFrameUniform != null) { distantFrameUniform.close(); distantFrameUniform = null; }
