@@ -298,7 +298,12 @@ final class TerrainCache {
     private SodiumBridge.ReadinessSnapshot rebuildNativeReadiness;
     private final Set<LodNodeKey> pendingRebakes=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     /** Saved-source rebuilds in flight; farfield.storageInFlight raises it (default 16). */
-    private static final int REBAKE_BATCH_SIZE=8,REBAKE_PREFETCH_LIMIT=Math.clamp(Integer.getInteger("farfield.storageInFlight",64),16,256);
+    /**
+     * farfield.rebakeCommitBatch (default 32, was 8): ready rebuilds committed (encoded and stored) together. Derived
+     * commits run one batch at a time, so the batch size set the commit rate; at 8 it held back the post-intake
+     * rebuilds and live results were dropped for lack of commit room.
+     */
+    private static final int REBAKE_BATCH_SIZE=Math.clamp(Integer.getInteger("farfield.rebakeCommitBatch",32),1,256),REBAKE_PREFETCH_LIMIT=Math.clamp(Integer.getInteger("farfield.storageInFlight",64),16,256);
     private final TickWorkBudget clientWorkBudget=new TickWorkBudget(4_000_000L);
     private int bakesStartedThisTick;
     /** Known-air rebuilds skip baking; with this switch they stop using sectionsPerTick slots (default off). */
