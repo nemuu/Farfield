@@ -667,7 +667,13 @@ public final class WorldFactsStorage implements AutoCloseable {
     private static byte[] ascii(String value){return value.getBytes(StandardCharsets.US_ASCII);}
     private static byte[] counter(long value){return ByteBuffer.allocate(8).putLong(value).array();}
     private static int checksum(byte[] value){var crc=new CRC32C();crc.update(value,0,value.length);return(int)crc.getValue();}
-    public WindowScan openWindowScan(StreamingWindow window){ensureOpen();var scan=new WindowScan(window);scans.add(scan);return scan;}
+    public WindowScan openWindowScan(StreamingWindow window){return openWindowScan(window,true);}
+    /**
+     * With {@code retainKeys} false the scan only reports each page ({@link WindowScan#batchKeys}); it keeps no
+     * window-priority set of every key seen (inserting into it was most of a page's cost) and {@link WindowScan#keys}
+     * is unavailable.
+     */
+    public WindowScan openWindowScan(StreamingWindow window,boolean retainKeys){ensureOpen();var scan=new WindowScan(window,retainKeys);scans.add(scan);return scan;}
     public WindowScan scanWindow(StreamingWindow window){return openWindowScan(window);}
 
     public final class WindowScan implements AutoCloseable {
@@ -678,7 +684,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         private final Set<LodNodeKey> batch=new LinkedHashSet<>();
         private final TreeSet<LodNodeKey> keys;
         private long scanned,omitted;
-        private WindowScan(StreamingWindow window){
+        private WindowScan(StreamingWindow window,boolean retainKeys){
             this.window=Objects.requireNonNull(window);
             if(window.minY()!=minY||window.height()!=height||window.distanceChunks()<1||window.distanceChunks()>2048)
                 throw new IllegalArgumentException("Facts scan window dimension/radius mismatch");
@@ -688,7 +694,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             // physical keys. Enumerating every possible empty group delayed large-window
             // discovery by minutes even when only a few thousand source records existed.
             after=ByteBuffer.allocate(4).putInt(minGroupX^Integer.MIN_VALUE).array();
-            keys=new TreeSet<>(window.priority());
+            keys=retainKeys?new TreeSet<>(window.priority()):null;
         }
         private int groupCoordinate(double block){return (int)Math.max(-8388608,Math.min(8388607,Math.floor(block/256)));}
         public boolean advance(int budget)throws IOException {
@@ -699,12 +705,13 @@ public final class WorldFactsStorage implements AutoCloseable {
                 LodNodeKey key=fromSectionKey(value);
                 if(Math.floorDiv(key.x(),16)>maxGroupX){done=true;break;}
                 scanned++;validateKey(key);if(!window.includes(key))continue;
-                keys.add(key);batch.add(key);if(keys.size()>StreamingWindow.MAX_KNOWN_NODES){keys.pollLast();omitted++;}
+                batch.add(key);
+                if(keys!=null){keys.add(key);if(keys.size()>StreamingWindow.MAX_KNOWN_NODES){keys.pollLast();omitted++;}}
             }
             after=page.nextAfter();done|=page.complete();return done;
         }
         public Set<LodNodeKey> batchKeys(){return Set.copyOf(batch);}
-        public Set<LodNodeKey> keys(){return Set.copyOf(keys);}
+        public Set<LodNodeKey> keys(){if(keys==null)throw new IllegalStateException("Scan opened without retained keys");return Set.copyOf(keys);}
         public long scannedFiles(){return scanned;}
         public long omittedNodes(){return omitted;}
         public boolean complete(){return done;}

@@ -1271,7 +1271,7 @@ final class TerrainCache {
         var requested=Map.copyOf(tiles);
         return queryStorage(current->{
             for(var entry:requested.entrySet())current.storage.save(entry.getKey(),entry.getValue());
-            current.storage.flush();recordStorageStats(current);
+            current.storage.flush();recordStorageStatsNow(current);
             complete(()->{if(session==current)addDiskKeys(requested.keySet());});
             return null;
         });
@@ -2741,7 +2741,7 @@ final class TerrainCache {
                 if(current.cancelled||current.epoch!=epoch){complete(()->{if(session==current)factsIndexQueued=false;});return;}
                 if(current.factsScanEpoch!=epoch){
                     if(current.factsScan!=null)current.factsScan.close();
-                    current.factsScan=current.facts.openWindowScan(requested);current.factsScanEpoch=epoch;
+                    current.factsScan=current.facts.openWindowScan(requested,false);current.factsScanEpoch=epoch;
                 }
                 // Batch cheap metadata pages within 2 ms / 1024 keys instead of
                 // paying a client tick and queue wakeup for every 256 sources.
@@ -2807,6 +2807,11 @@ final class TerrainCache {
      */
     private static final boolean EDGE_COARSE=Boolean.getBoolean("farfield.edgeCoarse");
     private static final int FRAME_REBAKE_SCAN=64;
+    /**
+     * farfield.rebakeAdmitPerCall: saved rebuilds admitted per admission call (default 32; was the commit batch size, 8). Calls come
+     * once per frame or tick, so this, not the in-flight limit, set the post-intake rebuild rate.
+     */
+    private static final int REBAKE_ADMIT_PER_CALL=Math.clamp(Integer.getInteger("farfield.rebakeAdmitPerCall",32),1,256);
     /** Measurement only: compare every Nth saved L0 bake with the tile built from ID cells. */
     private static final int ID_L0_DIFF=Integer.getInteger("farfield.idL0Diff",0);
     private static final AtomicLong ID_L0_SEQUENCE=new AtomicLong();
@@ -2823,7 +2828,7 @@ final class TerrainCache {
         if(rebakeKeys.isEmpty()){rebakeGate[3]++;return;}
         if(captureBytes.used()>captureBytes.limit()-32L*1024*1024){rebakeGate[4]++;return;}
         refreshRebuildPriorities();
-        int available=Math.min(REBAKE_BATCH_SIZE,REBAKE_PREFETCH_LIMIT-pendingRebakes.size());
+        int available=Math.min(REBAKE_ADMIT_PER_CALL,REBAKE_PREFETCH_LIMIT-pendingRebakes.size());
         var outside=new ArrayList<LodNodeKey>();
         var selected=rebakeKeys.takeRequests(available,key->{
                     if(!window.includes(key)){rebakeGate[8]++;outside.add(key);return false;}
@@ -3875,7 +3880,19 @@ final class TerrainCache {
         if(current.scan!=null)current.scan.forget(keys);
     }
     private static void invalidateVersions(Session current, HierarchyStorage.Invalidations changes) { invalidateVersions(current,changes.keys()); }
+    /**
+     * Rebuilding the stats map read every storage, database and geometry counter after each commit (about a tenth of the
+     * owner thread while rebuilds drain). Readers are status lines and a cumulative warm-cache
+     * ratio, so the map is rebuilt at most every 250 ms; {@link #recordStorageStatsNow} forces it.
+     */
     private static void recordStorageStats(Session current) {
+        current.seedPreviewNodes=current.storage.previewNodes();
+        long now=System.nanoTime();
+        if(current.storageStatsAt!=0&&now-current.storageStatsAt<250_000_000L)return;
+        recordStorageStatsNow(current);
+    }
+    private static void recordStorageStatsNow(Session current) {
+        current.storageStatsAt=System.nanoTime();
         current.seedPreviewNodes=current.storage.previewNodes();
         var stats=new LinkedHashMap<String,Object>(current.storage.storageStats());
         stats.put("seedPreviewLogicalBytes",current.storage.previewBytes());
@@ -5184,7 +5201,7 @@ final class TerrainCache {
          */
         final long[] derivedCycleNanos=new long[8];
         final ConcurrentHashMap<LodNodeKey,String> loadStages=new ConcurrentHashMap<>();
-        volatile Map<String,Object> ioStats=Map.of(); long changedLeaves;
+        volatile Map<String,Object> ioStats=Map.of(); long changedLeaves;long storageStatsAt;
         Session(ClientLevel level,Path directory,HierarchyStorage storage,int minY,int height,String resourceSignature,CacheWriterLease lease,
                 CacheWriterLease worldLease,WorldFactsStorage facts,DerivedCacheState derived) {
             this.level=level;this.directory=directory;this.storage=storage;this.minY=minY;this.height=height;this.resourceSignature=resourceSignature;
