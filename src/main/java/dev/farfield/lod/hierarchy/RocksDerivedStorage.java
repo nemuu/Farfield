@@ -206,7 +206,7 @@ public final class RocksDerivedStorage implements AutoCloseable {
         }catch(IOException|IllegalArgumentException invalid){throw new CorruptRecordException("Invalid derived payload for "+key,invalid);}
     }
     /**
-     * farfield.parallelDerivedEncode (default off): a transaction's payloads are encoded on helper threads while the
+     * farfield.parallelDerivedEncode (default on): a transaction's payloads are encoded on helper threads while the
      * owner encodes one itself. Encoding ran serially on the storage owner, about a quarter of that saturated thread.
      */
     private static final boolean PARALLEL_ENCODE=dev.farfield.client.ExecutionDefaults.enabled("farfield.parallelDerivedEncode");

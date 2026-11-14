@@ -53,12 +53,18 @@ final class IntVectorCodec {
         int first = values[0], nonzero = 0, previous = -1;
         long sparseBytes = 0;
         int scalarSize = scalarBytes(bits), last = 0; boolean seen = false;
+        // Sparse is chosen only below the packed size, and its size only grows: once it reaches the packed size the
+        // per-element sparse accounting stops (the chosen form and the bytes are unchanged).
+        long packedBytes = packedBytes(count, bits);boolean sparseAlive = true;
         for (int index = 0; index < count; index++) {
             int value = values[index];
             if (value != 0) {
                 nonzero++;
-                sparseBytes += varSize(index - previous - 1) + scalarSize;
-                previous = index;
+                if (sparseAlive) {
+                    sparseBytes += varSize(index - previous - 1) + scalarSize;
+                    previous = index;
+                    if (sparseBytes >= packedBytes) sparseAlive = false;
+                }
             }
             // A value equal to the previous element was checked already, and is in the palette (or none exists yet).
             if (seen && value == last) continue;
@@ -73,12 +79,11 @@ final class IntVectorCodec {
         }
         if (nonzero == 0) { out.writeByte(ZERO); return; }
         if (constant) { out.writeByte(CONSTANT); writeScalar(out, first, bits); return; }
-        long packedBytes = packedBytes(count, bits);
-        sparseBytes += varSize(nonzero);
+        if (sparseAlive) sparseBytes += varSize(nonzero);
         long paletteBytes = paletteFits ? varSize(palette.size) + (long) palette.size * scalarBytes(bits)
                 + packedBytes(count, bits(palette.size - 1)) : Long.MAX_VALUE;
         int scalar = scalarBytes(bits);
-        if (sparseBytes < packedBytes && sparseBytes < paletteBytes) {
+        if (sparseAlive && sparseBytes < packedBytes && sparseBytes < paletteBytes) {
             var bytes = new Bytes((int) Math.min(Integer.MAX_VALUE - 16, sparseBytes + 1));
             bytes.put(SPARSE); bytes.varInt(nonzero); previous = -1;
             for (int index = 0; index < count; index++) {
