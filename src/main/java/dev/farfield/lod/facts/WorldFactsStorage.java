@@ -115,12 +115,13 @@ public final class WorldFactsStorage implements AutoCloseable {
         @Override public boolean watches(byte[] key){return key.length==14&&key[0]=='r'||key.length==airPrefix.length+13&&startsWith(key,airPrefix);}
         @Override public void changed(byte[] key){
             if(ownCommit)return; // this storage records its own writes right after the commit
+            forgetAffected();
             try{
                 if(key.length==14&&key[0]=='r'){long packed=WorldDatabase.nodeFromKey(Arrays.copyOfRange(key,1,14)).packed();if(packed!=LodNodeKey.UNPACKED)forget(knownRevisions,packed);}
                 else{long packed=WorldDatabase.nodeFromKey(Arrays.copyOfRange(key,airPrefix.length,key.length)).packed();if(packed!=LodNodeKey.UNPACKED)forget(knownAirProofs,packed);}
             }catch(IOException|RuntimeException invalid){cleared();}
         }
-        @Override public void cleared(){synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}}
+        @Override public void cleared(){forgetAffected();synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}}
     };
     /** Owner: set while this storage commits a batch whose watched keys it records itself afterwards. */
     private boolean ownCommit;
@@ -377,7 +378,17 @@ public final class WorldFactsStorage implements AutoCloseable {
         views.add(key);narrowedViews.put(key,views);narrowedCores++;
     }
     public Map<String,Long> narrowStats(){return Map.of("narrowedCores",narrowedCores,"narrowedFallbacks",narrowedFallbacks);}
+    /**
+     * The views saveCores computed for its own stamps, kept for the caller's immediate repeat with the returned set
+     * (identity): nothing it depends on (narrowed views, air proofs of non-centers) changes in between. Any other
+     * write or an outside metadata change drops it.
+     */
+    private Set<LodNodeKey> lastSaved,lastAffected;
+    private long affectedMemoHits;
+    public long affectedMemoHits(){return affectedMemoHits;}
+    private void forgetAffected(){lastSaved=null;lastAffected=null;}
     public Set<LodNodeKey> affectedSourceKeys(Collection<LodNodeKey> changed)throws IOException{
+        if(changed==lastSaved&&lastAffected!=null){affectedMemoHits++;return lastAffected;}
         if(!database.coreRecordsEnabled())return Set.copyOf(changed);
         var targets=new LinkedHashSet<LodNodeKey>();
         for(var key:changed){
@@ -435,6 +446,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         ensureOpen();if(legacyWrite||input.size()>MAX_BATCH_SECTIONS)throw new IllegalArgumentException("Invalid core batch");
         var changed=new LinkedHashMap<LodNodeKey,CoreSourceCodec.Encoded>();var seen=new HashSet<LodNodeKey>();long bytes=0,skipped=0;
         narrowedViews.clear(); // only this batch's changes; affectedSourceKeys falls back to the full halo otherwise
+        forgetAffected();
         for(var core:input){
             validateKey(core.key());if(core.minY()!=minY||core.height()!=height||!seen.add(core.key()))throw new IllegalArgumentException("Core identity/duplicate");
             bytes=Math.addExact(bytes,core.estimatedBytes());if(bytes>MAX_BATCH_BYTES)throw new IOException("Encoded core batch exceeds byte bound");
@@ -449,7 +461,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         if(changed.isEmpty()){coresReused+=skipped;return Set.of();}
         database.enableCoreRecords();
         if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");long nextEpoch=epoch+1;
-        CoreCounts counts;
+        CoreCounts counts;Set<LodNodeKey> affected;
         try(var batch=database.newBatch()){
             var pageDeltas=new LinkedHashMap<String,Long>();var stamps=new LinkedHashSet<LodNodeKey>();
             for(var core:changed.values()){
@@ -465,7 +477,7 @@ public final class WorldFactsStorage implements AutoCloseable {
                 if(count==0){batch.delete(Family.MAPPINGS,pageKey(hash));batch.delete(Family.META,pageRefKey(hash));}
                 else batch.put(Family.META,pageRefKey(hash),counter(count));
             }
-            addAncestorStamps(affectedSourceKeys(changed.keySet()),stamps);
+            affected=affectedSourceKeys(changed.keySet());addAncestorStamps(affected,stamps);
             counts=updateCoreCounts(batch,changed.keySet(),true);
             byte[] revision=counter(nextEpoch);for(var key:stamps)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
             batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(true);}finally{ownCommit=false;}
@@ -474,10 +486,12 @@ public final class WorldFactsStorage implements AutoCloseable {
         {var cores=changed;rememberWritten(cores.keySet(),nextEpoch,key->cores.get(key).source().hasKnownAirCore());}
         for(var core:changed.values())encodedBytes+=core.storedBytes();
         coreSections=counts.sections;coreCompleteColumns=counts.columns;
-        changed.keySet().forEach(this::evictCore);rejectedKeys.removeAll(changed.keySet());return Set.copyOf(changed.keySet());
+        changed.keySet().forEach(this::evictCore);rejectedKeys.removeAll(changed.keySet());
+        var saved=Set.copyOf(changed.keySet());lastSaved=saved;lastAffected=Collections.unmodifiableSet(affected);return saved;
     }
     /** All changed facts, newly allocated IDs, revisions and ancestor invalidations commit together. */
     public Set<LodNodeKey> saveBatch(Collection<WorldSectionFacts> facts)throws IOException {
+        forgetAffected();
         return saveBatch(facts,null);
     }
     @FunctionalInterface interface CommitMetadata { void write(WorldDatabase.Batch batch)throws IOException; }

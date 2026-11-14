@@ -98,6 +98,52 @@ public class BiomeZoomSampler {
     }
     public int cells() { return extent * extent * extent; }
 
+    /**
+     * The corner {@link #index} picks for (x, y, z), as {@code dx << 2 | dy << 1 | dz} relative to quart
+     * ((x - 2) >> 2, (y - 2) >> 2, (z - 2) >> 2): the same offsets, sum order and ties, with each quart's offsets kept in a
+     * per-thread cache instead of a sampler per window (coarse tints zoom a few positions per window).
+     */
+    public static int corner(long seed, int x, int y, int z) {
+        var cache = CACHE.get();
+        if (cache.seed != seed || !cache.seeded) { java.util.Arrays.fill(cache.keys, EMPTY); cache.seed = seed; cache.seeded = true; }
+        int ax = x - 2, ay = y - 2, az = z - 2;
+        int px = ax >> 2, py = ay >> 2, pz = az >> 2;
+        double fx = (ax & 3) / 4.0, fy = (ay & 3) / 4.0, fz = (az & 3) / 4.0;
+        double minimum = Double.POSITIVE_INFINITY;
+        int selected = -1;
+        for (int corner = 0; corner < 8; corner++) {
+            int dx = corner >> 2 & 1, dy = corner >> 1 & 1, dz = corner & 1;
+            int offset = cache.offset(px + dx, py + dy, pz + dz);
+            double[] offsets = cache.offsets;
+            double xx = fx - dx + offsets[offset], yy = fy - dy + offsets[offset + 1], zz = fz - dz + offsets[offset + 2];
+            double distance = zz * zz + yy * yy + xx * xx;
+            if (minimum > distance) { minimum = distance; selected = corner; }
+        }
+        return selected;
+    }
+    private static final long EMPTY = Long.MIN_VALUE;
+    private static final ThreadLocal<OffsetCache> CACHE = ThreadLocal.withInitial(OffsetCache::new);
+    /** Direct-mapped quart offsets for one seed. Quart x and z fit 24 bits and y 16 within world bounds. */
+    private static final class OffsetCache {
+        static final int SIZE = 1 << 12;
+        final long[] keys = new long[SIZE];
+        final double[] offsets = new double[SIZE * 3];
+        long seed; boolean seeded;
+        int offset(int qx, int qy, int qz) {
+            long key = (long) (qx & 0xFFFFFF) << 40 | (long) (qz & 0xFFFFFF) << 16 | (qy & 0xFFFF);
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> 52), at = slot * 3;
+            if (keys[slot] != key) {
+                long random = seed;
+                random = next(random, qx); random = next(random, qy); random = next(random, qz);
+                random = next(random, qx); random = next(random, qy); random = next(random, qz);
+                offsets[at] = fiddle(random);
+                offsets[at + 1] = fiddle(random = next(random, seed));
+                offsets[at + 2] = fiddle(next(random, seed));
+                keys[slot] = key;
+            }
+            return at;
+        }
+    }
     private static long next(long value, long salt) { return value * (value * 6364136223846793005L + 1442695040888963407L) + salt; }
     private static double fiddle(long value) { return (Math.floorMod(value >> 24, 1024) / 1024.0 - 0.5) * 0.9; }
 }

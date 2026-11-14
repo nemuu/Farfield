@@ -12,7 +12,8 @@ import java.util.Arrays;
 public final class IdNode {
     public static final int CELLS=4096,UNKNOWN=-1;
     private static final int SLOTS=8192;
-    private static final ThreadLocal<int[]> SLOT_KEYS=ThreadLocal.withInitial(()->new int[SLOTS]),SLOT_VALUES=ThreadLocal.withInitial(()->new int[SLOTS]);
+    private static final ThreadLocal<int[]> SLOT_KEYS=ThreadLocal.withInitial(()->new int[SLOTS]),SLOT_VALUES=ThreadLocal.withInitial(()->new int[SLOTS]),
+            INDEX=ThreadLocal.withInitial(()->new int[CELLS]);
     private final int[] palette;
     private final long[] packed;
     private final int bits;
@@ -28,7 +29,7 @@ public final class IdNode {
     public static IdNode of(int[] cells){
         if(cells.length!=CELLS)throw new IllegalArgumentException("An ID node has 4096 cells");
         // States: first-use palette; UNKNOWN keeps its own palette entry and reads back as UNKNOWN.
-        int[] palette=new int[16];int size=0;int[] index=new int[CELLS];
+        int[] palette=new int[16];int size=0;int[] index=INDEX.get(); // every entry is written below
         // Open-addressed state → palette index (at most 4096 states, so 8192 slots never fill).
         int[] slotKeys=SLOT_KEYS.get(),slotValues=SLOT_VALUES.get();Arrays.fill(slotKeys,Integer.MIN_VALUE);
         int lastValue=Integer.MIN_VALUE,lastIndex=-1;
@@ -54,14 +55,20 @@ public final class IdNode {
             packed[word]|=(long)index[i]<<offset;
             if(offset+bits>64)packed[word+1]|=(long)index[i]>>>(64-offset);
         }
-        byte[] block=new byte[CELLS/2],sky=new byte[CELLS/2];boolean blockSame=true,skySame=true;
+        boolean blockSame=true,skySame=true;
         int firstBlock=cells[0]==UNKNOWN?0:cells[0]&15,firstSky=cells[0]==UNKNOWN?0:(cells[0]>>>4)&15;
-        for(int i=0;i<CELLS;i++){
+        for(int i=0;i<CELLS&&(blockSame||skySame);i++){
             int b=cells[i]==UNKNOWN?0:cells[i]&15,s=cells[i]==UNKNOWN?0:(cells[i]>>>4)&15;
-            block[i>>1]|=(byte)(b<<((i&1)*4));sky[i>>1]|=(byte)(s<<((i&1)*4));
             blockSame&=b==firstBlock;skySame&=s==firstSky;
         }
-        return new IdNode(Arrays.copyOf(palette,size),packed,bits,blockSame?null:block,(byte)firstBlock,skySame?null:sky,(byte)firstSky);
+        // Nibble arrays only for light that varies (most nodes have constant sky or block light).
+        byte[] block=blockSame?null:new byte[CELLS/2],sky=skySame?null:new byte[CELLS/2];
+        if(block!=null||sky!=null)for(int i=0;i<CELLS;i++){
+            int b=cells[i]==UNKNOWN?0:cells[i]&15,s=cells[i]==UNKNOWN?0:(cells[i]>>>4)&15;
+            if(block!=null)block[i>>1]|=(byte)(b<<((i&1)*4));
+            if(sky!=null)sky[i>>1]|=(byte)(s<<((i&1)*4));
+        }
+        return new IdNode(Arrays.copyOf(palette,size),packed,bits,block,(byte)firstBlock,sky,(byte)firstSky);
     }
     /** All cells the same value (one state and light, or all UNKNOWN). */
     public static IdNode uniform(int value){
@@ -86,7 +93,12 @@ public final class IdNode {
     public int cell(int i){
         int state=state(i);return state==UNKNOWN?UNKNOWN:state<<8|light(i);
     }
-    public int[] cells(){int[] out=new int[CELLS];for(int i=0;i<CELLS;i++)out[i]=cell(i);return out;}
+    public int[] cells(){return cellsInto(new int[CELLS]);}
+    /** {@link #cells} into {@code out} (4096 entries), which is returned. */
+    public int[] cellsInto(int[] out){
+        if(out.length!=CELLS)throw new IllegalArgumentException("An ID node has 4096 cells");
+        for(int i=0;i<CELLS;i++)out[i]=cell(i);return out;
+    }
     /** Whether any cell is unknown (no source below it yet). */
     public boolean hasUnknown(){for(int state:palette)if(state==UNKNOWN)return true;return false;}
     public boolean uniformValue(){return bits==0&&blockLight==null&&skyLight==null;}

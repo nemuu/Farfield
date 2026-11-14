@@ -2005,10 +2005,10 @@ final class TerrainCache {
         int width=x1-x0+1,cells=width*(z1-z0+1);
         boolean uniform=quarts[0]>=0;for(int i=1;uniform&&i<quarts.length;i++)uniform=quarts[i]==quarts[0];
         if(uniform){java.util.Arrays.fill(out,0,cells,quarts[0]);return true;}
-        int extent=Math.max(Math.max(nx,nz),2);
-        var sampler=new dev.farfield.lod.facts.BiomeZoomSampler(seed,qx0,qy,qz0,extent);
+        // The zoom's chosen corner, from per-thread cached quart offsets (same selection as a BiomeZoomSampler here).
         for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){
-            int index=sampler.index(x,y,z),dx=index%extent,dz=index/extent%extent,dy=index/(extent*extent);
+            int corner=dev.farfield.lod.facts.BiomeZoomSampler.corner(seed,x,y,z);
+            int dx=((x-2)>>2)+(corner>>2&1)-qx0,dz=((z-2)>>2)+(corner&1)-qz0,dy=((y-2)>>2)+(corner>>1&1)-qy;
             out[(x-x0)+(z-z0)*width]=quarts[dx+dz*nx+dy*nx*nz];
         }
         return true;
@@ -2045,11 +2045,13 @@ final class TerrainCache {
         }
         pumpIdCoarse(current);
     }
+    private static final ThreadLocal<int[]> ID_INSERT_CELLS=ThreadLocal.withInitial(()->new int[4096]);
     private void insertIdNow(Session current,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> batch){
         var world=current.idWorld;int inserted=0;long convert=0;
         for(var core:batch){
             long started=System.nanoTime();
-            var source=core.source();var palette=world.palette();int[] cells=source.idCells(palette),noise=source.noiseBiomeIds(palette);
+            // Scratch cells: a known-changed insert reads them only during the call (the section keeps its own source).
+            var source=core.source();var palette=world.palette();int[] cells=source.idCells(palette,ID_INSERT_CELLS.get()),noise=source.noiseBiomeIds(palette);
             convert+=System.nanoTime()-started;
             world.insert(core.key(),cells,noise,new dev.farfield.lod.ids.IdWorld.Section(){
                 public int[] cells(){return source.idCells(palette);}
@@ -2110,7 +2112,8 @@ final class TerrainCache {
             if(SURFACE_PRIORITY)publishSurfaceHints(current,keys);
             var views=current.facts.affectedSourceKeys(changed);
             var emptyKeys=new LinkedHashSet<LodNodeKey>();for(var core:latest)if(core.source().hasKnownAirCore())emptyKeys.add(core.key());
-            for(var key:views)if(current.facts.hasKnownAirProof(key))emptyKeys.add(key);
+            // affectedSourceKeys already dropped non-center views with an air proof: only changed centers can have one.
+            for(var key:changed)if(!emptyKeys.contains(key)&&views.contains(key)&&current.facts.hasKnownAirProof(key))emptyKeys.add(key);
             var liveFallbacks=new ArrayList<LodNodeKey>();
             if(LIVE_REBUILD){
                 for(var core:latest)current.liveWindow.put(core.key(),current.facts.revisionOf(core.key()),core.source());
@@ -2542,6 +2545,8 @@ final class TerrainCache {
         try{
             if(task.current.cancelled){retireTask(task);return;}
             if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
+            if(dev.farfield.diagnostics.BakeRepeats.ENABLED)dev.farfield.diagnostics.BakeRepeats.record(task.key,task.revision,
+                    task.previewOnly?dev.farfield.diagnostics.BakeRepeats.Kind.PREVIEW:task.live?dev.farfield.diagnostics.BakeRepeats.Kind.LIVE:dev.farfield.diagnostics.BakeRepeats.Kind.SAVED);
             dev.farfield.lod.VoxelTile tile;
             var measured=task.prepared;long allocatedBefore=THREADS.getCurrentThreadAllocatedBytes();
             boolean detail=detailWanted(task.key);if(!detail)detailSkipped.incrementAndGet();
@@ -4474,6 +4479,7 @@ final class TerrainCache {
         result.put("cpuQueued",TerrainWorkExecutor.queued());result.put("cpuActive",TerrainWorkExecutor.active());
         result.put("unchangedCaptures",unchangedCaptures);result.put("backgroundBakes",backgroundBakes);result.put("compatibilityBakes",compatibilityBakes);
         result.put("knownAirRebuilds",knownAirRebuilds);
+        {var current=session;if(current!=null&&current.facts!=null)result.put("affectedMemoHits",current.facts.affectedMemoHits());}
         result.put("emptyFastPublications",emptyFastPublications);result.put("emptyMeshPublications",emptyMeshPublications);
         result.put("nativeJournalDrains",session==null?0L:session.nativeJournalDrains);
         result.put("earlyUnchangedCaptures",earlyUnchangedCaptures);
@@ -4580,6 +4586,7 @@ final class TerrainCache {
         result.put("rebuildReadingOrBaking",pendingRebakes.size());
         result.put("rebakeGate",java.util.Arrays.toString(rebakeGate));result.put("rebakeOutsideDropped",rebakeOutsideDropped);result.put("completionsQueued",completions.size());result.put("drainStops",java.util.Arrays.toString(drainStops));
         if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)result.put("bakeRepeat",dev.farfield.client.facts.BakeRepeatProbe.stats());
+        if(dev.farfield.diagnostics.BakeRepeats.ENABLED)result.put("bakeRepeats",dev.farfield.diagnostics.BakeRepeats.report());
         if(dev.farfield.diagnostics.SectionTimeline.ENABLED){
             var drawn=new HashSet<LodNodeKey>();for(var key:renderer.debugRecentlyDrawn())if(key.level()==0)drawn.add(key);
             int queued=0,pending=0,delayed=0;for(var key:drawn){if(rebakeKeys.contains(key))queued++;if(pendingRebakes.contains(key))pending++;if(rebakeAfter.containsKey(key))delayed++;}

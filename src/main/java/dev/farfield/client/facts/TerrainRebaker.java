@@ -375,14 +375,17 @@ public final class TerrainRebaker {
                 new byte[4096],new byte[4096],new int[0],dev.farfield.lod.QuadMesh.empty(),new byte[4096]).withLodErrors(new float[8]);
     }
     private record IdAppearance(int color,String key,int tint,int layer,int occlusion,boolean tinted,BlockState state,MaterialResolver.CaptureTemplate template){}
+    private static final ThreadLocal<String[]> ID_CELL_KEYS=ThreadLocal.withInitial(()->new String[4096]);
+    private static final ThreadLocal<int[]> ID_CHANNEL_CELLS=ThreadLocal.withInitial(()->new int[4096]);
     /** One channel of a coarse ID brick, or null when no cell is occupied. */
     private VoxelTile idChannel(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,dev.farfield.lod.ids.IdNode[] around,dev.farfield.lod.ids.IdPalette palette,Resources r,
                                 IdTintWorld world,boolean fluid,int cellSize,int originX,int originY,int originZ){
         if(node==null)return null;
         int[] colors=new int[4096],ids=new int[4096],tints=new int[4096];byte[] lights=new byte[4096],layers=new byte[4096],occlusion=new byte[4096];
         var appearances=new HashMap<Integer,IdAppearance>();var keyIds=new java.util.TreeMap<String,Integer>();keyIds.put("",0);
-        String[] cellKeys=new String[4096];boolean any=false;var pos=new BlockPos.MutableBlockPos();
-        int[] cells=node.cells();long[] faceLights=new long[4096];boolean exposed=false;
+        // Scratch: cellKeys is read only where colors[i] != 0, i.e. at cells written by this call.
+        String[] cellKeys=ID_CELL_KEYS.get();boolean any=false;var pos=new BlockPos.MutableBlockPos();
+        int[] cells=node.cellsInto(ID_CHANNEL_CELLS.get());long[] faceLights=new long[4096];boolean exposed=false;
         for(int i=0;i<4096;i++){
             int value=cells[i];
             if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;

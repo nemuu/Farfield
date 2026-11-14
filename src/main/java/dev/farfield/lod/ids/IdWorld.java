@@ -52,14 +52,18 @@ public final class IdWorld {
         int[] hotCells(LodNodeKey key){
             int[] cells=hot.get(key);if(cells!=null)return cells;
             long started=System.nanoTime();
-            var compact=ancestors.get(key);
-            if(compact!=null)cells=compact.cells();
-            else{cells=new int[IdNode.CELLS];Arrays.fill(cells,IdNode.UNKNOWN);}
-            hot.put(key,cells);
-            while(hot.size()>hotLimit){
+            // Evict first and reuse the evicted array: the eldest is never one of the few ancestors propagate is
+            // holding (they were touched last), and nothing outside this lock keeps a hot array.
+            int[] reuse=null;
+            while(hot.size()>=hotLimit){
                 var eldest=hot.entrySet().iterator().next();hot.remove(eldest.getKey());
                 if(!ancestors.containsKey(eldest.getKey())){var packed=IdNode.of(eldest.getValue());ancestors.put(eldest.getKey(),packed);ancestorBytes+=packed.bytes();}
+                reuse=eldest.getValue();
             }
+            var compact=ancestors.get(key);
+            if(compact!=null)cells=compact.cellsInto(reuse!=null?reuse:new int[IdNode.CELLS]);
+            else{cells=reuse!=null?reuse:new int[IdNode.CELLS];Arrays.fill(cells,IdNode.UNKNOWN);}
+            hot.put(key,cells);
             hotNanos.add(System.nanoTime()-started);
             return cells;
         }
@@ -251,11 +255,22 @@ public final class IdWorld {
      * into out[x + z*nx + i*nx*nz]: {@link #noiseBiome} for a block of quarts under one lock.
      */
     public synchronized void noiseBiomes(int qx0,int qz0,int[] qys,int nx,int nz,int[] out){
-        LodNodeKey key=null;int[] noise=null;
+        // Each section is looked up once per call: rows re-enter the sections the previous row crossed.
+        int sections=0;int[] sx=new int[8],sy=new int[8],sz=new int[8];int[][] found=new int[8][];
+        int[] noise=null;int lastX=Integer.MIN_VALUE,lastY=0,lastZ=0;
         for(int i=0;i<qys.length;i++){int qy=qys[i];
             for(int z=0;z<nz;z++)for(int x=0;x<nx;x++){
                 int qx=qx0+x,qz=qz0+z;
-                if(key==null||key.x()!=qx>>2||key.y()!=qy>>2||key.z()!=qz>>2){key=new LodNodeKey(0,qx>>2,qy>>2,qz>>2);noise=noiseBiomes.get(key);}
+                if(lastX!=qx>>2||lastY!=qy>>2||lastZ!=qz>>2){
+                    lastX=qx>>2;lastY=qy>>2;lastZ=qz>>2;int s=0;
+                    while(s<sections&&(sx[s]!=lastX||sy[s]!=lastY||sz[s]!=lastZ))s++;
+                    if(s<sections)noise=found[s];
+                    else{
+                        noise=noiseBiomes.get(new LodNodeKey(0,lastX,lastY,lastZ));
+                        if(sections==sx.length){sx=java.util.Arrays.copyOf(sx,sections*2);sy=java.util.Arrays.copyOf(sy,sections*2);sz=java.util.Arrays.copyOf(sz,sections*2);found=java.util.Arrays.copyOf(found,sections*2);}
+                        sx[sections]=lastX;sy[sections]=lastY;sz[sections]=lastZ;found[sections++]=noise;
+                    }
+                }
                 out[x+z*nx+i*nx*nz]=noise==null?-1:noise[noise.length==1?0:(qx&3)+(qz&3)*4+(qy&3)*16];
             }
         }

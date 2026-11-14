@@ -62,8 +62,11 @@ public class CoreSectionSource {
      * Direct path: the core's 4096 cells as {@code state << 8 | light} (x fastest, then z, then y), state IDs from
      * {@code ids}. Same states and light as {@link #blockState} and {@link #light} per cell.
      */
-    public int[] idCells(dev.farfield.lod.ids.IdPalette ids){
-        int[] out=new int[4096];int[] mapping=new int[blocks.palette().length];Arrays.fill(mapping,-1);
+    public int[] idCells(dev.farfield.lod.ids.IdPalette ids){return idCells(ids,new int[4096]);}
+    /** {@link #idCells(dev.farfield.lod.ids.IdPalette)} into {@code out} (4096 entries), which is returned. */
+    public int[] idCells(dev.farfield.lod.ids.IdPalette ids,int[] out){
+        if(out.length!=4096)throw new IllegalArgumentException("A section has 4096 cells");
+        int[] mapping=new int[blocks.palette().length];Arrays.fill(mapping,-1);
         String[] names=blocks.palette();int[] raws=new int[8];int lastRaw=-1,lastState=0;
         byte[] block=new byte[8],sky=new byte[8];
         for(int base=0;base<4096;base+=8){
