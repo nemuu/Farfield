@@ -2579,6 +2579,7 @@ final class TerrainCache {
         liveInFlight.decrementAndGet();
     }
     private boolean handOffBaked(TerrainTask task,VoxelTile tile){
+        if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)dev.farfield.client.facts.BakeRepeatProbe.record(task.key,task.revision,task.live,tile.isKnownEmpty(),task.previewOnly);
         if(task.previewOnly){
             // Drawn, never stored: the complete or timed-out build of this view is the stored one.
             showBaked(task.current,task.key,tile,System.nanoTime(),false);previewOnlyBuilds.incrementAndGet();task.close();return false;
@@ -2586,7 +2587,7 @@ final class TerrainCache {
         if(task.live&&RELEASE_AFTER_BAKE&&!task.awaiting){
             releaseLiveSlot(task);
             if(awaitingCommit.get()>=AWAITING_COMMIT_LIMIT){
-                showBaked(task.current,task.key,tile,System.nanoTime(),false);commitsDeferred.incrementAndGet();
+                showBaked(task.current,task.key,tile,System.nanoTime(),false);commitsDeferred.incrementAndGet();if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)dev.farfield.client.facts.BakeRepeatProbe.dropped(task.key,task.revision);
                 task.close();releaseRebuild(task,true);return false;
             }
             task.awaiting=true;awaitingCommit.incrementAndGet();
@@ -2598,6 +2599,7 @@ final class TerrainCache {
     private static final boolean RELEASE_AFTER_BAKE=dev.farfield.client.ExecutionDefaults.enabled("farfield.releaseAfterBake");
     private static final int AWAITING_COMMIT_LIMIT=Math.max(1,Integer.getInteger("farfield.liveAwaitingCommit",1024));
     private final AtomicInteger awaitingCommit=new AtomicInteger();
+    private final AtomicLong derivedDropped=new AtomicLong();
     private final AtomicLong previewOnlyBuilds=new AtomicLong(),commitsDeferred=new AtomicLong(),previewBusy=new AtomicLong(),liveTurns=new AtomicLong();
     /** Why each live dispatch loop stopped: 1 batch of 64, 2 in-flight cap, 3 queue empty, 4 CPU queue full, 5 capture budget, 6 admission, 7 rejected. */
     private final java.util.concurrent.atomic.AtomicLongArray liveStops=new java.util.concurrent.atomic.AtomicLongArray(8);
@@ -3090,7 +3092,7 @@ final class TerrainCache {
     private void rebakeJob(Session current,List<BakedRebake> batch){
         if(current.derivedEncoding){
             if(current.derivedWaiting.size()<256){current.derivedWaiting.addLast(batch);return;}
-            batch.forEach(value->value.task().close());complete(()->batch.forEach(value->{if(session==current)releaseRebuild(value.task(),true);}));return;
+            derivedDropped.addAndGet(batch.size());if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)batch.forEach(value->dev.farfield.client.facts.BakeRepeatProbe.dropped(value.key(),value.revision()));batch.forEach(value->value.task().close());complete(()->batch.forEach(value->{if(session==current)releaseRebuild(value.task(),true);}));return;
         }
         rebakeJob(current,batch,0);
         if(!current.derivedEncoding)nextDerivedBatch(current);
@@ -4395,7 +4397,7 @@ final class TerrainCache {
         result.put("ioQueued",worker.getQueue().size());result.putAll(visibleReads.stats());result.put("remoteCommitQueued",remoteIo.size());result.put("meshQueued",TerrainWorkExecutor.meshQueued());
         if(session!=null){result.put("derivedAsyncStarted",session.derivedAsyncStarted);result.put("derivedAsyncCommitted",session.derivedAsyncCommitted);
             result.put("derivedAsyncConflicts",session.derivedAsyncConflicts);result.put("derivedAsyncFallbacks",session.derivedAsyncFallbacks);
-            result.put("earlyShown",earlyShown.get());result.put("earlyShowSkipped",earlyShowSkipped.get());result.put("earlyShowNanos",earlyShowNanos.get());result.put("earlyMeshReused",earlyMeshReused.get());result.put("previewOnlyBuilds",previewOnlyBuilds.get());result.put("commitsDeferred",commitsDeferred.get());result.put("awaitingCommit",awaitingCommit.get());result.put("previewBusy",previewBusy.get());result.put("liveTurns",liveTurns.get());
+            result.put("earlyShown",earlyShown.get());result.put("earlyShowSkipped",earlyShowSkipped.get());result.put("earlyShowNanos",earlyShowNanos.get());result.put("earlyMeshReused",earlyMeshReused.get());result.put("previewOnlyBuilds",previewOnlyBuilds.get());result.put("commitsDeferred",commitsDeferred.get());result.put("derivedDropped",derivedDropped.get());result.put("awaitingCommit",awaitingCommit.get());result.put("previewBusy",previewBusy.get());result.put("liveTurns",liveTurns.get());
             String[] stops={"none","batch","inFlight","empty","cpuQueue","captureBudget","admission","rejected"};
             for(int i=1;i<stops.length;i++)result.put("liveStop."+stops[i],liveStops.get(i));
             var slots=new HashMap<String,Integer>();for(var task:session.terrainTasks)if(task.liveDirect)slots.merge(task.stage,1,Integer::sum);
@@ -4511,6 +4513,7 @@ final class TerrainCache {
         result.put("seedPreviewNodes",seedPreviewNodes());
         result.put("rebuildReadingOrBaking",pendingRebakes.size());
         result.put("rebakeGate",java.util.Arrays.toString(rebakeGate));result.put("rebakeOutsideDropped",rebakeOutsideDropped);result.put("completionsQueued",completions.size());result.put("drainStops",java.util.Arrays.toString(drainStops));
+        if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)result.put("bakeRepeat",dev.farfield.client.facts.BakeRepeatProbe.stats());
         if(ID_L0_DIFF>0)result.put("idL0Probe",dev.farfield.client.facts.IdL0Probe.stats());result.put("awaitingCommit",awaitingCommit.get());
         {var current=session;int waitingSections=0;if(current!=null)try{for(var batch:List.copyOf(current.derivedWaiting))waitingSections+=batch.size();}catch(RuntimeException racing){waitingSections=-1;}
         result.put("rebuildStages","readContinuations="+readContinuations.size()+" derivedWaitingSections="+waitingSections+" derivedEncoding="+(current!=null&&current.derivedEncoding)
