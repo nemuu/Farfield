@@ -170,6 +170,52 @@ public final class TerrainRebaker {
     private static final java.util.concurrent.atomic.AtomicLong DIFF_SEQUENCE=new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.LongAdder TINT_PLANES_FILLED=new java.util.concurrent.atomic.LongAdder(),TINT_PLANES_REUSED=new java.util.concurrent.atomic.LongAdder(),
             DIFF_CHECKED=new java.util.concurrent.atomic.LongAdder(),DIFF_MISMATCHED=new java.util.concurrent.atomic.LongAdder(),DIFF_ERRORS=new java.util.concurrent.atomic.LongAdder();
+    /**
+     * farfield.exposureCensus=N (default 0, measurement only): every Nth kernel bake records how many
+     * occupied and slow-path (non-kernel) cells have a visible face, and times the kernel run, the slow-path cells, the
+     * kernel cell copies and a mesh of the finished tile.
+     */
+    private static final int EXPOSURE_CENSUS=Integer.getInteger("farfield.exposureCensus",0);
+    private static final java.util.concurrent.atomic.AtomicLong CENSUS_SEQUENCE=new java.util.concurrent.atomic.AtomicLong();
+    private static final String[] EXPOSURE_NAMES={"tiles","occupied","exposed","faces","cpuCells","cpuExposed","kernelRunNanos","cpuNanos","kernelCopyNanos",
+            "meshNanos","quads","fluidTiles","fluidOccupied","fluidExposed","fluidFaces","fluidCpuExposed"};
+    /** Per bake thread accumulation is folded under the lock; [5..7] are this bake's timings before folding. */
+    private static final long[] EXPOSURE_TOTALS=new long[EXPOSURE_NAMES.length];
+    private static final ThreadLocal<long[]> EXPOSURE_LOCAL=ThreadLocal.withInitial(()->new long[8]);
+    private static void exposureCensus(VoxelTile tile,long[] cpuCells){
+        long[] local=EXPOSURE_LOCAL.get();
+        var solid=dev.farfield.lod.TileMesher.exposureCensus(tile,cpuCells);
+        long[] fluid=tile.hasFluid()?dev.farfield.lod.TileMesher.exposureCensus(tile.fluid(),cpuCells):null;
+        long started=System.nanoTime();var mesh=dev.farfield.lod.TileMesher.quads(tile);long meshNanos=System.nanoTime()-started;
+        synchronized(EXPOSURE_TOTALS){
+            EXPOSURE_TOTALS[0]++;for(int i=0;i<5;i++)EXPOSURE_TOTALS[1+i]+=solid[i];
+            EXPOSURE_TOTALS[6]+=local[5];EXPOSURE_TOTALS[7]+=local[6];EXPOSURE_TOTALS[8]+=local[7];
+            EXPOSURE_TOTALS[9]+=meshNanos;EXPOSURE_TOTALS[10]+=mesh.quadCount();
+            if(fluid!=null){EXPOSURE_TOTALS[11]++;EXPOSURE_TOTALS[12]+=fluid[0];EXPOSURE_TOTALS[13]+=fluid[1];EXPOSURE_TOTALS[14]+=fluid[2];EXPOSURE_TOTALS[15]+=fluid[4];}
+        }
+        java.util.Arrays.fill(local,0);
+        if(MESH_DUMP!=null)dumpTile(tile);
+    }
+    /** farfield.meshDump=<file> (with exposureCensus): the first 3000 census tiles, encoded, with their materials' empty-face masks, for offline mesher benches. */
+    private static final String MESH_DUMP=System.getProperty("farfield.meshDump");
+    private static int meshDumped;private static java.io.DataOutputStream meshDumpOut;
+    private static synchronized void dumpTile(VoxelTile tile){
+        if(meshDumped>=3000)return;
+        try{
+            if(meshDumpOut==null)meshDumpOut=new java.io.DataOutputStream(new java.io.BufferedOutputStream(new java.io.FileOutputStream(MESH_DUMP)));
+            byte[] encoded=dev.farfield.lod.TileStorage.encode(tile);
+            var keys=dev.farfield.lod.TileMesher.meshKeys(tile);
+            meshDumpOut.writeInt(tile.chunkX());meshDumpOut.writeInt(tile.chunkZ());meshDumpOut.writeInt(encoded.length);meshDumpOut.write(encoded);
+            meshDumpOut.writeInt(keys.size());for(var key:keys){meshDumpOut.writeUTF(key);meshDumpOut.writeInt(dev.farfield.lod.TileMesher.emptyFaceMask(key));}
+            if(++meshDumped%500==0||meshDumped==3000)meshDumpOut.flush();
+            if(meshDumped==3000){meshDumpOut.close();dev.farfield.FarField.LOGGER.info("FarField mesh dump complete: {}",MESH_DUMP);}
+        }catch(java.io.IOException failure){dev.farfield.FarField.LOGGER.warn("Mesh dump failed",failure);meshDumped=3000;}
+    }
+    public static Map<String,Long> exposureStats(){
+        var out=new java.util.LinkedHashMap<String,Long>();
+        synchronized(EXPOSURE_TOTALS){for(int i=0;i<EXPOSURE_NAMES.length;i++)out.put(EXPOSURE_NAMES[i],EXPOSURE_TOTALS[i]);}
+        return out;
+    }
     public static Map<String,Long> bakeExactStats(){
         var out=new java.util.LinkedHashMap<String,Long>();out.putAll(NumericBakeInput.windowStats());
         out.put("kernelBakes",KERNEL_BAKES.sum());out.put("gpuKernelBakes",GPU_KERNEL_BAKES.sum());out.put("kernelCells",KERNEL_CELLS.sum());out.put("kernelCpuCells",KERNEL_CPU_CELLS.sum());out.putAll(WorldSectionFacts.deferredStats());
@@ -951,6 +997,8 @@ public final class TerrainRebaker {
             byte[] censusFlags=BAKE_CENSUS&&fast?new byte[height*256]:null;boolean fluidLight=fast&&FLUID_NUMERIC_LIGHT&&numeric;
             BakeKernel.Output kernel=null;String[] kernelKeys=null;long kernelCells=0,kernelCpuCells=0;
             boolean kernelReady=fast&&BAKE_KERNEL&&backgroundSafe&&captureWork!=null&&height==16&&scale==1&&details==null&&!ENCLOSED_DARK&&!PROFILE_CELLS&&censusFlags==null;
+            boolean census=EXPOSURE_CENSUS>0&&kernelReady&&CENSUS_SEQUENCE.incrementAndGet()%EXPOSURE_CENSUS==0;
+            long[] cpuCells=census?new long[64]:null;long censusStarted=census?System.nanoTime():0,cpuNanos=0;
             if(kernelReady&&input!=null){
                 if(input.gpu)GPU_KERNEL_BAKES.increment();else BakeKernel.run(input.numeric.cells(),input.snapshot.entries(),input.output);
                 kernel=input.output;kernelKeys=input.snapshot.materialKeys();KERNEL_BAKES.increment();
@@ -961,6 +1009,8 @@ public final class TerrainRebaker {
                         java.util.Arrays.copyOf(world.numeric.cells(),5832),snapshot.entries(),kernel.kind.clone(),kernel.metadata.clone(),kernel.appearance.clone(),kernel.faces.clone()));
                 KERNEL_BAKES.increment();
             }
+            if(census)EXPOSURE_LOCAL.get()[5]+=System.nanoTime()-censusStarted;
+            long loopStarted=census?System.nanoTime():0;
             boolean stateTable=fast&&STATE_TABLE&&backgroundSafe;
             for(int y=0;y<height;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++) {
                 if(kernel!=null){
@@ -969,6 +1019,9 @@ public final class TerrainRebaker {
                     if(kind==BakeKernel.CELL){solid.setKernel(at,kernel.appearance[at],kernel.metadata[at],kernel.faces[at],kernelKeys);kernelCells++;continue;}
                     kernelCpuCells++;
                 }
+                long cpuStarted=census?System.nanoTime():0;
+                if(census){int at=x+z*16+y*256;cpuCells[at>>>6]|=1L<<at;}
+                try{
                 pos.set(originX+x,minY+y,originZ+z);
                 int numericIndex=numeric?NumericBakeInput.coreIndex(x,y,z):-1;
                 var state=numeric?world.coreState(numericIndex,y>>4):world.resolvedState(pos);String key=null;
@@ -1033,7 +1086,9 @@ public final class TerrainRebaker {
                     if(details!=null){long detailStarted=System.nanoTime();details.captureCell(x,y,z,index);detailNanos+=System.nanoTime()-detailStarted;}
                 }
                 if(observe)dev.farfield.diagnostics.PerformanceMetrics.end(dev.farfield.diagnostics.PerformanceMetrics.Stage.CELL_MATERIAL_SAMPLE,materialStarted);
+                }finally{if(census)cpuNanos+=System.nanoTime()-cpuStarted;}
             }
+            if(census){long loop=System.nanoTime()-loopStarted;EXPOSURE_LOCAL.get()[6]+=cpuNanos;EXPOSURE_LOCAL.get()[7]+=loop-cpuNanos;}
             if(kernel!=null){KERNEL_CELLS.add(kernelCells);KERNEL_CPU_CELLS.add(kernelCpuCells);}
             long cells=System.nanoTime();BAKE_STAGE_NANOS.addAndGet(2,cells-stage-detailNanos);BAKE_STAGE_NANOS.addAndGet(3,detailNanos);stage=cells;
             var tile=solid.tile(first.key().x(),first.key().z(),minY,height,details);
@@ -1041,6 +1096,7 @@ public final class TerrainRebaker {
             if(censusFlags!=null)census(censusFlags,tile,height/16,details!=null);
             if(details==null)tile=withCover(tile,world);
             bakeStage(4,stage);BAKE_STAGE_NANOS.incrementAndGet(5);
+            if(census)exposureCensus(tile,cpuCells);
             if(generation!=MaterialResolver.generation())throw new CancellationException("Resource generation changed during bake");
             return tile;
             } finally {if(captureWork!=null)captureWork.close();}

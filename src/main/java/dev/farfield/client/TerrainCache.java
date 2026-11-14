@@ -4514,6 +4514,7 @@ final class TerrainCache {
         result.put("rebuildReadingOrBaking",pendingRebakes.size());
         result.put("rebakeGate",java.util.Arrays.toString(rebakeGate));result.put("rebakeOutsideDropped",rebakeOutsideDropped);result.put("completionsQueued",completions.size());result.put("drainStops",java.util.Arrays.toString(drainStops));
         if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)result.put("bakeRepeat",dev.farfield.client.facts.BakeRepeatProbe.stats());
+        if(Integer.getInteger("farfield.exposureCensus",0)>0)result.put("exposureCensus",dev.farfield.client.facts.TerrainRebaker.exposureStats());
         if(ID_L0_DIFF>0)result.put("idL0Probe",dev.farfield.client.facts.IdL0Probe.stats());result.put("awaitingCommit",awaitingCommit.get());
         {var current=session;int waitingSections=0;if(current!=null)try{for(var batch:List.copyOf(current.derivedWaiting))waitingSections+=batch.size();}catch(RuntimeException racing){waitingSections=-1;}
         result.put("rebuildStages","readContinuations="+readContinuations.size()+" derivedWaitingSections="+waitingSections+" derivedEncoding="+(current!=null&&current.derivedEncoding)
