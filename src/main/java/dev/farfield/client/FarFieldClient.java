@@ -84,6 +84,9 @@ public final class FarFieldClient {
             java.util.List<dev.farfield.client.facts.NativeSectionSnapshot> cores){
         return activeTerrain==null?dev.farfield.api.remote.RemoteCommitResult.Status.UNAVAILABLE:activeTerrain.offerRemoteCores(session,x,z,cores);
     }
+    public static long remoteOutstandingWork(dev.farfield.api.remote.RemoteSession session){
+        return activeTerrain==null?-1:activeTerrain.remoteOutstandingWork(session);
+    }
     public static boolean remoteCoreIntakeReady(dev.farfield.api.remote.RemoteSession session){
         return activeTerrain!=null&&activeTerrain.remoteCoreIntakeReady(session);
     }

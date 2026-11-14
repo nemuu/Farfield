@@ -884,6 +884,17 @@ final class TerrainCache {
             REMOTE_INTAKE_CAPTURE=Math.max(1,Integer.getInteger("farfield.remoteIntakeCapture",Integer.MAX_VALUE));
     private long remoteIntakePaused;
     /** Client thread: whether remote native columns may be offered now. */
+    /**
+     * LOD work not yet finished for a remote session: queued and in-flight native captures, live builds, saved rebuilds and
+     * results waiting to be stored (sizes read without locks; a gauge, not an exact count). -1 for another session.
+     */
+    long remoteOutstandingWork(dev.farfield.api.remote.RemoteSession token){
+        var current=session;
+        if(current==null||remoteSession==null||!remoteSession.equals(token))return -1;
+        // Views the live scheduler holds are not counted: during a view gate many wait for neighbours that are not sent yet.
+        return (long)rebakeKeys.size()+pendingRebakes.size()+current.liveReady.size()+liveInFlight.get()
+                +current.nativeCapture.stats().pending()+awaitingCommit.get();
+    }
     boolean remoteCoreIntakeReady(dev.farfield.api.remote.RemoteSession token){
         var current=session;
         if(current==null||remoteSession==null||!remoteSession.equals(token))return false;
