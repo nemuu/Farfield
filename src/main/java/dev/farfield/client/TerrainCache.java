@@ -80,7 +80,13 @@ final class TerrainCache {
     static final boolean LIVE_REBUILD = dev.farfield.client.ExecutionDefaults.enabled("farfield.liveRebuild");
     // Cores held in memory for live rebuilds (farfield.liveWindowMiB). 64 MiB held ~20k sections, a few seconds of
     // remote coverage: views whose neighbours were evicted fell back to reading 27 cores from storage on the owner.
-    private static final long LIVE_WINDOW_BYTES=Math.max(16,Long.getLong("farfield.liveWindowMiB",192L))*1024*1024,LIVE_DEBOUNCE_NANOS=3_000_000_000L;
+    /**
+     * farfield.liveDebounceMillis (default 8000, was 3000): how long a live view with missing neighbours waits before a
+     * stored partial bake. During intake cores wait seconds in the capture buffer, so at 3 s many views were baked
+     * partial and again when the neighbour arrived. Complete neighbourhoods are still decided at
+     * once and on-screen views still get their eager preview.
+     */
+    private static final long LIVE_WINDOW_BYTES=Math.max(16,Long.getLong("farfield.liveWindowMiB",192L))*1024*1024,LIVE_DEBOUNCE_NANOS=Math.max(100L,Long.getLong("farfield.liveDebounceMillis",8000L))*1_000_000L;
     /** Coalesce rebuilds of a recently built view for one debounce period (farfield.liveCooldown, default off). */
     private static final boolean LIVE_COOLDOWN=Boolean.getBoolean("farfield.liveCooldown");
     private final AtomicInteger liveInFlight=new AtomicInteger();
