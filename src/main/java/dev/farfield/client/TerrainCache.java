@@ -441,7 +441,20 @@ final class TerrainCache {
     }
 
     private long frameStep(int index,long started){long now=System.nanoTime();frameStepNanos[index]+=now-started;return now;}
+    /**
+     * farfield.debugSpin (measurement only): turns the player by farfield.spinDegreesPerSecond (read every frame, so a
+     * probe can start and stop it) to sweep every view direction.
+     */
+    private static final boolean DEBUG_SPIN=Boolean.getBoolean("farfield.debugSpin");
+    private long lastSpin;
+    private void debugSpin(){
+        long now=System.nanoTime();long last=lastSpin;lastSpin=now;
+        double rate;try{rate=Double.parseDouble(System.getProperty("farfield.spinDegreesPerSecond","0"));}catch(NumberFormatException bad){return;}
+        var player=Minecraft.getInstance().player;if(rate==0||player==null||last==0)return;
+        float yaw=player.getYRot()+(float)(rate*(now-last)/1e9);player.setYRot(yaw);player.setYHeadRot(yaw);player.yRotO=yaw;
+    }
     private void frameStartWork(RenderFrameEvent.Pre event) {
+        if(DEBUG_SPIN)debugSpin();
         if(shuttingDown)return;
         if(dormant())return;
         var mc=Minecraft.getInstance();
@@ -2110,13 +2123,14 @@ final class TerrainCache {
             if(PerformanceMetrics.enabled())for(var ticket:batch.tickets())if(changed.contains(ticket.key()))
                 current.sourceTimeline.accepted(ticket.key(),current.facts.database().nodeStamp(ticket.key()),ticket.acceptedAt());
             var empty=prepareEmptyPublications(current,emptyKeys);
+            var storedFallbacks=LIVE_REBUILD?storedFallbacks(current,liveFallbacks):Set.<LodNodeKey>of();
             current.captureBatches++;batch.finish(keys,false);
             complete(()->{
                 if(session!=current)return;
                 invalidateNodes(invalidated);addSourceKeys(keys);completedCaptures+=keys.size();publishEmptyPublications(current,empty);
                 // With live rebuilding the scheduler owns touched views; only its fallbacks use the storage queue.
                 for(var key:LIVE_REBUILD?liveFallbacks:views){
-                    if(empty.containsKey(key)||!keys.contains(key)&&!knownFactKeys.contains(key))continue;
+                    if(empty.containsKey(key)||!keys.contains(key)&&!knownFactKeys.contains(key)&&!storedFallbacks.contains(key))continue;
                     wakeRebuild(key);if(!offerLiveFallback(key))factsRecheckNeeded=true;
                 }
             });
@@ -2337,6 +2351,19 @@ final class TerrainCache {
         });
         if(!accepted){current.versions.remove(key,version);lease.close();}
     }
+    /**
+     * farfield.storedFallbacks (default on). I/O owner: the live fallbacks whose centre has a stored
+     * core. A fallback used to reach the storage queue only through knownFactKeys, which keeps the nearest 262,144
+     * sections; past that (large worlds hold about 400,000, air included) far views were dropped and waited for the slow facts
+     * rescan, so the far terrain in view finished last.
+     */
+    private static final boolean STORED_FALLBACKS=!"false".equalsIgnoreCase(System.getProperty("farfield.storedFallbacks"));
+    private Set<LodNodeKey> storedFallbacks(Session current,List<LodNodeKey> fallbacks){
+        if(!STORED_FALLBACKS||fallbacks.isEmpty())return Set.of();
+        var stored=new HashSet<LodNodeKey>();
+        for(var key:fallbacks)try{if(current.facts.revisionOf(key)!=0)stored.add(key);}catch(IOException|RuntimeException unreadable){}
+        return stored;
+    }
     /** I/O owner: decide timed-out views, then dispatch the nearest ready neighborhoods within bounds. */
     private void liveTurn(){
         var current=session;
@@ -2344,9 +2371,10 @@ final class TerrainCache {
         var fallbacks=new ArrayList<LodNodeKey>();
         try{acceptLive(current,current.liveScheduler.expired(System.nanoTime(),256,storedRevisions(current)),fallbacks);}
         catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot decide live rebuilds",error);}
+        var stored=storedFallbacks(current,fallbacks);
         if(!fallbacks.isEmpty())complete(()->{
             if(session!=current)return;
-            for(var key:fallbacks)if(knownFactKeys.contains(key)){wakeRebuild(key);if(!offerLiveFallback(key))factsRecheckNeeded=true;}
+            for(var key:fallbacks)if(knownFactKeys.contains(key)||stored.contains(key)){wakeRebuild(key);if(!offerLiveFallback(key))factsRecheckNeeded=true;}
         });
         int previews=FAST_PREVIEW?dispatchPreviews(current):0;
         if(previews>0&&!current.previewReady.isEmpty())submit(()->{});
@@ -4544,6 +4572,12 @@ final class TerrainCache {
         result.put("rebuildReadingOrBaking",pendingRebakes.size());
         result.put("rebakeGate",java.util.Arrays.toString(rebakeGate));result.put("rebakeOutsideDropped",rebakeOutsideDropped);result.put("completionsQueued",completions.size());result.put("drainStops",java.util.Arrays.toString(drainStops));
         if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)result.put("bakeRepeat",dev.farfield.client.facts.BakeRepeatProbe.stats());
+        if(dev.farfield.diagnostics.SectionTimeline.ENABLED){
+            var drawn=new HashSet<LodNodeKey>();for(var key:renderer.debugRecentlyDrawn())if(key.level()==0)drawn.add(key);
+            int queued=0,pending=0,delayed=0;for(var key:drawn){if(rebakeKeys.contains(key))queued++;if(pendingRebakes.contains(key))pending++;if(rebakeAfter.containsKey(key))delayed++;}
+            int head=0;for(var key:rebakeKeys.debugHead(2000))if(drawn.contains(key))head++;
+            result.put("drawnRebuilds","drawnL0="+drawn.size()+" queued="+queued+" inFirst2000="+head+" inFlight="+pending+" delayed="+delayed+" queue="+rebakeKeys.size());
+        }
         if(Integer.getInteger("farfield.exposureCensus",0)>0)result.put("exposureCensus",dev.farfield.client.facts.TerrainRebaker.exposureStats());
         if(ID_L0_DIFF>0)result.put("idL0Probe",dev.farfield.client.facts.IdL0Probe.stats());result.put("awaitingCommit",awaitingCommit.get());
         {var current=session;int waitingSections=0;if(current!=null)try{for(var batch:List.copyOf(current.derivedWaiting))waitingSections+=batch.size();}catch(RuntimeException racing){waitingSections=-1;}

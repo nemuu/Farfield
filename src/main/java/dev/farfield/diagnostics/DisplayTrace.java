@@ -36,23 +36,27 @@ public final class DisplayTrace {
 
     private static boolean traced(LodNodeKey key){return key.level()==0&&(key.hashCode()&7)==0;}
     public static void offer(LodNodeKey key){
+        if(SectionTimeline.ENABLED)SectionTimeline.mark(key,Stage.OFFER);
         if(!ENABLED||key==null||!traced(key))return;
         if(OPEN.size()>=MAX_OPEN&&!OPEN.containsKey(key))return;
         var times=new AtomicLongArray(STAGES.length+1);times.set(Stage.OFFER.ordinal(),System.nanoTime());OPEN.put(key,times);
     }
     public static void mark(LodNodeKey key,Stage stage){
+        if(SectionTimeline.ENABLED)SectionTimeline.mark(key,stage);
         if(!ENABLED||key==null||!traced(key))return;
         var times=OPEN.get(key);if(times!=null)times.set(stage.ordinal(),System.nanoTime());
     }
     /** As mark(); also tags the trace as on screen and LOD-drawn at this decision (the last decision wins). */
     public static void mark(LodNodeKey key,Stage stage,boolean visible){
+        if(SectionTimeline.ENABLED)SectionTimeline.mark(key,stage);
         if(!ENABLED||key==null||!traced(key))return;
         var times=OPEN.get(key);if(times==null)return;
         times.set(stage.ordinal(),System.nanoTime());times.set(STAGES.length,visible?1:2);
     }
-    public static void markAll(Collection<LodNodeKey> keys,Stage stage){if(ENABLED)for(var key:keys)mark(key,stage);}
+    public static void markAll(Collection<LodNodeKey> keys,Stage stage){if(ENABLED||SectionTimeline.ENABLED)for(var key:keys)mark(key,stage);}
     /** Closes the trace: each recorded stage is measured from the latest earlier recorded stage. */
     public static void gpuReady(LodNodeKey key){
+        if(SectionTimeline.ENABLED)SectionTimeline.mark(key,Stage.GPU_READY);
         if(!ENABLED||key==null||!traced(key))return;
         var times=OPEN.remove(key);if(times==null)return;
         times.set(Stage.GPU_READY.ordinal(),System.nanoTime());

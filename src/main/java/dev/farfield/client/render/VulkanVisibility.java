@@ -72,6 +72,10 @@ final class VulkanVisibility implements AutoCloseable {
     }
     private static final int REQUEST_CAPACITY=16384, STAT_BYTES=80, QUEUE_LEVELS=GpuHierarchy.ROOT_LEVEL+2;
     private Set<LodNodeKey> recentlyDrawn=Set.of();
+    /** farfield.drawnUnion (measurement only): every node drawn since start, for drawn-per-level counts. */
+    private static final boolean DRAWN_UNION=Boolean.getBoolean("farfield.drawnUnion");
+    private final HashSet<LodNodeKey> drawnUnion=new HashSet<>();
+    private static String byLevel(Collection<LodNodeKey> keys){int[] n=new int[8];for(var k:keys)if(k.level()>=0&&k.level()<8)n[k.level()]++;return Arrays.toString(n);}
     private final TableImage image=new TableImage();
     /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
     private static int knownStep(){return Integer.getInteger("farfield.knownStep",512);}
@@ -84,6 +88,8 @@ final class VulkanVisibility implements AutoCloseable {
     private long drawFeedbackTotal,firstStageQuads,finalStageQuads,lateStageQuads,lateStages;
     private long lastDrawFeedback;
     Set<LodNodeKey> recentlyDrawn(){return recentlyDrawn;}
+    private String sectionTimelineReport(){var player=net.minecraft.client.Minecraft.getInstance().player;int cx=player==null?0:player.chunkPosition().x(),cz=player==null?0:player.chunkPosition().z();return dev.farfield.diagnostics.SectionTimeline.report(recentlyDrawn,cx,cz).toString();}
+    private String drawnUnionByLevel(){synchronized(drawnUnion){return byLevel(drawnUnion)+" total "+drawnUnion.size();}}
     private final VulkanDevice device;
     private final VulkanCommandEncoder encoder;
     private final ComputePipeline hizPipeline, traversalPipeline, orderedGatherPipeline, orderedCompactPipeline;
@@ -826,6 +832,7 @@ final class VulkanVisibility implements AutoCloseable {
             }
         }
         recentlyDrawn=Set.copyOf(used);
+        if(DRAWN_UNION)synchronized(drawnUnion){drawnUnion.addAll(used);}
     }
     long dispatches(){return dispatches;} long frames(){return frames;} Counts counts(){return counts;}
     void resetTimings(){if(timings!=null)timings.reset();}
@@ -869,7 +876,7 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("lodHizRejected",lodHizRejected),
                 Map.entry("twoStageDepthFrames",twoStageFrames),Map.entry("nodeTableSize",topology==null?0:topology.nodeCount()),
                 Map.entry("cachedFrames",cachedFrames),
-                Map.entry("recentlyDrawnNodes",recentlyDrawn.size()),Map.entry("firstStageQuads",firstStageQuads),Map.entry("finalStageQuads",finalStageQuads),Map.entry("drawFeedbackTotal",drawFeedbackTotal),
+                Map.entry("recentlyDrawnNodes",recentlyDrawn.size()),Map.entry("drawnByLevel",byLevel(recentlyDrawn)),Map.entry("drawnUnionByLevel",DRAWN_UNION?drawnUnionByLevel():"off"),Map.entry("sectionTimeline",dev.farfield.diagnostics.SectionTimeline.ENABLED?sectionTimelineReport():"off"),Map.entry("firstStageQuads",firstStageQuads),Map.entry("finalStageQuads",finalStageQuads),Map.entry("drawFeedbackTotal",drawFeedbackTotal),
                 Map.entry("drawFeedbackTruncated",topology!=null&&drawFeedbackTotal>topology.nodeSpan()),Map.entry("contentLod",false),
                 Map.entry("queuedStreamingRequests",feedback.size()),Map.entry("requestCapacity",REQUEST_CAPACITY),
                 Map.entry("progressiveRefreshes",progressiveRefreshes),Map.entry("singleStageFrames",singleStageFrames),Map.entry("cachedCutRefinements",cachedCutRefinements),

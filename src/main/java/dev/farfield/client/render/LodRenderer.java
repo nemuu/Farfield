@@ -330,6 +330,8 @@ public final class LodRenderer implements AutoCloseable {
     private long residentGeneration;
     private boolean registered;
     private VulkanVisibility gpuVisibility;
+    /** Measurement only (farfield.sectionTimeline): the nodes the GPU drew in its latest feedback frame. */
+    public Set<dev.farfield.lod.hierarchy.LodNodeKey> debugRecentlyDrawn(){return gpuVisibility==null?Set.of():gpuVisibility.recentlyDrawn();}
     private boolean gpuVisibilityAttempted;
     private VulkanSsao ssao;
     private GpuBuffer disabledAo;

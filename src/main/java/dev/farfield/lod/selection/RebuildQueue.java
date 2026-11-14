@@ -46,6 +46,8 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
         ordered.remove(entry);entry.priority=priority.applyAsDouble(key);defer(key,tick);
     }
     public int delayedCount(){return delayed.size();}
+    /** Measurement only: the first {@code n} keys in admission order (excluding the aged reservation). */
+    public List<LodNodeKey> debugHead(int n){var out=new ArrayList<LodNodeKey>(n);for(var e:ordered){if(out.size()>=n)break;out.add(e.key());}return out;}
     @Override public int size(){return entries.size();}
     @Override public boolean contains(Object key){return entries.containsKey(key);}
     @Override public boolean add(LodNodeKey key){
