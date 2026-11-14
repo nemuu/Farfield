@@ -43,6 +43,15 @@ public final class LiveRebuildScheduler {
     public void previewEager(boolean preview){previewEager=preview;}
     /** Whether the view's last decision was an eager partial build still awaiting its complete or timed-out rebuild. */
     public boolean eagerPending(LodNodeKey view){return eager.containsKey(view);}
+    private long holdNanos;
+    private final HashMap<LodNodeKey,Long> holdUntil=new HashMap<>();
+    private long heldPartials,holdExpired;
+    /**
+     * A timed-out view whose neighborhood is still partial only because neighbors are not captured yet (nothing
+     * newer in storage) keeps waiting, re-checked every debounce period, for at most {@code nanos} after its first
+     * timeout; it is then built partial as before. The arrival of the last neighbor decides it at once. 0 disables.
+     */
+    public void holdPartial(long nanos){if(nanos<0)throw new IllegalArgumentException("Negative partial hold");holdNanos=nanos;}
 
     public LiveRebuildScheduler(LiveCoreWindow window,int minY,int height,long timeoutNanos){this(window,minY,height,timeoutNanos,0);}
     /** {@code cooldownNanos} 0 rebuilds a complete neighborhood on every commit that touches it. */
@@ -70,12 +79,12 @@ public final class LiveRebuildScheduler {
                     if(pending.get(view)!=last+cooldownNanos){schedule(view,last+cooldownNanos);cooldownDeferred++;}
                     continue;
                 }
-                pending.remove(view);eager.remove(view);decided.add(built(decide(view,stored),now));continue;
+                pending.remove(view);eager.remove(view);holdUntil.remove(view);decided.add(built(decide(view,stored),now));continue;
             }
             if(eager.containsKey(view)||!window.contains(view)||!urgent.test(view))continue;
             var decision=built(decide(view,stored),now);decided.add(decision);
             if(decision.kind()==Kind.PARTIAL){eager.put(view,decision.cores().size());eagerBuilds++;}
-            else pending.remove(view);
+            else{pending.remove(view);holdUntil.remove(view);}
         }
         return decided;
     }
@@ -88,8 +97,17 @@ public final class LiveRebuildScheduler {
             if(now<deadline)break;
             order.poll();pending.remove(head.key());
             var built=eager.remove(head.key());
-            if(built!=null&&!previewEager&&built==presentInWindow(head.key())){unchangedRefreshes++;continue;} // the eager build is still current
-            decided.add(built(decide(head.key(),stored),now));
+            if(built!=null&&!previewEager&&built==presentInWindow(head.key())){unchangedRefreshes++;holdUntil.remove(head.key());continue;} // the eager build is still current
+            var decision=decide(head.key(),stored);
+            if(holdNanos>0){
+                long holdEnd=holdUntil.computeIfAbsent(head.key(),key->now+holdNanos);
+                if(decision.kind()==Kind.PARTIAL&&now<holdEnd){
+                    if(built!=null)eager.put(head.key(),built);
+                    schedule(head.key(),Math.min(now+timeoutNanos,holdEnd));heldPartials++;continue;
+                }
+                if(holdUntil.remove(head.key())!=null&&decision.kind()==Kind.PARTIAL)holdExpired++;
+            }
+            decided.add(built(decision,now));
         }
         while(!builtOrder.isEmpty()&&now-builtOrder.peekFirst().deadline()>=cooldownNanos){
             var old=builtOrder.pollFirst();if(Long.valueOf(old.deadline()).equals(lastBuilt.get(old.key())))lastBuilt.remove(old.key());
@@ -108,7 +126,10 @@ public final class LiveRebuildScheduler {
     public long eagerBuilds(){return eagerBuilds;}
     public long unchangedRefreshes(){return unchangedRefreshes;}
     public long cooldownDeferred(){return cooldownDeferred;}
-    public void clear(){pending.clear();order.clear();eager.clear();lastBuilt.clear();builtOrder.clear();}
+    public long heldPartials(){return heldPartials;}
+    public long holdExpired(){return holdExpired;}
+    public int holding(){return holdUntil.size();}
+    public void clear(){pending.clear();order.clear();eager.clear();lastBuilt.clear();builtOrder.clear();holdUntil.clear();}
 
     private boolean inside(int y){return y>=minSection&&y<maxSection;}
     private boolean completeInWindow(LodNodeKey view){
