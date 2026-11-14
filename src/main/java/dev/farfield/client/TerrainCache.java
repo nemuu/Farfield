@@ -302,8 +302,10 @@ final class TerrainCache {
      * farfield.rebakeCommitBatch (default 32, was 8): ready rebuilds committed (encoded and stored) together. Derived
      * commits run one batch at a time, so the batch size set the commit rate; at 8 it held back the post-intake
      * rebuilds and live results were dropped for lack of commit room.
+     * farfield.storageInFlight (default 192, was 64): saved rebuilds reading or baking at once; with the commit
+     * batch at 32 this became the post-intake limit. Capture-memory leases still bound them.
      */
-    private static final int REBAKE_BATCH_SIZE=Math.clamp(Integer.getInteger("farfield.rebakeCommitBatch",32),1,256),REBAKE_PREFETCH_LIMIT=Math.clamp(Integer.getInteger("farfield.storageInFlight",64),16,256);
+    private static final int REBAKE_BATCH_SIZE=Math.clamp(Integer.getInteger("farfield.rebakeCommitBatch",32),1,256),REBAKE_PREFETCH_LIMIT=Math.clamp(Integer.getInteger("farfield.storageInFlight",192),16,256);
     private final TickWorkBudget clientWorkBudget=new TickWorkBudget(4_000_000L);
     private int bakesStartedThisTick;
     /** Known-air rebuilds skip baking; with this switch they stop using sectionsPerTick slots (default off). */

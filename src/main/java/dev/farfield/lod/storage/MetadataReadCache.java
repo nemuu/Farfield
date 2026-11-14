@@ -7,8 +7,16 @@ final class MetadataReadCache {
     private static final class Key {
         byte[] bytes;int hash;
         Key(){}
-        Key(byte[] bytes){this.bytes=bytes.clone();hash=Arrays.hashCode(bytes);}
-        void pointTo(byte[] bytes){this.bytes=Objects.requireNonNull(bytes);hash=Arrays.hashCode(bytes);}
+        Key(byte[] bytes){this.bytes=bytes.clone();hash=hash(bytes);}
+        void pointTo(byte[] bytes){this.bytes=Objects.requireNonNull(bytes);hash=hash(bytes);}
+        /**
+         * FNV-1a with a final mix. Keys are packed node coordinates; Arrays.hashCode's base-31 sum aliased them into
+         * long bucket chains (Key.equals was most of a lookup while rebuilds drained).
+         */
+        private static int hash(byte[] bytes){
+            int h=0x811C9DC5;for(byte b:bytes){h^=b&255;h*=0x01000193;}
+            h^=h>>>16;h*=0x85EBCA6B;h^=h>>>13;h*=0xC2B2AE35;return h^(h>>>16);
+        }
         @Override public int hashCode(){return hash;}
         @Override public boolean equals(Object other){return other instanceof Key k&&Arrays.equals(bytes,k.bytes);}
     }
