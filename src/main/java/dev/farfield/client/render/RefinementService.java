@@ -131,7 +131,7 @@ final class RefinementService implements AutoCloseable {
                 }
                 // Clear only on a world/resource epoch, never on ordinary worker rescheduling.
                 if(plannerEpoch!=workEpoch){planner.clear();errors.clear();costs.clear();unavailable.clear();plannerEpoch=workEpoch;retained=Set.of();restoring=Set.of();restoringView=null;
-                    readyCoverage.clear();observedReady=Set.of();geometryUse.clear();readyGeometry.clear();corePlan=null;coreView=null;demandCache.clear();demandView=null;selectionDrawn=Set.of();uploadTargets=Set.of();uploadObservedReady=pendingUploads=SceneSet.empty();}
+                    readyCoverage.clear();observedReady=Set.of();geometryUse.clear();readyGeometry.clear();corePlan=null;coreView=null;demandCache.clear();demandView=null;selectionDrawn=Set.of();uploadTargets=Set.of();uploadObservedReady=pendingUploads=lastOrderPending=SceneSet.empty();lastOrder=List.of();}
                 if(demandView!=current){demandCache.clear();demandView=current;selectionEpoch++;}
                 long estimateVersion=estimateRevision.get();
                 if(estimateVersion!=coreEstimateRevision||resetSources)selectionEpoch++;
@@ -248,22 +248,35 @@ final class RefinementService implements AutoCloseable {
         });
         uploadObservedReady=nextReady;
         var ranks=new HashMap<LodNodeKey,Double>();
-        var order=new ArrayList<LodNodeKey>();
-        for(var key:pendingUploads){
-            order.add(key);
-            var group=key.level()<GpuHierarchy.ROOT_LEVEL?key.parent():key;
-            ranks.computeIfAbsent(group,parent->{
-                long bytes=0;for(var child:parent.children())bytes+=costs.getOrDefault(child,65536L);
-                return RecentDraws.retain(current.workPriority(parent,errors.getOrDefault(parent,0),bytes),used.contains(parent));
-            });
-        }
-        order.sort(Comparator.comparingDouble(current::sourcePriority)
-                .thenComparing(Comparator.comparingInt(LodNodeKey::level).reversed())
-                .thenComparingDouble(key->ranks.get(key.level()<GpuHierarchy.ROOT_LEVEL?key.parent():key))
-                .thenComparingInt(key->key.x()>>1).thenComparingInt(key->key.y()>>1).thenComparingInt(key->key.z()>>1)
-                .thenComparingInt(LodNodeKey::x).thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z));
+        java.util.function.ToDoubleFunction<LodNodeKey> rank=key->ranks.computeIfAbsent(key.level()<GpuHierarchy.ROOT_LEVEL?key.parent():key,parent->{
+            long bytes=0;for(var child:parent.children())bytes+=costs.getOrDefault(child,65536L);
+            return RecentDraws.retain(current.workPriority(parent,errors.getOrDefault(parent,0),bytes),used.contains(parent));
+        });
+        // The order is total (it ends in the key's level and coordinates), so the sorted result does not depend on the
+        // input order. Starting from the previous order plus the added keys lets the (adaptive) sort run over long
+        // presorted runs while the camera is still. The parent rank only breaks ties of source priority and level, so it
+        // is computed when such a tie is compared. Both leave the order unchanged.
+        var removed=new HashSet<LodNodeKey>();var added=new ArrayList<LodNodeKey>();
+        pendingUploads.changesFrom(lastOrderPending,(key,present)->{if(present)added.add(key);else removed.add(key);});
+        var entries=new ArrayList<UploadEntry>(pendingUploads.size());
+        for(var key:lastOrder)if(!removed.contains(key))entries.add(new UploadEntry(key,current.sourcePriority(key)));
+        for(var key:added)entries.add(new UploadEntry(key,current.sourcePriority(key)));
+        if(entries.size()!=pendingUploads.size()){entries.clear();for(var key:pendingUploads)entries.add(new UploadEntry(key,current.sourcePriority(key)));}
+        entries.sort((a,b)->{
+            int c=Double.compare(a.source(),b.source());if(c!=0)return c;
+            c=Integer.compare(b.key().level(),a.key().level());if(c!=0)return c;
+            c=Double.compare(rank.applyAsDouble(a.key()),rank.applyAsDouble(b.key()));if(c!=0)return c;
+            return UPLOAD_TIE.compare(a.key(),b.key());
+        });
+        var order=new ArrayList<LodNodeKey>(entries.size());
+        for(var entry:entries)order.add(entry.key());
+        lastOrder=order;lastOrderPending=pendingUploads;
         return order;
     }
+    private List<LodNodeKey> lastOrder=List.of();private SceneSet<LodNodeKey> lastOrderPending=SceneSet.empty();
+    private record UploadEntry(LodNodeKey key,double source){}
+    private static final Comparator<LodNodeKey> UPLOAD_TIE=Comparator.<LodNodeKey>comparingInt(key->key.x()>>1).thenComparingInt(key->key.y()>>1).thenComparingInt(key->key.z()>>1)
+            .thenComparingInt(LodNodeKey::x).thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z);
     Result latest(){return latest;}
     Throwable failure(){return failure;}
     synchronized void clear(){epoch++;changes.clear();errorChanges.clear();availabilityChanges.clear();resetAvailability=retirementRequested=false;view=null;recent=uploadReady=directlyDrawn=Set.of();estimates.clear();estimateRevision.incrementAndGet();restoredTargets=null;latest=null;failure=null;requested=completed=0;}
