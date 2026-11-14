@@ -38,6 +38,8 @@ public final class TileMesher {
     }
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+    /** Bench only (single thread): nanos of {palette setup, solid channel, fluid channel, finish, solid masks}. */
+    static long[] PHASES;
 
     /** Conservative output bound without face extraction or allocating a copied voxel array. */
     public static long maximumQuadCount(VoxelTile tile) {
@@ -62,6 +64,36 @@ public final class TileMesher {
         return combined.spatiallyOrderTranslucent();
     }
 
+    /**
+     * Measurement only (farfield.exposureCensus): for a 16³ channel, {occupied cells, cells with a visible face, visible
+     * faces, marked cells, marked cells with a visible face}, from the same visibility masks the mesher merges. For a fluid
+     * channel the solid owner's occlusion of fluid faces is not applied (an upper bound).
+     */
+    public static long[] exposureCensus(VoxelTile tile,long[] marked){
+        var out=new long[5];
+        if(tile.width()!=16||tile.height()!=16||tile.depth()!=16)return out;
+        Scratch scratch=SCRATCH.get();scratch.empty.tile=null;
+        scratch.buildMasks(tile,NEVER_CANCELLED);
+        long[] exposed=new long[64];
+        for(int f=0;f<6;f++){
+            long[] rows=scratch.faces[f];
+            for(int slice=0;slice<16;slice++)for(int v=0;v<16;v++){
+                long bits=rows[slice*16+v];
+                while(bits!=0){
+                    int u=Long.numberOfTrailingZeros(bits);bits&=bits-1;out[2]++;
+                    int x=f/2==0?slice:f/2==1?v:u,y=f/2==0?u:f/2==1?slice:v,z=f/2==0?v:f/2==1?u:slice;
+                    int cell=x+z*16+y*256;exposed[cell>>>6]|=1L<<cell;
+                }
+            }
+        }
+        for(int cell=0;cell<4096;cell++){
+            if(tile.colorAt(cell)==0||tile.isDetailedCell(cell))continue;
+            out[0]++;boolean visible=(exposed[cell>>>6]&(1L<<cell))!=0;if(visible)out[1]++;
+            if(marked!=null&&(marked[cell>>>6]&(1L<<cell))!=0){out[3]++;if(visible)out[4]++;}
+        }
+        return out;
+    }
+
     /** Array-based control used by differential and allocation diagnostics. */
     public static QuadMesh quadsReference(VoxelTile tile){
         QuadMesh solid=quadsChannel(tile,tile,NEVER_CANCELLED);
@@ -82,18 +114,24 @@ public final class TileMesher {
         // Pathological palettes may contain more unused keys than fit a local material token.
         if(keys.size()>VoxelTile.MAX_MATERIALS)return quadsReference(tile);
         String[] palette=keys.toArray(String[]::new);Scratch scratch=SCRATCH.get();
+        long t0=PHASES!=null?System.nanoTime():0;
         try{
             scratch.reset(0);
             if(scratch.reusable==null)scratch.reusable=new CompactQuadSource.Builder(palette);else scratch.reusable.reset(palette);
             scratch.direct=scratch.reusable;scratch.remap=remap(tile,palette);
+            long t1=PHASES!=null?System.nanoTime():0;
             packedRectangles(tile,tile,scratch,cancelled);appendDetails(scratch.direct,tile.detailMesh(),palette);
+            long t2=PHASES!=null?System.nanoTime():0;
             int solid=scratch.direct.count;
             if(tile.hasFluid()){
                 var fluid=tile.fluid();scratch.remap=remap(fluid,palette);
                 packedRectangles(fluid,tile,scratch,cancelled);appendDetails(scratch.direct,fluid.detailMesh(),palette);
                 scratch.direct.fillNormals=solid>0&&scratch.direct.count>solid;
             }
-            checkCancelled(cancelled);return scratch.direct.finish().spatiallyOrderTranslucent();
+            long t3=PHASES!=null?System.nanoTime():0;
+            checkCancelled(cancelled);var result=scratch.direct.finish().spatiallyOrderTranslucent();
+            if(PHASES!=null){long t4=System.nanoTime();PHASES[0]+=t1-t0;PHASES[1]+=t2-t1;PHASES[2]+=t3-t2;PHASES[3]+=t4-t3;PHASES[4]+=scratch.maskNanos;scratch.maskNanos=0;}
+            return result;
         }finally{scratch.direct=null;scratch.remap=null;if(scratch.reusable!=null)scratch.reusable.clearAndTrim();scratch.trim();}
     }
 
@@ -168,8 +206,10 @@ public final class TileMesher {
                                          java.util.function.BooleanSupplier cancelled) {
         out.empty.tile=null; // masks are read once per call: the source only grows
         var surfaces=tile.surfaceView();
-        boolean bits=tile==owner && tile.width()<=64 && tile.height()<=64 && tile.depth()<=64;
-        if(bits)out.buildMasks(tile,cancelled);
+        // Candidate faces as bit rows (bit u of row slice*size(vAxis)+v); the greedy merge below is the same for bit rows
+        // and for the per-cell mask (lowest u first, extended while the next cell is a candidate with an equal key).
+        boolean bits=tile.width()<=64 && tile.height()<=64 && tile.depth()<=64;
+        if(bits){long m=PHASES!=null?System.nanoTime():0;if(tile==owner)out.buildMasks(tile,cancelled);else out.buildChannelMasks(tile,owner,cancelled);if(PHASES!=null)out.maskNanos+=System.nanoTime()-m;}
         for(int face=0;face<6;face++) {
             int axis=face/2,uAxis=(axis+1)%3,vAxis=(axis+2)%3;
             int width=axisSize(tile,uAxis),height=axisSize(tile,vAxis);
@@ -251,6 +291,52 @@ public final class TileMesher {
         CompactQuadSource.Builder direct,reusable;int[] remap;
         final long[][] faces=new long[6][],occlusion=new long[6][];
         long[] occupied=new long[0];
+        long maskNanos;
+        byte[] blockers=new byte[0];long[] media=new long[0];
+        /**
+         * Candidate rows of a channel meshed under another owner (the fluid channel under its solid tile): the per-cell
+         * test of the mask path, evaluated for occupied cells only (it is false for an empty one).
+         */
+        void buildChannelMasks(VoxelTile tile,VoxelTile owner,java.util.function.BooleanSupplier cancelled){
+            int w=tile.width(),h=tile.height(),d=tile.depth();
+            for(int f=0;f<6;f++){
+                int planeRows=axisSize(tile,f/2)*axisSize(tile,(f/2+2)%3);
+                if(faces[f]==null||faces[f].length<planeRows)faces[f]=new long[planeRows];else Arrays.fill(faces[f],0,planeRows,0L);
+            }
+            long[] appearance=tile.packedCells().appearance;int[] metadata=tile.packedCells().metadata;boolean ownerDetails=owner.detailCellCount()!=0;
+            int n=w*h*d;
+            // Without owner details, exposedMaterial toward an in-tile neighbour is false when the owner covers that
+            // neighbour's facing side (solidOccludesFluid), the neighbour fluid occludes it, or both are the same
+            // translucent medium (layer 2, equal material, equal colour for material 0). Those faces skip the full test.
+            boolean filter=!ownerDetails&&owner.width()==w&&owner.height()==h&&owner.depth()==d;
+            if(filter){
+                if(blockers.length<n){blockers=new byte[n];media=new long[n];}
+                long[] ownerAppearance=owner.packedCells().appearance;int[] ownerMetadata=owner.packedCells().metadata;
+                for(int i=0;i<n;i++){
+                    int solid=(int)ownerAppearance[i]!=0?ownerMetadata[i]>>>26:0,fluid=(int)appearance[i]!=0?metadata[i]>>>26:0;
+                    blockers[i]=(byte)(solid|((int)appearance[i]!=0?fluid:0));
+                    int layer=(metadata[i]>>>24)&3,material=metadata[i]&65535;
+                    media[i]=(int)appearance[i]==0||layer!=2?-1-i:material!=0?material:(1L<<40)|Integer.toUnsignedLong((int)appearance[i]);
+                }
+            }
+            int plane=w*d;
+            for(int y=0;y<h;y++){
+                checkCancelled(cancelled);
+                for(int z=0;z<d;z++)for(int x=0;x<w;x++){
+                    int cell=x+z*w+y*w*d;
+                    if((int)appearance[cell]==0||ownerDetails&&owner.isDetailedCell(cell))continue;
+                    for(int f=0;f<6;f++){
+                        if(filter){
+                            int other=switch(f){case 0->x>0?cell-1:-1;case 1->x+1<w?cell+1:-1;case 2->y>0?cell-plane:-1;case 3->y+1<h?cell+plane:-1;case 4->z>0?cell-w:-1;default->z+1<d?cell+w:-1;};
+                            if(other>=0&&((blockers[other]>>>(f^1)&1)!=0||media[other]==media[cell]))continue;
+                        }
+                        if(emptyFace(empty,tile,cell,f)||solidOccludesFluid(tile,owner,cell,f)||!exposedMaterial(tile,owner,x,y,z,cell,f))continue;
+                        int slice=f/2==0?x:f/2==1?y:z,u=f/2==0?y:f/2==1?z:x,v=f/2==0?z:f/2==1?x:y;
+                        faces[f][slice*axisSize(tile,(f/2+2)%3)+v]|=1L<<u;
+                    }
+                }
+            }
+        }
         void reset(int materials){count=0;lit=false;if(used.length<materials)used=new boolean[materials];else Arrays.fill(used,0,materials,false);}
         void trim(){if(words.length>65536)words=new int[2048];if(lights.length>8192)lights=new int[256];if(mask.length>65536)mask=new int[0];}
         void emit(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV,int cell,VoxelTile.SurfaceView surfaces) {
@@ -286,13 +372,22 @@ public final class TileMesher {
                 int planeRows=axisSize(tile,f/2)*axisSize(tile,(f/2+2)%3);
                 if(faces[f]==null||faces[f].length<planeRows)faces[f]=new long[planeRows];else Arrays.fill(faces[f],0,planeRows,0L);
             }
+            boolean details=tile.detailCellCount()!=0;
+            var packed=tile.packedCells();long[] appearance=packed.appearance;int[] metadata=packed.metadata;
+            long[] o0=occlusion[0],o1=occlusion[1],o2=occlusion[2],o3=occlusion[3],o4=occlusion[4],o5=occlusion[5];
             for(int y=0;y<h;y++) {
                 checkCancelled(cancelled);
-                for(int z=0;z<d;z++)for(int x=0;x<w;x++) {
-                    int row=z+y*d,cell=x+row*w;
-                    if(tile.colorAt(cell)==0||tile.isDetailedCell(cell))continue;
-                    long bit=1L<<x;occupied[row]|=bit;int obstruction=tile.occlusionAt(cell);
-                    for(int f=0;f<6;f++)if((obstruction&(1<<f))!=0)occlusion[f][row]|=bit;
+                for(int z=0;z<d;z++){
+                    int row=z+y*d,base=row*w;long rowOccupied=0,r0=0,r1=0,r2=0,r3=0,r4=0,r5=0;
+                    for(int x=0;x<w;x++) {
+                        int cell=base+x;
+                        // colorAt and occlusionAt read these words (PackedVoxelCells.color/occlusion).
+                        if((int)appearance[cell]==0||details&&tile.isDetailedCell(cell))continue;
+                        long bit=1L<<x;int obstruction=metadata[cell]>>>26;rowOccupied|=bit;
+                        r0|=(long)(obstruction&1)<<x;r1|=(long)((obstruction>>>1)&1)<<x;r2|=(long)((obstruction>>>2)&1)<<x;
+                        r3|=(long)((obstruction>>>3)&1)<<x;r4|=(long)((obstruction>>>4)&1)<<x;r5|=(long)((obstruction>>>5)&1)<<x;
+                    }
+                    occupied[row]=rowOccupied;o0[row]=r0;o1[row]=r1;o2[row]=r2;o3[row]=r3;o4[row]=r4;o5[row]=r5;
                 }
             }
             var cover=cover(tile);
@@ -306,7 +401,8 @@ public final class TileMesher {
                     case 4 -> z==0?0:occlusion[5][row-1];
                     default -> z+1==d?0:occlusion[4][row+1];
                 };
-                if(cover!=null)hidden|=coveredBoundary(cover,f,y,z,w,h,d);
+                // coveredBoundary is 0 off the boundary rows of faces 2-5; skip the call there.
+                if(cover!=null&&(f<2||f==2&&y==0||f==3&&y+1==h||f==4&&z==0||f==5&&z+1==d))hidden|=coveredBoundary(cover,f,y,z,w,h,d);
                 long visible=occupied[row]&~hidden;
                 while(visible!=0) {
                     int x=Long.numberOfTrailingZeros(visible);visible&=visible-1;
@@ -397,6 +493,10 @@ public final class TileMesher {
     /** farfield.emptyFaceCulling (default on): skip faces a material draws nothing on. */
     static boolean emptyFaceCulling = !"false".equalsIgnoreCase(System.getProperty("farfield.emptyFaceCulling"));
     public static void emptyFaces(EmptyFaces source) { emptyFaces = source; }
+    /** Every material key a mesh of {@code tile} can use (both channels and their details); measurement dumps. */
+    public static java.util.Set<String> meshKeys(VoxelTile tile) { var keys=new TreeSet<String>(); collectKeys(tile,keys); if(tile.hasFluid())collectKeys(tile.fluid(),keys); return keys; }
+    /** The installed empty-face mask of a material key (0 without a source); measurement dumps record it. */
+    public static int emptyFaceMask(String materialKey) { var source = emptyFaces; return source == null || materialKey == null || materialKey.isEmpty() ? 0 : source.mask(materialKey); }
     private static boolean emptyFace(EmptyMasks cache, VoxelTile tile, int cell, int face) {
         var source = emptyFaces;
         if (source == null || !emptyFaceCulling) return false;
