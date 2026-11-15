@@ -449,6 +449,8 @@ tasks.withType(JavaCompile).configureEach {
 
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
+    // Unit tests check exact vanilla appearance; the default fast appearance is covered separately.
+    systemProperty 'farfield.fastAppearance', 'false'
 }
 
 def smokeReport = layout.projectDirectory.file('run-smoke/smoke-result.json').asFile

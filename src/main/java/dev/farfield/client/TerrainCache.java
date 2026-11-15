@@ -5262,6 +5262,10 @@ final class TerrainCache {
         final TerrainRebaker.IdBiomes idBiomes=new TerrainRebaker.IdBiomes(){
             @Override public String biomeAt(int x,int y,int z){return idBiomeAt(x,y,z);}
             @Override public String biomeName(int id){return id<0?null:idWorld.palette().biomeName(id);}
+            @Override public int quartBiomeId(int x,int y,int z){
+                int qy=Math.clamp(y>>2,minY>>2,(int)(((long)minY+height-1)>>2)),qx=x>>2,qz=z>>2;
+                return idWorld.noiseBiome(new LodNodeKey(0,qx>>2,qy>>2,qz>>2),(qx&3)+(qz&3)*4+(qy&3)*16);
+            }
             @Override public boolean biomeIdsAround(int x0,int x1,int y,int z0,int z1,int[] out){
                 return idSeedKnown&&zoomedBiomeIds(idWorld,idSeed,minY,height,x0,x1,y,z0,z1,out);
             }

@@ -35,7 +35,9 @@ public final class ResourceCacheIdentity {
         return current+"-blend"+blend+"-el"+(lighting.enhancedLighting.getAsBoolean()?1:0)
                 +"-pa"+(lighting.handleAmbientOcclusionPerPart.getAsBoolean()?1:0)
                 +"-ao"+(options!=null && options.ambientOcclusion().get()?1:0)
-                +"-baker"+dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA+ModelBakeMode.cacheSuffix();
+                +"-baker"+dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA+ModelBakeMode.cacheSuffix()
+                // Fast appearance changes colours: its tiles never mix with exact ones.
+                +(dev.farfield.lod.facts.FastAppearance.ENABLED?"-fa":"");
     }
     public static long reloads() { return reloads; }
 

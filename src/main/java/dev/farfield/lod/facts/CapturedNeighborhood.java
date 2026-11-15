@@ -227,6 +227,11 @@ public class CapturedNeighborhood {
         }
         void row(int x,int y,int z,int count,int[] out,int at){
             if(zoom==null){Arrays.fill(out,at,at+count,id(0));return;}
+            if(FastAppearance.ENABLED){
+                // The quart cell each position lies in, without the vanilla zoom.
+                for(int i=0;i<count;i++){int quart=zoom.quartIndex(x+i,y,z);out[at+i]=id(quart>=0?quart:zoom.index(x+i,y,z));}
+                return;
+            }
             for(int i=0;i<count;){
                 int cx=x+i,run=Math.min(4-((cx-2)&3),count-i);
                 int base=zoom.baseIndex(cx,y,z);

@@ -252,6 +252,8 @@ public final class TerrainRebaker {
          */
         default boolean biomeIdsAround(int x0,int x1,int y,int z0,int z1,int[] out){return false;}
         default String biomeName(int id){return null;}
+        /** Fast appearance: the palette biome ID of the quart cell containing (x, y, z), unzoomed; MIN_VALUE when not supported. */
+        default int quartBiomeId(int x,int y,int z){return Integer.MIN_VALUE;}
     }
     private static final java.util.concurrent.atomic.LongAdder ID_COARSE_FALLBACKS=new java.util.concurrent.atomic.LongAdder();
     static final java.util.concurrent.atomic.LongAdder BOUNDARY_COVERS=new java.util.concurrent.atomic.LongAdder();
@@ -463,6 +465,10 @@ public final class TerrainRebaker {
             return biome;
         }
         @Override public int getBlockTint(BlockPos pos,ColorResolver resolver){
+            if(dev.farfield.lod.facts.FastAppearance.ENABLED){
+                int id=biomes.quartBiomeId(pos.getX(),pos.getY(),pos.getZ());
+                if(id!=Integer.MIN_VALUE)return resolver.getColor(biome(id),pos.getX(),pos.getZ());
+            }
             int red=0,green=0,blue=0,side=blend*2+1,count=side*side;
             if(ids.length<count)ids=new int[count];
             // Batched: one lookup of the quarts around the window, then the zoom per position (same biomes as biomeAt).
@@ -1483,6 +1489,12 @@ public final class TerrainRebaker {
                     pos.getY() - facts.key().originBlockY(), pos.getZ() - facts.key().z() * 16) : null;
         }
         @Override public int getBlockTint(BlockPos pos, ColorResolver resolver) {
+            if(dev.farfield.lod.facts.FastAppearance.ENABLED){
+                // The cell's own biome colour: no blend radius (the biome itself is already unzoomed).
+                if(numeric!=null){var b=resolvedBiome(pos);return rawTint(resolver,b!=null?b:this.fallback,pos.getX(),pos.getZ());}
+                String key=sourceBiome(pos);
+                return resolver.getColor(key==null?this.fallback:biome(key),pos.getX()*(double)scale+(scale-1)*.5,pos.getZ()*(double)scale+(scale-1)*.5);
+            }
             if(numeric!=null){
                 int x=pos.getX()-first.key().x()*16,z=pos.getZ()-first.key().z()*16;
                 if(x>=0&&x<16&&z>=0&&z<16){

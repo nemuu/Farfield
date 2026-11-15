@@ -97,6 +97,12 @@ public class BiomeZoomSampler {
         return true;
     }
     public int cells() { return extent * extent * extent; }
+    /** Offset-table index of the quart cell containing block (x, y, z) without the zoom, or -1 outside the sampler. */
+    public int quartIndex(int x, int y, int z) {
+        int nx = (x >> 2) - minX, ny = (y >> 2) - minY, nz = (z >> 2) - minZ;
+        if (nx < 0 || nx >= extent || ny < 0 || ny >= extent || nz < 0 || nz >= extent) return -1;
+        return nx + nz * extent + ny * extent * extent;
+    }
 
     /**
      * The corner {@link #index} picks for (x, y, z), as {@code dx << 2 | dy << 1 | dz} relative to quart
