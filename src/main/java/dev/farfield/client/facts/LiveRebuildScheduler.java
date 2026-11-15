@@ -51,7 +51,32 @@ public final class LiveRebuildScheduler {
      * newer in storage) keeps waiting, re-checked every debounce period, for at most {@code nanos} after its first
      * timeout; it is then built partial as before. The arrival of the last neighbor decides it at once. 0 disables.
      */
-    public void holdPartial(long nanos){if(nanos<0)throw new IllegalArgumentException("Negative partial hold");holdNanos=nanos;}
+    public void holdPartial(long nanos){holdPartial(nanos,key->true);}
+    /**
+     * As {@link #holdPartial(long)}; a view is held only while some missing neighbour {@code mayArrive} (for example, lies
+     * inside the streaming window): one whose missing neighbours can never come is decided at its timeout as before.
+     */
+    public void holdPartial(long nanos,java.util.function.Predicate<LodNodeKey> mayArrive){
+        if(nanos<0)throw new IllegalArgumentException("Negative partial hold");holdNanos=nanos;this.mayArrive=Objects.requireNonNull(mayArrive);
+    }
+    private java.util.function.Predicate<LodNodeKey> mayArrive=key->true;
+    private long unreachableNotHeld;
+    public long unreachableNotHeld(){return unreachableNotHeld;}
+    private boolean missingMayArrive(LodNodeKey view,Decision decision){
+        for(int dy=-1;dy<=1;dy++){int y=view.y()+dy;if(!inside(y))continue;
+            for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++){
+                var at=new LodNodeKey(0,view.x()+dx,y,view.z()+dz);
+                if(!decision.cores().containsKey(at)&&mayArrive.test(at))return true;
+            }}
+        return false;
+    }
+    /** Whether the view waits for a decision (debounce, cooldown or hold). */
+    public boolean isPending(LodNodeKey view){return pending.containsKey(view);}
+    public int countPending(java.util.function.Predicate<LodNodeKey> filter){int count=0;for(var key:pending.keySet())if(filter.test(key))count++;return count;}
+    /** As {@link #countPending}, leaving out held views (already built partial, waiting only for neighbours to arrive). */
+    public int countWaiting(java.util.function.Predicate<LodNodeKey> filter){
+        int count=0;for(var key:pending.keySet())if(!holdUntil.containsKey(key)&&filter.test(key))count++;return count;
+    }
 
     public LiveRebuildScheduler(LiveCoreWindow window,int minY,int height,long timeoutNanos){this(window,minY,height,timeoutNanos,0);}
     /** {@code cooldownNanos} 0 rebuilds a complete neighborhood on every commit that touches it. */
@@ -101,7 +126,9 @@ public final class LiveRebuildScheduler {
             var decision=decide(head.key(),stored);
             if(holdNanos>0){
                 long holdEnd=holdUntil.computeIfAbsent(head.key(),key->now+holdNanos);
-                if(decision.kind()==Kind.PARTIAL&&now<holdEnd){
+                boolean reachable=decision.kind()==Kind.PARTIAL&&now<holdEnd&&missingMayArrive(head.key(),decision);
+                if(decision.kind()==Kind.PARTIAL&&now<holdEnd&&!reachable)unreachableNotHeld++;
+                if(reachable){
                     if(built!=null)eager.put(head.key(),built);
                     schedule(head.key(),Math.min(now+timeoutNanos,holdEnd));heldPartials++;continue;
                 }

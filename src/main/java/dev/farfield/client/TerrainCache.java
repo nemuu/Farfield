@@ -888,6 +888,23 @@ final class TerrainCache {
      * LOD work not yet finished for a remote session: queued and in-flight native captures, live builds, saved rebuilds and
      * results waiting to be stored (sizes read without locks; a gauge, not an exact count). -1 for another session.
      */
+    /**
+     * Unfinished work that the current view shows: on-screen L0 sections still in the saved rebuild queue or in flight
+     * (counted here), waiting in the live scheduler, queued as live builds or drawn only as previews (counted by the owner
+     * every 250 ms), plus captures not yet committed. Client thread; -1 for another session.
+     */
+    long remoteViewWork(dev.farfield.api.remote.RemoteSession token){
+        var current=session;
+        if(current==null||remoteSession==null||!remoteSession.equals(token))return -1;
+        var screen=renderer.residencyView();long count=current.viewWorkOwner+current.nativeCapture.stats().pending();
+        if(screen==null)return count+rebakeKeys.size()+pendingRebakes.size();
+        int queued=0,inFlight=0;
+        for(var key:rebakeKeys)if(key.level()==0&&screen.visible(key))queued++;
+        for(var key:pendingRebakes)if(key.level()==0&&screen.visible(key))inFlight++;
+        viewWorkClientParts="rebakeQueued="+queued+" rebakeInFlight="+inFlight+" captures="+current.nativeCapture.stats().pending();
+        return count+queued+inFlight;
+    }
+    private volatile String viewWorkClientParts="";
     long remoteOutstandingWork(dev.farfield.api.remote.RemoteSession token){
         var current=session;
         if(current==null||remoteSession==null||!remoteSession.equals(token))return -1;
@@ -2180,7 +2197,11 @@ final class TerrainCache {
     private dev.farfield.client.facts.LiveRebuildScheduler liveScheduler(Session current){
         if(current.liveScheduler==null){current.liveScheduler=new dev.farfield.client.facts.LiveRebuildScheduler(current.liveWindow,current.minY,current.height,
                 LIVE_DEBOUNCE_NANOS,LIVE_COOLDOWN?LIVE_DEBOUNCE_NANOS:0);current.liveScheduler.previewEager(PREVIEW_EAGER);
-            current.liveScheduler.holdPartial(LIVE_HOLD_PARTIAL_NANOS);}
+            // A section arrives only if its column is ingested, which needs the column's whole halo inside the streaming
+            // window: the window's outermost ring never is. A view missing only such sections is not held for them.
+            current.liveScheduler.holdPartial(LIVE_HOLD_PARTIAL_NANOS,key->{var window=current.window;if(window==null)return true;
+                for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++)if(!window.includes(new LodNodeKey(0,key.x()+dx,key.y(),key.z()+dz)))return false;
+                return true;});}
         return current.liveScheduler;
     }
     /** I/O owner. Built neighborhoods wait in a distance-ordered queue; the rest fall back or drop. */
@@ -2390,6 +2411,19 @@ final class TerrainCache {
     private void liveTurn(){
         var current=session;
         if(!LIVE_REBUILD||current==null||current.cancelled||current.liveScheduler==null)return;
+        long started=System.nanoTime();
+        if(started-current.viewWorkCounted>250_000_000L){
+            current.viewWorkCounted=started;var screen=liveScreen;
+            // On-screen sections whose live build is still waiting (debounce, not a hold for neighbours that have not
+            // arrived), queued or only a preview.
+            java.util.function.Predicate<LodNodeKey> onScreen=key->key.level()==0&&screen!=null&&screen.visible(key);
+            int scheduled=current.liveScheduler.countWaiting(onScreen),ready=current.liveReady.count(onScreen),previews=0;
+            for(var key:current.previewOnly.keySet())if(onScreen.test(key))previews++;
+            // Coarse ancestors are needed to reach the L0 below them: on-screen ones still dirty count.
+            int coarse=0;if(screen!=null)for(var key:current.idDirty.keySet())if(screen.visible(key))coarse++;
+            coarse+=current.idCoarseBuilding;
+            current.viewWorkOwner=scheduled+ready+previews+coarse;current.viewWorkParts="scheduled="+scheduled+" liveReady="+ready+" previews="+previews+" coarse="+coarse;
+        }
         var fallbacks=new ArrayList<LodNodeKey>();
         try{acceptLive(current,current.liveScheduler.expired(System.nanoTime(),256,storedRevisions(current)),fallbacks);}
         catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot decide live rebuilds",error);}
@@ -4622,7 +4656,8 @@ final class TerrainCache {
                 if(session!=null){result.put("warmStatesPending",session.warmStates.size());result.put("warmBiomesPending",session.warmBiomes.size());}}
             if(session!=null&&session.liveScheduler!=null){result.put("liveEagerBuilds",session.liveScheduler.eagerBuilds());result.put("liveUnchangedRefreshes",session.liveScheduler.unchangedRefreshes());
                 result.put("liveCooldownDeferred",session.liveScheduler.cooldownDeferred());
-                if(LIVE_HOLD_PARTIAL_NANOS>0)result.put("liveHold","held="+session.liveScheduler.heldPartials()+" expiredPartial="+session.liveScheduler.holdExpired()+" holding="+session.liveScheduler.holding());}
+                if(LIVE_HOLD_PARTIAL_NANOS>0)result.put("liveHold","held="+session.liveScheduler.heldPartials()+" expiredPartial="+session.liveScheduler.holdExpired()+" holding="+session.liveScheduler.holding()+" unreachableNotHeld="+session.liveScheduler.unreachableNotHeld());
+                result.put("viewWorkOwner",session.viewWorkOwner);result.put("viewWorkParts",session.viewWorkParts+" "+viewWorkClientParts);}
             if(session!=null){result.put("liveWindowBytes",session.liveWindow.bytes());result.put("liveWindowCores",session.liveWindow.size());result.put("liveWindowEvictions",session.liveWindow.evictions());
                 result.put("livePending",session.liveScheduler==null?0:session.liveScheduler.pending());result.put("liveReady",session.liveReady.size());}
         }result.put("loadOverflowBatches",loadOverflowBatches);
@@ -5262,6 +5297,8 @@ final class TerrainCache {
         final ConcurrentHashMap<LodNodeKey,EarlyMesh> earlyMeshes=new ConcurrentHashMap<>();
         /** Owner: views whose queued decision is an eager preview, by neighbourhood stamp. */
         final HashMap<LodNodeKey,Long> previewOnly=new HashMap<>();
+        /** Owner, every 250 ms: on-screen L0 views not finished on the live side (see remoteViewWork). */
+        volatile int viewWorkOwner;long viewWorkCounted;volatile String viewWorkParts="";
         final dev.farfield.lod.selection.ActiveRebuilds<LodNodeKey> activeRebuilds=new dev.farfield.lod.selection.ActiveRebuilds<>();
         final java.util.concurrent.atomic.AtomicLong supersededRebuilds=new java.util.concurrent.atomic.AtomicLong();
         volatile long rebuildCommitBatches;

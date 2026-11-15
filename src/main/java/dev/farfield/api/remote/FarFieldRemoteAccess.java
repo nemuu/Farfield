@@ -42,6 +42,8 @@ public final class FarFieldRemoteAccess {
     public static boolean coreIntakeReady(RemoteSession session){return FarFieldClient.remoteCoreIntakeReady(session);}
     /** Unfinished LOD work for this session (queued and in-flight captures, builds and stores); -1 when it is not current. */
     public static long outstandingWork(RemoteSession session){return FarFieldClient.remoteOutstandingWork(session);}
+    /** Unfinished work for sections the current view shows; -1 when the session is not current. */
+    public static long viewWork(RemoteSession session){return FarFieldClient.remoteViewWork(session);}
     public static CompletableFuture<RemoteCommitResult> offerCoarse(RemoteSession session,RemoteCoarseBatch batch){return FarFieldClient.offerRemoteCoarse(session,batch);}
     /** Opt-in display estimates. Never authoritative facts or ordinary coarse records. */
     public static CompletableFuture<RemoteCommitResult> offerPreview(RemoteSession session,RemoteCoarseBatch batch){return FarFieldClient.offerRemotePreview(session,batch);}

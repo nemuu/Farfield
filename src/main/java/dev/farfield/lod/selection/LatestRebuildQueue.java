@@ -14,6 +14,8 @@ public final class LatestRebuildQueue<T> {
     private long sequence;
     public LatestRebuildQueue(int capacity){if(capacity<1)throw new IllegalArgumentException("Positive capacity required");this.capacity=capacity;}
     public int size(){return entries.size();}
+    public boolean contains(LodNodeKey key){return entries.containsKey(key);}
+    public int count(java.util.function.Predicate<LodNodeKey> filter){int count=0;for(var key:entries.keySet())if(filter.test(key))count++;return count;}
     public boolean isEmpty(){return entries.isEmpty();}
     /** Returns displaced work, whose durable source must be rediscovered by the caller. */
     public Request<T> put(LodNodeKey key,T value,long priority,long now){
