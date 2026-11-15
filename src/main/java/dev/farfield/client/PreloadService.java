@@ -99,13 +99,17 @@ final class PreloadService implements AutoCloseable {
                 var desired=cuts.desired();var streaming=cuts.streaming();var coarse=cuts.coarse();
                 if(desired!=previousDesired||streaming!=previousStreaming||coarse!=coarseMetadata)selectionBuilds++;
                 var coverageChanged=new HashSet<LodNodeKey>();
-                var oldCut=coverageCut;boolean cutChanged=!cut.equals(oldCut);
+                // One diff of the cut, replayed in emission order by both consumers below (it was computed twice, after
+                // a separate equals over the whole cut).
+                var oldCut=coverageCut;var cutDelta=new ArrayList<LodNodeKey>();var cutPresent=new java.util.BitSet();
+                if(cut!=oldCut)HierarchySelector.changes(oldCut,cut,(node,present)->{if(present)cutPresent.set(cutDelta.size());cutDelta.add(node);});
+                boolean cutChanged=!cutDelta.isEmpty();
                 if(cutChanged){
-                    HierarchySelector.changes(coverageCut,cut,(node,present)->{
-                        long amount=node.volumeSections()*(present?1:-1);
+                    for(int i=0;i<cutDelta.size();i++){
+                        var node=cutDelta.get(i);long amount=node.volumeSections()*(cutPresent.get(i)?1:-1);
                         for(var ancestor=node;ancestor.level()<maxLevel;){ancestor=ancestor.parent();long value=cutCoverage.addTo(ancestor,amount)+amount;
                             if(value==0)cutCoverage.removeLong(ancestor);coverageChanged.add(ancestor);}
-                    });
+                    }
                     coverageCut=Set.copyOf(cut);
                 }
                 var bootstrapChanged=new HashSet<LodNodeKey>();
@@ -113,11 +117,11 @@ final class PreloadService implements AutoCloseable {
                 for(var key:coverageChanged)if(coarse.contains(key))updateBootstrap(key,coarse,cut,bootstrapChanged);
                 // A direct cut ancestor can cover a coarse node without changing its descendant-volume counter.
                 if(cutChanged){
-                    HierarchySelector.changes(oldCut,cut,(key,present)->{
+                    for(var key:cutDelta){
                         if(coarse.contains(key))updateBootstrap(key,coarse,cut,bootstrapChanged);
                         // Coarse roots below a retained cut ancestor are uncommon, but must all be discharged.
                         if(key.level()>0)HierarchySelector.forEachUnder(coarse,key,node->updateBootstrap(node,coarse,cut,bootstrapChanged));
-                    });
+                    }
                 }
                 Set<LodNodeKey> bootstrap=bootstrapChanged.isEmpty()?previousBootstrap:Set.copyOf(bootstrapMetadata);
                 if(candidatesReset){
