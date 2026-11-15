@@ -15,6 +15,8 @@ public final class VerifiedSources<K> {
         if(requested||online.containsKey(key)){sweep.remove(key);online.put(key,stamp);trim(online,onlineLimit);}
         else{sweep.put(key,stamp);trim(sweep,sweepLimit);}
     }
+    /** Membership without promoting a sweep receipt. */
+    public boolean contains(K key){return online.containsKey(key)||sweep.containsKey(key);}
     public boolean current(K key,Stamp value){return online.get(key)==value||sweep.get(key)==value;}
     public void remove(K key){online.remove(key);sweep.remove(key);}
     public void clear(){online.clear();sweep.clear();}

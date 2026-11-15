@@ -170,6 +170,13 @@ public final class Packets {
         public Type<Offer> type(){return TYPE;}
     }
     /** NEED=0, HAVE=1 (durable native cache), RETRY=2. Receipts address one negotiated transfer. */
+    /** The client finished the work for every column it accepted so far ({@code accepted} of them). */
+    public record ViewReady(UUID nonce,long accepted) implements CustomPacketPayload {
+        public static final Type<ViewReady> TYPE=Packets.type("view_ready_v1");
+        public static final StreamCodec<FriendlyByteBuf,ViewReady> CODEC=StreamCodec.ofMember((p,b)->{b.writeUUID(p.nonce);b.writeVarLong(p.accepted);},b->new ViewReady(b.readUUID(),b.readVarLong()));
+        public ViewReady { if(accepted<0)throw new IllegalArgumentException("Invalid view readiness"); }
+        public Type<ViewReady> type(){return TYPE;}
+    }
     public record Receipt(UUID nonce,long transfer,int result) implements CustomPacketPayload {
         public static final Type<Receipt> TYPE=Packets.type("receipt");
         public static final StreamCodec<FriendlyByteBuf,Receipt> CODEC=StreamCodec.ofMember((p,b)->{b.writeUUID(p.nonce);b.writeLong(p.transfer);b.writeByte(p.result);},b->new Receipt(b.readUUID(),b.readLong(),b.readUnsignedByte()));

@@ -7,7 +7,7 @@ import java.util.concurrent.*;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
-/** Serial I/O owner. A completion means the atomic file replacement is durable. */
+/** Serial I/O owner. A completion means the atomic file replacement is visible (durable only with farfield.server.cacheFsync). */
 public final class ColumnWriteback {
     private static final int MAX_PENDING=16;
     private static final long MAX_BYTES=64L*1024*1024;

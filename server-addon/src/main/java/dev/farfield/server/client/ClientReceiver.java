@@ -29,6 +29,33 @@ public final class ClientReceiver {
     private static final java.lang.reflect.Method DETAIL_MISSING_SECTIONS=optionalMethod("missingDetailColumnSections",RemoteSession.class,int.class,int.class);
     private static final java.lang.reflect.Method OFFER_MISSING=optionalMethod("offerMissing",RemoteSession.class,RemoteFactsBatch.class);
     private static final java.lang.reflect.Method DETAIL_SECTIONS=optionalMethod("detailSourceSections",RemoteSession.class);
+    private static final java.lang.reflect.Method OUTSTANDING=optionalMethod("outstandingWork",RemoteSession.class);
+    /** Unfinished work for on-screen sections (newer FarField); preferred over the global outstanding work. */
+    private static final java.lang.reflect.Method VIEW_WORK=optionalMethod("viewWork",RemoteSession.class);
+    /**
+     * Unfinished LOD work at or below this counts as finished (farfield.server.viewReadyWork). With the on-screen gauge
+     * (viewWork) the default is 256: after the view is complete about 30-170 on-screen views keep cycling through the live
+     * debounce (near-player terrain keeps changing), while the backlog just before is several thousand.
+     */
+    private static final long READY_WORK=Math.max(0,Long.getLong("farfield.server.viewReadyWork",VIEW_WORK!=null?256L:64L));
+    private static final int READY_QUEUED=8;
+    /**
+     * farfield.server.viewReadySeconds (default 10): how long intake and LOD work must stay idle before the client reports
+     * the view finished. At 2 s the report came while a few on-screen builds were still settling, and once the gate
+     * opened they waited behind the rest of the window for about a minute.
+     */
+    private static final int READY_TICKS=Math.clamp(Integer.getInteger("farfield.server.viewReadySeconds",10),1,120)*20;
+    private static final boolean VIEW_READY_TRACE=Boolean.getBoolean("farfield.server.viewReadyTrace");
+    private static final java.lang.reflect.Method OFFER_CORES=optionalMethod("offerCores",RemoteSession.class,int.class,int.class,List.class);
+    private static final java.lang.reflect.Method CORE_INTAKE_READY=optionalMethod("coreIntakeReady",RemoteSession.class);
+    /**
+     * Received columns enter the client's native intake as section cores (farfield.server.coreIntake, default on when the
+     * core API exists). Assembling halo fact pages cost ~1.8 ms per section on three threads plus a serial commit, and a
+     * column waited for all eight neighbours; cores need no halo and cost tens of microseconds per section.
+     */
+    static final boolean CORE_INTAKE=OFFER_CORES!=null&&!"false".equalsIgnoreCase(System.getProperty("farfield.server.coreIntake"));
+    private static final int CORE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.server.coreInFlight",32)),
+            CORE_PER_TICK=Math.max(1,Integer.getInteger("farfield.server.corePerTick",24));
     private static java.lang.reflect.Method optionalMethod(String name,Class<?>... parameters){
         try{return FarFieldRemoteAccess.class.getMethod(name,parameters);}catch(NoSuchMethodException olderApi){return null;}
     }
@@ -48,7 +75,7 @@ public final class ClientReceiver {
         catch(NoSuchMethodException olderApi){return null;}
     }
     private final ColumnWriteback cacheWrites=new ColumnWriteback(error->FarFieldServer.LOGGER.warn("Remote cache maintenance failed",error));
-    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",dev.farfield.server.FastDefaults.supply()?40:8,cacheWrites,()->false);
+    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-remote-decode",dev.farfield.server.FastDefaults.supply()?160:8,cacheWrites,()->false);
     /**
      * Fast supply: section assembly (fact pages, content hashes) runs on these threads, while the one I/O worker keeps
      * cache reads, decoding and writes. A work's slices still run one at a time; its sources are confined to them.
@@ -64,6 +91,15 @@ public final class ClientReceiver {
     private int requestedRadius=-1;
     private int assemblyAllowance;
     private long tick,lastHello,nativeColumns,cacheHits,committedSections,localDeferrals,cacheRepairs,errors;
+    private volatile long verifiedOnly;
+    /**
+     * farfield.server.heldReceivedMiB (default 64, 0 disables): received columns stay in the read
+     * cache, up to this budget, until intake reads them (~30 s later), instead of being read back from the client cache
+     * file. With the verify-only receipt: transfer threads 0.90 -> 0.66 cores, view complete ~135 -> ~120 s.
+     */
+    private static final long HELD_BYTES=Math.max(0,Long.getLong("farfield.server.heldReceivedMiB",64L))*1024*1024;
+    private static final boolean HELD_RECEIVED=HELD_BYTES>0;
+    private static final long HELD_TTL_NANOS=180_000_000_000L;
     public static volatile String diagnostics="inactive";
 
     public void tick(){
@@ -73,7 +109,7 @@ public final class ClientReceiver {
         drainCompletions();
         if(mc.level==null||mc.player==null||mc.getConnection()==null){helloLevel=null;requestedRadius=-1;return;}
         var config=dev.farfield.client.FarFieldClient.currentConfig();
-        int desired=config.enabled()||config.captureEnabled()?Math.clamp(config.distanceChunks(),2,2048):0;
+        int desired=dev.farfield.server.StreamRadius.request(config.enabled()||config.captureEnabled(),config.effectiveDistanceChunks(mc.options.getEffectiveRenderDistance()));
         if(requestedRadius!=desired&&state!=null)close();
         boolean replay=state!=null&&state.coarse!=null&&state.coarse.needsReplay()&&tick-lastHello>=120;
         if((helloLevel!=mc.level||requestedRadius!=desired||state==null&&desired>0&&tick-lastHello>200||replay)&&mc.getConnection().hasChannel(Packets.Hello.TYPE)){
@@ -85,20 +121,46 @@ public final class ClientReceiver {
         var s=state;if(s==null||s.files==null)return;
         hints(s);
         demand(s);
+        viewReady(s);
         restoreCached(s);
         detailRecovery(s);
         advance(mc,s);
         if(s.coarse!=null)s.coarse.frame();
         if(tick%100==0){diagnostics="nativeColumns="+nativeColumns+", cacheHits="+cacheHits+", committedSections="+committedSections+", pending="+(s.pending.size()+s.frontier.size()+s.refresh.size()+s.edits.size())+", frontier="+s.frontier.size()+", continuations="+s.resumes.size()+", localDeferrals="+localDeferrals+", cacheRepairs="+cacheRepairs+", errors="+errors+", wireInFlight="+receivePool.used()+", wirePeak="+receivePool.peak();
             diagnostics+=", "+s.budget.status()+", eligibleEdits="+s.editReadiness.lastReady();
-            if(s.reads!=null)diagnostics+=", snapshotHits="+s.reads.hits()+", snapshotMisses="+s.reads.misses()+", snapshotBytes="+s.reads.bytes();
+            if(s.reads!=null)diagnostics+=", snapshotHits="+s.reads.hits()+", snapshotMisses="+s.reads.misses()+", snapshotBytes="+s.reads.bytes()+", heldReceived="+s.reads.remembered()+", verifiedOnly="+verifiedOnly;
             diagnostics+=", refreshMerged="+s.refreshWindow.merged()+", unchangedHalos="+s.unchangedHalos+", resumedUnchangedHalos="+s.resumedUnchangedHalos+", fusedPrepareBatches="+s.fusedPrepareBatches;
             diagnostics+=", sharedPageHits="+s.pages.hits()+", sharedPageMisses="+s.pages.misses()+", sharedPageBytes="+s.pages.bytes();
             diagnostics+=", recoveryColumns="+s.recoveryColumns+", recoverySections="+s.recoverySectionsDone;
             diagnostics+=", detailDemandColumns="+s.detailSections.size();
+            if(CORE_INTAKE)diagnostics+=", coreInFlight="+s.coreInFlight.size()+", coreColumns="+s.coreColumns+", coreRetries="+s.coreRetries;
             if(s.coarse!=null)diagnostics+=", "+s.coarse.status();
             if(Boolean.getBoolean("farfield.server.diagnostics"))FarFieldServer.LOGGER.info("FarField remote: {}",diagnostics);}
+        if(TRACE&&tick%1200==0)logReceiveTrace();
     }
+    /**
+     * Every 10 ticks: once intake has nothing queued or in flight and the LOD side is nearly idle for READY_TICKS, tell the
+     * server how many columns this client has accepted and finished, so a view gate can open (Packets.ViewReady).
+     */
+    private void viewReady(State s){
+        var gauge=VIEW_WORK!=null?VIEW_WORK:OUTSTANDING;
+        if(gauge==null||tick%10!=0||!s.connection.hasChannel(Packets.ViewReady.TYPE))return;
+        long work;try{work=(Long)gauge.invoke(null,s.token);}catch(ReflectiveOperationException|ClassCastException failure){return;}
+        // Queued keys count only for columns accepted in this session: the rest (beyond a view gate's edge) wait for data.
+        // The frontier lane keeps columns it cannot start yet (their halo is missing); it only counts while it moves.
+        int queued=receivedQueued(s,s.pending)+receivedQueued(s,s.refresh)+receivedQueued(s,s.edits);
+        boolean frontierStill=s.frontier.size()==s.lastFrontier;s.lastFrontier=s.frontier.size();
+        boolean idle=work>=0&&work<=READY_WORK&&queued<=READY_QUEUED&&frontierStill&&s.incoming.isEmpty()&&s.resumes.isEmpty()&&s.coreInFlight.isEmpty();
+        if(VIEW_READY_TRACE&&tick%200==0)FarFieldServer.LOGGER.info("FarField view readiness work={} queuedReceived={} pending={} frontier={} refresh={} edits={} incoming={} resumes={} coreInFlight={} accepted={} sent={}",
+                work,queued,s.pending.size(),s.frontier.size(),s.refresh.size(),s.edits.size(),s.incoming.size(),s.resumes.size(),s.coreInFlight.size(),s.received+s.validatedCache,s.readySent);
+        if(!idle){s.idleSince=-1;return;}
+        if(s.idleSince<0)s.idleSince=tick;
+        long accepted=s.received+s.validatedCache;
+        if(tick-s.idleSince<READY_TICKS||accepted==s.readySent&&tick-s.readyTick<100)return;
+        s.readySent=accepted;s.readyTick=tick;
+        ClientPacketDistributor.sendToServer(new Packets.ViewReady(s.world.nonce(),accepted));
+    }
+    private static int receivedQueued(State s,Set<Long> keys){int count=0;for(long key:keys)if(s.acceptedKeys.contains(key))count++;return count;}
     private void demand(State s){
         if(tick-s.lastDemandTick<5||!s.connection.hasChannel(Packets.ViewDemand.TYPE))return;
         var renderer=dev.farfield.client.FarFieldClient.debugRenderer();var view=renderer==null?null:renderer.residencyView();
@@ -191,7 +253,7 @@ public final class ClientReceiver {
         var mc=Minecraft.getInstance();
         if(state!=null&&(state.level!=mc.level||state.connection!=mc.getConnection()))close();
         var config=dev.farfield.client.FarFieldClient.currentConfig();
-        int desired=config.enabled()||config.captureEnabled()?Math.clamp(config.distanceChunks(),2,2048):0;
+        int desired=dev.farfield.server.StreamRadius.request(config.enabled()||config.captureEnabled(),config.effectiveDistanceChunks(mc.options.getEffectiveRenderDistance()));
         if(state!=null&&requestedRadius!=desired)close();
         boolean completed=drainCompletions();
         var s=state;
@@ -214,12 +276,13 @@ public final class ClientReceiver {
             s.reuse.removeIf(k->outside(s,k));
             s.resumes.keySet().removeIf(k->outside(s,k));
             s.recoverySections.keySet().removeIf(k->outside(s,k));
-            s.cachedNative.removeIf(k->outside(s,k));s.detailSections.keySet().removeIf(k->outside(s,k));
+            s.cachedNative.removeIf(k->outside(s,k));s.acceptedKeys.removeIf(k->outside(s,k));s.detailSections.keySet().removeIf(k->outside(s,k));
             s.sourceRepairs.removeIf(k->outside(s,k));
             s.cachedRestore.removeIf(k->outside(s,k));
             s.refreshWindow.removeIf(k->outside(s,k));
             for(var in:List.copyOf(s.incoming.values()))if(outside(s,ChunkPos.pack(in.offer.x(),in.offer.z())))reject(s,in);
         }
+        if(CORE_INTAKE){admitCores(mc,s);return;}
         for(var track:s.tracks)if(track.work!=null){var work=track.work;for(var batch:work.window.batches()){
             if(track.offers>=AssemblyWindow.CAPACITY)break;
             if(!batch.offered&&!batch.done&&tick>=batch.retryAt)commit(s,track,work,batch);
@@ -302,7 +365,7 @@ public final class ClientReceiver {
             var cache=mc.gameDirectory.toPath().resolve("farfield-server-cache").resolve(ColumnCodec.hash((identity.sourceKey()+":"+world.dimension()+":"+world.zoomSeed()+":"+world.minY()+":"+world.height()).getBytes(StandardCharsets.UTF_8)));
             if(world.radius()>64)s.coarse=new CoarseReceiver(world,token,cache,s.window);
             submit(s,()->{var files=new ColumnFiles(cache,256L*1024*1024);cacheWrites.watch(files);complete(s,()->{
-                s.files=files;s.reads=new ColumnReadCache(files,8L*1024*1024,512);FarFieldServer.LOGGER.info("FarField remote world ready {}",world.dimension());
+                s.files=files;s.reads=HELD_RECEIVED?new ColumnReadCache(files,HELD_BYTES,32768):new ColumnReadCache(files,8L*1024*1024,512);FarFieldServer.LOGGER.info("FarField remote world ready {}",world.dimension());
                 var waiting=List.copyOf(s.earlyOffers);s.earlyOffers.clear();for(var offer:waiting)receiveOffer(s,offer);
             });},()->close());
         }catch(RuntimeException error){errors++;FarFieldServer.LOGGER.warn("Cannot open remote world",error);}
@@ -365,7 +428,18 @@ public final class ClientReceiver {
         if(in.offset!=in.bytes.length)return;
         byte[] data=in.bytes;in.bytes=null;
         submit(s,in,()->{
-            var encoded=new ColumnCodec.Encoded(in.offer.hash(),in.offer.rawBytes(),data);var decoded=s.decoded.decode(encoded);validate(s,in.offer,decoded);
+            var encoded=new ColumnCodec.Encoded(in.offer.hash(),in.offer.rawBytes(),data);
+            if(s.files.contentStamp(s.world.dimension(),in.offer.x(),in.offer.z())==0){
+                // No cached predecessor (the file index is authoritative): nothing to compare, so only the bytes and
+                // header are checked here; intake decodes the sections in full before using them.
+                var header=ColumnCodec.verify(encoded);
+                if(header.x()!=in.offer.x()||header.z()!=in.offer.z()||header.minY()!=s.world.minY()||header.height()!=s.world.height()||header.sky()!=s.world.sky())
+                    throw new IOException("Column belongs to a different world/coordinate");
+                verifiedOnly++;in.changedSections=Set.of();in.terrainChanged=false;
+                persist(s,in,new VersionedColumn(in.offer.revision(),encoded),()->nativeColumns++);
+                return;
+            }
+            var decoded=s.decoded.decode(encoded);validate(s,in.offer,decoded);
             var previous=s.files.read(s.world.dimension(),decoded.x,decoded.z);
             if(previous!=null&&(previous.revision()>in.offer.revision()||previous.revision()==in.offer.revision()&&!previous.data().hash().equals(encoded.hash())))throw new IOException("Non-monotonic native cache");
             in.changedSections=previous==null?Set.of():decoded.changedSections(s.decoded.decode(previous.data()));
@@ -376,7 +450,10 @@ public final class ClientReceiver {
     private void persist(State s,Incoming in,VersionedColumn column,Runnable acceptedCount){
         var held=in.lease.retain();
         cacheWrites.enqueue(s.files,s.world.dimension(),in.offer.x(),in.offer.z(),column,()->!s.closed&&!in.cancelled)
-                .whenComplete((ignored,error)->{try{complete(s,()->{
+                .whenComplete((ignored,error)->{try{
+                    // On the I/O owner right after the write: intake reads this column again ~30 s later.
+                    if(error==null&&HELD_RECEIVED&&!s.closed)s.reads.remember(s.world.dimension(),in.offer.x(),in.offer.z(),column,HELD_TTL_NANOS);
+                    complete(s,()->{
                     if(!current(s,in))return;
                     if(error!=null){errors++;FarFieldServer.LOGGER.warn("Remote cache write failed",error);reject(s,in);}
                     else{acceptedCount.run();accepted(s,in);}
@@ -384,18 +461,22 @@ public final class ClientReceiver {
     }
     private void accepted(State s,Incoming in){
         if(!current(s,in))return;s.incoming.remove(in.offer.transfer());in.lease.close();receipt(s,in.offer,1);
-        s.cachedNative.add(ChunkPos.pack(in.offer.x(),in.offer.z()));
+        if(TRACE&&CORE_INTAKE){if(s.receivedAt.size()>65536)s.receivedAt.clear();s.receivedAt.put(ChunkPos.pack(in.offer.x(),in.offer.z()),System.nanoTime());}
+        s.cachedNative.add(ChunkPos.pack(in.offer.x(),in.offer.z()));s.acceptedKeys.add(ChunkPos.pack(in.offer.x(),in.offer.z()));
         s.sourceRepairs.received(ChunkPos.pack(in.offer.x(),in.offer.z()));
         if(in.cacheHit)s.validatedCache++;else s.received++;
         if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField remote native nonce={} x={} z={} revision={} terrainChanged={}",
                 s.world.nonce(),in.offer.x(),in.offer.z(),in.offer.revision(),in.terrainChanged);
         if(in.terrainChanged)s.editReadiness.invalidate();
         // The edited center is first; the eight neighboring fact halos remain required updates.
-        for(int index=0;index<9;index++){
+        // Cores need only the column itself; fact pages also rebuild the eight neighbours' halos.
+        for(int index=0;index<(CORE_INTAKE?1:9);index++){
             int slot=index==0?4:index<=4?index-1:index;
             int dx=slot%3-1,dz=slot/3-1;long key=ChunkPos.pack(in.offer.x()+dx,in.offer.z()+dz);if(!outsideCenter(s,key)){
             // A current source offer is ordinary validation/update work, not a stale-cache recovery hint.
             s.recoverySections.remove(key);
+            // A column deferred for a missing halo neighbour is due again once new data arrives here.
+            if(in.newCoverage||in.terrainChanged)s.retry.remove(key);
             if(in.terrainChanged){
                 s.refreshWindow.remove(key);
                 s.pending.remove(key);s.frontier.remove(key);s.refresh.remove(key);s.edits.add(key);
@@ -477,6 +558,84 @@ public final class ClientReceiver {
         // One pre-authorized slice avoids a prepare -> owner -> worker round trip.
         var first=ticket==null?null:assembleRange(s,work,work.cursor,ticket.reserved,ticket.lease);
         return new Prepared(work,proof,false,false,continuing&&resume.version!=version,first);
+    }
+    /** Owner thread: start reading received columns as cores, edits first, then by distance and view priority. */
+    private void admitCores(Minecraft mc,State s){
+        if(s.coreTick!=tick){s.coreTick=tick;s.coreStarted=0;}
+        // Received columns stay in the raw cache while the client's build backlog drains.
+        if(CORE_INTAKE_READY!=null)try{if(!(Boolean)CORE_INTAKE_READY.invoke(null,s.token))return;}
+        catch(ReflectiveOperationException error){throw new IllegalStateException("Remote core intake API failed",error);}
+        var projection=s.lastDemand==null?null:s.lastDemand.project(1);
+        java.util.function.LongToDoubleFunction score=k->{
+            long dx=(long)ChunkPos.getX(k)-s.x,dz=(long)ChunkPos.getZ(k)-s.z;double distance=Math.hypot(dx,dz);
+            if(projection==null||Boolean.getBoolean("farfield.disableColumnPriority"))return distance;
+            return (1+distance)/projection.columnFactor(ChunkPos.getX(k),ChunkPos.getZ(k),s.x,s.z,distance);
+        };
+        for(var queue:List.of(s.edits,s.frontier,s.pending,s.refresh)){
+            if(queue.isEmpty())continue;
+            for(long key:ColumnAdmission.candidates(queue,s.laneAdmissions.getOrDefault(queue,0L),queue==s.edits?k->0:score,s.detailSections.keySet())){
+                if(s.coreInFlight.size()>=CORE_IN_FLIGHT||s.coreStarted>=CORE_PER_TICK)return;
+                if(outside(s,key)){queue.remove(key);continue;}
+                if(s.coreInFlight.contains(key)||s.retry.getOrDefault(key,0L)>tick
+                        ||queue==s.refresh&&!s.refreshWindow.ready(key,tick)){ColumnAdmission.rotate(queue,key);continue;}
+                int x=ChunkPos.getX(key),z=ChunkPos.getZ(key);
+                if(mc.level.getChunkSource().hasChunk(x,z)){s.retry.put(key,tick+100);ColumnAdmission.rotate(queue,key);continue;}
+                long epoch=columnEpoch(s,key);
+                if(COLUMN_EPOCH!=null&&epoch==0){s.retry.put(key,tick+5);ColumnAdmission.rotate(queue,key);continue;}
+                startCore(s,queue,key,epoch);s.coreStarted++;
+            }
+        }
+    }
+    /** Read the cached column (I/O worker), convert it to cores (assembly pool), offer on the owner thread. */
+    private void startCore(State s,LinkedHashSet<Long> origin,long key,long epoch){
+        origin.remove(key);s.laneAdmissions.merge(origin,1L,Long::sum);
+        if(origin==s.edits)s.editReadiness.invalidate();
+        s.refreshWindow.remove(key);s.priorities.remove(key);s.coreInFlight.add(key);
+        if(TRACE){if(s.startedAt.size()>65536)s.startedAt.clear();s.startedAt.put(key,System.nanoTime());}
+        int x=ChunkPos.getX(key),z=ChunkPos.getZ(key);
+        Runnable failed=()->{s.coreInFlight.remove(key);if(!outside(s,key)){s.retry.put(key,tick+20);origin.add(key);}};
+        submit(s,()->{
+            VersionedColumn stored;
+            try{stored=s.reads.read(s.world.dimension(),x,z,value->{
+                var decoded=s.decoded.decode(value.data());
+                if(decoded.x!=x||decoded.z!=z||decoded.minY!=s.world.minY()||decoded.height!=s.world.height()||decoded.sky!=s.world.sky())throw new IOException("Invalid cached column");
+            });}
+            catch(IOException|IllegalArgumentException corrupt){s.files.discard(s.world.dimension(),x,z);stored=null;}
+            if(stored==null){complete(s,()->missingCore(s,key));return;}
+            var column=s.decoded.decode(stored.data());long revision=stored.revision();
+            submitCpu(s,()->{
+                var cores=CoreColumns.snapshots(column,s.world.zoomSeed());
+                complete(s,()->offerCores(s,origin,key,epoch,revision,cores));
+            },failed,()->{});
+        },failed);
+    }
+    private void missingCore(State s,long key){
+        s.coreInFlight.remove(key);s.cachedNative.remove(key);
+        if(!outside(s,key)&&!s.sourceRepairs.missing(key)){s.pending.add(key);s.retry.put(key,tick+200);}
+    }
+    private void offerCores(State s,LinkedHashSet<Long> origin,long key,long epoch,long revision,List<dev.farfield.client.facts.NativeSectionSnapshot> cores){
+        s.coreInFlight.remove(key);
+        if(outside(s,key))return;
+        if(!currentEpoch(s,key,epoch)){origin.add(key);s.retry.put(key,tick+5);return;}
+        RemoteCommitResult.Status status;
+        try{status=(RemoteCommitResult.Status)OFFER_CORES.invoke(null,s.token,ChunkPos.getX(key),ChunkPos.getZ(key),cores);}
+        catch(ReflectiveOperationException error){throw new IllegalStateException("Remote core intake API failed",error);}
+        switch(status){
+            case COMMITTED -> {
+                committedSections+=cores.size();s.finishedSections+=cores.size();s.finishedColumns++;s.coreColumns++;
+                if(TRACE){
+                    long now=System.nanoTime();Long received=s.receivedAt.remove(key),started=s.startedAt.remove(key);
+                    if(started!=null){RECEIVE_TRACE[1].add(now-started);if(received!=null&&received<=started)RECEIVE_TRACE[0].add(started-received);}
+                }
+                s.applied.put(key,revision);s.recoverySections.remove(key);s.reuse.started(key);
+                if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField remote committed nonce={} x={} z={} revision={} sections={}",
+                        s.world.nonce(),ChunkPos.getX(key),ChunkPos.getZ(key),revision,cores.size());
+            }
+            case LOCAL_PRIORITY -> {localDeferrals++;s.retry.put(key,tick+100);origin.add(key);}
+            case RETRY -> {s.coreRetries++;s.retry.put(key,tick+2);origin.add(key);}
+            case STALE_SESSION -> close();
+            default -> {s.retry.put(key,tick+20);origin.add(key);}
+        }
     }
     private void acceptPrepared(State s,Track track,long key,Set<Integer> priority,long applied,AssemblyReuse.Proof appliedProof,long epoch,Prepared prepared,AssemblyTicket ticket){
         track.assembling=false;finishTicket(s,ticket,prepared.first);
@@ -609,7 +768,25 @@ public final class ClientReceiver {
     }
     private static boolean outside(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),true);}
     private static boolean outsideCenter(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),false);}
-    private void close(){dev.farfield.client.monitor.SeedPreviewStatus.publish(dev.farfield.client.monitor.SeedPreviewStatus.State.UNAVAILABLE);var old=state;state=null;if(old!=null){old.closed=true;old.pages.close();for(var track:old.tracks)if(track.work!=null)track.work.window.close();for(var in:List.copyOf(old.incoming.values()))reject(old,in);old.earlyOffers.clear();if(old.coarse!=null)old.coarse.close();FarFieldRemoteAccess.close(old.token);}diagnostics="inactive";}
+    /**
+     * -Dfarfield.displayTrace=true: per received column, the wait from arrival in the client cache until core intake
+     * starts it (queues and intake bounds), and from that start to its cores entering the client pipeline (cache read,
+     * decode, conversion, owner hand-off). Logged every minute and when the session closes.
+     */
+    private static final boolean TRACE=Boolean.getBoolean("farfield.displayTrace");
+    private static final TraceGap[] RECEIVE_TRACE={new TraceGap(),new TraceGap()};
+    private static void logReceiveTrace(){
+        FarFieldServer.LOGGER.info("FarField display trace (receiver): received>intakeStart {} | intakeStart>offered {}",RECEIVE_TRACE[0].summary(),RECEIVE_TRACE[1].summary());
+    }
+    private static final class TraceGap {
+        private final long[] ring=new long[4096];private int next;private long count,sum;
+        synchronized void add(long nanos){ring[next]=nanos;next=(next+1)%ring.length;count++;sum+=nanos;}
+        synchronized String summary(){
+            int n=(int)Math.min(count,ring.length);var values=Arrays.copyOf(ring,n);Arrays.sort(values);
+            return n==0?"n=0":String.format(java.util.Locale.ROOT,"n=%d mean=%.0fms p50=%.0fms p90=%.0fms p99=%.0fms",count,sum/1e6/count,values[n/2]/1e6,values[Math.min(n-1,n*9/10)]/1e6,values[Math.min(n-1,n*99/100)]/1e6);
+        }
+    }
+    private void close(){if(TRACE)logReceiveTrace();dev.farfield.client.monitor.SeedPreviewStatus.publish(dev.farfield.client.monitor.SeedPreviewStatus.State.UNAVAILABLE);var old=state;state=null;if(old!=null){old.closed=true;old.pages.close();for(var track:old.tracks)if(track.work!=null)track.work.window.close();for(var in:List.copyOf(old.incoming.values()))reject(old,in);old.earlyOffers.clear();if(old.coarse!=null)old.coarse.close();FarFieldRemoteAccess.close(old.token);}diagnostics="inactive";}
     private void complete(State s,Runnable r){complete(s,r,()->{});}
     private void complete(State s,Runnable r,Runnable discarded){completions.add(()->{var mc=Minecraft.getInstance();if(state==s&&!s.closed&&s.level==mc.level&&s.connection==mc.getConnection())r.run();else discarded.run();});}
     private void submit(State s,IoAction work,Runnable failure){
@@ -645,7 +822,7 @@ public final class ClientReceiver {
         Work work;RemoteFactsBatch ready;boolean assembling,offering;Long processingKey;int offers;
         static Track[] create(){var tracks=new Track[COUNT];for(int i=0;i<COUNT;i++)tracks[i]=new Track();return tracks;}
     }
-    private static boolean processing(State s,long key){for(var track:s.tracks)if(Objects.equals(track.processingKey,key))return true;return false;}
+    private static boolean processing(State s,long key){if(s.coreInFlight.contains(key))return true;for(var track:s.tracks)if(Objects.equals(track.processingKey,key))return true;return false;}
     private static Track busy(State s){for(var track:s.tracks)if(track.processingKey!=null)return track;return s.tracks[0];}
     private static final class State {
         final ClientLevel level;final net.minecraft.client.multiplayer.ClientPacketListener connection;final Packets.World world;final RemoteSession token;
@@ -661,9 +838,11 @@ public final class ClientReceiver {
         final Map<Long,Set<Integer>> priorities=new HashMap<>();int urgentAdmissions;long ordinaryAdmissions;
         boolean hintsStarted,hintsBusy,hintsDone;int hintsX,hintsZ,hintsOffset;
         long received,validatedCache,finishedColumns,finishedSections,unchangedHalos,resumedUnchangedHalos,fusedPrepareBatches;
+        long idleSince=-1,readySent=-1,readyTick=-1000;final Set<Long> acceptedKeys=new HashSet<>();int lastFrontier=-1;
         long recoveryColumns,recoverySectionsDone;
         long lastDemandTick=-100;dev.farfield.server.SourceDemand lastDemand;
         final Track[] tracks=Track.create();
+        final Set<Long> coreInFlight=new HashSet<>();final HashMap<Long,Long> receivedAt=new HashMap<>(),startedAt=new HashMap<>();long coreColumns,coreRetries,coreTick=-1;int coreStarted;
         final DecodedColumns decoded=new DecodedColumns(32L*1024*1024,512);
         final RemotePageCache pages=new RemotePageCache(dev.farfield.client.TerrainWorkExecutor.memoryBudget());
         final AssemblyBudget budget=new AssemblyBudget();

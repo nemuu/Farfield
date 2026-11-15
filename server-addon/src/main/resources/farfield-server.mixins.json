@@ -3,6 +3,20 @@
   "minVersion": "0.8",
   "package": "dev.farfield.server.mixin",
   "compatibilityLevel": "JAVA_25",
-  "mixins": ["ChunkMapSaveMixin", "ServerChunkChangesMixin"],
-  "injectors": {"defaultRequire": 1}
+  "mixins": [
+    "ChunkMapSaveMixin",
+    "ServerChunkChangesMixin",
+    "BiomeManagerAccess",
+    "MaterialRuleContextAccess",
+    "MaterialSystemMixin",
+    "ChunkGenerationTaskTiming",
+    "HeightmapMixin",
+    "ChunkAccessHeightmaps",
+    "OreFeatureMixin",
+    "BiomeFilterMixin",
+    "FeatureTimingMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
 }

@@ -2,7 +2,6 @@ package dev.farfield.server.mixin;
 
 import dev.farfield.server.generation.TrackedChunkSave;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ChunkMap;
@@ -21,16 +20,16 @@ abstract class ChunkMapSaveMixin implements TrackedChunkSave {
     @Shadow @org.spongepowered.asm.mixin.Final private net.minecraft.server.level.ServerLevel level;
     @Shadow private boolean save(ChunkAccess chunk) { throw new AssertionError(); }
     @Unique private boolean farfield$tracking;
-    @Unique private CompletableFuture<CompoundTag> farfield$write;
+    @Unique private TrackedChunkSave.Snapshot farfield$write;
 
     @Override
-    public CompletableFuture<CompoundTag> farfield$saveSnapshot(LevelChunk chunk) {
+    public TrackedChunkSave.Snapshot farfield$saveSnapshot(LevelChunk chunk) {
         // Force one normal save even for a clean loaded chunk, so the cache has a precise write receipt.
         chunk.markUnsaved();
         farfield$tracking = true; farfield$write = null;
         try {
             if (!save(chunk) || farfield$write == null)
-                return CompletableFuture.failedFuture(new IllegalStateException("Vanilla did not submit the requested chunk save"));
+                return TrackedChunkSave.Snapshot.failed(new IllegalStateException("Vanilla did not submit the requested chunk save"));
             return farfield$write;
         } finally { farfield$tracking = false; farfield$write = null; }
     }
@@ -40,17 +39,22 @@ abstract class ChunkMapSaveMixin implements TrackedChunkSave {
     private CompletableFuture<Void> farfield$observeWrite(ChunkMap storage, ChunkPos pos, Supplier<CompoundTag> supplier) {
         if (!farfield$tracking) {
             // Also catches biome edits and mod changes which only mark the chunk unsaved.
-            dev.farfield.server.FarFieldServer.changed(level,pos.x(),pos.z());
+            dev.farfield.server.FarFieldServer.changed(level,pos.x(),pos.z(),dev.farfield.server.FarFieldServer.SAVE);
             var write=storage.write(pos,supplier);
             write.thenRun(()->level.getServer().execute(()->dev.farfield.server.FarFieldServer.saved(level,pos.x(),pos.z())));
             return write;
         }
         dev.farfield.server.FarFieldServer.trackedSave(level,pos.x(),pos.z());
-        var copy = new AtomicReference<CompoundTag>();
+        var copy = new CompletableFuture<CompoundTag>();
         var write = storage.write(pos, () -> {
-            CompoundTag tag = supplier.get(); copy.set(tag.copy()); return tag;
+            // Shared, not copied: the writer and the pending-write reads only read it (a pending load copies it), and
+            // the FarField decoder only reads it too. Copying cost 39 MB/s of allocation on the writer thread.
+            try { CompoundTag tag = supplier.get(); copy.complete(tag); return tag; }
+            catch (RuntimeException | Error failure) { copy.completeExceptionally(failure); throw failure; }
         });
-        farfield$write = write.thenApply(ignored -> copy.get());
+        // A writer that shut down before running the supplier never completes the copy on its own.
+        write.whenComplete((ignored, error) -> { if (error != null) copy.completeExceptionally(error); });
+        farfield$write = new TrackedChunkSave.Snapshot(copy, write);
         return write;
     }
 }

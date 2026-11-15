@@ -36,6 +36,19 @@ final class ColumnOrder {
         if (Math.abs(dx) <= radius && Math.abs(dz) <= radius) result.add(ChunkPos.pack(x + dx, z + dz));
     }
 
+    /** The columns of {@code order} within {@code halfAngle} degrees of the facing, or within {@code near} chunks. */
+    static List<Long> inView(List<Long> order, int x, int z, float yaw, double halfAngle, int near) {
+        double angle = Math.toRadians(Float.isFinite(yaw) ? yaw : 0);
+        double forwardX = -Math.sin(angle), forwardZ = Math.cos(angle), cos = Math.cos(Math.toRadians(halfAngle));
+        var result = new ArrayList<Long>(order.size());
+        for (long key : order) {
+            int dx = ChunkPos.getX(key) - x, dz = ChunkPos.getZ(key) - z;
+            double length = Math.sqrt((double) dx * dx + (double) dz * dz);
+            if (Math.max(Math.abs(dx), Math.abs(dz)) <= near || length > 0 && (dx * forwardX + dz * forwardZ) / length >= cos) result.add(key);
+        }
+        return List.copyOf(result);
+    }
+
     static int direction(float yaw) {
         return Float.isFinite(yaw) ? Math.floorMod((int)Math.floor((yaw + 22.5) / 45), 8) : 0;
     }

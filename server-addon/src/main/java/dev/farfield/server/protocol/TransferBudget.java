@@ -2,8 +2,12 @@ package dev.farfield.server.protocol;
 
 /** Byte and slot ownership survives cancellation until the last I/O holder releases its lease. */
 public final class TransferBudget {
-    /** SLOTS is the default native window; a fast-supply server may advertise up to MAX_SLOTS. */
-    public static final int SLOTS=4,MAX_SLOTS=16,PLAYER_BYTES=8*1024*1024,GLOBAL_BYTES=64*1024*1024;
+    /**
+     * SLOTS is the default native window; a fast-supply server may advertise up to MAX_SLOTS. A slot is held from the
+     * server's cache read until the client has written its own copy (~0.3 s per column), so 16 slots capped the stream
+     * near 50 columns per second, below the generation rate.
+     */
+    public static final int SLOTS=4,MAX_SLOTS=64,PLAYER_BYTES=8*1024*1024,GLOBAL_BYTES=64*1024*1024;
     public static final class Pool {
         private final long limit;private long used,peak;
         public Pool(long limit){if(limit<1)throw new IllegalArgumentException();this.limit=limit;}

@@ -8,6 +8,13 @@ import java.util.*;
 
 /** Used by a single worker. A separate file namespace never touches FarField's live RocksDB. */
 public final class ColumnFiles {
+    /**
+     * farfield.server.cacheFsync (default off): force each replacement to disk before its atomic rename. The files are
+     * caches: the rename keeps them whole across a process crash, and after a power loss a damaged file fails the
+     * size/schema/decode checks and is discarded or revalidated. Forcing every column on the serial cache owner capped
+     * the client's intake at ~26 columns/s (the server's and client's owners both block on it); off, 52-58/s.
+     */
+    private static final boolean FSYNC=Boolean.getBoolean("farfield.server.cacheFsync");
     private static final int BATCH=64,MAX_FILES=262_144;
     private record Entry(Path path,long bytes,long order,long contentStamp) {}
     private final Path root;
@@ -36,9 +43,19 @@ public final class ColumnFiles {
     }
     public VersionedColumn read(String dimension,int x,int z)throws IOException {
         reads++;
-        Path file=path(dimension,x,z);if(!Files.isRegularFile(file)){forget(file);return null;}
-        long size=Files.size(file);if(size<90||size>ColumnCodec.MAX_BYTES+128)throw new IOException("Invalid cache file size");
-        try(var in=new DataInputStream(Files.newInputStream(file))){
+        Path file=path(dimension,x,z);
+        // One open and one bulk read: the header fields used to be separate unbuffered reads on the serial cache owner.
+        byte[] bytes;long size;
+        try(var channel=FileChannel.open(file,StandardOpenOption.READ)){
+            size=channel.size();if(size<90||size>ColumnCodec.MAX_BYTES+128)throw new IOException("Invalid cache file size");
+            var buffer=java.nio.ByteBuffer.allocate((int)size);
+            while(buffer.hasRemaining())if(channel.read(buffer)<0)break;
+            bytes=Arrays.copyOf(buffer.array(),buffer.position());
+        }catch(NoSuchFileException|AccessDeniedException absent){
+            if(Files.isRegularFile(file))throw absent;
+            forget(file);return null;
+        }
+        try(var in=new DataInputStream(new ByteArrayInputStream(bytes))){
             if(in.readInt()!=0x46464431)throw new IOException("Invalid cache schema");
             long revision=in.readLong();String hash=in.readUTF();int raw=in.readInt(),length=in.readInt();
             if(length<1||length>ColumnCodec.MAX_BYTES||raw<1||raw>ColumnCodec.MAX_BYTES)throw new IOException("Invalid cache sizes");
@@ -71,17 +88,54 @@ public final class ColumnFiles {
             remember(new Entry(file,bytes,++sequence,++contentSequence));done=true;return true;
         }
     }
+    /*
+     * Each column costs one temporary-file write and one atomic rename on the serial cache owner (about 2-2.6 ms per column
+     * on Windows/NTFS before this change, which queued finished jobs for up to 0.75 s at ~230 columns/s). The format, the
+     * rename and the free-space guard are unchanged; the per-write overhead around them is removed:
+     * - the file is assembled in memory and written with one call (the header fields were separate unbuffered writes);
+     * - the temporary name is derived from the target (this class has a single writer), instead of a random
+     *   createTempFile probe, and it is deleted only when the rename did not happen;
+     * - directories already created in this session are not re-created;
+     * - free space is re-read at most once a second or every 16 MiB written, and on every write once it is below 256 MiB.
+     */
+    private static final long MIN_FREE=64L*1024*1024,RECHECK_FREE=256L*1024*1024,RECHECK_BYTES=16L*1024*1024,RECHECK_NANOS=1_000_000_000L;
+    private final Set<Path> directories=new HashSet<>();
+    private long usableSpace=-1,spaceCheckedAt,writtenSinceCheck;
+    private void requireSpace(long bytes)throws IOException{
+        long now=System.nanoTime();
+        if(usableSpace<RECHECK_FREE||writtenSinceCheck+bytes>RECHECK_BYTES||now-spaceCheckedAt>RECHECK_NANOS){
+            usableSpace=Files.getFileStore(root).getUsableSpace();spaceCheckedAt=now;writtenSinceCheck=0;
+        }
+        if(usableSpace-writtenSinceCheck<MIN_FREE)throw new IOException("Native cache paused: less than 64 MiB disk space remains");
+        writtenSinceCheck+=bytes;
+    }
+    private static byte[] encodeFile(VersionedColumn column)throws IOException{
+        var bytes=new ByteArrayOutputStream(64+column.data().compressed().length);
+        try(var out=new DataOutputStream(bytes)){
+            out.writeInt(0x46464431);out.writeLong(column.revision());out.writeUTF(column.data().hash());
+            out.writeInt(column.data().rawBytes());out.writeInt(column.data().wireBytes());out.write(column.data().compressed());
+        }
+        return bytes.toByteArray();
+    }
+    private void writeTemporary(Path tmp,byte[] content)throws IOException{
+        Path parent=tmp.getParent();
+        if(!directories.contains(parent)){Files.createDirectories(parent);directories.add(parent);}
+        try{Files.write(tmp,content,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING,StandardOpenOption.WRITE);}
+        catch(NoSuchFileException removed){
+            // The directory was removed behind this session's back: recreate it once.
+            directories.remove(parent);Files.createDirectories(parent);directories.add(parent);
+            Files.write(tmp,content,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING,StandardOpenOption.WRITE);
+        }
+    }
     private void persist(Path file,VersionedColumn column)throws IOException {
-        if(Files.getFileStore(root).getUsableSpace()<64L*1024*1024)throw new IOException("Native cache paused: less than 64 MiB disk space remains");
-        Files.createDirectories(file.getParent());Path tmp=Files.createTempFile(file.getParent(),"column-",".tmp");
+        byte[] content=encodeFile(column);
+        requireSpace(content.length);
+        Path tmp=file.resolveSibling(file.getFileName()+".tmp");boolean moved=false;
         try{
-            try(var out=new DataOutputStream(Files.newOutputStream(tmp))){
-                out.writeInt(0x46464431);out.writeLong(column.revision());out.writeUTF(column.data().hash());
-                out.writeInt(column.data().rawBytes());out.writeInt(column.data().wireBytes());out.write(column.data().compressed());
-            }
-            try(var channel=FileChannel.open(tmp,StandardOpenOption.WRITE)){channel.force(true);}
-            Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
-        }finally{Files.deleteIfExists(tmp);}
+            writeTemporary(tmp,content);
+            if(FSYNC)try(var channel=FileChannel.open(tmp,StandardOpenOption.WRITE)){channel.force(true);}
+            Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);moved=true;
+        }finally{if(!moved)Files.deleteIfExists(tmp);}
     }
     public void discard(String dimension,int x,int z)throws IOException{Path file=path(dimension,x,z);Files.deleteIfExists(file);forget(file);}
     /** One maintenance slice. The I/O owner schedules a continuation when needed. */

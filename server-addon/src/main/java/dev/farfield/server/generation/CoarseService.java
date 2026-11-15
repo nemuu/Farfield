@@ -161,7 +161,7 @@ public final class CoarseService implements AutoCloseable {
                         var key=entry.getKey();var loaded=level.getChunkSource().getChunkNow(key.x,key.z);
                         if(loaded==null){dirty.remove(key,entry.getValue());continue;}
                         if(!loaded.isLightCorrect())return CompletableFuture.failedFuture(new CoarseBuild.RetryException("Live source is still lighting"));
-                        preflightForcedSaves++;receipts.add(((TrackedChunkSave)chunks).farfield$saveSnapshot(loaded).thenRun(()->dirty.remove(key,entry.getValue())));
+                        preflightForcedSaves++;receipts.add(((TrackedChunkSave)chunks).farfield$saveSnapshot(loaded).written().thenRun(()->dirty.remove(key,entry.getValue())));
                     }
                     return CompletableFuture.allOf(receipts.toArray(CompletableFuture[]::new));
                 }).thenCompose(value->value).orTimeout(10,TimeUnit.SECONDS));

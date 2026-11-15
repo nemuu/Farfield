@@ -28,7 +28,20 @@ public final class ColumnCodec {
         try(var out=new DeflaterOutputStream(compressed)){out.write(raw);}
         return new Encoded(hash(raw),raw.length,compressed.toByteArray());
     }
-    public static NativeColumn decode(Encoded encoded)throws IOException{
+    /** The fixed column header, as {@link #decode} reads it. */
+    public record Header(int x,int z,int minY,int height,boolean sky){}
+    /**
+     * {@link #decode}'s size, compression and content-hash checks and its header, without parsing the sections: for
+     * callers that only confirm stored or received bytes. Whoever uses the sections still decodes them in full.
+     */
+    public static Header verify(Encoded encoded)throws IOException{
+        byte[] raw=inflate(encoded);
+        try(var in=new DataInputStream(new ByteArrayInputStream(raw))){
+            if(in.readInt()!=0x46464331)throw new IOException("Unsupported column schema");
+            return new Header(in.readInt(),in.readInt(),in.readInt(),in.readInt(),in.readBoolean());
+        }
+    }
+    private static byte[] inflate(Encoded encoded)throws IOException{
         byte[] raw=new byte[encoded.rawBytes()];var inflater=new Inflater();
         try{
             inflater.setInput(encoded.compressed());int offset=0;
@@ -37,6 +50,10 @@ public final class ColumnCodec {
             }
             if(offset!=raw.length||!inflater.finished()||inflater.getRemaining()!=0||!hash(raw).equals(encoded.hash()))throw new IOException("Column size/hash/compression mismatch");
         }catch(DataFormatException bad){throw new IOException("Invalid compressed column",bad);}finally{inflater.end();}
+        return raw;
+    }
+    public static NativeColumn decode(Encoded encoded)throws IOException{
+        byte[] raw=inflate(encoded);
         try(var in=new DataInputStream(new ByteArrayInputStream(raw))){
             if(in.readInt()!=0x46464331)throw new IOException("Unsupported column schema");
             int x=in.readInt(),z=in.readInt(),minY=in.readInt(),height=in.readInt();boolean sky=in.readBoolean();int count=in.readInt();

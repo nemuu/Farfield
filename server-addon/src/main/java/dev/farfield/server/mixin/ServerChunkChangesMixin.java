@@ -14,7 +14,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class ServerChunkChangesMixin {
     @Shadow @Final private ServerLevel level;
     @Inject(method="blockChanged",at=@At("HEAD"))
-    private void farfield$block(BlockPos pos,CallbackInfo ci){FarFieldServer.changed(level,pos.getX()>>4,pos.getZ()>>4);}
+    private void farfield$block(BlockPos pos,CallbackInfo ci){FarFieldServer.changed(level,pos.getX()>>4,pos.getZ()>>4,FarFieldServer.BLOCK);}
     @Inject(method="onLightUpdate",at=@At("HEAD"))
-    private void farfield$light(LightLayer layer,SectionPos pos,CallbackInfo ci){FarFieldServer.changed(level,pos.x(),pos.z());}
+    private void farfield$light(LightLayer layer,SectionPos pos,CallbackInfo ci){FarFieldServer.changed(level,pos.x(),pos.z(),FarFieldServer.LIGHT);}
 }

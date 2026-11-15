@@ -40,6 +40,19 @@ public final class ColumnReadCache {
         }
         return value;
     }
+    /**
+     * Owner, right after its own write of {@code value}: keep it for a later read of the same file content, for up to
+     * {@code ttlNanos} (received columns wait in the intake queue far longer than the read TTL).
+     */
+    public void remember(String dimension,int x,int z,VersionedColumn value,long ttlNanos){
+        long stamp=files.contentStamp(dimension,x,z);if(stamp==0||value==null)return;
+        var key=new Key(dimension,x,z);long cost=256L+value.data().wireBytes();
+        remove(key);if(cost>limit)return;
+        while(!entries.isEmpty()&&(bytes+cost>limit||entries.size()>=capacity))remove(entries.keySet().iterator().next());
+        entries.put(key,new Entry(stamp,clock.getAsLong()+ttlNanos,copy(value),cost));bytes+=cost;remembered++;
+    }
+    private volatile long remembered;
+    public long remembered(){return remembered;}
     private static VersionedColumn copy(VersionedColumn value){
         if(value==null)return null;var data=value.data();
         return new VersionedColumn(value.revision(),new ColumnCodec.Encoded(data.hash(),data.rawBytes(),data.compressed().clone()));
