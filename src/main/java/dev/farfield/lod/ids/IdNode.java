@@ -106,6 +106,33 @@ public final class IdNode {
     public long bytes(){
         return 64L+palette.length*4L+packed.length*8L+(blockLight==null?0:blockLight.length)+(skyLight==null?0:skyLight.length);
     }
+    /** Encoded size of {@link #write}. */
+    public int encodedBytes(){
+        return 4+palette.length*4+1+packed.length*8+2+(blockLight==null?0:blockLight.length)+(skyLight==null?0:skyLight.length);
+    }
+    /**
+     * The compact form as stored (IdSectionStore): palette size and states, bits, packed words, then per light channel a
+     * flag byte (0 constant with its value, 1 nibble array follows). Little work: no re-packing.
+     */
+    public void write(java.nio.ByteBuffer out){
+        out.putInt(palette.length);for(int state:palette)out.putInt(state);
+        out.put((byte)bits);for(long word:packed)out.putLong(word);
+        lightTo(out,blockLight,constantBlock);lightTo(out,skyLight,constantSky);
+    }
+    private static void lightTo(java.nio.ByteBuffer out,byte[] nibbles,byte constant){
+        if(nibbles==null){out.put((byte)(constant&15));}else{out.put((byte)0x80);out.put(nibbles);}
+    }
+    public static IdNode read(java.nio.ByteBuffer in){
+        int size=in.getInt();if(size<1||size>CELLS)throw new IllegalArgumentException("Bad ID node palette");
+        int[] palette=new int[size];for(int i=0;i<size;i++)palette[i]=in.getInt();
+        int bits=in.get();if(bits<0||bits>12||(bits==0)!=(size==1))throw new IllegalArgumentException("Bad ID node bits");
+        long[] packed=new long[bits==0?0:(CELLS*bits+63)/64];for(int i=0;i<packed.length;i++)packed[i]=in.getLong();
+        int blockFlag=in.get()&255;byte[] block=null;byte constantBlock=0;
+        if(blockFlag==0x80){block=new byte[CELLS/2];in.get(block);}else constantBlock=(byte)blockFlag;
+        int skyFlag=in.get()&255;byte[] sky=null;byte constantSky=0;
+        if(skyFlag==0x80){sky=new byte[CELLS/2];in.get(sky);}else constantSky=(byte)skyFlag;
+        return new IdNode(palette,packed,bits,block,constantBlock,sky,constantSky);
+    }
     public boolean sameCells(IdNode other){
         if(other==this)return true;
         for(int i=0;i<CELLS;i++)if(cell(i)!=other.cell(i))return false;

@@ -12,10 +12,16 @@ public final class SourceNeighborhood {
     private final long bytes;
     SourceNeighborhood(LodNodeKey key,long revision,Map<LodNodeKey,CoreSectionSource> cores,
                        Map<LodNodeKey,WorldSectionFacts> legacy){
-        this.key=key;this.revision=revision;this.cores=Map.copyOf(cores);this.legacy=Map.copyOf(legacy);
+        this(key,revision,cores,legacy,false);
+    }
+    /** {@code presence}: core values may be null (present neighbours whose content is in the ID store). */
+    private SourceNeighborhood(LodNodeKey key,long revision,Map<LodNodeKey,CoreSectionSource> cores,
+                       Map<LodNodeKey,WorldSectionFacts> legacy,boolean presence){
+        this.key=key;this.revision=revision;this.legacy=Map.copyOf(legacy);
+        this.cores=presence?java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(cores)):Map.copyOf(cores);
         if(!cores.containsKey(key)&&!legacy.containsKey(key))throw new IllegalArgumentException("Missing center source");
         long size=1024L+128L*(cores.size()+legacy.size());
-        for(var core:cores.values())size=Math.addExact(size,core.estimatedBytes());
+        for(var core:cores.values())if(core!=null)size=Math.addExact(size,core.estimatedBytes());
         // Conservative: pages shared by several legacy views may be counted more than once.
         for(var fact:legacy.values())size=Math.addExact(size,fact.estimatedBytes());
         bytes=size;
@@ -24,12 +30,23 @@ public final class SourceNeighborhood {
     public static SourceNeighborhood ofCores(LodNodeKey key,long revision,Map<LodNodeKey,CoreSectionSource> cores){
         return new SourceNeighborhood(key,revision,cores,Map.of());
     }
+    /**
+     * Presence only (farfield.idSource): the cores map names the present neighbours with null values; the centre's
+     * known-air proof is given. Such a neighbourhood is never assembled: its content is in the ID store.
+     */
+    public static SourceNeighborhood ofPresence(LodNodeKey key,long revision,Map<LodNodeKey,CoreSectionSource> cores,boolean centreAir){
+        var source=new SourceNeighborhood(key,revision,cores,Map.of(),true);source.centreAir=centreAir;return source;
+    }
+    private Boolean centreAir;
+    /** Whether this is a presence neighbourhood (never assembled). */
+    public boolean presence(){return centreAir!=null;}
     public long revision(){return revision;}
     /** The committed cores of this neighbourhood (empty for legacy sources). */
     public Map<LodNodeKey,CoreSectionSource> cores(){return cores;}
     public long estimatedBytes(){return bytes;}
     public boolean needsAssembly(){return !cores.isEmpty();}
     public boolean hasKnownAirCore(){
+        if(centreAir!=null)return centreAir;
         var center=cores.get(key);return center!=null?center.hasKnownAirCore():legacy.get(key).hasKnownAirCore();
     }
     public WorldSectionFacts assemble(){return assemble(null);}

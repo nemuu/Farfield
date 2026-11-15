@@ -265,6 +265,8 @@ public final class WorldFactsStorage implements AutoCloseable {
             var cached=coreCache.get(key);if(cached!=null&&cached.revision==meta.revision){coreReadHits++;return cached;}
         }
         byte[] file=database.get(Family.FACTS,sectionKey(key));
+        // An ID-source marker holds no content: the section reads as absent here (its content is in the ID store).
+        if(dev.farfield.lod.ids.IdSource.marker(file))return null;
         if(file==null&&meta==null)return null;
         if(file==null||meta==null)throw new IOException("Incomplete facts record: "+key);
         if(meta.core){var stored=new StoredSource(meta.revision,decodeCore(key,meta,file),null);cacheCore(key,stored);return stored;}
@@ -335,7 +337,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             if(rejectedKeys.contains(key))continue;
             var meta=metadata(key);if(meta==null||!meta.core)continue;
             var cached=coreCache.get(key);if(cached!=null&&cached.revision==meta.revision)continue;
-            byte[] file=database.get(Family.FACTS,sectionKey(key));if(file==null)continue;
+            byte[] file=database.get(Family.FACTS,sectionKey(key));if(file==null||dev.farfield.lod.ids.IdSource.marker(file))continue;
             wanted.add(key);metas.add(meta);files.add(file);
         }
         if(wanted.size()<2)return; // a single record gains nothing from helpers; its own read decodes it
@@ -363,9 +365,31 @@ public final class WorldFactsStorage implements AutoCloseable {
     static final int NARROW_LIMIT=512;
     private final Map<LodNodeKey,Set<LodNodeKey>> narrowedViews=new HashMap<>();
     private long narrowedCores,narrowedFallbacks;
+    /**
+     * The stored core a save replaces, from the caller's memory (owner thread; null when not held), for narrowed views.
+     * Without it a save reads the stored record; under farfield.idSource there is none, so an unknown previous core
+     * widens to the full halo.
+     */
+    public void previousCores(java.util.function.Function<LodNodeKey,CoreSectionSource> source){previousCores=source;}
+    private java.util.function.Function<LodNodeKey,CoreSectionSource> previousCores;
+    /**
+     * Changed cells of a core about to replace the stored one, as indices x + z*16 + y*256, from the caller (owner
+     * thread); null when unknown or when its noise biomes changed. farfield.idSource has no stored core to compare with:
+     * the session diffs against the ID store instead.
+     */
+    public interface ChangedCells{int[] changed(CoreSectionSource next);}
+    public void changedCells(ChangedCells source){changedCells=source;}
+    private ChangedCells changedCells;
     private void narrowViews(CoreSourceCodec.Encoded core)throws IOException{
         narrowedViews.remove(core.key());
-        var before=loadCore(core.key()).orElse(null);var after=core.source();
+        if(changedCells!=null){
+            int[] changed=changedCells.changed(core.source());
+            if(changed==null||changed.length>NARROW_LIMIT){narrowedFallbacks++;return;}
+            var key=core.key();var views=new HashSet<LodNodeKey>();
+            for(int index:changed)FactDependencies.block(key.x()*16+(index&15),key.y()*16+(index>>>8),key.z()*16+((index>>>4)&15),views::add);
+            views.add(key);narrowedViews.put(key,views);narrowedCores++;return;
+        }
+        var before=previousCores!=null?previousCores.apply(core.key()):dev.farfield.lod.ids.IdSource.ENABLED?null:loadCore(core.key()).orElse(null);var after=core.source();
         if(before==null){narrowedFallbacks++;return;}
         for(int i=0;i<64;i++)if(!Objects.equals(before.noiseBiome(i&3,i>>4,(i>>2)&3),after.noiseBiome(i&3,i>>4,(i>>2)&3))){narrowedFallbacks++;return;}
         var key=core.key();var views=new HashSet<LodNodeKey>();int cells=0;
@@ -466,7 +490,8 @@ public final class WorldFactsStorage implements AutoCloseable {
             var pageDeltas=new LinkedHashMap<String,Long>();var stamps=new LinkedHashSet<LodNodeKey>();
             for(var core:changed.values()){
                 for(var hash:previousPageHashes(core.key()))pageDeltas.merge(hash,-1L,Long::sum);
-                batch.put(Family.FACTS,sectionKey(core.key()),core.record(nextEpoch));
+                // farfield.idSource: content lives in the ID store; a marker keeps the key discoverable by window scans.
+                batch.put(Family.FACTS,sectionKey(core.key()),dev.farfield.lod.ids.IdSource.ENABLED?dev.farfield.lod.ids.IdSource.MARKER:core.record(nextEpoch));
                 airProof(batch,core.key(),nextEpoch,core.source().hasKnownAirCore());
                 batch.put(Family.META,revisionKey(core.key()),ByteBuffer.allocate(41).putLong(nextEpoch)
                         .put(HexFormat.of().parseHex(core.hash())).put((byte)CoreSourceCodec.VERSION).array());
@@ -484,7 +509,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         }
         epoch=nextEpoch;coresWritten+=changed.size();coresReused+=skipped;savedSections+=changed.size();committedBatches++;
         {var cores=changed;rememberWritten(cores.keySet(),nextEpoch,key->cores.get(key).source().hasKnownAirCore());}
-        for(var core:changed.values())encodedBytes+=core.storedBytes();
+        if(!dev.farfield.lod.ids.IdSource.ENABLED)for(var core:changed.values())encodedBytes+=core.storedBytes();
         coreSections=counts.sections;coreCompleteColumns=counts.columns;
         changed.keySet().forEach(this::evictCore);rejectedKeys.removeAll(changed.keySet());
         var saved=Set.copyOf(changed.keySet());lastSaved=saved;lastAffected=Collections.unmodifiableSet(affected);return saved;
@@ -590,7 +615,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         }catch(IllegalArgumentException|LinkageError error){throw new IOException("Invalid fact page",error);}
     }
     private List<String> previousPageHashes(LodNodeKey key)throws IOException{
-        byte[] record=database.get(Family.FACTS,sectionKey(key));if(record==null)return List.of();
+        byte[] record=database.get(Family.FACTS,sectionKey(key));if(record==null||dev.farfield.lod.ids.IdSource.marker(record))return List.of();
         // A damaged manifest cannot authorize deletion of any old page. Leave such pages orphaned for offline repair.
         if(rejectedKeys.contains(key))return List.of();
         if(record.length<HEADER_BYTES||ByteBuffer.wrap(record).getInt()!=MAGIC)throw new IOException("Invalid previous facts header");

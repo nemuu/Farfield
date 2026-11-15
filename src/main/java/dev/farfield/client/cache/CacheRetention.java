@@ -89,7 +89,7 @@ public final class CacheRetention {
         try(var entries=Files.newDirectoryStream(target)){
             for(Path entry:entries){
                 String name=entry.getFileName().toString();
-                if(name.equals("world-db-v1")||name.equals("world-db-v2")||name.equals("world-db-v2-before-core")
+                if(name.equals("world-db-v1")||name.equals("world-db-v2")||name.equals("world-db-v2-before-core")||name.equals("world-db-v2-ids")||name.equals(dev.farfield.lod.ids.IdSectionStore.DIRECTORY)
                         ||name.matches("core-checkpoint-[0-9a-fA-F-]{36}")||name.matches("w2t-[0-9a-f]{8}")||name.equals("facts-v1"))deleteTree(root,entry);
                 else if(name.matches("resources-[A-Za-z0-9_-]{1,160}")&&Files.isDirectory(entry,LinkOption.NOFOLLOW_LINKS)){
                     CachePaths.unlinked(entry);

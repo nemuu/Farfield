@@ -12,7 +12,8 @@ import org.rocksdb.*;
 
 /** One generation, one native database. The caller serializes writes and owns its lifetime. */
 public final class WorldDatabase implements AutoCloseable {
-    public static final String NAMESPACE="world-db-v2";
+    /** farfield.idSource opens its own namespace: its facts carry no core payloads. */
+    public static final String NAMESPACE=dev.farfield.lod.ids.IdSource.ENABLED?"world-db-v2-ids":"world-db-v2";
     public enum Family { META, MAPPINGS, FACTS, DERIVED }
     public record KeyPage(List<byte[]> keys,byte[] nextAfter,boolean complete) {}
     private static final byte[] SCHEMA="schema".getBytes(StandardCharsets.US_ASCII);
@@ -120,7 +121,7 @@ public final class WorldDatabase implements AutoCloseable {
 
     private static Path prepare(Path generationRoot,String namespace,boolean upgrade)throws IOException{
         Path root=generationRoot.toAbsolutePath().normalize();safeDirectories(root);Path target=root.resolve(namespace);
-        if(upgrade&&!Files.exists(target,LinkOption.NOFOLLOW_LINKS)&&Files.exists(root.resolve("world-db-v1"),LinkOption.NOFOLLOW_LINKS)){
+        if(upgrade&&namespace.equals("world-db-v2")&&!Files.exists(target,LinkOption.NOFOLLOW_LINKS)&&Files.exists(root.resolve("world-db-v1"),LinkOption.NOFOLLOW_LINKS)){
             Path staged=root.resolve("w2t-"+UUID.randomUUID().toString().substring(0,8));
             // A RocksDB checkpoint preserves the old database and atomically captures all column families.
             try(var legacy=new WorldDatabase(root,"world-db-v1",false,false);var checkpoint=Checkpoint.create(legacy.db)){

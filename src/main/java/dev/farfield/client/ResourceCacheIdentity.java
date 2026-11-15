@@ -37,7 +37,9 @@ public final class ResourceCacheIdentity {
                 +"-ao"+(options!=null && options.ambientOcclusion().get()?1:0)
                 +"-baker"+dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA+ModelBakeMode.cacheSuffix()
                 // Fast appearance changes colours: its tiles never mix with exact ones.
-                +(dev.farfield.lod.facts.FastAppearance.ENABLED?"-fa":"");
+                +(dev.farfield.lod.facts.FastAppearance.ENABLED?"-fa":"")
+                // ID-source facts carry no payloads: their derived records never mix with the facts mode's.
+                +(dev.farfield.lod.ids.IdSource.ENABLED?"-ids":"");
     }
     public static long reloads() { return reloads; }
 
