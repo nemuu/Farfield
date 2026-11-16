@@ -145,6 +145,10 @@ public final class IdNode {
     }
     /** Whether any cell is unknown (no source below it yet). */
     public boolean hasUnknown(){for(int state:palette)if(state==UNKNOWN)return true;return false;}
+    /** Whether every cell holds the given state (even if light varies). */
+    public boolean uniformState(int state){return bits==0&&palette[0]==state;}
+    /** Whether the node palette contains only {@code emptyState} and/or {@link #UNKNOWN}. */
+    public boolean onlyEmptyOrUnknown(int emptyState){for(int state:palette)if(state!=emptyState&&state!=UNKNOWN)return false;return true;}
     public boolean uniformValue(){return bits==0&&blockLight==null&&skyLight==null;}
     /** Retained bytes, for budgets. */
     public long bytes(){

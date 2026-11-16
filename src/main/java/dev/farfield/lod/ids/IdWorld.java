@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -35,7 +36,7 @@ public final class IdWorld {
     private final LinkedHashMap<LodNodeKey,Section> levelZero=new LinkedHashMap<>(1024,0.75f,true);
     private final HashMap<LodNodeKey,Long> levelZeroHashes=new HashMap<>();
     private final Channel[] channels={new Channel(IdPalette.SOLID),new Channel(IdPalette.FLUID)};
-    private final Map<LodNodeKey,int[]> noiseBiomes=new HashMap<>();
+    private final Map<LodNodeKey,int[]> noiseBiomes=new ConcurrentHashMap<>();
     /** Ancestors whose solid or fluid channel changed since the last {@link #drainChanged}, in first-change order. */
     private final java.util.LinkedHashSet<LodNodeKey> changedAncestors=new java.util.LinkedHashSet<>();
     private long levelZeroBytes;
@@ -107,7 +108,7 @@ public final class IdWorld {
     }
     private boolean silent;
     /** Whether a section was ever inserted (and not evicted). */
-    public synchronized boolean hasSection(LodNodeKey key){return noiseBiomes.containsKey(key);}
+    public boolean hasSection(LodNodeKey key){return noiseBiomes.containsKey(key);}
     /** Drops sections and ancestors {@code keep} rejects (outside the streaming window); they read as unknown again. */
     public synchronized int retain(java.util.function.Predicate<LodNodeKey> keep){
         int removed=0;
@@ -296,6 +297,32 @@ public final class IdWorld {
      */
     public synchronized boolean complete(LodNodeKey key,int minY,int height){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
+        return completeLocked(key,minY,height);
+    }
+    /** Batch {@link #complete} under a single lock; returns only keys complete inside [minY, minY+height). */
+    public synchronized java.util.List<LodNodeKey> filterComplete(java.util.Collection<LodNodeKey> keys,int minY,int height){
+        var out=new java.util.ArrayList<LodNodeKey>(keys.size());
+        for(var key:keys)if(key.level()>0&&completeLocked(key,minY,height))out.add(key);
+        return out;
+    }
+    /** True when both channels have no unknown cell inside [minY, minY+height) and every cell inside is {@link #EMPTY_STATE}. */
+    public synchronized boolean isEmptyComplete(LodNodeKey key,int minY,int height){
+        if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
+        int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
+        for(var channel:channels){
+            IdNode node=channel.node(key);
+            if(node==null)return false;
+            if(node.uniformState(EMPTY_STATE))continue;
+            if(!node.onlyEmptyOrUnknown(EMPTY_STATE))return false;
+            for(int y=0;y<16;y++){
+                long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
+                if(top<=minY||bottom>=(long)minY+height)continue;
+                for(int i=y*256;i<y*256+256;i++)if(node.state(i)!=EMPTY_STATE)return false;
+            }
+        }
+        return true;
+    }
+    private boolean completeLocked(LodNodeKey key,int minY,int height){
         for(var channel:channels){
             int[] cells=channel.hot.get(key);IdNode node=cells==null?channel.ancestors.get(key):null;
             if(cells==null&&node==null)return false;
@@ -314,20 +341,20 @@ public final class IdWorld {
         if(key.level()==0){var section=levelZero.get(key);return section==null?null:IdNode.of(section.cells());}
         return node(key,SOLID);
     }
-    public synchronized int[] noiseBiomes(LodNodeKey key){
+    public int[] noiseBiomes(LodNodeKey key){
         int[] noise=noiseBiomes.get(key);if(noise==null)return null;
         if(noise.length==64)return noise.clone();
         int[] out=new int[64];Arrays.fill(out,noise[0]);return out;
     }
     /** One noise biome ID of a section (quart index x + z*4 + y*16), or -1 when the section was never inserted. */
-    public synchronized int noiseBiome(LodNodeKey key,int index){
+    public int noiseBiome(LodNodeKey key,int index){
         int[] noise=noiseBiomes.get(key);return noise==null?-1:noise[noise.length==1?0:index];
     }
     /**
      * Noise biome IDs (-1 unknown) of the quarts x in [qx0, qx0+nx), z in [qz0, qz0+nz) at each quart Y of {@code qys},
-     * into out[x + z*nx + i*nx*nz]: {@link #noiseBiome} for a block of quarts under one lock.
+     * into out[x + z*nx + i*nx*nz]: {@link #noiseBiome} for a block of quarts in one pass.
      */
-    public synchronized void noiseBiomes(int qx0,int qz0,int[] qys,int nx,int nz,int[] out){
+    public void noiseBiomes(int qx0,int qz0,int[] qys,int nx,int nz,int[] out){
         // Each section is looked up once per call: rows re-enter the sections the previous row crossed.
         int sections=0;int[] sx=new int[8],sy=new int[8],sz=new int[8];int[][] found=new int[8][];
         int[] noise=null;int lastX=Integer.MIN_VALUE,lastY=0,lastZ=0;
