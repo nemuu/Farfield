@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Direct path: the in-memory ID pyramid (levels 0..{@link #TOP}).
@@ -33,12 +34,14 @@ public final class IdWorld {
     private final int hotLimit;
     /** A section's cells on demand, from storage the caller already holds (such as the received core). */
     public interface Section {int[] cells();long bytes();default Object source(){return null;}}
+    private final ReentrantLock lock=new ReentrantLock(true);
     private final LinkedHashMap<LodNodeKey,Section> levelZero=new LinkedHashMap<>(1024,0.75f,true);
     private final HashMap<LodNodeKey,Long> levelZeroHashes=new HashMap<>();
     private final Channel[] channels={new Channel(IdPalette.SOLID),new Channel(IdPalette.FLUID)};
     private final Map<LodNodeKey,int[]> noiseBiomes=new ConcurrentHashMap<>();
     /** Ancestors whose solid or fluid channel changed since the last {@link #drainChanged}, in first-change order. */
     private final java.util.LinkedHashSet<LodNodeKey> changedAncestors=new java.util.LinkedHashSet<>();
+    private volatile boolean hasChangedAncestors;
     private long levelZeroBytes;
     private final LongAdder inserts=new LongAdder(),unchanged=new LongAdder(),parentUpdates=new LongAdder(),evicted=new LongAdder(),insertNanos=new LongAdder(),
             parentNanos=new LongAdder(),hotNanos=new LongAdder();
@@ -95,32 +98,36 @@ public final class IdWorld {
      * Inserts one section: {@code cells} for this update, {@code section} to keep. With {@code knownChanged} the caller
      * guarantees the section differs from what was last inserted (the core store already compared it), so no hash is taken.
      */
-    public synchronized void insert(LodNodeKey key,int[] cells,int[] noise,Section section,boolean knownChanged){
+    public void insert(LodNodeKey key,int[] cells,int[] noise,Section section,boolean knownChanged){
         insert(key,cells,noise,section,knownChanged,false);
     }
     /**
      * As {@link #insert(LodNodeKey,int[],int[],Section,boolean)}; a {@code silent} insert (filling the world from stored
      * sections whose coarse nodes are already stored) updates ancestors without reporting them in {@link #drainChanged}.
      */
-    public synchronized void insert(LodNodeKey key,int[] cells,int[] noise,Section section,boolean knownChanged,boolean silent){
+    public void insert(LodNodeKey key,int[] cells,int[] noise,Section section,boolean knownChanged,boolean silent){
+        lock.lock();
         boolean wasSilent=this.silent;this.silent=silent;
-        try{insertNow(key,cells,noise,section,knownChanged);}finally{this.silent=wasSilent;}
+        try{insertNow(key,cells,noise,section,knownChanged);}finally{this.silent=wasSilent;lock.unlock();}
     }
     private boolean silent;
     /** Whether a section was ever inserted (and not evicted). */
     public boolean hasSection(LodNodeKey key){return noiseBiomes.containsKey(key);}
     /** Drops sections and ancestors {@code keep} rejects (outside the streaming window); they read as unknown again. */
-    public synchronized int retain(java.util.function.Predicate<LodNodeKey> keep){
-        int removed=0;
-        for(var iterator=noiseBiomes.keySet().iterator();iterator.hasNext();)if(!keep.test(iterator.next())){iterator.remove();removed++;}
-        levelZeroHashes.keySet().removeIf(key->!keep.test(key));
-        for(var iterator=levelZero.entrySet().iterator();iterator.hasNext();){var e=iterator.next();if(!keep.test(e.getKey())){levelZeroBytes-=e.getValue().bytes();iterator.remove();}}
-        for(var channel:channels){
-            channel.hot.keySet().removeIf(key->!keep.test(key));
-            for(var iterator=channel.ancestors.entrySet().iterator();iterator.hasNext();){var e=iterator.next();if(!keep.test(e.getKey())){channel.ancestorBytes-=e.getValue().bytes();iterator.remove();removed++;}}
-        }
-        changedAncestors.removeIf(key->!keep.test(key));
-        return removed;
+    public int retain(java.util.function.Predicate<LodNodeKey> keep){
+        lock.lock();
+        try{
+            int removed=0;
+            for(var iterator=noiseBiomes.keySet().iterator();iterator.hasNext();)if(!keep.test(iterator.next())){iterator.remove();removed++;}
+            levelZeroHashes.keySet().removeIf(key->!keep.test(key));
+            for(var iterator=levelZero.entrySet().iterator();iterator.hasNext();){var e=iterator.next();if(!keep.test(e.getKey())){levelZeroBytes-=e.getValue().bytes();iterator.remove();}}
+            for(var channel:channels){
+                channel.hot.keySet().removeIf(key->!keep.test(key));
+                for(var iterator=channel.ancestors.entrySet().iterator();iterator.hasNext();){var e=iterator.next();if(!keep.test(e.getKey())){channel.ancestorBytes-=e.getValue().bytes();iterator.remove();removed++;}}
+            }
+            changedAncestors.removeIf(key->!keep.test(key));hasChangedAncestors=!changedAncestors.isEmpty();
+            return removed;
+        }finally{lock.unlock();}
     }
     private void insertNow(LodNodeKey key,int[] cells,int[] noise,Section section,boolean knownChanged){
         if(key.level()!=0)throw new IllegalArgumentException("Sections are level 0");
@@ -155,7 +162,7 @@ public final class IdWorld {
         for(var channel:channels)propagate(channel,key,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask);
         // A changed source re-stamps every stored ancestor (WorldFactsStorage.saveCores), so each must be rebuilt even
         // where its ID cells did not change: a stamp-stale node reads as absent.
-        if(!silent){var ancestor=key;for(int level=1;level<=TOP;level++){ancestor=ancestor.parent();changedAncestors.add(ancestor);}}
+        if(!silent){var ancestor=key;for(int level=1;level<=TOP;level++){ancestor=ancestor.parent();changedAncestors.add(ancestor);}hasChangedAncestors=true;}
         parentNanos.add(System.nanoTime()-parentStarted);
         while(levelZeroBytes>levelZeroBudget&&!levelZero.isEmpty()){
             var eldest=levelZero.entrySet().iterator().next();
@@ -214,7 +221,7 @@ public final class IdWorld {
                 }
             }
             if(!changed)break;
-            channel.invalidate(parentKey);parentUpdates.increment();if(!silent)changedAncestors.add(parentKey);
+            channel.invalidate(parentKey);parentUpdates.increment();if(!silent){changedAncestors.add(parentKey);hasChangedAncestors=true;}
             child=parent;childKey=parentKey;levelZeroChild=false;noCandidate=false;
             rx=px;ry=py;rz=pz;size=psize;
         }
@@ -285,42 +292,62 @@ public final class IdWorld {
     private static int nibbleMax(int a,int b){return Math.max(a&15,b&15)|Math.max(a>>>4,b>>>4)<<4;}
 
     /** The section at L0 (its cells), or null when not held. */
-    public synchronized Section section(LodNodeKey key){return levelZero.get(key);}
+    public Section section(LodNodeKey key){lock.lock();try{return levelZero.get(key);}finally{lock.unlock();}}
     /** An ancestor's channel node, compact; null when never written. */
-    public synchronized IdNode node(LodNodeKey key,int channel){
+    public IdNode node(LodNodeKey key,int channel){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section; use section()");
-        return channels[channel].node(key);
+        lock.lock();try{return channels[channel].node(key);}finally{lock.unlock();}
+    }
+    /** Self and six face-adjacent nodes for both channels (0..6 SOLID, 7..13 FLUID) under one lock. */
+    public IdNode[] nodesAround(LodNodeKey key){
+        if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section; use section()");
+        var out=new IdNode[14];
+        lock.lock();
+        try{
+            out[0]=channels[SOLID].node(key);out[7]=channels[FLUID].node(key);
+            int lvl=key.level(),x=key.x(),y=key.y(),z=key.z();
+            for(int f=0;f<6;f++){
+                int axis=f>>>1,step=(f&1)==0?-1:1;
+                var at=new LodNodeKey(lvl,x+(axis==0?step:0),y+(axis==1?step:0),z+(axis==2?step:0));
+                out[1+f]=channels[SOLID].node(at);out[8+f]=channels[FLUID].node(at);
+            }
+            return out;
+        }finally{lock.unlock();}
     }
     /**
      * Whether ancestor {@code key} has no unknown cell inside the dimension [minY, minY+height) in either channel, i.e.
      * every section below it that the dimension holds has been inserted. False for a node never written.
      */
-    public synchronized boolean complete(LodNodeKey key,int minY,int height){
+    public boolean complete(LodNodeKey key,int minY,int height){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
-        return completeLocked(key,minY,height);
+        lock.lock();try{return completeLocked(key,minY,height);}finally{lock.unlock();}
     }
     /** Batch {@link #complete} under a single lock; returns only keys complete inside [minY, minY+height). */
-    public synchronized java.util.List<LodNodeKey> filterComplete(java.util.Collection<LodNodeKey> keys,int minY,int height){
+    public java.util.List<LodNodeKey> filterComplete(java.util.Collection<LodNodeKey> keys,int minY,int height){
         var out=new java.util.ArrayList<LodNodeKey>(keys.size());
-        for(var key:keys)if(key.level()>0&&completeLocked(key,minY,height))out.add(key);
-        return out;
+        lock.lock();
+        try{for(var key:keys)if(key.level()>0&&completeLocked(key,minY,height))out.add(key);return out;}
+        finally{lock.unlock();}
     }
     /** True when both channels have no unknown cell inside [minY, minY+height) and every cell inside is {@link #EMPTY_STATE}. */
-    public synchronized boolean isEmptyComplete(LodNodeKey key,int minY,int height){
+    public boolean isEmptyComplete(LodNodeKey key,int minY,int height){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
         int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
-        for(var channel:channels){
-            IdNode node=channel.node(key);
-            if(node==null)return false;
-            if(node.uniformState(EMPTY_STATE))continue;
-            if(!node.onlyEmptyOrUnknown(EMPTY_STATE))return false;
-            for(int y=0;y<16;y++){
-                long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
-                if(top<=minY||bottom>=(long)minY+height)continue;
-                for(int i=y*256;i<y*256+256;i++)if(node.state(i)!=EMPTY_STATE)return false;
+        lock.lock();
+        try{
+            for(var channel:channels){
+                IdNode node=channel.node(key);
+                if(node==null)return false;
+                if(node.uniformState(EMPTY_STATE))continue;
+                if(!node.onlyEmptyOrUnknown(EMPTY_STATE))return false;
+                for(int y=0;y<16;y++){
+                    long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
+                    if(top<=minY||bottom>=(long)minY+height)continue;
+                    for(int i=y*256;i<y*256+256;i++)if(node.state(i)!=EMPTY_STATE)return false;
+                }
             }
-        }
-        return true;
+            return true;
+        }finally{lock.unlock();}
     }
     private boolean completeLocked(LodNodeKey key,int minY,int height){
         for(var channel:channels){
@@ -337,9 +364,12 @@ public final class IdWorld {
         return true;
     }
     /** L0 as a compact node, or the solid channel above it. */
-    public synchronized IdNode node(LodNodeKey key){
-        if(key.level()==0){var section=levelZero.get(key);return section==null?null:IdNode.of(section.cells());}
-        return node(key,SOLID);
+    public IdNode node(LodNodeKey key){
+        lock.lock();
+        try{
+            if(key.level()==0){var section=levelZero.get(key);return section==null?null:IdNode.of(section.cells());}
+            return channels[SOLID].node(key);
+        }finally{lock.unlock();}
     }
     public int[] noiseBiomes(LodNodeKey key){
         int[] noise=noiseBiomes.get(key);if(noise==null)return null;
@@ -379,22 +409,30 @@ public final class IdWorld {
         for(int i=1;i<noise.length;i++)if(noise[i]!=noise[0])return noise.clone();
         return new int[]{noise[0]};
     }
+    public boolean hasChanged(){return hasChangedAncestors;}
+    public long insertCount(){return inserts.sum();}
     /** Ancestors changed since the last call (each once), and forgets them. */
-    public synchronized java.util.List<LodNodeKey> drainChanged(){
-        var out=new java.util.ArrayList<>(changedAncestors);changedAncestors.clear();return out;
+    public java.util.List<LodNodeKey> drainChanged(){
+        if(!hasChangedAncestors)return java.util.List.of();
+        lock.lock();
+        try{var out=new java.util.ArrayList<>(changedAncestors);changedAncestors.clear();hasChangedAncestors=false;return out;}
+        finally{lock.unlock();}
     }
-    public synchronized int pendingChanged(){return changedAncestors.size();}
-    public synchronized Map<String,Long> stats(){
-        var out=new LinkedHashMap<String,Long>();
-        out.put("idInserts",inserts.sum());out.put("idUnchanged",unchanged.sum());out.put("idParentUpdates",parentUpdates.sum());
-        out.put("idInsertNanos",insertNanos.sum());out.put("idParentNanos",parentNanos.sum());out.put("idHotNanos",hotNanos.sum());
-        out.put("idEvicted",evicted.sum());out.put("idLevelZeroNodes",(long)levelZero.size());out.put("idLevelZeroBytes",levelZeroBytes);
-        long nodes=0,bytes=0;
-        for(var c:channels){
-            nodes+=c.ancestors.size();bytes+=c.ancestorBytes+c.hot.size()*16384L;
-            for(var k:c.hot.keySet())if(!c.ancestors.containsKey(k))nodes++;
-        }
-        out.put("idAncestorNodes",nodes);out.put("idAncestorBytes",bytes);out.put("idStates",(long)palette.states());
-        return out;
+    public int pendingChanged(){lock.lock();try{return changedAncestors.size();}finally{lock.unlock();}}
+    public Map<String,Long> stats(){
+        lock.lock();
+        try{
+            var out=new LinkedHashMap<String,Long>();
+            out.put("idInserts",inserts.sum());out.put("idUnchanged",unchanged.sum());out.put("idParentUpdates",parentUpdates.sum());
+            out.put("idInsertNanos",insertNanos.sum());out.put("idParentNanos",parentNanos.sum());out.put("idHotNanos",hotNanos.sum());
+            out.put("idEvicted",evicted.sum());out.put("idLevelZeroNodes",(long)levelZero.size());out.put("idLevelZeroBytes",levelZeroBytes);
+            long nodes=0,bytes=0;
+            for(var c:channels){
+                nodes+=c.ancestors.size();bytes+=c.ancestorBytes+c.hot.size()*16384L;
+                for(var k:c.hot.keySet())if(!c.ancestors.containsKey(k))nodes++;
+            }
+            out.put("idAncestorNodes",nodes);out.put("idAncestorBytes",bytes);out.put("idStates",(long)palette.states());
+            return out;
+        }finally{lock.unlock();}
     }
 }

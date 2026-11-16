@@ -258,6 +258,15 @@ public final class HierarchyStorage implements AutoCloseable {
             uncache(key);invalidatedKeys.add(key);
         }
     }
+    /** Source-leaf invalidation only (when coarse LODs are served directly on demand without derived storage). */
+    public void invalidateSourceLeaves(Collection<LodNodeKey> leaves)throws IOException{
+        removeOverlappingPreviews(leaves);
+        for(var leaf:leaves){
+            if(leaf.level()!=0)throw new IllegalArgumentException("Expected source leaf");
+            if(remoteCoverage.contains(leaf)){refreshCoverage.add(leaf);continue;}
+            uncache(leaf);invalidatedKeys.add(leaf);
+        }
+    }
     public void discardSourceLeaves(Collection<LodNodeKey> leaves)throws IOException{
         var removed=new HashSet<LodNodeKey>();
         for(var leaf:leaves){if(leaf.level()!=0)throw new IllegalArgumentException("Expected source leaf");removed.add(leaf);addAncestors(leaf,removed);}

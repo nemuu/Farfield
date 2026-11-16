@@ -130,10 +130,15 @@ public final class NativeCaptureBuffer {
             return result;
         }
         /** The steady-state native path performs no halo assembly or Minecraft access. */
-        public List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> encodeCores()throws java.io.IOException {
+        public List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> encodeCores()throws java.io.IOException {return encodeCores(false);}
+        /** As {@link #encodeCores()}, skipping Zstd/raw payload encoding when {@code lite} is set (ID store holds content). */
+        public List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> encodeCores(boolean lite)throws java.io.IOException {
             if(!direct)throw new IllegalStateException("Expected direct core intake");
             var result=new ArrayList<dev.farfield.lod.facts.CoreSourceCodec.Encoded>(tickets.size());
-            for(var ticket:tickets)result.add(dev.farfield.lod.facts.CoreSourceCodec.encode(held.get(ticket.key()).core));
+            for(var ticket:tickets){
+                var core=held.get(ticket.key()).core;
+                result.add(lite?dev.farfield.lod.facts.CoreSourceCodec.encodeLite(core):dev.farfield.lod.facts.CoreSourceCodec.encode(core));
+            }
             return result;
         }
         /** Acknowledges only revisions that actually reached storage. A stale completion never loses new work. */

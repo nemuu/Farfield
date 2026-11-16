@@ -466,9 +466,15 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
     private static byte[] coreColumnKey(long packed){return ByteBuffer.allocate(10).put((byte)'c').put((byte)'c').putLong(packed).array();}
     /** Encoded off-thread, then atomically commit core, source revision and neighborhood/ancestor validity. */
-    public Set<LodNodeKey> saveCores(Collection<CoreSourceCodec.Encoded> input)throws IOException {
+    public Set<LodNodeKey> saveCores(Collection<CoreSourceCodec.Encoded> input)throws IOException {return saveCores(input,true);}
+    /**
+     * As {@link #saveCores(Collection)}; with {@code ancestorStamps == false} ({@code idFactsLite}), brand-new
+     * sections skip L1..L7 {@code nodeStamp} propagation while existing modified sections still stamp full ancestors.
+     */
+    public Set<LodNodeKey> saveCores(Collection<CoreSourceCodec.Encoded> input,boolean ancestorStamps)throws IOException {
         ensureOpen();if(legacyWrite||input.size()>MAX_BATCH_SECTIONS)throw new IllegalArgumentException("Invalid core batch");
-        var changed=new LinkedHashMap<LodNodeKey,CoreSourceCodec.Encoded>();var seen=new HashSet<LodNodeKey>();long bytes=0,skipped=0;
+        var changed=new LinkedHashMap<LodNodeKey,CoreSourceCodec.Encoded>();var seen=new HashSet<LodNodeKey>();
+        var prevMeta=new HashMap<LodNodeKey,SourceMeta>(input.size());long bytes=0,skipped=0;
         narrowedViews.clear(); // only this batch's changes; affectedSourceKeys falls back to the full halo otherwise
         forgetAffected();
         for(var core:input){
@@ -478,6 +484,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             if(previous!=null&&previous.core&&previous.hash.equals(core.hash()))skipped++;
             else{
                 changed.put(core.key(),core);
+                if(previous!=null)prevMeta.put(core.key(),previous);
                 // Before the stored core is replaced: the centres that actually observe the changed blocks.
                 if(NARROW_VIEWS&&previous!=null&&previous.core)narrowViews(core);
             }
@@ -489,10 +496,13 @@ public final class WorldFactsStorage implements AutoCloseable {
         try(var batch=database.newBatch()){
             var pageDeltas=new LinkedHashMap<String,Long>();var stamps=new LinkedHashSet<LodNodeKey>();
             for(var core:changed.values()){
-                for(var hash:previousPageHashes(core.key()))pageDeltas.merge(hash,-1L,Long::sum);
+                var prev=prevMeta.get(core.key());
+                if(!dev.farfield.lod.ids.IdSource.ENABLED||prev!=null&&!prev.core)
+                    for(var hash:previousPageHashes(core.key()))pageDeltas.merge(hash,-1L,Long::sum);
                 // farfield.idSource: content lives in the ID store; a marker keeps the key discoverable by window scans.
                 batch.put(Family.FACTS,sectionKey(core.key()),dev.farfield.lod.ids.IdSource.ENABLED?dev.farfield.lod.ids.IdSource.MARKER:core.record(nextEpoch));
-                airProof(batch,core.key(),nextEpoch,core.source().hasKnownAirCore());
+                boolean air=core.source().hasKnownAirCore();
+                if(air||prev!=null)airProof(batch,core.key(),nextEpoch,air);
                 batch.put(Family.META,revisionKey(core.key()),ByteBuffer.allocate(41).putLong(nextEpoch)
                         .put(HexFormat.of().parseHex(core.hash())).put((byte)CoreSourceCodec.VERSION).array());
             }
@@ -502,7 +512,17 @@ public final class WorldFactsStorage implements AutoCloseable {
                 if(count==0){batch.delete(Family.MAPPINGS,pageKey(hash));batch.delete(Family.META,pageRefKey(hash));}
                 else batch.put(Family.META,pageRefKey(hash),counter(count));
             }
-            affected=affectedSourceKeys(changed.keySet());addAncestorStamps(affected,stamps);
+            affected=affectedSourceKeys(changed.keySet());
+            if(ancestorStamps)addAncestorStamps(affected,stamps);
+            else{
+                stamps.addAll(affected);
+                if(!prevMeta.isEmpty()){
+                    var editedTargets=new LinkedHashSet<LodNodeKey>();
+                    for(var key:changed.keySet())if(prevMeta.containsKey(key))FactDependencies.section(key.x(),key.y(),key.z(),
+                            at->{if(at.originBlockY()>=minY&&(long)at.originBlockY()+16<=(long)minY+height)editedTargets.add(at);});
+                    if(!editedTargets.isEmpty())addAncestorStamps(editedTargets,stamps);
+                }
+            }
             counts=updateCoreCounts(batch,changed.keySet(),true);
             byte[] revision=counter(nextEpoch);for(var key:stamps)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
             batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(true);}finally{ownCommit=false;}
@@ -513,6 +533,17 @@ public final class WorldFactsStorage implements AutoCloseable {
         coreSections=counts.sections;coreCompleteColumns=counts.columns;
         changed.keySet().forEach(this::evictCore);rejectedKeys.removeAll(changed.keySet());
         var saved=Set.copyOf(changed.keySet());lastSaved=saved;lastAffected=Collections.unmodifiableSet(affected);return saved;
+    }
+    /** Advances per-node stamps (used by {@code idFactsLite} when an on-demand coarse node changes). */
+    public void bumpNodeStamps(Collection<LodNodeKey> keys)throws IOException{
+        ensureOpen();if(keys.isEmpty())return;
+        if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");
+        long nextEpoch=epoch+1;byte[] revision=counter(nextEpoch);
+        try(var batch=database.newBatch()){
+            for(var key:keys)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
+            batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(false);}finally{ownCommit=false;}
+        }
+        epoch=nextEpoch;
     }
     /** All changed facts, newly allocated IDs, revisions and ancestor invalidations commit together. */
     public Set<LodNodeKey> saveBatch(Collection<WorldSectionFacts> facts)throws IOException {
