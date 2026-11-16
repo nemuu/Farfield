@@ -51,8 +51,10 @@ public final class MaterialResolver {
     private static final Set<TextureAtlasSprite> ANIMATED_SPRITES = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private static volatile long generation;
     private static final int MAX_RESOLVED = 16384;
-    private static final long INPUT_RESERVATION = 8L * 1024 * 1024, MAX_INPUT_BYTES = 96L * 1024 * 1024;
+    private static final long INPUT_RESERVATION = 2L * 1024 * 1024, MAX_INPUT_BYTES = 64L * 1024 * 1024;
     private static final AtomicLong inputBytes = new AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicInteger COMPLETED_PROJECTIONS = new java.util.concurrent.atomic.AtomicInteger();
+    private static boolean hasUnsubmittedPending;
     private static final Map<String, ProjectionWork> PENDING = new java.util.LinkedHashMap<>();
 
     /** Retry on a later client budget; never execute queued projection on the caller. */
@@ -85,7 +87,7 @@ public final class MaterialResolver {
                 }
                 result=faces;
             } catch(Throwable error) { failure=error; }
-            finally { done=true;if(cancelled||this.generation!=MaterialResolver.generation)release(); }
+            finally { done=true;COMPLETED_PROJECTIONS.incrementAndGet();if(cancelled||this.generation!=MaterialResolver.generation)release(); }
         }
         void release(){if(released.compareAndSet(false,true))releaseInput();}
     }
@@ -99,14 +101,19 @@ public final class MaterialResolver {
     private static void releaseInput(){inputBytes.addAndGet(-INPUT_RESERVATION);TerrainWorkExecutor.memoryBudget().release(INPUT_RESERVATION);}
 
     /** Publish a bounded number of completed pure CPU projections on the resource owner. */
-    public static void pump() {
-        requireClientThread(); int published=0; long deadline=System.nanoTime()+1_000_000;
+    public static void pump() { pump(8, 1_000_000L); }
+    /** Publish larger completed projection batches during warmup bursts. */
+    public static void pumpHot() { pump(64, 4_000_000L); }
+    private static void pump(int maxPublished, long budgetNanos) {
+        requireClientThread(); int published=0; long deadline=System.nanoTime()+budgetNanos;
+        boolean unsubmitted=false;
         var iterator=PENDING.entrySet().iterator();
-        while(iterator.hasNext() && published<8 && System.nanoTime()<deadline) {
+        while(iterator.hasNext() && System.nanoTime()<deadline) {
             var entry=iterator.next(); var work=entry.getValue();
-            if(!work.submitted) { work.submitted=TerrainWorkExecutor.tryExecuteProjection(work::execute); }
+            if(!work.submitted) { work.submitted=TerrainWorkExecutor.tryExecuteProjection(work::execute); if(!work.submitted)unsubmitted=true; }
             if(!work.done)continue;
-            iterator.remove(); published++;
+            if(published>=maxPublished){if(!unsubmitted)unsubmitted=PENDING.values().stream().anyMatch(w->!w.submitted);break;}
+            iterator.remove(); published++;COMPLETED_PROJECTIONS.updateAndGet(v->v>0?v-1:0);
             try {
             if(work.generation!=generation)continue;
             if(work.failure!=null) { bakeFallbacks++; if(bakeFallbacks<=4)FarField.LOGGER.warn("Shared model projection failed; keeping textured proxy",work.failure); continue; }
@@ -125,14 +132,24 @@ public final class MaterialResolver {
             RESOLVED.put(entry.getKey(),new StateMaterial(base.state(),faces,base.tintIndex(),layer,base.fluid(),base.tintIndices()));
             }finally{work.release();}
         }
+        hasUnsubmittedPending=unsubmitted||(iterator.hasNext()&&hasUnsubmittedPending);
+        if(PENDING.isEmpty())COMPLETED_PROJECTIONS.set(0);
     }
     // This identity sentinel is never passed to the rasterizer.
     private static final ProjectedModel.Surface ANIMATED_FALLBACK = new ProjectedModel.Surface(new float[12],new float[8],new int[4],new ProjectedModel.Texture(1,1,new int[]{0}),false,0);
     public static boolean prepare(String key) {
         requireClientThread();
         if(RESOLVED.containsKey(key) && !PENDING.containsKey(key))return true;
-        pump();
-        try { material(key); return !PENDING.containsKey(key); } catch(PendingModelException busy) { return false; }
+        if(!PENDING.isEmpty() && (COMPLETED_PROJECTIONS.get()>0 || hasUnsubmittedPending))pump();
+        try {
+            material(key);
+            var work=PENDING.get(key);
+            if(work!=null && !work.submitted){
+                work.submitted=TerrainWorkExecutor.tryExecuteProjection(work::execute);
+                if(!work.submitted)hasUnsubmittedPending=true;
+            }
+            return work==null;
+        } catch(PendingModelException busy) { return false; }
     }
 
     private static final int MAX_BAKED_MODELS = 4096, MAX_SHARED_FACES = 8192, MAX_TINT_VARIANTS = 1024;
@@ -177,6 +194,7 @@ public final class MaterialResolver {
 
     public static long generation() { return generation; }
     public static int pendingCount() { return PENDING.size(); }
+    public static boolean needsPump() { return COMPLETED_PROJECTIONS.get() > 0 || hasUnsubmittedPending; }
     public static Map<String, Long> debugModelBake() {
         return Map.of("bakedModels",bakedModels,"sharedFaces",(long)SHARED_FACES.size(),"reusedFaces",reusedFaces,
                 "partialFaces",SHARED_FACES.keySet().stream().filter(f->f.coveredPixels()>0 && (f.coveredPixels()<256 || f.depth()>0)).count(),
@@ -192,6 +210,8 @@ public final class MaterialResolver {
             if(!work.submitted||work.done)work.release();
         }
         PENDING.clear();
+        hasUnsubmittedPending=false;
+        COMPLETED_PROJECTIONS.set(0);
         RESOLVED.clear();
         KEYS.clear();
         CAPTURE_TEMPLATES.clear();FrozenNativeModels.clearShared();

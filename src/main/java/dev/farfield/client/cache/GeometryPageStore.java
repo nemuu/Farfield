@@ -26,6 +26,7 @@ public final class GeometryPageStore {
     private final Set<LodNodeKey> recent=new LinkedHashSet<>();
     private Set<LodNodeKey> workingSet=Set.of();
     private final LinkedHashMap<LodNodeKey,Integer> protectedNodes=new LinkedHashMap<>();
+    private final Map<LodNodeKey,byte[]> prefetchedDerived=new HashMap<>();
     private long protectedBytes;
     private byte[] evictionAfter;
     public record Encoded(byte[] bytes,int rawBytes,int sourceBytes) {}
@@ -87,11 +88,30 @@ public final class GeometryPageStore {
     }
     private byte[] key(LodNodeKey node){return ByteBuffer.allocate(prefix.length+13).put(prefix).put(WorldDatabase.nodeKey(node)).array();}
     private byte[] manifestKey(LodNodeKey node){return ByteBuffer.allocate(prefix.length+14).put((byte)'g').put(key(node)).array();}
-    /** Warms the manifest reads read() makes for these nodes with one batched lookup. */
+    /** Warms both manifest META records and compressed DERIVED payloads with batched MultiGet reads. */
     public void prefetch(Collection<LodNodeKey> nodes)throws IOException{
         if(!enabled()||!WorldDatabase.METADATA_PREFETCH||nodes.isEmpty())return;
         var keys=new ArrayList<byte[]>(nodes.size());for(var node:nodes)keys.add(manifestKey(node));
         db.prefetchMetadata(keys);
+        if(prefetchedDerived.size()>2048)prefetchedDerived.clear();
+        var derivedNodes=new ArrayList<LodNodeKey>(nodes.size());
+        var derivedKeys=new ArrayList<byte[]>(nodes.size());
+        for(var node:nodes){
+            if(prefetchedDerived.containsKey(node))continue;
+            byte[] metadata=db.get(WorldDatabase.Family.META,manifestKey(node));
+            if(metadata==null||metadata.length!=HEADER)continue;
+            var header=ByteBuffer.wrap(metadata);
+            int magic=header.getInt(0),abi=header.getInt(4);
+            int rawBytes=header.getInt(24),encodedBytes=header.getInt(28),sourceBytes=header.getInt(36);
+            if(magic!=MAGIC||!supportedAbi(abi)||rawBytes<1||rawBytes>MAX_BYTES||encodedBytes<1||encodedBytes>MAX_BYTES||sourceBytes<0||sourceBytes>MAX_BYTES)continue;
+            derivedNodes.add(node);derivedKeys.add(key(node));
+        }
+        if(derivedKeys.isEmpty())return;
+        var payloads=db.multiGet(WorldDatabase.Family.DERIVED,derivedKeys);
+        for(int i=0;i<derivedNodes.size();i++){
+            byte[] payload=payloads.get(i);
+            if(payload!=null)prefetchedDerived.put(derivedNodes.get(i),payload);
+        }
     }
     public boolean contains(LodNodeKey node,RenderTile.CacheStamp stamp)throws IOException{
         byte[] metadata=db.get(WorldDatabase.Family.META,manifestKey(node));if(metadata==null||metadata.length!=HEADER)return false;
@@ -110,6 +130,7 @@ public final class GeometryPageStore {
     }
     /** Serial owner reads bytes and provenance only; ownership transfers to the caller. */
     public Read read(LodNodeKey node,VersionLookup stamp,VersionLookup revision,long generation,long version,long submitted,SnapshotBudget budget)throws IOException {
+        byte[] prefetched=prefetchedDerived.remove(node);
         if(!enabled())return null;byte[] metadata=db.get(WorldDatabase.Family.META,manifestKey(node));
         if(metadata==null){misses++;return null;}
         if(metadata.length!=HEADER){corrupt++;return null;}
@@ -121,7 +142,7 @@ public final class GeometryPageStore {
         var lease=SnapshotLease.tryAcquire(budget,rawBytes*3L+sourceBytes*2L+encodedBytes+65536);if(lease==null){skipped++;return null;}
         boolean success=false;
         try{
-            byte[] compressed=db.get(WorldDatabase.Family.DERIVED,key(node));
+            byte[] compressed=prefetched!=null?prefetched:db.get(WorldDatabase.Family.DERIVED,key(node));
             if(compressed==null||compressed.length!=encodedBytes){corrupt++;return null;}
             success=true;return new Read(node,compressed,rawBytes,sourceBytes,crc,source,derived,generation,version,submitted,lease);
         }finally{if(!success)lease.close();}
@@ -222,7 +243,7 @@ public final class GeometryPageStore {
             // Reclaim independently of admission. Discarding this batch would make
             // a large record requiring more than 64 victims impossible to cache.
             if(!removals.isEmpty())try(var batch=db.newBatch()){
-                for(var victim:removals){batch.delete(WorldDatabase.Family.DERIVED,key(victim));batch.delete(WorldDatabase.Family.META,manifestKey(victim));}
+                for(var victim:removals){prefetchedDerived.remove(victim);batch.delete(WorldDatabase.Family.DERIVED,key(victim));batch.delete(WorldDatabase.Family.META,manifestKey(victim));}
                 batch.put(WorldDatabase.Family.META,totalKey,ByteBuffer.allocate(8).putLong(Math.max(0,total)).array());batch.commit(false);
                 evictions+=removals.size();
             }
@@ -231,8 +252,9 @@ public final class GeometryPageStore {
         byte[] payload=Arrays.copyOfRange(encoded.bytes,4,encoded.bytes.length);
         byte[] metadata=ByteBuffer.allocate(HEADER).putInt(MAGIC).putInt(ABI).putLong(stamp).putLong(revision)
                 .putInt(encoded.rawBytes).putInt(size).putInt(ByteBuffer.wrap(encoded.bytes).getInt()).putInt(encoded.sourceBytes).array();
+        prefetchedDerived.remove(node);
         try(var batch=db.newBatch()){
-            for(var victim:removals){batch.delete(WorldDatabase.Family.DERIVED,key(victim));batch.delete(WorldDatabase.Family.META,manifestKey(victim));}
+            for(var victim:removals){prefetchedDerived.remove(victim);batch.delete(WorldDatabase.Family.DERIVED,key(victim));batch.delete(WorldDatabase.Family.META,manifestKey(victim));}
             batch.put(WorldDatabase.Family.DERIVED,key(node),payload);batch.put(WorldDatabase.Family.META,manifestKey(node),metadata);
             batch.put(WorldDatabase.Family.META,totalKey,ByteBuffer.allocate(8).putLong(Math.max(0,total-oldSize+size)).array());batch.commit(false);
         }
@@ -267,7 +289,7 @@ public final class GeometryPageStore {
                 if(length>in.remaining())throw new IOException("Truncated part");byte[] data=new byte[length];in.get(data);
                 packedParts.add(new PackedGeometry.Part(n,length,(format&3)==1||(format&3)==2,(format&3)==3||(format&12)!=0,layers,x,y,z,data,format));}
             if(in.hasRemaining())throw new IOException("Trailing geometry bytes");
-            var packed=new PackedGeometry(packedParts,used,quads,textured,detail,cutout,translucent).forActiveCodec(mesh).compactForResidency();
+            var packed=new PackedGeometry(packedParts,used,quads,textured,detail,cutout,translucent).forActiveCodec(mesh).prepareWithResidentCopy();
             return new RenderTile(key,minY,mesh,new BuildArtifact(mesh,packed,generation,version,submitted),error);
         }catch(java.nio.BufferUnderflowException|IndexOutOfBoundsException error){throw new IOException("Truncated geometry record",error);}
     }

@@ -224,10 +224,13 @@ final class VulkanVisibility implements AutoCloseable {
 
     void primeTopology(HotGpuTopology prepared,Set<LodNodeKey> ready,Set<LodNodeKey> known,
                        long residentRevision) {
-        if(topology!=null||prepared==null||!prepared.matches(ready,known))return;
-        topology=prepared.topology();resetHistory=true;image.invalidate();knownLagging=false;
-        cachedKnown=known;
-        cachedResidentRevision=residentRevision;
+        if(topology!=null||prepared==null)return;
+        boolean exact=prepared.matches(ready,known);
+        if(!exact&&!prepared.ready().isEmpty())return;
+        topology=prepared.topology();resetHistory=true;image.invalidate();
+        knownLagging=!exact;
+        cachedKnown=exact?known:prepared.known();
+        cachedResidentRevision=exact?residentRevision:Long.MIN_VALUE;
         tableRebuilds++;
         tableVersion++;
     }

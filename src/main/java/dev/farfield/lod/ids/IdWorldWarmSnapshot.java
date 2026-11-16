@@ -108,8 +108,8 @@ public final class IdWorldWarmSnapshot {
     public static Loaded readIfValid(Path path, int minY, int height, long idStoreGeneration, long currentDiskEpoch,
             IdPalette palette) throws IOException {
         if (!Files.isRegularFile(path)) return null;
-        try (var zstd = new ZstdInputStream(new BufferedInputStream(Files.newInputStream(path), 65536));
-             var in = new DataInputStream(new BufferedInputStream(zstd, 65536))) {
+        try (var zstd = new ZstdInputStream(new BufferedInputStream(Files.newInputStream(path), 262144));
+             var in = new DataInputStream(new BufferedInputStream(zstd, 262144))) {
             if (in.readInt() != MAGIC || in.readInt() != VERSION) return null;
             if (in.readLong() != idStoreGeneration) return null;
             long savedDiskEpoch = in.readLong();
@@ -140,12 +140,21 @@ public final class IdWorldWarmSnapshot {
             int nc = in.readInt();
             if (nc < 0) return null;
             var noise = new ArrayList<IdWorld.NoiseEntry>(nc);
+            byte[] nbuf = new byte[256];
+            ByteBuffer nhdr = ByteBuffer.wrap(nbuf, 0, 13);
             for (int i = 0; i < nc; i++) {
-                int x = in.readInt(), y = in.readInt(), z = in.readInt();
-                int len = in.readUnsignedByte();
+                in.readFully(nbuf, 0, 13);
+                nhdr.position(0);
+                int x = nhdr.getInt(), y = nhdr.getInt(), z = nhdr.getInt();
+                int len = nhdr.get() & 255;
                 if (len != 1 && len != 64) return null;
+                in.readFully(nbuf, 0, len * 4);
                 int[] arr = new int[len];
-                for (int j = 0; j < len; j++) arr[j] = in.readInt();
+                if (len == 1) {
+                    arr[0] = ((nbuf[0] & 255) << 24) | ((nbuf[1] & 255) << 16) | ((nbuf[2] & 255) << 8) | (nbuf[3] & 255);
+                } else {
+                    ByteBuffer.wrap(nbuf, 0, 256).asIntBuffer().get(arr);
+                }
                 noise.add(new IdWorld.NoiseEntry(new LodNodeKey(0, x, y, z), arr));
             }
 
@@ -192,14 +201,19 @@ public final class IdWorldWarmSnapshot {
         int count = in.readInt();
         if (count < 0) throw new IOException("Negative warm node count");
         var list = new ArrayList<IdWorld.NodeEntry>(count);
+        byte[] hdr = new byte[17];
+        ByteBuffer hb = ByteBuffer.wrap(hdr);
+        byte[] scratch = new byte[16384];
         for (int i = 0; i < count; i++) {
-            int lvl = in.readUnsignedByte();
-            int x = in.readInt(), y = in.readInt(), z = in.readInt();
-            int len = in.readInt();
+            in.readFully(hdr, 0, 17);
+            hb.position(0);
+            int lvl = hb.get() & 255;
+            int x = hb.getInt(), y = hb.getInt(), z = hb.getInt();
+            int len = hb.getInt();
             if (len < 8 || len > 1024 * 1024) throw new IOException("Invalid warm node byte length");
-            byte[] raw = in.readNBytes(len);
-            if (raw.length != len) throw new IOException("Truncated warm node");
-            list.add(new IdWorld.NodeEntry(new LodNodeKey(lvl, x, y, z), IdNode.read(ByteBuffer.wrap(raw))));
+            if (len > scratch.length) scratch = new byte[len];
+            in.readFully(scratch, 0, len);
+            list.add(new IdWorld.NodeEntry(new LodNodeKey(lvl, x, y, z), IdNode.read(ByteBuffer.wrap(scratch, 0, len))));
         }
         return list;
     }
@@ -226,7 +240,14 @@ public final class IdWorldWarmSnapshot {
         int len = in.readInt();
         if (len < 0) throw new IOException("Negative warm table");
         long[] arr = new long[len];
-        for (int i = 0; i < len; i++) arr[i] = in.readLong();
+        byte[] chunk = new byte[Math.min(len, 8192) * 8];
+        int off = 0;
+        while (off < len) {
+            int batch = Math.min(8192, len - off);
+            in.readFully(chunk, 0, batch * 8);
+            ByteBuffer.wrap(chunk, 0, batch * 8).asLongBuffer().get(arr, off, batch);
+            off += batch;
+        }
         return arr;
     }
 }

@@ -24,6 +24,8 @@ public final class PackedGeometry {
         private final int format;
         private final boolean compressed;
         private final int materialCount;
+        private volatile boolean opaqueFaceGroupsReady;
+        private OpaqueFaceGroups opaqueFaceGroups;
         public Part(int quadCount,int bytes,boolean rectangle,boolean detailAttributes,int layerMask,float centerX,float centerY,float centerZ,byte[] data) {
             this(quadCount,bytes,rectangle,detailAttributes,layerMask,centerX,centerY,centerZ,data,rectangle?1:detailAttributes?3:0);
         }
@@ -102,6 +104,19 @@ public final class PackedGeometry {
         /** Cache encoder workers may serialize either form without cloning an expanded part. */
         public void serializeTo(ByteBuffer target){target.put(compressed?com.github.luben.zstd.Zstd.decompress(data,bytes):data);}
         ByteBuffer readOnlyData(){requireExpanded();return ByteBuffer.wrap(data).asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);}
+        void warmOpaqueFaceGroups(){
+            if(!opaqueFaceGroupsReady&&!compressed){
+                opaqueFaceGroups=OpaqueFaceGroups.inspect(this);
+                opaqueFaceGroupsReady=true;
+            }
+        }
+        OpaqueFaceGroups opaqueFaceGroups(){
+            if(opaqueFaceGroupsReady)return opaqueFaceGroups;
+            var inspected=OpaqueFaceGroups.inspect(this);
+            opaqueFaceGroups=inspected;
+            opaqueFaceGroupsReady=true;
+            return inspected;
+        }
         public int metadataOffset() { return PagedGeometryCodec.metadataOffset(format); }
         public int stride() { return PagedGeometryCodec.stride(format); }
         public int materialCount() {return materialCount;}
@@ -194,13 +209,18 @@ public final class PackedGeometry {
     }
     /** Expanded bytes live only under the renderer's existing encoding lease. No source remeshing. */
     public PackedGeometry prepareForUpload() {
-        if(uploadReady)return this;
-        var expanded=new ArrayList<Part>(parts.size());for(var part:parts)expanded.add(part.expand());
+        if(uploadReady){
+            for(var part:parts)part.warmOpaqueFaceGroups();
+            return this;
+        }
+        var expanded=new ArrayList<Part>(parts.size());
+        for(var part:parts){var next=part.expand();next.warmOpaqueFaceGroups();expanded.add(next);}
         return new PackedGeometry(expanded,usedMaterials,quads,texturedQuads,detailQuads,cutoutQuads,translucentQuads,this);
     }
     /** A worker keeps its ready bytes while publishing only the compact form to the CPU cache. */
     public PackedGeometry prepareWithResidentCopy() {
         if(!uploadReady)return prepareForUpload();
+        for(var part:parts)part.warmOpaqueFaceGroups();
         var resident=compactForResidency();
         return resident==this?this:new PackedGeometry(parts,usedMaterials,quads,texturedQuads,detailQuads,cutoutQuads,translucentQuads,resident);
     }

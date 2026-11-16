@@ -206,6 +206,40 @@ public final class WorldDatabase implements AutoCloseable {
             for(int i=0;i<misses.size();i++)metadataReads.put(misses.get(i),values.get(i));
         }catch(RocksDBException failure){throw new IOException("Cannot read "+Family.META,failure);}
     }
+    /** Batch point read preserving input order while respecting the uncommitted write-behind overlay. */
+    public List<byte[]> multiGet(Family family,List<byte[]> keys)throws IOException{
+        ensureOpen();
+        if(keys.isEmpty())return List.of();
+        var results=new ArrayList<byte[]>(keys.size());
+        var familyOverlay=overlay==null?null:overlay.get(family.ordinal());
+        boolean cache=family==Family.META&&!METADATA_CACHE_DISABLED;
+        var misses=new ArrayList<byte[]>(keys.size());
+        var missIndices=new ArrayList<Integer>(keys.size());
+        for(int i=0;i<keys.size();i++){
+            byte[] key=Objects.requireNonNull(keys.get(i));
+            if(familyOverlay!=null){
+                var pending=familyOverlay.get(key);
+                if(pending!=null){overlayHits++;results.add(pending.value()==null?null:pending.value().clone());continue;}
+            }
+            if(cache&&key.length<=256){
+                var cached=metadataReads.get(key);
+                if(cached!=null){results.add(cached.data());continue;}
+            }
+            results.add(null);misses.add(key);missIndices.add(i);
+        }
+        if(!misses.isEmpty()){
+            try{
+                var values=db.multiGetAsList(reads,Collections.nCopies(misses.size(),handle(family)),misses);
+                readCount+=misses.size();
+                for(int i=0;i<misses.size();i++){
+                    byte[] value=values.get(i);
+                    if(cache&&misses.get(i).length<=256)metadataReads.put(misses.get(i),value);
+                    results.set(missIndices.get(i),value);
+                }
+            }catch(RocksDBException failure){throw new IOException("Cannot read "+family,failure);}
+        }
+        return results;
+    }
     public Batch newBatch(){ensureOpen();var batch=new Batch();batches.add(batch);return batch;}
     /**
      * Told of every META key it {@link #watches} once a batch writing it has committed (whatever wrote it), and of

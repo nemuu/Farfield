@@ -90,9 +90,14 @@ final class SceneSet<K> extends AbstractSet<K> {
                         (b.bitmap&bit)==0?null:b.children[Integer.bitCount(b.bitmap&(bit-1))],current,previous,changed))return false;}
             return true;
         }
-        var keys=new ArrayList<K>();
-        current.walk(old,keys::add);for(K k:keys)if(!current.contains(k)&&!changed.accept(k,false))return false;
-        keys.clear();current.walk(now,keys::add);for(K k:keys)if(!previous.contains(k)&&!changed.accept(k,true))return false;
+        if(!SceneSet.<K>walkLimited(old,k->current.contains(k)||changed.accept(k,false)))return false;
+        return SceneSet.<K>walkLimited(now,k->previous.contains(k)||changed.accept(k,true));
+    }
+    @SuppressWarnings("unchecked") private static <K> boolean walkLimited(Node node,java.util.function.Predicate<K> action){
+        if(node==null)return true;
+        if(node instanceof Leaf l){for(int i=0;i<l.count();i++)if(!action.test((K)l.key(i)))return false;return true;}
+        Branch b=(Branch)node;
+        for(Node child:b.children)if(!walkLimited(child,action))return false;
         return true;
     }
     private void diff(Node now,Node old,SceneSet<K> previous,BiConsumer<K,Boolean> changed){
