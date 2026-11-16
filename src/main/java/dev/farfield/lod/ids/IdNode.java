@@ -12,8 +12,11 @@ import java.util.Arrays;
 public final class IdNode {
     public static final int CELLS=4096,UNKNOWN=-1;
     private static final int SLOTS=8192;
-    private static final ThreadLocal<int[]> SLOT_KEYS=ThreadLocal.withInitial(()->new int[SLOTS]),SLOT_VALUES=ThreadLocal.withInitial(()->new int[SLOTS]),
-            INDEX=ThreadLocal.withInitial(()->new int[CELLS]);
+    private static final long[] EMPTY_PACKED=new long[0];
+    private static final ThreadLocal<int[]> SLOT_KEYS=ThreadLocal.withInitial(()->{int[] a=new int[SLOTS];Arrays.fill(a,Integer.MIN_VALUE);return a;}),
+            SLOT_VALUES=ThreadLocal.withInitial(()->new int[SLOTS]),
+            INDEX=ThreadLocal.withInitial(()->new int[CELLS]),
+            USED_SLOTS=ThreadLocal.withInitial(()->new int[CELLS]);
     private final int[] palette;
     private final long[] packed;
     private final int bits;
@@ -28,13 +31,21 @@ public final class IdNode {
     /** Packs 4096 cell values ({@code state << 8 | light}, or UNKNOWN). */
     public static IdNode of(int[] cells){
         if(cells.length!=CELLS)throw new IllegalArgumentException("An ID node has 4096 cells");
+        int first=cells[0];boolean uniform=true;
+        for(int i=1;i<CELLS;i++)if(cells[i]!=first){uniform=false;break;}
+        if(uniform)return uniform(first);
         // States: first-use palette; UNKNOWN keeps its own palette entry and reads back as UNKNOWN.
         int[] palette=new int[16];int size=0;int[] index=INDEX.get(); // every entry is written below
-        // Open-addressed state → palette index (at most 4096 states, so 8192 slots never fill).
-        int[] slotKeys=SLOT_KEYS.get(),slotValues=SLOT_VALUES.get();Arrays.fill(slotKeys,Integer.MIN_VALUE);
+        // Open-addressed state -> palette index (at most 4096 states, so 8192 slots never fill).
+        int[] slotKeys=SLOT_KEYS.get(),slotValues=SLOT_VALUES.get(),used=USED_SLOTS.get();
         int lastValue=Integer.MIN_VALUE,lastIndex=-1;
+        boolean blockSame=true,skySame=true;
+        int firstBlock=first==UNKNOWN?0:first&15,firstSky=first==UNKNOWN?0:(first>>>4)&15;
         for(int i=0;i<CELLS;i++){
-            int state=cells[i]==UNKNOWN?UNKNOWN:cells[i]>>>8;
+            int v=cells[i];
+            int state=v==UNKNOWN?UNKNOWN:v>>>8;
+            if(v==UNKNOWN){blockSame&=firstBlock==0;skySame&=firstSky==0;}
+            else{blockSame&=(v&15)==firstBlock;skySame&=((v>>>4)&15)==firstSky;}
             if(state!=lastValue){
                 int slot=(state*0x9E3779B1>>>19)&(SLOTS-1);
                 while(slotKeys[slot]!=Integer.MIN_VALUE&&slotKeys[slot]!=state)slot=(slot+1)&(SLOTS-1);
@@ -42,29 +53,25 @@ public final class IdNode {
                 if(slotKeys[slot]==state)found=slotValues[slot];
                 else{
                     if(size==palette.length)palette=Arrays.copyOf(palette,size*2);
-                    palette[size]=state;found=size++;slotKeys[slot]=state;slotValues[slot]=found;
+                    palette[size]=state;used[size]=slot;found=size++;slotKeys[slot]=state;slotValues[slot]=found;
                 }
                 lastValue=state;lastIndex=found;
             }
             index[i]=lastIndex;
         }
+        for(int u=0;u<size;u++)slotKeys[used[u]]=Integer.MIN_VALUE;
         int bits=size<=1?0:32-Integer.numberOfLeadingZeros(size-1);
-        long[] packed=new long[bits==0?0:(CELLS*bits+63)/64];
+        long[] packed=bits==0?EMPTY_PACKED:new long[(CELLS*bits+63)/64];
         if(bits>0)for(int i=0;i<CELLS;i++){
             long at=(long)i*bits;int word=(int)(at>>>6),offset=(int)(at&63);
             packed[word]|=(long)index[i]<<offset;
             if(offset+bits>64)packed[word+1]|=(long)index[i]>>>(64-offset);
         }
-        boolean blockSame=true,skySame=true;
-        int firstBlock=cells[0]==UNKNOWN?0:cells[0]&15,firstSky=cells[0]==UNKNOWN?0:(cells[0]>>>4)&15;
-        for(int i=0;i<CELLS&&(blockSame||skySame);i++){
-            int b=cells[i]==UNKNOWN?0:cells[i]&15,s=cells[i]==UNKNOWN?0:(cells[i]>>>4)&15;
-            blockSame&=b==firstBlock;skySame&=s==firstSky;
-        }
         // Nibble arrays only for light that varies (most nodes have constant sky or block light).
         byte[] block=blockSame?null:new byte[CELLS/2],sky=skySame?null:new byte[CELLS/2];
         if(block!=null||sky!=null)for(int i=0;i<CELLS;i++){
-            int b=cells[i]==UNKNOWN?0:cells[i]&15,s=cells[i]==UNKNOWN?0:(cells[i]>>>4)&15;
+            int v=cells[i];
+            int b=v==UNKNOWN?0:v&15,s=v==UNKNOWN?0:(v>>>4)&15;
             if(block!=null)block[i>>1]|=(byte)(b<<((i&1)*4));
             if(sky!=null)sky[i>>1]|=(byte)(s<<((i&1)*4));
         }
@@ -72,7 +79,9 @@ public final class IdNode {
     }
     /** All cells the same value (one state and light, or all UNKNOWN). */
     public static IdNode uniform(int value){
-        int[] cells=new int[CELLS];Arrays.fill(cells,value);return of(cells);
+        int state=value==UNKNOWN?UNKNOWN:value>>>8;
+        byte b=(byte)(value==UNKNOWN?0:value&15),s=(byte)(value==UNKNOWN?0:(value>>>4)&15);
+        return new IdNode(new int[]{state},EMPTY_PACKED,0,null,b,null,s);
     }
 
     public int state(int i){
@@ -97,7 +106,42 @@ public final class IdNode {
     /** {@link #cells} into {@code out} (4096 entries), which is returned. */
     public int[] cellsInto(int[] out){
         if(out.length!=CELLS)throw new IllegalArgumentException("An ID node has 4096 cells");
-        for(int i=0;i<CELLS;i++)out[i]=cell(i);return out;
+        int cb=constantBlock&15,cs=constantSky&15,cl=cb|(cs<<4);
+        if(bits==0){
+            int st=palette[0];
+            if(st==UNKNOWN){Arrays.fill(out,UNKNOWN);return out;}
+            int hi=st<<8;
+            if(blockLight==null&&skyLight==null){Arrays.fill(out,hi|cl);return out;}
+            for(int i=0;i<CELLS;i++){
+                int b=blockLight==null?cb:(blockLight[i>>1]>>((i&1)*4))&15;
+                int s=skyLight==null?cs:(skyLight[i>>1]>>((i&1)*4))&15;
+                out[i]=hi|b|(s<<4);
+            }
+            return out;
+        }
+        int bBits=this.bits,mask=(1<<bBits)-1;long[] pWords=this.packed;int[] pal=this.palette;
+        if(blockLight==null&&skyLight==null){
+            for(int i=0;i<CELLS;i++){
+                long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
+                long v=pWords[word]>>>offset;
+                if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
+                int st=pal[(int)(v&mask)];
+                out[i]=st==UNKNOWN?UNKNOWN:(st<<8)|cl;
+            }
+            return out;
+        }
+        byte[] bl=this.blockLight,sl=this.skyLight;
+        for(int i=0;i<CELLS;i++){
+            long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
+            long v=pWords[word]>>>offset;
+            if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
+            int st=pal[(int)(v&mask)];
+            if(st==UNKNOWN){out[i]=UNKNOWN;continue;}
+            int b=bl==null?cb:(bl[i>>1]>>((i&1)*4))&15;
+            int s=sl==null?cs:(sl[i>>1]>>((i&1)*4))&15;
+            out[i]=(st<<8)|b|(s<<4);
+        }
+        return out;
     }
     /** Whether any cell is unknown (no source below it yet). */
     public boolean hasUnknown(){for(int state:palette)if(state==UNKNOWN)return true;return false;}

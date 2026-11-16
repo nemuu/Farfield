@@ -68,7 +68,16 @@ public final class IdWorld {
             return cells;
         }
         void invalidate(LodNodeKey key){var stale=ancestors.remove(key);if(stale!=null)ancestorBytes-=stale.bytes();}
-        IdNode node(LodNodeKey key){int[] cells=hot.get(key);return cells!=null?IdNode.of(cells):ancestors.get(key);}
+        IdNode node(LodNodeKey key){
+            IdNode packed=ancestors.get(key);
+            if(packed!=null)return packed;
+            int[] cells=hot.get(key);
+            if(cells==null)return null;
+            packed=IdNode.of(cells);
+            ancestors.put(key,packed);
+            ancestorBytes+=packed.bytes();
+            return packed;
+        }
     }
 
     public IdWorld(IdPalette palette,long levelZeroBudget){this(palette,levelZeroBudget,4096);}
@@ -129,7 +138,20 @@ public final class IdWorld {
         var replaced=levelZero.put(key,section);if(replaced!=null)levelZeroBytes-=replaced.bytes();
         levelZeroBytes+=section.bytes();
         long parentStarted=System.nanoTime();
-        for(var channel:channels)propagate(channel,key,cells);
+        int first=cells[0];boolean uniform=true,hasUnknown=first==IdNode.UNKNOWN,lightSame=true;
+        int firstLight=hasUnknown?0:first&255,stateMask=hasUnknown?0:palette.flags(first>>>8);
+        int lastState=hasUnknown?IdNode.UNKNOWN:first>>>8;
+        for(int i=1;i<IdNode.CELLS;i++){
+            int v=cells[i];
+            if(v!=first){
+                uniform=false;
+                if(v==IdNode.UNKNOWN){hasUnknown=true;continue;}
+                lightSame&=(v&255)==firstLight;
+                int st=v>>>8;
+                if(st!=lastState){lastState=st;stateMask|=palette.flags(st);}
+            }
+        }
+        for(var channel:channels)propagate(channel,key,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask);
         // A changed source re-stamps every stored ancestor (WorldFactsStorage.saveCores), so each must be rebuilt even
         // where its ID cells did not change: a stamp-stale node reads as absent.
         if(!silent){var ancestor=key;for(int level=1;level<=TOP;level++){ancestor=ancestor.parent();changedAncestors.add(ancestor);}}
@@ -140,8 +162,18 @@ public final class IdWorld {
         }
         insertNanos.add(System.nanoTime()-started);
     }
-    private void propagate(Channel channel,LodNodeKey key,int[] cells){
+    private void propagate(Channel channel,LodNodeKey key,int[] cells,boolean uniform,int first,boolean hasUnknown,boolean lightSame,int firstLight,int stateMask){
         int[] child=cells;var childKey=key;boolean levelZeroChild=true;
+        boolean octantUniform=uniform||(!hasUnknown&&lightSame&&(stateMask&channel.flag)==0);
+        int uniformValue=0;
+        if(octantUniform){
+            if(uniform){
+                uniformValue=first==IdNode.UNKNOWN||((palette.flags(first>>>8)&channel.flag)!=0)?first:(EMPTY_STATE<<8|(first&255));
+            }else{
+                uniformValue=EMPTY_STATE<<8|firstLight;
+            }
+        }
+        boolean noCandidate=levelZeroChild&&(stateMask&channel.flag)==0;
         // The changed box in the child's cells: the whole section at L0, then half as wide (at least one cell) per level.
         int rx=0,ry=0,rz=0,size=16;
         for(int level=1;level<=TOP;level++){
@@ -150,16 +182,57 @@ public final class IdWorld {
             int px=(childKey.x()&1)*8+rx/2,py=(childKey.y()&1)*8+ry/2,pz=(childKey.z()&1)*8+rz/2,psize=Math.max(1,size/2);
             int cx=rx&~1,cy=ry&~1,cz=rz&~1;
             boolean changed=false;
-            for(int y=0;y<psize;y++)for(int z=0;z<psize;z++)for(int x=0;x<psize;x++){
-                int value=representative(child,cx+x*2,cy+y*2,cz+z*2,levelZeroChild?channel.flag:0);
-                int at=(px+x)+(pz+z)*16+(py+y)*256;
-                if(parent[at]!=value){parent[at]=value;changed=true;}
+            if(octantUniform&&(size&1)==0&&(rx&1)==0&&(ry&1)==0&&(rz&1)==0){
+                int base=px+pz*16+py*256;
+                for(int y=0;y<psize;y++,base+=256){
+                    for(int z=0,row=base;z<psize;z++,row+=16){
+                        for(int x=0;x<psize;x++){
+                            if(parent[row+x]!=uniformValue){parent[row+x]=uniformValue;changed=true;}
+                        }
+                    }
+                }
+            }else if(levelZeroChild&&noCandidate){
+                for(int y=0;y<psize;y++){
+                    int pyOff=(py+y)*256,cyBase=(cy+y*2)*256;
+                    for(int z=0;z<psize;z++){
+                        int pRow=(pz+z)*16+pyOff+px,czBase=cyBase+(cz+z*2)*16+cx;
+                        for(int x=0;x<psize;x++){
+                            int b=czBase+x*2;
+                            int v=emptyRepresentative(child,b);
+                            if(parent[pRow+x]!=v){parent[pRow+x]=v;changed=true;}
+                        }
+                    }
+                }
+                octantUniform=false;
+            }else{
+                octantUniform=false;
+                for(int y=0;y<psize;y++)for(int z=0;z<psize;z++)for(int x=0;x<psize;x++){
+                    int value=representative(child,cx+x*2,cy+y*2,cz+z*2,levelZeroChild?channel.flag:0);
+                    int at=(px+x)+(pz+z)*16+(py+y)*256;
+                    if(parent[at]!=value){parent[at]=value;changed=true;}
+                }
             }
             if(!changed)break;
             channel.invalidate(parentKey);parentUpdates.increment();if(!silent)changedAncestors.add(parentKey);
-            child=parent;childKey=parentKey;levelZeroChild=false;
+            child=parent;childKey=parentKey;levelZeroChild=false;noCandidate=false;
             rx=px;ry=py;rz=pz;size=psize;
         }
+    }
+    private static int emptyRepresentative(int[] child,int base){
+        int v0=child[base],v1=child[base+1],v2=child[base+16],v3=child[base+17],
+                v4=child[base+256],v5=child[base+257],v6=child[base+272],v7=child[base+273];
+        if(v0==v1&&v0==v2&&v0==v3&&v0==v4&&v0==v5&&v0==v6&&v0==v7)
+            return v0==IdNode.UNKNOWN?IdNode.UNKNOWN:(EMPTY_STATE<<8|(v0&255));
+        int l=-1;
+        if(v0!=IdNode.UNKNOWN)l=v0&255;
+        if(v1!=IdNode.UNKNOWN)l=l<0?(v1&255):nibbleMax(l,v1&255);
+        if(v2!=IdNode.UNKNOWN)l=l<0?(v2&255):nibbleMax(l,v2&255);
+        if(v3!=IdNode.UNKNOWN)l=l<0?(v3&255):nibbleMax(l,v3&255);
+        if(v4!=IdNode.UNKNOWN)l=l<0?(v4&255):nibbleMax(l,v4&255);
+        if(v5!=IdNode.UNKNOWN)l=l<0?(v5&255):nibbleMax(l,v5&255);
+        if(v6!=IdNode.UNKNOWN)l=l<0?(v6&255):nibbleMax(l,v6&255);
+        if(v7!=IdNode.UNKNOWN)l=l<0?(v7&255):nibbleMax(l,v7&255);
+        return l<0?IdNode.UNKNOWN:(EMPTY_STATE<<8|l);
     }
     private static long hash(int[] cells){
         long h=0x9E3779B97F4A7C15L;
@@ -289,7 +362,11 @@ public final class IdWorld {
         out.put("idInserts",inserts.sum());out.put("idUnchanged",unchanged.sum());out.put("idParentUpdates",parentUpdates.sum());
         out.put("idInsertNanos",insertNanos.sum());out.put("idParentNanos",parentNanos.sum());out.put("idHotNanos",hotNanos.sum());
         out.put("idEvicted",evicted.sum());out.put("idLevelZeroNodes",(long)levelZero.size());out.put("idLevelZeroBytes",levelZeroBytes);
-        long nodes=0,bytes=0;for(var c:channels){nodes+=c.ancestors.size()+c.hot.size();bytes+=c.ancestorBytes+c.hot.size()*16384L;}
+        long nodes=0,bytes=0;
+        for(var c:channels){
+            nodes+=c.ancestors.size();bytes+=c.ancestorBytes+c.hot.size()*16384L;
+            for(var k:c.hot.keySet())if(!c.ancestors.containsKey(k))nodes++;
+        }
         out.put("idAncestorNodes",nodes);out.put("idAncestorBytes",bytes);out.put("idStates",(long)palette.states());
         return out;
     }

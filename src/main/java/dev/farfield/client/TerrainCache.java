@@ -2114,7 +2114,7 @@ final class TerrainCache {
     }
     private static final long ID_FILL_BUDGET_NANOS=Long.getLong("farfield.idFillBudgetMicros",4000L)*1000L;
     private static final long ID_PATH_LEVEL_ZERO_BYTES=Long.getLong("farfield.idPathLevelZeroMiB",0L)*1024*1024;
-    private static final int ID_HOT_NODES=Math.max(8,Integer.getInteger("farfield.idHotNodes",512));
+    private static final int ID_HOT_NODES=Math.max(8,Integer.getInteger("farfield.idHotNodes",4096));
     /**
      * ID world inserts run on one lane thread in commit order, so the owner (the intake's serial stage) only queues them
      * (farfield.idInsertLane, default on). Up to ID_LANE_LIMIT sections wait; past that the owner inserts directly, which
