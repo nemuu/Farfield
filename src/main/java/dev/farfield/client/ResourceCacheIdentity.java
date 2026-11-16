@@ -39,7 +39,9 @@ public final class ResourceCacheIdentity {
                 // Fast appearance changes colours: its tiles never mix with exact ones.
                 +(dev.farfield.lod.facts.FastAppearance.ENABLED?"-fa":"")
                 // ID-source facts carry no payloads: their derived records never mix with the facts mode's.
-                +(dev.farfield.lod.ids.IdSource.ENABLED?"-ids":"");
+                +(dev.farfield.lod.ids.IdSource.ENABLED?"-ids":"")
+                // Direct-L0 omits RocksDerivedStorage L0 entries; keep its GeometryPageStore stamps isolated.
+                +(dev.farfield.lod.ids.IdSource.DIRECT_L0?"-dl0":"");
     }
     public static long reloads() { return reloads; }
 

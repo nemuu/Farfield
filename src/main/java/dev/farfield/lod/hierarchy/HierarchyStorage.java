@@ -49,6 +49,9 @@ public final class HierarchyStorage implements AutoCloseable {
      */
     private volatile boolean coarseFromIds;
     public void coarseFromIds(boolean owned){coarseFromIds=owned;}
+    /** When true, level 0 resides only in IdSectionStore + GeometryPageStore, never in RocksDerivedStorage. */
+    private volatile boolean directL0;
+    public void directL0(boolean enabled){directL0=enabled;}
     /**
      * Background parent repair (missing parents with eight known children) stays on with the ID path: a stamp-stale or
      * missing ancestor is rebuilt when needed. Only skipping leaves outside the L0 radius (farfield.idLeafSkip) turns it
@@ -94,7 +97,7 @@ public final class HierarchyStorage implements AutoCloseable {
     public int dirtyParentCount(){return dirtyParents.size();}
     /** Queue a parent for an immediate coalesced rebuild (a node the renderer wants but storage lacks). */
     public void requestRebuild(LodNodeKey key){
-        if(!coalesced||key.level()==0||dirtyParents.containsKey(key))return;
+        if(!coalesced||key.level()==0||directL0&&key.level()==1||dirtyParents.containsKey(key))return;
         long now=System.nanoTime();dirtyParents.put(key,new long[]{now-MERGE_MAX_DELAY_NANOS,now-MERGE_MAX_DELAY_NANOS});
     }
     public Map<String,Long> coalescedStats(){
@@ -130,7 +133,7 @@ public final class HierarchyStorage implements AutoCloseable {
     private void mergeOne(LodNodeKey key)throws IOException{
         // A remote parent is replaced once all its children are local, as a leaf commit's planLeaves does.
         if(exterior(key))return;
-        if(builtElsewhere.test(key)){coalescedSkipped++;return;}
+        if(directL0&&key.level()==1||builtElsewhere.test(key)){coalescedSkipped++;return;}
         var previous=locallyKnown(key)?loadReal(key):Optional.<VoxelTile>empty();
         var children=knownChildren(key,Map.of());
         if(children==null){
@@ -810,6 +813,7 @@ public final class HierarchyStorage implements AutoCloseable {
         if(repairsOff)return;
         for(int n=0;n<count&&!upperRepairs.isEmpty();n++) {
             var key=upperRepairs.iterator().next();upperRepairs.remove(key);
+            if(directL0&&key.level()==1)continue;
             if(locallyKnown(key)){
                 if(key.level()<maxLevel&&!locallyKnown(key.parent()))upperRepairs.add(key.parent());
                 continue;

@@ -54,6 +54,142 @@ public final class TileMesher {
     /** Emits packed greedy quads directly, without creating expanded positions or vertex colors. */
     public static QuadMesh quads(VoxelTile tile) { return quads(tile, NEVER_CANCELLED); }
 
+    /** Reusable 16³ unit-cell buffer for building {@link QuadMesh} directly from ID sections without allocating a {@link VoxelTile}. */
+    public static final class Grid16 {
+        final long[] solidApp=new long[4096],solidFaces=new long[4096];
+        final int[] solidMeta=new int[4096];
+        final long[] fluidApp=new long[4096],fluidFaces=new long[4096];
+        final int[] fluidMeta=new int[4096];
+        final long[] cover=new long[VoxelTile.BOUNDARY_COVER_WORDS];
+        boolean hasCover,hasFluid;
+        String[] keys=new String[64];
+        int keyCount=1;
+        final java.util.HashMap<String,Integer> keyIds=new java.util.HashMap<>();
+        int[] emptyMasks=new int[64];
+
+        public Grid16(){keys[0]="";keyIds.put("",0);}
+        public void reset(){
+            Arrays.fill(solidApp,0L);Arrays.fill(cover,0L);
+            hasCover=false;hasFluid=false;keyCount=1;keys[0]="";keyIds.clear();keyIds.put("",0);
+        }
+        public int bindMaterial(String key){
+            if(key==null||key.isEmpty())return 0;
+            Integer existing=keyIds.get(key);if(existing!=null)return existing;
+            int id=keyCount++;
+            if(id==keys.length)keys=Arrays.copyOf(keys,keys.length*2);
+            keys[id]=key;keyIds.put(key,id);return id;
+        }
+        public void setSolid(int index,int color,int materialId,int tint,int layer,int occlusion,int ownLight,long faces){
+            solidApp[index]=Integer.toUnsignedLong(0xff000000|color)|((long)tint<<32);
+            solidMeta[index]=materialId|((ownLight&255)<<16)|(layer<<24)|((occlusion&63)<<26);
+            solidFaces[index]=faces;
+        }
+        public void setFluid(int index,int color,int materialId,int tint,int layer,int occlusion,int ownLight,long faces){
+            if(!hasFluid){Arrays.fill(fluidApp,0L);hasFluid=true;}
+            fluidApp[index]=Integer.toUnsignedLong(0xff000000|color)|((long)tint<<32);
+            fluidMeta[index]=materialId|((ownLight&255)<<16)|(layer<<24)|((occlusion&63)<<26);
+            fluidFaces[index]=faces;
+        }
+        public void continuesFluid(int index,int face){fluidMeta[index]|=1<<(26+face);}
+        public void setBoundaryCover(int face,int x,int y,int z){
+            int bit=VoxelTile.boundaryIndex(face,x,y,z);cover[bit>>>6]|=1L<<bit;hasCover=true;
+        }
+        public VoxelTile toVoxelTile(int chunkX,int chunkZ,int minY){
+            var solidBuilder=new VoxelTile.Builder(4096);
+            var sKeys=new java.util.ArrayList<String>(keyCount);var sIds=new int[keyCount];Arrays.fill(sIds,-1);
+            sKeys.add("");sIds[0]=0;
+            for(int i=0;i<4096;i++){
+                if((int)solidApp[i]==0)continue;
+                int m=solidMeta[i],rawMat=m&65535,local=sIds[rawMat];
+                if(local<0){sIds[rawMat]=local=sKeys.size();sKeys.add(keys[rawMat]);}
+                solidBuilder.setPacked(i,solidApp[i],(m&~65535)|local,solidFaces[i]);
+            }
+            var tile=solidBuilder.build(chunkX,chunkZ,minY,16,16,16,1,sKeys.toArray(String[]::new),new int[0],QuadMesh.empty());
+            if(hasFluid){
+                var fluidBuilder=new VoxelTile.Builder(4096);
+                var fKeys=new java.util.ArrayList<String>(keyCount);var fIds=new int[keyCount];Arrays.fill(fIds,-1);
+                fKeys.add("");fIds[0]=0;boolean anyFluid=false;
+                for(int i=0;i<4096;i++){
+                    if((int)fluidApp[i]==0)continue;
+                    anyFluid=true;
+                    int m=fluidMeta[i],rawMat=m&65535,local=fIds[rawMat];
+                    if(local<0){fIds[rawMat]=local=fKeys.size();fKeys.add(keys[rawMat]);}
+                    fluidBuilder.setPacked(i,fluidApp[i],(m&~65535)|local,fluidFaces[i]);
+                }
+                if(anyFluid)tile=tile.withFluid(fluidBuilder.build(chunkX,chunkZ,minY,16,16,16,1,fKeys.toArray(String[]::new),new int[0],QuadMesh.empty()));
+            }
+            return tile.withBoundaryCover(cover);
+        }
+    }
+
+    /** Directly meshes a populated 16³ unit-cell grid, byte-identical to {@link #quads(VoxelTile)}. */
+    public static QuadMesh quadsFromGrid(Grid16 grid){return quadsFromGrid(grid,NEVER_CANCELLED);}
+    public static QuadMesh quadsFromGrid(Grid16 grid,java.util.function.BooleanSupplier cancelled){
+        Objects.requireNonNull(grid,"grid");Objects.requireNonNull(cancelled,"cancelled");
+        if(!Boolean.parseBoolean(System.getProperty("farfield.compactCpuGeometry","true")))return quads(grid.toVoxelTile(0,0,0),cancelled);
+        String[] sorted=Arrays.copyOf(grid.keys,grid.keyCount);
+        Arrays.sort(sorted,1,sorted.length);
+        int[] remap=new int[grid.keyCount];
+        for(int i=1;i<grid.keyCount;i++)remap[i]=Arrays.binarySearch(sorted,1,sorted.length,grid.keys[i]);
+        Scratch scratch=SCRATCH.get();
+        if(grid.emptyMasks.length<grid.keyCount)grid.emptyMasks=new int[Math.max(grid.keyCount,grid.emptyMasks.length*2)];
+        Arrays.fill(grid.emptyMasks,0,grid.keyCount,-1);
+        EmptyFaces source=emptyFaceCulling?emptyFaces:null;
+        try{
+            scratch.reset(0);
+            if(scratch.reusable==null)scratch.reusable=new CompactQuadSource.Builder(sorted);else scratch.reusable.reset(sorted);
+            scratch.direct=scratch.reusable;
+            scratch.buildGrid16SolidMasks(grid,source,cancelled);
+            mergeGrid16Channel(grid.solidApp,grid.solidMeta,grid.solidFaces,remap,scratch,cancelled);
+            int solid=scratch.direct.count;
+            if(grid.hasFluid){
+                scratch.buildGrid16FluidMasks(grid,source,cancelled);
+                mergeGrid16Channel(grid.fluidApp,grid.fluidMeta,grid.fluidFaces,remap,scratch,cancelled);
+                scratch.direct.fillNormals=solid>0&&scratch.direct.count>solid;
+            }
+            checkCancelled(cancelled);
+            return scratch.direct.finish().spatiallyOrderTranslucent();
+        }finally{scratch.direct=null;if(scratch.reusable!=null)scratch.reusable.clearAndTrim();scratch.trim();}
+    }
+    private static void mergeGrid16Channel(long[] app,int[] meta,long[] facesLight,int[] remap,Scratch out,java.util.function.BooleanSupplier cancelled){
+        for(int face=0;face<6;face++){
+            int axis=face/2,uAxis=(axis+1)%3,vAxis=(axis+2)%3;
+            int du=uAxis==0?1:uAxis==1?256:16,dv=vAxis==0?1:vAxis==1?256:16,ds=axis==0?1:axis==1?256:16;
+            long[] rows=out.faces[face];
+            for(int slice=0;slice<16;slice++){
+                checkCancelled(cancelled);
+                for(int v=0;v<16;v++){
+                    int row=slice*16+v;
+                    while(true){
+                        long active=rows[row];if(active==0)break;
+                        int u=Long.numberOfTrailingZeros(active),cell=slice*ds+u*du+v*dv;
+                        long surface=gridSurfaceKey(app,meta,facesLight,cell,face);
+                        int spanU=1;
+                        while(u+spanU<16&&(rows[row]&(1L<<(u+spanU)))!=0&&surface==gridSurfaceKey(app,meta,facesLight,cell+spanU*du,face))spanU++;
+                        long range=((1L<<spanU)-1)<<u;
+                        int spanV=1;
+                        rowsLoop:while(v+spanV<16){
+                            if((rows[row+spanV]&range)!=range)break;
+                            for(int offset=0;offset<spanU;offset++)if(surface!=gridSurfaceKey(app,meta,facesLight,cell+offset*du+spanV*dv,face))break rowsLoop;
+                            spanV++;
+                        }
+                        int m=meta[cell],mat=remap[m&65535],fl=(int)(facesLight[cell]>>>(face*8))&255;
+                        int packedMeta=mat|(fl<<16)|(face<<24)|(((m>>>24)&3)<<27);
+                        int color=mat==0?shade((int)app[cell],FACE_BRIGHTNESS[face]):(int)(app[cell]>>>32);
+                        out.direct.rectangle(face,slice,u,v,spanU,spanV,1,packedMeta,color,0);
+                        for(int y=0;y<spanV;y++)rows[row+y]&=~range;
+                    }
+                }
+            }
+        }
+    }
+    private static long gridSurfaceKey(long[] app,int[] meta,long[] facesLight,int cell,int face){
+        int m=meta[cell],mat=m&65535;
+        int value=mat==0?(int)app[cell]:VoxelTile.MERGE_IGNORE_TINT?0:(int)(app[cell]>>>32);
+        int light=VoxelTile.MERGE_IGNORE_LIGHT?0:(int)(facesLight[cell]>>>(face*8))&255;
+        return Integer.toUnsignedLong(value)|((long)((m&0x0300ffff)|(light<<16))<<32);
+    }
+
     /** Cancellation is checked between slices, never from an individual surface comparison. */
     public static QuadMesh quads(VoxelTile tile, java.util.function.BooleanSupplier cancelled) {
         Objects.requireNonNull(tile, "tile"); Objects.requireNonNull(cancelled, "cancelled");
@@ -413,6 +549,103 @@ public final class TileMesher {
                     int u=f/2==0?y:f/2==1?z:x;
                     int v=f/2==0?z:f/2==1?x:y;
                     faces[f][slice*axisSize(tile,(f/2+2)%3)+v]|=1L<<u;
+                }
+            }
+        }
+        private static int gridEmptyMask(Grid16 grid,EmptyFaces source,int mat){
+            if(source==null||mat==0)return 0;
+            int mask=grid.emptyMasks[mat];
+            if(mask<0)grid.emptyMasks[mat]=mask=source.mask(grid.keys[mat])&63;
+            return mask;
+        }
+        void buildGrid16SolidMasks(Grid16 grid,EmptyFaces emptySource,java.util.function.BooleanSupplier cancelled){
+            if(occupied.length<256)occupied=new long[256];else Arrays.fill(occupied,0,256,0L);
+            for(int f=0;f<6;f++){
+                if(occlusion[f]==null||occlusion[f].length<256)occlusion[f]=new long[256];else Arrays.fill(occlusion[f],0,256,0L);
+                if(faces[f]==null||faces[f].length<256)faces[f]=new long[256];else Arrays.fill(faces[f],0,256,0L);
+            }
+            long[] app=grid.solidApp;int[] meta=grid.solidMeta;
+            long[] o0=occlusion[0],o1=occlusion[1],o2=occlusion[2],o3=occlusion[3],o4=occlusion[4],o5=occlusion[5];
+            for(int y=0;y<16;y++){
+                checkCancelled(cancelled);
+                for(int z=0;z<16;z++){
+                    int row=z+y*16,base=row*16;long rowOccupied=0,r0=0,r1=0,r2=0,r3=0,r4=0,r5=0;
+                    for(int x=0;x<16;x++){
+                        int cell=base+x;
+                        if((int)app[cell]==0)continue;
+                        long bit=1L<<x;int obstruction=meta[cell]>>>26;rowOccupied|=bit;
+                        r0|=(long)(obstruction&1)<<x;r1|=(long)((obstruction>>>1)&1)<<x;r2|=(long)((obstruction>>>2)&1)<<x;
+                        r3|=(long)((obstruction>>>3)&1)<<x;r4|=(long)((obstruction>>>4)&1)<<x;r5|=(long)((obstruction>>>5)&1)<<x;
+                    }
+                    occupied[row]=rowOccupied;o0[row]=r0;o1[row]=r1;o2[row]=r2;o3[row]=r3;o4[row]=r4;o5[row]=r5;
+                }
+            }
+            boolean useCover=grid.hasCover&&boundaryCulling&&BOUNDARY_COVER.get()==null;
+            BoundaryCover localCover=BOUNDARY_COVER.get();
+            for(int f=0;f<6;f++)for(int y=0;y<16;y++)for(int z=0;z<16;z++){
+                int row=z+y*16;
+                long hidden=switch(f){
+                    case 0 -> o1[row]<<1;
+                    case 1 -> o0[row]>>>1;
+                    case 2 -> y==0?0:o3[row-16];
+                    case 3 -> y==15?0:o2[row+16];
+                    case 4 -> z==0?0:o5[row-1];
+                    default -> z==15?0:o4[row+1];
+                };
+                if(localCover!=null&&(f<2||f==2&&y==0||f==3&&y==15||f==4&&z==0||f==5&&z==15))hidden|=coveredBoundary(localCover,f,y,z,16,16,16);
+                else if(useCover&&(f<2||f==2&&y==0||f==3&&y==15||f==4&&z==0||f==5&&z==15)){
+                    if(f==0){int bit=VoxelTile.boundaryIndex(0,0,y,z);if((grid.cover[bit>>>6]&(1L<<bit))!=0)hidden|=1L;}
+                    else if(f==1){int bit=VoxelTile.boundaryIndex(1,15,y,z);if((grid.cover[bit>>>6]&(1L<<bit))!=0)hidden|=1L<<15;}
+                    else for(int x=0;x<16;x++){int bit=VoxelTile.boundaryIndex(f,x,y,z);if((grid.cover[bit>>>6]&(1L<<bit))!=0)hidden|=1L<<x;}
+                }
+                long visible=occupied[row]&~hidden;
+                while(visible!=0){
+                    int x=Long.numberOfTrailingZeros(visible);visible&=visible-1;
+                    int cell=x+row*16,m=meta[cell];
+                    if(((m>>>24)&3)==2&&!exposedSolid16(app,meta,x,y,z,cell,f))continue;
+                    if((gridEmptyMask(grid,emptySource,m&65535)&(1<<f))!=0)continue;
+                    int slice=f/2==0?x:f/2==1?y:z,u=f/2==0?y:f/2==1?z:x,v=f/2==0?z:f/2==1?x:y;
+                    faces[f][slice*16+v]|=1L<<u;
+                }
+            }
+        }
+        private static boolean exposedSolid16(long[] app,int[] meta,int x,int y,int z,int cell,int face){
+            int[] step=NEIGHBORS[face];int nx=x+step[0],ny=y+step[1],nz=z+step[2];
+            if((nx|ny|nz)<0||nx>=16||ny>=16||nz>=16)return true;
+            int other=nx+nz*16+ny*256;
+            if((int)app[other]==0)return true;
+            int om=meta[other];
+            if(((om>>>26)&(1<<(face^1)))!=0)return false;
+            return ((om>>>24)&3)!=2||(meta[cell]&65535)!=(om&65535)||((meta[cell]&65535)==0&&(int)app[cell]!=(int)app[other]);
+        }
+        void buildGrid16FluidMasks(Grid16 grid,EmptyFaces emptySource,java.util.function.BooleanSupplier cancelled){
+            for(int f=0;f<6;f++)if(faces[f]==null||faces[f].length<256)faces[f]=new long[256];else Arrays.fill(faces[f],0,256,0L);
+            long[] app=grid.fluidApp,solidApp=grid.solidApp;int[] meta=grid.fluidMeta,solidMeta=grid.solidMeta;
+            for(int y=0;y<16;y++){
+                checkCancelled(cancelled);
+                for(int z=0;z<16;z++)for(int x=0;x<16;x++){
+                    int cell=x+z*16+y*256;
+                    if((int)app[cell]==0)continue;
+                    int m=meta[cell],mat=m&65535;
+                    int emptyMask=gridEmptyMask(grid,emptySource,mat);
+                    for(int f=0;f<6;f++){
+                        if((emptyMask&(1<<f))!=0)continue;
+                        if((int)solidApp[cell]!=0&&((solidMeta[cell]>>>26)&(1<<f))!=0)continue;
+                        int[] step=NEIGHBORS[f];int nx=x+step[0],ny=y+step[1],nz=z+step[2];
+                        if((nx|ny|nz)<0||nx>=16||ny>=16||nz>=16){
+                            if(!(!FLUID_SEAMS||f==3&&((m>>>29)&1)==0))continue;
+                        }else{
+                            int other=nx+nz*16+ny*256;
+                            if((int)solidApp[other]!=0&&((solidMeta[other]>>>26)&(1<<(f^1)))!=0)continue;
+                            if((int)app[other]!=0){
+                                int om=meta[other];
+                                if(((om>>>26)&(1<<(f^1)))!=0)continue;
+                                if(((m>>>24)&3)==2&&((om>>>24)&3)==2&&(m&65535)==(om&65535)&&((m&65535)!=0||(int)app[cell]==(int)app[other]))continue;
+                            }
+                        }
+                        int slice=f/2==0?x:f/2==1?y:z,u=f/2==0?y:f/2==1?z:x,v=f/2==0?z:f/2==1?x:y;
+                        faces[f][slice*16+v]|=1L<<u;
+                    }
                 }
             }
         }

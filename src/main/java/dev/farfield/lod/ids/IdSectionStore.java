@@ -38,6 +38,8 @@ public final class IdSectionStore implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLong cacheBytes=new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.locks.ReentrantLock evicting=new java.util.concurrent.locks.ReentrantLock();
     private int storedStates,storedBiomes;
+    private volatile long generation=1L;
+    private static final byte[] GENERATION_KEY=new byte[]{'g'};
     private final java.util.concurrent.atomic.LongAdder puts=new java.util.concurrent.atomic.LongAdder(),putBytes=new java.util.concurrent.atomic.LongAdder(),
             putNanos=new java.util.concurrent.atomic.LongAdder(),encodeNanos=new java.util.concurrent.atomic.LongAdder(),gets=new java.util.concurrent.atomic.LongAdder(),
             cacheHits=new java.util.concurrent.atomic.LongAdder(),loads=new java.util.concurrent.atomic.LongAdder(),loadNanos=new java.util.concurrent.atomic.LongAdder(),
@@ -52,8 +54,9 @@ public final class IdSectionStore implements AutoCloseable {
                 .setCompressionType(CompressionType.NO_COMPRESSION)
                 .setTableFormatConfig(new BlockBasedTableConfig().setBlockCache(blockCache).setCacheIndexAndFilterBlocks(true).setFilterPolicy(new BloomFilter(10)));
         writes=new WriteOptions();reads=new ReadOptions();
-        try{db=RocksDB.open(options,directory.toString());}
-        catch(RocksDBException failure){writes.close();reads.close();options.close();blockCache.close();throw new IOException("Cannot open ID section store",failure);}
+        RocksDB opened=null;
+        try{opened=RocksDB.open(options,directory.toString());generation=readGeneration(opened);db=opened;}
+        catch(IOException|RocksDBException failure){if(opened!=null)opened.close();writes.close();reads.close();options.close();blockCache.close();throw new IOException("Cannot open ID section store",failure);}
     }
 
     /**
@@ -94,9 +97,10 @@ public final class IdSectionStore implements AutoCloseable {
     /** Incremented by every put: a read that started before one does not cache what it read. */
     private final java.util.concurrent.atomic.AtomicLong epoch=new java.util.concurrent.atomic.AtomicLong();
 
-    /** Whether a section is stored (cache, else a database read without decoding). */
+    /** Whether a section is stored (cache/negative cache, else a database read without decoding). */
     public boolean contains(LodNodeKey key)throws IOException{
         if(cache.containsKey(key))return true;
+        if(absentKeys.contains(key))return false;
         life.readLock().lock();
         try{if(closed)throw new IOException("ID section store closed");return db.get(reads,nodeKey(key))!=null;}
         catch(RocksDBException failure){throw new IOException("Cannot read ID section",failure);}
@@ -180,17 +184,44 @@ public final class IdSectionStore implements AutoCloseable {
     private final java.util.Set<LodNodeKey> absentKeys=java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final int ABSENT_LIMIT=1<<20;
 
+    /** Monotonic store generation, below {@code 1L << 62}, incremented when palette mismatch clears the store. */
+    public long generation(){return generation;}
+    private long readGeneration()throws IOException{
+        life.readLock().lock();
+        try{if(closed)throw new IOException("ID section store closed");return readGeneration(db);}
+        finally{life.readLock().unlock();}
+    }
+    private long readGeneration(RocksDB handle)throws IOException{
+        byte[] raw;
+        try{raw=handle.get(reads,GENERATION_KEY);}
+        catch(RocksDBException failure){throw new IOException("Cannot read ID section store generation",failure);}
+        if(raw==null)return 1L;
+        if(raw.length!=8)throw new IOException("Invalid ID section store generation");
+        long value=ByteBuffer.wrap(raw).getLong();
+        return value>0&&value<(1L<<62)?value:1L;
+    }
+    private void writeGeneration(long value)throws IOException{
+        byte[] bytes=ByteBuffer.allocate(8).putLong(value).array();
+        life.readLock().lock();
+        try{if(closed)throw new IOException("ID section store closed");db.put(writes,GENERATION_KEY,bytes);}
+        catch(RocksDBException failure){throw new IOException("Cannot persist ID section store generation",failure);}
+        finally{life.readLock().unlock();}
+    }
+
     /**
      * Binds the stored state and biome names to the session palette, in ID order, so stored sections keep their meaning.
      * Call before the palette assigns anything else. A palette that already names an ID differently (an ID assigned
      * before the store opened) makes the stored sections meaningless: they are deleted and false is returned.
      */
     public synchronized boolean bindPalette()throws IOException{
+        long current=readGeneration();
         var states=names('p');var biomes=names('b');boolean consistent=true;
         for(int id=0;id<states.size()&&consistent;id++)consistent=palette.state(states.get(id))==id;
         for(int id=0;id<biomes.size()&&consistent;id++)consistent=palette.biome(biomes.get(id))==id;
-        if(consistent){storedStates=states.size();storedBiomes=biomes.size();return true;}
+        if(consistent){storedStates=states.size();storedBiomes=biomes.size();generation=current;writeGeneration(current);return true;}
         try{db.deleteRange(new byte[]{0},new byte[]{(byte)0xff});}catch(RocksDBException failure){throw new IOException("Cannot clear ID section store",failure);}
+        long next=current+1L>=(1L<<62)?1L:current+1L;
+        writeGeneration(next);generation=next;
         clearCache();storedStates=0;storedBiomes=0;resets++;
         return false;
     }
