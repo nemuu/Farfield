@@ -23,6 +23,7 @@ public final class ServerStreams {
      * the client draws coarse nodes, so full-resolution columns there only queue up behind the near ones.
      */
     private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
+    private static final boolean DISABLE_COARSE=Boolean.getBoolean("farfield.server.disableCoarse");
     private static final int NATIVE_SLOTS=CoarseStream.FAST?TransferBudget.MAX_SLOTS:TransferBudget.SLOTS,FRAGMENTS_PER_TICK=CoarseStream.FAST?16:4;
     /**
      * farfield.server.streamSettleTicks (default 100 with ahead generation, 0: off): a new column streams once its eight
@@ -92,7 +93,8 @@ public final class ServerStreams {
         var session=new Session(player,StreamRadius.grant(radius,generation.settings().radius()),radius,tick,sendRate(player),v2,wirePool);
         session.gateable=player.connection.hasChannel(Packets.ViewReady.TYPE);
         session.local=player.connection.getConnection().isMemoryConnection();
-        if(player.connection.hasChannel(Packets.CoarseOffer.TYPE)&&player.connection.hasChannel(Packets.CoarseFragment.TYPE))
+        LocalColumnBridge.registerSession(session.nonce,session.local);
+        if(!DISABLE_COARSE&&session.radius>64&&player.connection.hasChannel(Packets.CoarseOffer.TYPE)&&player.connection.hasChannel(Packets.CoarseFragment.TYPE))
             // Fast mode gives coarse transfers their own slots instead of sharing the native column window.
             session.coarse=new CoarseStream(player,session.nonce,session.radius,coarse,preview,session.budget,global,
                     CoarseStream.FAST?new TransferBudget(wirePool,8,TransferBudget.PLAYER_BYTES):session.window,session.v2);
@@ -162,6 +164,7 @@ public final class ServerStreams {
                     s.nonce,ChunkPos.getX(t.key),ChunkPos.getZ(t.key),t.column.revision(),!t.requested,tick-t.created);
         }else {s.retry.put(t.key,tick+100);if(s.sent.containsKey(t.key))s.refresh.add(t.key);if(s.v2)send(s,new Packets.Retire(s.nonce,t.id,false));}
         s.active.remove(t.id);s.activeByKey.remove(t.key,t);t.lease.close();
+        LocalColumnBridge.release(t.column.data().hash());
     }
     public void coarseReceipt(ServerPlayer player,Packets.CoarseReceipt receipt){var s=sessions.get(player.getUUID());if(s!=null&&s.coarse!=null)s.coarse.receipt(receipt);}
     public void tick(){
@@ -233,7 +236,9 @@ public final class ServerStreams {
         for(var it=s.pending.values().iterator();it.hasNext();){var p=it.next();
             boolean outside=outside(s,p.key,p.detail);
             if(outside||p.done&&(p.error!=null||p.invalidated)){
-                it.remove();p.subscription.close();if(p.lease!=null)p.lease.close();if(p.refresh&&!outside)s.refresh.add(p.key);
+                it.remove();p.subscription.close();if(p.lease!=null)p.lease.close();
+                if(p.column!=null)LocalColumnBridge.release(p.column.data().hash());
+                if(p.refresh&&!outside)s.refresh.add(p.key);
                 if(p.error!=null&&!outside)s.retry.put(p.key,tick+200);
             }
         }
@@ -257,7 +262,16 @@ public final class ServerStreams {
         if(s.active.size()<(s.v2?NATIVE_SLOTS:1))for(var it=s.pending.values().iterator();it.hasNext();){
             var p=it.next();if(!p.done||p.error!=null||p.invalidated)continue;
             it.remove();var column=p.column;
-            if(!p.detail&&s.sent.getOrDefault(p.key,0L)==column.revision()){s.refresh.remove(p.key);p.lease.close();unchangedRefreshes++;continue;}
+            if(!p.detail&&s.sent.getOrDefault(p.key,0L)==column.revision()){s.refresh.remove(p.key);p.lease.close();LocalColumnBridge.release(column.data().hash());unchangedRefreshes++;continue;}
+            if(!s.local&&LocalColumnBridge.isLocalToken(column.data().hash())){
+                NativeColumn raw=LocalColumnBridge.get(column.data().hash());
+                if(raw!=null)try{
+                    var encoded=ColumnCodec.encode(raw);
+                    var nextLease=s.window.acquire(encoded.wireBytes());
+                    if(nextLease==null){p.lease.close();LocalColumnBridge.release(column.data().hash());s.retry.put(p.key,tick+2);if(p.refresh)s.refresh.add(p.key);continue;}
+                    p.lease.close();p.lease=nextLease;LocalColumnBridge.release(column.data().hash());column=new VersionedColumn(column.revision(),encoded);
+                }catch(java.io.IOException ignored){}
+            }
             var transfer=new Transfer(++transfers,p.key,column,tick,p.lease);s.active.put(transfer.id,transfer);s.activeByKey.put(p.key,transfer);
             transfer.detail=p.detail;if(p.detail)detailOffers++;
             send(s,new Packets.Offer(s.nonce,transfer.id,ChunkPos.getX(p.key),ChunkPos.getZ(p.key),column.revision(),column.data().hash(),column.data().rawBytes(),column.data().wireBytes()));
@@ -312,7 +326,7 @@ public final class ServerStreams {
                             ||s.window.bytes()+column.data().wireBytes()+s.coarse.waitingBytes()>TransferBudget.PLAYER_BYTES);
                     pending.lease=reserved?null:s.window.acquire(column.data().wireBytes());
                     if(pending.lease==null){if(pending.detail)detailByteDeferrals++;s.pending.remove(pending.key);s.retry.put(pending.key,tick+2);if(pending.refresh)s.refresh.add(pending.key);return;}
-                    pending.column=column;
+                    pending.column=column;LocalColumnBridge.retain(column.data().hash());
                 }
                 if(error!=null&&pending.detail)detailReadFailures++;pending.error=error;pending.done=true;pending.ready=tick;
             });
@@ -382,7 +396,7 @@ public final class ServerStreams {
                 Math.min(16L*1024*1024,s.window.bytes()+(c!=null&&CoarseStream.FAST?c.wireBytes():0)),c==null?0:Math.max(0,c.unknownProbes()),
                 Math.min(65536,c==null?0:c.unknownNodes()),generation.paused());
     }
-    private static void retire(Session session){if(session!=null){if(session.coarse!=null)session.coarse.close();for(var pending:session.pending.values()){pending.subscription.close();if(pending.lease!=null)pending.lease.close();}session.pending.clear();session.active.values().forEach(t->t.lease.close());session.active.clear();session.activeByKey.clear();}}
+    private static void retire(Session session){if(session!=null){if(session.coarse!=null)session.coarse.close();for(var pending:session.pending.values()){pending.subscription.close();if(pending.lease!=null)pending.lease.close();if(pending.column!=null)LocalColumnBridge.release(pending.column.data().hash());}session.pending.clear();session.active.values().forEach(t->{t.lease.close();LocalColumnBridge.release(t.column.data().hash());});session.active.clear();session.activeByKey.clear();LocalColumnBridge.unregisterSession(session.nonce);}}
     public void close(){sessions.values().forEach(ServerStreams::retire);sessions.clear();coarse.close();preview.close();dirty.clear();deferred.clear();}
     private record Change(ServerLevel level,int x,int z){}
     private static final class Session {

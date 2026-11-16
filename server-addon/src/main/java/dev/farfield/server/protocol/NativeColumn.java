@@ -125,7 +125,18 @@ public final class NativeColumn {
             int bits=bits(palette.length,minimum),expected=bits==0?0:(count+64/bits-1)/(64/bits);
             if(data.length!=expected)throw new IllegalArgumentException("Invalid packed array");
             int per=bits==0?0:64/bits;
-            if(bits>0)for(int i=0;i<count;i++)if(index(data,bits,per,i)>=palette.length)throw new IllegalArgumentException("Invalid palette index");
+            if(bits>0&&palette.length<(1<<bits)){
+                long mask=(1L<<bits)-1;int remaining=count,n=palette.length;
+                for(long word:data){
+                    int entries=Math.min(per,remaining);
+                    long v=word;
+                    for(int i=0;i<entries;i++){
+                        if(((int)(v&mask))>=n)throw new IllegalArgumentException("Invalid palette index");
+                        v>>>=bits;
+                    }
+                    remaining-=entries;
+                }
+            }
         }
         /** Block palette and its packed indices (vanilla layout: 64/bits values per long, x + z*16 + y*256). */
         public String[] states(){return states.clone();}

@@ -33,6 +33,11 @@ public final class VoxelTile {
     private final float[] lodErrors;
     private final boolean knownEmpty;
     /**
+     * Optional per-cell top surface drop in blocks (0..cellSize-1, unsigned byte) for coarse fluid channels.
+     * Lets coarse water bodies keep their exact block-level top Y instead of stepping up to the coarse grid ceiling.
+     */
+    private final byte[] topDrops;
+    /**
      * Optional, 16³ unit-cell leaves only: for each face (WEST..SOUTH) and each of its 256 boundary cells, whether the
      * block across the tile boundary fully covers that face (bit {@link #boundaryIndex}). Computed by the bake from its
      * neighbour window, so it changes exactly when the leaf is rebaked. Null: every boundary face is exposed.
@@ -52,7 +57,7 @@ public final class VoxelTile {
         this.chunkX=chunkX;this.chunkZ=chunkZ;this.minY=minY;this.width=width;this.height=height;this.depth=depth;this.cellSize=cellSize;
         cells=count==4096?EMPTY_CELLS_4096:count==512?EMPTY_CELLS_512:new PackedVoxelCells(count);
         materialKeys=new String[]{""};detailCells=new int[0];detailed=new java.util.BitSet();detailMesh=QuadMesh.empty();
-        fluid=null;faceLights=null;lodErrors=EMPTY_ERRORS;knownEmpty=true;boundaryCover=null;
+        fluid=null;faceLights=null;lodErrors=EMPTY_ERRORS;knownEmpty=true;boundaryCover=null;topDrops=null;
     }
     private static boolean zeroErrors(float[] values){for(float value:values)if(value!=0)return false;return true;}
     public boolean isKnownEmpty(){return knownEmpty;}
@@ -130,7 +135,7 @@ public final class VoxelTile {
         }
         this.chunkX=chunkX;this.chunkZ=chunkZ;this.minY=minY;this.width=width;this.height=height;this.depth=depth;this.cellSize=cellSize;
         this.cells=cells;this.materialKeys=materialKeys;this.faceLights=faceLights;
-        this.fluid=null;this.knownEmpty=false;this.lodErrors=new float[8];this.boundaryCover=null;
+        this.fluid=null;this.knownEmpty=false;this.lodErrors=new float[8];this.boundaryCover=null;this.topDrops=null;
     }
 
     /** Decoder-only handoff of checked cells/palette/faces/errors. Detail indexes keep the original defensive copy. */
@@ -203,6 +208,9 @@ public final class VoxelTile {
         this(solid,fluid,faceLights,lodErrors,solid.boundaryCover);
     }
     private VoxelTile(VoxelTile solid, VoxelTile fluid, long[] faceLights,float[] lodErrors,long[] boundaryCover) {
+        this(solid, fluid, faceLights, lodErrors, boundaryCover, solid.topDrops);
+    }
+    private VoxelTile(VoxelTile solid, VoxelTile fluid, long[] faceLights,float[] lodErrors,long[] boundaryCover,byte[] topDrops) {
         if (fluid != null && (fluid.fluid != null || fluid.hasDetails()
                 || fluid.chunkX != solid.chunkX || fluid.chunkZ != solid.chunkZ || fluid.minY != solid.minY
                 || fluid.width != solid.width || fluid.height != solid.height || fluid.depth != solid.depth
@@ -218,7 +226,17 @@ public final class VoxelTile {
         this.lodErrors=lodErrors;
         this.knownEmpty=solid.knownEmpty&&fluid==null&&zeroErrors(lodErrors);
         this.boundaryCover=boundaryCover;
+        this.topDrops=topDrops;
     }
+    public VoxelTile withTopDrops(byte[] drops){
+        if(drops==null)return topDrops==null?this:new VoxelTile(this,fluid,faceLights,lodErrors,boundaryCover,null);
+        if(drops.length!=cells.size())throw new IllegalArgumentException("Top drops must match cell count");
+        return new VoxelTile(this,fluid,faceLights,lodErrors,boundaryCover,drops.clone());
+    }
+    public boolean hasTopDrops(){return topDrops!=null;}
+    public byte[] topDrops(){return topDrops==null?null:topDrops.clone();}
+    byte[] topDropsRaw(){return topDrops;}
+    int topDropAt(int index){return topDrops==null?0:Byte.toUnsignedInt(topDrops[index]);}
     public static final int BOUNDARY_COVER_WORDS=24;
     /** Bit of a boundary cell inside its face's 256-bit plane: x faces by (y,z), y faces by (z,x), z faces by (y,x). */
     public static int boundaryIndex(int face,int x,int y,int z){
@@ -308,6 +326,8 @@ public final class VoxelTile {
         boolean shareFaces=faceLights!=null&&faceLights.length==1&&(scalarFaces||faceLights[0]==0||inside);
         long[] nextFaces=faceLights==null?null:shareFaces?faceLights:new long[count];
         if(faceLights==UNIFORM_SCALAR_FACES&&!inside&&lightAt(0)!=0)nextFaces=SCALAR_FACES;
+        byte[] nextDrops=topDrops==null?null:new byte[count];
+        boolean anyDrop=false;
         int plane = width * depth;
         for (int y = 0; y < cellCount; y++) {
             long sourceY = (long) firstCellY + y;
@@ -315,6 +335,10 @@ public final class VoxelTile {
             int source = (int) sourceY * plane, target = y * plane;
             System.arraycopy(cells.appearance,source,nextCells.appearance,target,plane);
             System.arraycopy(cells.metadata,source,nextCells.metadata,target,plane);
+            if(nextDrops!=null){
+                System.arraycopy(topDrops,source,nextDrops,target,plane);
+                for(int k=0;k<plane;k++)if(nextDrops[target+k]!=0){anyDrop=true;break;}
+            }
             if(nextFaces!=null&&!shareFaces){
                 if(faceLights.length==1)java.util.Arrays.fill(nextFaces,target,target+plane,faceLights[0]);
                 else System.arraycopy(faceLights,source,nextFaces,target,plane);
@@ -356,6 +380,7 @@ public final class VoxelTile {
         }
         QuadMesh nextMesh = selectedCount == 0 ? QuadMesh.empty() : new QuadMesh(words, selectedCount, selectedKeys, attributes);
         VoxelTile result=new VoxelTile(chunkX,chunkZ,nextMinY,width,cellCount,depth,cellSize,nextCells,materialKeys,nextDetails,nextMesh,compactFaceLights(nextCells,nextFaces));
+        if(anyDrop)result=result.withTopDrops(nextDrops);
         float[] sliceErrors=new float[8];java.util.Arrays.fill(sliceErrors,channelLodError());result=result.withLodErrors(sliceErrors);
         return fluid == null ? result : result.withFluid(fluid.sliceY(firstCellY, cellCount));
     }
@@ -542,6 +567,8 @@ public final class VoxelTile {
                 :faceLights!=null&&faceLights.length==1&&faceLights[0]>=0?faceLights[0]:-1;
         var nextCells=new PackedVoxelCells(nextWidth*nextHeight*nextDepth);
         long[] nextFaces=faceLights==null?null:new long[nextCells.size()];
+        byte[] nextDrops=!surfaces&&topDrops!=null?new byte[nextCells.size()]:null;
+        boolean anyDrop=false;
         int[] childIndices = new int[8];
         float[] nextErrors=new float[8];
         for (int y = 0; y < nextHeight; y++) {
@@ -576,6 +603,10 @@ public final class VoxelTile {
                                 | ((green + occupied / 2) / occupied) << 8
                                 | ((blue + occupied / 2) / occupied);
                         int index = x + z * nextWidth + y * nextWidth * nextDepth;
+                        if (nextDrops != null) {
+                            int drop = coarsenFluidDrop(x, y, z);
+                            if (drop != 0) { nextDrops[index] = (byte) Math.min(255, drop); anyDrop = true; }
+                        }
                         int representative = childIndices[0], bestCount = -1;
                         for (int a = 0; a < occupied; a++) {
                             int candidate = childIndices[a], count = 0;
@@ -620,9 +651,35 @@ public final class VoxelTile {
         }
         VoxelTile result=new VoxelTile(chunkX,chunkZ,minY,nextWidth,nextHeight,nextDepth,cellSize*2,
                 nextCells,materialKeys,new int[0],QuadMesh.empty(),compactFaceLights(nextCells,nextFaces)).withLodErrors(nextErrors);
+        if(anyDrop)result=result.withTopDrops(nextDrops);
         if(fluid!=null)result=result.withFluid(fluid.coarsen(false));
         if(surfaces)result=CoarseSurfaces.reduce(this,result);
         return result;
+    }
+
+    /** Mode top drop across occupied 2x2 sub-columns, breaking ties toward the highest surface (smallest drop). */
+    public static int selectMajorityDrop(int[] colDrops,int count){
+        if(count<=0)return 0;
+        if(count==1)return colDrops[0];
+        if(count==2)return Math.min(colDrops[0],colDrops[1]);
+        int best=colDrops[0],bestFreq=-1;
+        for(int i=0;i<count;i++){
+            int d=colDrops[i],freq=0;
+            for(int j=0;j<count;j++)if(colDrops[j]==d)freq++;
+            if(freq>bestFreq||(freq==bestFreq&&d<best)){bestFreq=freq;best=d;}
+        }
+        return best;
+    }
+
+    private int coarsenFluidDrop(int x,int y,int z){
+        int[] colDrops=new int[4];int count=0;boolean hasUpper=y*2+1<height;int plane=width*depth;
+        for(int dz=0;dz<2&&z*2+dz<depth;dz++)for(int dx=0;dx<2&&x*2+dx<width;dx++){
+            int lower=x*2+dx+(z*2+dz)*width+(y*2)*plane;
+            int upper=hasUpper?lower+plane:-1;
+            if(upper>=0&&colorAt(upper)!=0)colDrops[count++]=topDropAt(upper);
+            else if(colorAt(lower)!=0)colDrops[count++]=cellSize+topDropAt(lower);
+        }
+        return selectMajorityDrop(colDrops,count);
     }
 
     /** Conservative geometry loss plus material/light/detail sensitivity, not a photometric guarantee. */

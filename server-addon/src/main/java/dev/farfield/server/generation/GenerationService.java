@@ -193,11 +193,11 @@ public final class GenerationService implements AutoCloseable {
         queue.remove(key);cancelled++;
     }
     public void changed(ServerLevel level,int x,int z){
-        requireOwner();var key=new Key(level,x,z);var old=verified.remove(key);if(old!=null)verifiedBytes-=old.data().wireBytes();
+        requireOwner();var key=new Key(level,x,z);var old=verified.remove(key);if(old!=null){verifiedBytes-=old.data().wireBytes();LocalColumnBridge.release(old.data().hash());}
         verifiedSources.remove(key);
         var job=jobs.get(key);if(job!=null&&(job.saving||job.readingSaved)){job.changed=true;changedWhileRunning++;}
     }
-    public void invalidateAll(){verified.clear();verifiedSources.clear();verifiedBytes=0;for(var job:jobs.values())if(job.saving||job.readingSaved)job.changed=true;}
+    public void invalidateAll(){for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();verifiedSources.clear();verifiedBytes=0;for(var job:jobs.values())if(job.saving||job.readingSaved)job.changed=true;}
 
     public enum Ahead{
         /** Already verified, queued or running: nothing to do. */ COVERED,
@@ -304,7 +304,7 @@ public final class GenerationService implements AutoCloseable {
     private void start(Key key) {
         var job = new Job(key, ticks);if(manual.contains(key.level,key.x,key.z))job.task=manual.id();jobs.put(key, job);
         var stamp=verifiedSources.get(key);
-        if(stamp!=null){
+        if(stamp!=null&&!LocalColumnBridge.isLocalToken(stamp.hash())){
             try{io.execute(()->{
                 VersionedColumn cached=null;
                 try{var value=columns.read(key.level.dimension().identifier().toString(),key.x,key.z);
@@ -344,7 +344,7 @@ public final class GenerationService implements AutoCloseable {
             String dimension=key.level.dimension().identifier().toString();
             int minY=key.level.getMinY(),height=key.level.getHeight();boolean sky=key.level.dimensionType().hasSkyLight();
             CompletableFuture.completedFuture(saved.get()).thenComposeAsync(tag->cacheSnapshot(job,tag,dimension,minY,height,sky),encodeOn())
-                    .whenComplete((result,failure)->complete(job,()->{job.result=result;finish(job,failure);}));
+                    .whenComplete((result,failure)->completeColumn(job,result,()->{job.result=result;finish(job,failure);}));
         }));
         }catch(RuntimeException failure){finish(job,failure);}
     }
@@ -357,10 +357,10 @@ public final class GenerationService implements AutoCloseable {
             try{
                 if(job.cancelled||closed)throw new CancellationException();
                 var column=FastTerrain.generate(key.level,key.x,key.z,trees);job.persistedAt=System.nanoTime();
-                value=new VersionedColumn(clock.next(),ColumnCodec.encode(column));
+                value=new VersionedColumn(clock.next(),encodeOrLocal(column));
             }catch(Throwable error){failure=error;}
             var result=value;var error=failure;long nanos=System.nanoTime()-started;
-            complete(job,()->{fastNanos+=nanos;if(error==null)fastColumns++;else fastFailures++;job.result=result;finish(job,error);});
+            completeColumn(job,result,()->{fastNanos+=nanos;if(error==null)fastColumns++;else fastFailures++;job.result=result;finish(job,error);});
         }));}catch(RejectedExecutionException busy){job.fast=false;job.saving=false;load(job);}
     }
     /** Any thread: a fast-terrain estimate of one column, queued behind native columns; skipped once cancelled. */
@@ -429,8 +429,8 @@ public final class GenerationService implements AutoCloseable {
             // chunk) instead of after the disk write: the writer runs writes only once no load is queued, so with many
             // chunks generating the receipt trailed by seconds and held every stream slot waiting on it.
             save.tag().thenApplyAsync(tag->encode(job,tag,minY,height,sky),encodeOn())
-                    .thenCompose(data->onIo(()->publish(job,data,dimension)))
-                    .whenComplete((result, error) -> complete(job, () -> {job.result=result;finish(job, error);}));
+                    .thenCompose(data->publishOrLocal(job,data,dimension))
+                    .whenComplete((result, error) -> completeColumn(job, result, () -> {job.result=result;finish(job, error);}));
             // A failed write must not leave a published column for terrain that is not on disk.
             save.written().whenComplete((ignored,error)->{if(error!=null)completions.add(()->{
                 writeFailures++;FarFieldServer.LOGGER.warn("FarField: region write failed at {}; cached column invalidated",key,error);
@@ -446,7 +446,18 @@ public final class GenerationService implements AutoCloseable {
     private CompletableFuture<VersionedColumn> cacheSnapshot(Job job,net.minecraft.nbt.CompoundTag tag,String dimension,int minY,int height,boolean sky){
         job.persistedAt=System.nanoTime();
         var data=encode(job,tag,minY,height,sky);
+        return publishOrLocal(job,data,dimension);
+    }
+    private CompletableFuture<VersionedColumn> publishOrLocal(Job job,ColumnCodec.Encoded data,String dimension){
+        if(LocalColumnBridge.isLocalToken(data.hash())){
+            if(job.cancelled||closed){LocalColumnBridge.release(data.hash());return CompletableFuture.failedFuture(new CancellationException());}
+            try{return CompletableFuture.completedFuture(new VersionedColumn(clock.next(),data));}
+            catch(IOException failure){LocalColumnBridge.release(data.hash());return CompletableFuture.failedFuture(failure);}
+        }
         return onIo(()->publish(job,data,dimension));
+    }
+    private static ColumnCodec.Encoded encodeOrLocal(NativeColumn column)throws IOException{
+        return LocalColumnBridge.canBypassEncode()?LocalColumnBridge.park(column):ColumnCodec.encode(column);
     }
     /** The snapshot probe writes source files, which only the serial cache owner may do. */
     private java.util.concurrent.Executor encodeOn(){return Boolean.getBoolean("farfield.server.snapshotProbe")?io:encoders;}
@@ -467,7 +478,7 @@ public final class GenerationService implements AutoCloseable {
         if(job.cancelled||closed)throw new CancellationException();
         try{
             if(Boolean.getBoolean("farfield.server.snapshotProbe"))store.write(job.key.level.dimension().identifier().toString(),job.key.x,job.key.z,tag);
-            return ColumnCodec.encode(SavedColumnDecoder.decode(tag,minY,height,sky));
+            return encodeOrLocal(SavedColumnDecoder.decode(tag,minY,height,sky));
         }catch(IOException failure){throw new CompletionException(failure);}
     }
     /** Cache worker, after the region writer's receipt: assign the revision and persist the cached column. */
@@ -488,6 +499,16 @@ public final class GenerationService implements AutoCloseable {
             if (!closed && jobs.get(job.key) == job) completion.run();
         });
     }
+    private void completeColumn(Job job, VersionedColumn result, Runnable completion) {
+        if (closed || job.cancelled) {
+            if (result != null) LocalColumnBridge.release(result.data().hash());
+            return;
+        }
+        completions.add(() -> {
+            if (!closed && jobs.get(job.key) == job) completion.run();
+            else if (result != null) LocalColumnBridge.release(result.data().hash());
+        });
+    }
     private void finish(Job job, Throwable error) {
         if (jobs.remove(job.key, job)) {
             unpark(job);releaseTicket(job); queue.finish(job.key); job.cancelled = true;
@@ -496,7 +517,7 @@ public final class GenerationService implements AutoCloseable {
             // A column that changed while it was saved (mostly light spilling in from neighbours still generating) is
             // snapshotted again at once only when someone waits for it. Ahead work records no receipt instead; the
             // stream's own later request then reads the settled chunk once.
-            if(stale&&(requests.containsKey(job.key)||job.task!=null)){requeued++;queue.offer(List.of(job.key));return;}
+            if(stale&&(requests.containsKey(job.key)||job.task!=null)){if(job.result!=null)LocalColumnBridge.release(job.result.data().hash());requeued++;queue.offer(List.of(job.key));return;}
             boolean wasAhead=ahead.remove(job.key);
             manual.finish(job.task,job.key.level,job.key.x,job.key.z,error==null);
             if (error == null) {
@@ -507,16 +528,19 @@ public final class GenerationService implements AutoCloseable {
                 else{
                     // An estimate is never a verified source: a later request checks for real terrain first.
                     if(!job.fast)verifiedSources.put(job.key,job.result,requests.containsKey(job.key)||wasAhead);
-                    var old=verified.put(job.key,job.result);if(old!=null)verifiedBytes-=old.data().wireBytes();
+                    var old=verified.put(job.key,job.result);if(old!=null){verifiedBytes-=old.data().wireBytes();LocalColumnBridge.release(old.data().hash());}
+                    LocalColumnBridge.retain(job.result.data().hash());
                     verifiedBytes+=job.result.data().wireBytes();
-                    while(verified.size()>256||verifiedBytes>32L*1024*1024){var entry=verified.pollFirstEntry();verifiedBytes-=entry.getValue().data().wireBytes();}
+                    int verifiedLimit=LocalColumnBridge.isLocalToken(job.result.data().hash())?1024:256;
+                    while(verified.size()>verifiedLimit||verifiedBytes>32L*1024*1024){var entry=verified.pollFirstEntry();verifiedBytes-=entry.getValue().data().wireBytes();LocalColumnBridge.release(entry.getValue().data().hash());}
                 }
                 if(Boolean.getBoolean("farfield.server.trace")&&!job.reused)FarFieldServer.LOGGER.info("FarField server ready dimension={} x={} z={} revision={} loadMicros={} lightWaitMicros={} saveMicros={} encodeCacheMicros={}",
                         job.key.level.dimension().identifier(),job.key.x,job.key.z,job.result.revision(),
                         (job.loadedAt-job.startedAt)/1000,(job.saveStartedAt-job.loadedAt)/1000,(job.persistedAt-job.saveStartedAt)/1000,(System.nanoTime()-job.persistedAt)/1000);
                 requests.finish(job.key,job.result,null);
+                LocalColumnBridge.release(job.result.data().hash());
                 if(!job.reused&&!job.fromSaved&&!job.fast)FarFieldServer.saved(job.key.level,job.key.x,job.key.z);
-            } else { failed++;requests.finish(job.key,null,error);FarFieldServer.LOGGER.warn("FarField generation failed at {}", job.key, error); }
+            } else { if(job.result!=null)LocalColumnBridge.release(job.result.data().hash());failed++;requests.finish(job.key,null,error);FarFieldServer.LOGGER.warn("FarField generation failed at {}", job.key, error); }
         }
     }
     /** Keep the snapshotted chunk resident a while (see LINGER_TICKS), then drop the generation ticket. */
@@ -644,7 +668,7 @@ public final class GenerationService implements AutoCloseable {
     @Override public void close() {
         requireOwner(); if (closed) return;
         if(!manualRecoveryBlocked)try{checkpointManual(true);}catch(IllegalArgumentException failure){FarFieldServer.LOGGER.error("Preserving previous manual checkpoint on shutdown",failure);}
-        closed = true; cancelLive(); io.shutdown();encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
+        closed = true; for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();cancelLive(); io.shutdown();encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
         FarFieldServer.LOGGER.info("FarField server stopped: {}", status());
     }
     private void requireOwner() { if (!server.isSameThread()) throw new IllegalStateException("Server thread required"); }

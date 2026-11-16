@@ -407,6 +407,57 @@ public class CapturedNeighborhood {
         public int raw(int x,int y,int z) {
             return packedId(bits, storage, x + z * 16 + y * 256);
         }
+        private record BoundIds(dev.farfield.lod.ids.IdPalette palette, int[] states) {}
+        private volatile BoundIds boundIds;
+        int[] idStates(dev.farfield.lod.ids.IdPalette ids) {
+            var value = boundIds;
+            if (value != null && value.palette == ids) return value.states;
+            int[] states = new int[palette.length];
+            for (int i = 0; i < states.length; i++) states[i] = ids.state(palette[i]);
+            boundIds = new BoundIds(ids, states);
+            return states;
+        }
+        void fillIdCells(dev.farfield.lod.ids.IdPalette ids, LightSection blockLight, LightSection skyLight, int[] out) {
+            int[] stateIds = idStates(ids);
+            int constLight = (blockLight.values == null ? blockLight.constant : 0)
+                    | ((skyLight.values == null ? skyLight.constant : 0) << 4);
+            if (bits == 0) {
+                Arrays.fill(out, (stateIds[0] << 8) | constLight);
+            } else {
+                int per = 64 / bits;
+                long mask = (1L << bits) - 1;
+                int cell = 0;
+                if (globalIds == null) {
+                    for (int w = 0; w < storage.length; w++) {
+                        long v = storage[w];
+                        int end = Math.min(4096, cell + per);
+                        while (cell < end) {
+                            int raw = (int) (v & mask);
+                            if (raw >= stateIds.length) throw new IllegalArgumentException("Missing copied block palette entry");
+                            out[cell++] = (stateIds[raw] << 8) | constLight;
+                            v >>>= bits;
+                        }
+                    }
+                } else {
+                    int lastRaw = -1, lastCell = 0;
+                    for (int w = 0; w < storage.length; w++) {
+                        long v = storage[w];
+                        int end = Math.min(4096, cell + per);
+                        while (cell < end) {
+                            int raw = (int) (v & mask);
+                            if (raw != lastRaw) {
+                                lastCell = (stateIds[paletteIndex(raw)] << 8) | constLight;
+                                lastRaw = raw;
+                            }
+                            out[cell++] = lastCell;
+                            v >>>= bits;
+                        }
+                    }
+                }
+            }
+            if (blockLight.values != null) blockLight.applyNibbles(0, out);
+            if (skyLight.values != null) skyLight.applyNibbles(4, out);
+        }
         /** raw() of the 8 cells from {@code base} (same y and z, ascending x), one packed-word lookup in all. */
         void raw8(int base,int[] out){
             if(bits==0){Arrays.fill(out,0,8,0);return;}
@@ -496,6 +547,40 @@ public class CapturedNeighborhood {
             if(layer.values==null){Arrays.fill(out,at,at+8,(byte)layer.constant);return;}
             int first=layer.column?base&255:base;
             for(int k=0;k<8;k++){int index=first+k;out[at+k]=(byte)(layer.values[index>>1]>>((index&1)*4)&15);}
+        }
+        boolean isConstant(){return values==null;}
+        int constantValue(){return constant;}
+        int uniformNibbleValue(){
+            if(values==null)return constant;
+            int b0=values[0]&255;int low=b0&15;
+            if(low!=(b0>>>4))return -1;
+            byte expected=(byte)b0;
+            for(int i=1;i<values.length;i++)if(values[i]!=expected)return -1;
+            return low;
+        }
+        byte[] toLayerBytes(){
+            if(values==null)return null;
+            if(!column)return values.clone();
+            byte[] full=new byte[2048];
+            for(int y=0;y<16;y++)System.arraycopy(values,0,full,y*128,128);
+            return full;
+        }
+        void applyNibbles(int shift,int[] out){
+            if(values==null)return;
+            if(column){
+                for(int y=0,base=0;y<16;y++,base+=256)
+                    for(int j=0;j<128;j++){
+                        int b=values[j]&255;
+                        out[base+(j<<1)]|=(b&15)<<shift;
+                        out[base+(j<<1)+1]|=(b>>>4)<<shift;
+                    }
+            }else{
+                for(int j=0;j<2048;j++){
+                    int b=values[j]&255;
+                    out[j<<1]|=(b&15)<<shift;
+                    out[(j<<1)+1]|=(b>>>4)<<shift;
+                }
+            }
         }
         public boolean same(LightSection other){return constant==other.constant&&column==other.column&&Arrays.equals(values,other.values);}
         public void write(java.io.DataOutput out)throws java.io.IOException{out.writeByte(constant);out.writeBoolean(column);out.writeInt(values==null?0:values.length);if(values!=null)out.write(values);}

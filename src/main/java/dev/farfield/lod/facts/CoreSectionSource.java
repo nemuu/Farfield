@@ -17,6 +17,7 @@ public class CoreSectionSource {
     protected final CapturedNeighborhood.BlockSection blocks;
     protected final CapturedNeighborhood.LightSection blockLight,skyLight;
     private final String[] biomes;
+    private final boolean uniformBiome;
     private final long bytes;
 
     public CoreSectionSource(LodNodeKey key,int minY,int height,boolean sky,long seed,
@@ -32,6 +33,7 @@ public class CoreSectionSource {
         // readUTF creates a fresh String for each quart. Reestablish local sharing so a
         // bounded live snapshot remains equally bounded after its durable handoff.
         boolean uniform=true;for(int i=1;i<this.biomes.length;i++)if(!Objects.equals(this.biomes[0],this.biomes[i])){uniform=false;break;}
+        this.uniformBiome=uniform;
         if(uniform){
             if(this.biomes[0]!=null)size+=64L+this.biomes[0].length()*2L;
             Arrays.fill(this.biomes,this.biomes[0]);
@@ -47,7 +49,7 @@ public class CoreSectionSource {
     }
     protected CoreSectionSource(CoreSectionSource source) {
         pageIdentity=source.pageIdentity;key=source.key;minY=source.minY;height=source.height;sky=source.sky;seed=source.seed;blocks=source.blocks;
-        blockLight=source.blockLight;skyLight=source.skyLight;biomes=source.biomes;bytes=source.bytes;
+        blockLight=source.blockLight;skyLight=source.skyLight;biomes=source.biomes;uniformBiome=source.uniformBiome;bytes=source.bytes;
     }
     public int minY(){return minY;}
     public int height(){return height;}
@@ -66,29 +68,39 @@ public class CoreSectionSource {
     /** {@link #idCells(dev.farfield.lod.ids.IdPalette)} into {@code out} (4096 entries), which is returned. */
     public int[] idCells(dev.farfield.lod.ids.IdPalette ids,int[] out){
         if(out.length!=4096)throw new IllegalArgumentException("A section has 4096 cells");
-        int[] mapping=new int[blocks.palette().length];Arrays.fill(mapping,-1);
-        String[] names=blocks.palette();int[] raws=new int[8];int lastRaw=-1,lastState=0;
-        byte[] block=new byte[8],sky=new byte[8];
-        for(int base=0;base<4096;base+=8){
-            blocks.raw8(base,raws);
-            CapturedNeighborhood.LightSection.fill8(blockLight,base,block,0);CapturedNeighborhood.LightSection.fill8(skyLight,base,sky,0);
-            for(int k=0;k<8;k++){
-                int raw=raws[k];
-                if(raw!=lastRaw){
-                    int index=blocks.paletteIndex(raw);
-                    if(mapping[index]<0)mapping[index]=ids.state(names[index]);
-                    lastRaw=raw;lastState=mapping[index];
-                }
-                out[base+k]=lastState<<8|block[k]|sky[k]<<4;
-            }
-        }
+        blocks.fillIdCells(ids,blockLight,skyLight,out);
         return out;
+    }
+    public record PreparedNode(dev.farfield.lod.ids.IdNode node,int[] cells){}
+    /** Builds an immutable IdNode directly (zero 4096-loop when uniform blocks) plus cells when non-uniform. */
+    public PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids){
+        if(blocks.uniform()){
+            int state=blocks.idStates(ids)[0];
+            int bConst=blockLight.uniformNibbleValue(),sConst=skyLight.uniformNibbleValue();
+            byte[] bLayer=bConst>=0?null:blockLight.toLayerBytes(),sLayer=sConst>=0?null:skyLight.toLayerBytes();
+            var node=dev.farfield.lod.ids.IdNode.ofUniformState(state,bLayer,(byte)Math.max(0,bConst),sLayer,(byte)Math.max(0,sConst));
+            return new PreparedNode(node,null);
+        }
+        int[] cells=idCells(ids);
+        var node=dev.farfield.lod.ids.IdNode.of(cells);
+        return new PreparedNode(node,node.uniformValue()?null:cells);
     }
     /** Direct path: the 64 noise biomes (quart x fastest, then z, then y) as IDs; -1 where unknown. */
     public int[] noiseBiomeIds(dev.farfield.lod.ids.IdPalette ids){
         int[] out=new int[64];
-        for(int i=0;i<64;i++)out[i]=biomes[i]==null?-1:ids.biome(biomes[i]);
+        if(uniformBiome){Arrays.fill(out,biomes[0]==null?-1:ids.biome(biomes[0]));return out;}
+        String last=null;int lastId=-1;
+        for(int i=0;i<64;i++){
+            String b=biomes[i];
+            if(b==null)out[i]=-1;
+            else if(b==last)out[i]=lastId;
+            else{last=b;lastId=ids.biome(b);out[i]=lastId;}
+        }
         return out;
+    }
+    /** Compact noise biome IDs (length 1 when uniform, else 64). */
+    public int[] compactNoiseBiomeIds(dev.farfield.lod.ids.IdPalette ids){
+        return uniformBiome?new int[]{biomes[0]==null?-1:ids.biome(biomes[0])}:noiseBiomeIds(ids);
     }
     private volatile byte knownAir;
     /** Positive proof from all 4096 authoritative cells; unused palette entries are harmless. */

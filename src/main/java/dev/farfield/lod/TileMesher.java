@@ -370,13 +370,19 @@ public final class TileMesher {
                     } else {cell=out.mask[u+v*width]-1;if(cell<0){u++;continue;}}
                     long surface=surfaces.key(cell,face);
                     int spanU=1;
-                    while(u+spanU<width && (bits ? (rows[row]&(1L<<(u+spanU)))!=0 && surface==surfaces.key(cell+spanU*du,face)
-                            : sameSurfaceKey(surfaces,surface,out.mask[u+spanU+v*width]-1,face)))spanU++;
+                    while(u+spanU<width){
+                        int next=bits?((rows[row]&(1L<<(u+spanU)))!=0?cell+spanU*du:-1):out.mask[u+spanU+v*width]-1;
+                        if(!sameSurfaceKey(surfaces,surface,next,face)||!compatibleDrop(tile,face,cell,next))break;
+                        spanU++;
+                    }
                     long range=spanU==64?-1L:((1L<<spanU)-1)<<u;
                     int spanV=1;
                     rowsLoop:while(v+spanV<height) {
                         if(bits && (rows[row+spanV]&range)!=range)break;
-                        for(int offset=0;offset<spanU;offset++)if(!sameSurfaceKey(surfaces,surface,bits?cell+offset*du+spanV*dv:out.mask[u+offset+(v+spanV)*width]-1,face))break rowsLoop;
+                        for(int offset=0;offset<spanU;offset++){
+                            int next=bits?cell+offset*du+spanV*dv:out.mask[u+offset+(v+spanV)*width]-1;
+                            if(!sameSurfaceKey(surfaces,surface,next,face)||!compatibleDrop(tile,face,cell,next))break rowsLoop;
+                        }
                         spanV++;
                     }
                     out.emit(tile,owner,face,slice,u,v,spanU,spanV,cell,surfaces);
@@ -476,22 +482,30 @@ public final class TileMesher {
         void reset(int materials){count=0;lit=false;if(used.length<materials)used=new boolean[materials];else Arrays.fill(used,0,materials,false);}
         void trim(){if(words.length>65536)words=new int[2048];if(lights.length>8192)lights=new int[256];if(mask.length>65536)mask=new int[0];}
         void emit(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV,int cell,VoxelTile.SurfaceView surfaces) {
+            int scale=tile.cellSize(),drop=tile.topDropAt(cell);
+            int axis=face/2,uAxis=(axis+1)%3;
+            long x16=(long)(axis==0?slice+(face&1):uAxis==0?u:v)*scale*16;
+            long y16=(long)(axis==1?slice+(face&1):uAxis==1?u:v)*scale*16;
+            long z16=(long)(axis==2?slice+(face&1):uAxis==2?u:v)*scale*16;
+            long su16=(long)spanU*scale*16,sv16=(long)spanV*scale*16;
+            if(drop>0){
+                if(face==3)y16-=(long)drop*16;
+                else if(axis==0){su16-=(long)drop*16;if(su16<=0)return;}
+                else if(axis==2){sv16-=(long)drop*16;if(sv16<=0)return;}
+            }
             if(direct!=null){
                 int material=tile.materialIdAt(cell),faceLight=surfaces.light(cell,face);
                 int meta=remap[material]|faceLight<<16|face<<24|tile.layerAt(cell)<<27,light=0;
-                if(tile.cellSize()>1&&material!=0){int sampled=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);if(lightRange(sampled)>1){meta|=QuadMesh.COARSE_LIGHT_FLAG;light=sampled;}}
+                if(scale>1&&material!=0){int sampled=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);if(lightRange(sampled)>1){meta|=QuadMesh.COARSE_LIGHT_FLAG;light=sampled;}}
                 int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
-                direct.rectangle(face,slice,u,v,spanU,spanV,tile.cellSize(),meta,color,light);return;
+                direct.rectangleFixed(face,x16,y16,z16,su16,sv16,meta,color,light);return;
             }
             if(count>=QuadMesh.MAX_QUADS)throw new IllegalArgumentException("Tile produces too many quads");
             if((count+1)*8>words.length)words=Arrays.copyOf(words,Math.min(QuadMesh.MAX_QUADS*8,Math.max((count+1)*8,words.length*2)));
-            int axis=face/2,uAxis=(axis+1)%3;
-            int x=axis==0?slice:uAxis==0?u:v,y=axis==1?slice:uAxis==1?u:v,z=axis==2?slice:uAxis==2?u:v;
-            int sx=axis==0?1:uAxis==0?spanU:spanV,sy=axis==1?1:uAxis==1?spanU:spanV,sz=axis==2?1:uAxis==2?spanU:spanV;
             int material=tile.materialIdAt(cell);used[material]=true;
             int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
-            writeRectangle(words,count,x,y,z,sx,sy,sz,tile.cellSize(),material,surfaces.light(cell,face),face,tile.layerAt(cell),color);
-            if(tile.cellSize()>1 && material!=0) {
+            writeRectangleFixed(words,count,face,x16,y16,z16,su16,sv16,material,surfaces.light(cell,face),tile.layerAt(cell),color);
+            if(scale>1 && material!=0) {
                 int light=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);
                 if(lightRange(light)>1) {
                     if(count>=lights.length)lights=Arrays.copyOf(lights,Math.max(count+1,lights.length*2));
@@ -696,6 +710,12 @@ public final class TileMesher {
     private static boolean sameSurfaceKey(VoxelTile.SurfaceView surfaces,long surface,int other,int face){
         return other>=0&&surface==surfaces.key(other,face);
     }
+    private static boolean compatibleDrop(VoxelTile tile,int face,int cell,int other){
+        if(!tile.hasTopDrops()||face==2||other<0)return true;
+        int d0=tile.topDropAt(cell),d1=tile.topDropAt(other);
+        if(face==3)return d0==d1;
+        return (d0==0&&d1==0)||(d0==d1&&cell/(tile.width()*tile.depth())==other/(tile.width()*tile.depth()));
+    }
 
     /**
      * farfield.fluidSeams: a fluid body continues across the sides and the floor of its tile, so those translucent
@@ -821,12 +841,22 @@ public final class TileMesher {
     /** Integer source rectangles never need a float vertex array or quantization round trip. */
     static void writeRectangle(int[] words,int quad,int x,int y,int z,int sx,int sy,int sz,int scale,
                                int material,int light,int face,int layer,int color){
+        if(scale<1)throw new IllegalArgumentException("Invalid rectangle record");
+        long x16=((long)x+(face==1?sx:0))*scale*16,y16=((long)y+(face==3?sy:0))*scale*16,z16=((long)z+(face==5?sz:0))*scale*16;
+        int axis=face/2,uAxis=(axis+1)%3,vAxis=(axis+2)%3;
+        long su16=(long)(uAxis==0?sx:uAxis==1?sy:sz)*scale*16,sv16=(long)(vAxis==0?sx:vAxis==1?sy:sz)*scale*16;
+        writeRectangleFixed(words,quad,face,x16,y16,z16,su16,sv16,material,light,layer,color);
+    }
+    static void writeRectangleFixed(int[] words,int quad,int face,long x16,long y16,long z16,long su16,long sv16,
+                                    int material,int light,int layer,int color){
         if(quad<0||(long)quad*8+8>words.length||face<0||face>5||material<0||material>65535
-                ||light<0||light>255||layer<0||layer>2||scale<1)
+                ||light<0||light>255||layer<0||layer>2)
             throw new IllegalArgumentException("Invalid rectangle record");
+        int axis=face/2,uAxis=(axis+1)%3;
+        long ex=axis==0?0:uAxis==0?su16:sv16,ey=axis==1?0:uAxis==1?su16:sv16,ez=axis==2?0:uAxis==2?su16:sv16;
         for(int c=0;c<4;c++){
             int[] point=FACE_CORNERS[face][c];
-            long px=((long)x+point[0]*(long)sx)*scale*16,py=((long)y+point[1]*(long)sy)*scale*16,pz=((long)z+point[2]*(long)sz)*scale*16;
+            long px=x16+point[0]*ex,py=y16+point[1]*ey,pz=z16+point[2]*ez;
             if(px<0||px>65535||py<0||py>65535||pz<0||pz>65535)throw new IllegalArgumentException("Rectangle outside normal coordinate range");
             int at=quad*8+c*3/2;
             if((c&1)==0){words[at]=(int)px|((int)py<<16);words[at+1]=(int)pz;}
@@ -894,8 +924,16 @@ public final class TileMesher {
                             u++;
                             continue;
                         }
+                        int cellX = axis == 0 ? slice : uAxis == 0 ? u : v;
+                        int cellY = axis == 1 ? slice : uAxis == 1 ? u : v;
+                        int cellZ = axis == 2 ? slice : uAxis == 2 ? u : v;
+                        int cell = cellX + cellZ * tile.width() + cellY * tile.width() * tile.depth();
                         int spanU = 1;
                         while (u + spanU < width && mask[u + spanU + v * width] == color) {
+                            int nx = axis == 0 ? slice : uAxis == 0 ? u + spanU : v;
+                            int ny = axis == 1 ? slice : uAxis == 1 ? u + spanU : v;
+                            int nz = axis == 2 ? slice : uAxis == 2 ? u + spanU : v;
+                            if (!compatibleDrop(tile, direction, cell, nx + nz * tile.width() + ny * tile.width() * tile.depth())) break;
                             spanU++;
                         }
                         int spanV = 1;
@@ -905,11 +943,15 @@ public final class TileMesher {
                                 if (mask[u + offset + (v + spanV) * width] != color) {
                                     break rows;
                                 }
+                                int nx = axis == 0 ? slice : uAxis == 0 ? u + offset : v + spanV;
+                                int ny = axis == 1 ? slice : uAxis == 1 ? u + offset : v + spanV;
+                                int nz = axis == 2 ? slice : uAxis == 2 ? u + offset : v + spanV;
+                                if (!compatibleDrop(tile, direction, cell, nx + nz * tile.width() + ny * tile.width() * tile.depth())) break rows;
                             }
                             spanV++;
                         }
                         if (writer != null) {
-                            writer.rectangle(direction, slice, u, v, spanU, spanV, color);
+                            writer.rectangle(direction, slice, u, v, spanU, spanV, color, tile.topDropAt(cell));
                         }
                         rectangles++;
                         for (int row = 0; row < spanV; row++) {
@@ -961,7 +1003,7 @@ public final class TileMesher {
             this.cellSize = cellSize;
         }
 
-        private void rectangle(int direction, int slice, int u, int v, int spanU, int spanV, int color) {
+        private void rectangle(int direction, int slice, int u, int v, int spanU, int spanV, int color, int drop) {
             int axis = direction / 2;
             int uAxis = (axis + 1) % 3;
             float x = (axis == 0 ? slice : uAxis == 0 ? u : v) * cellSize;
@@ -970,6 +1012,10 @@ public final class TileMesher {
             float sizeX = (axis == 0 ? 1 : uAxis == 0 ? spanU : spanV) * cellSize;
             float sizeY = (axis == 1 ? 1 : uAxis == 1 ? spanU : spanV) * cellSize;
             float sizeZ = (axis == 2 ? 1 : uAxis == 2 ? spanU : spanV) * cellSize;
+            if (drop > 0) {
+                if (direction == 3) y -= drop;
+                else if (axis != 1) { sizeY -= drop; if (sizeY <= 0) return; }
+            }
             int shaded = shade(color, FACE_BRIGHTNESS[direction]);
             for (int triangleCorner : TRIANGLE_CORNERS) {
                 int[] corner = FACE_CORNERS[direction][triangleCorner];

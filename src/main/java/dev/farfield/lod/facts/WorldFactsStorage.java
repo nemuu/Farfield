@@ -69,6 +69,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             epoch=WorldDatabase.decodeCounter(database.get(Family.META,EPOCH),"facts epoch");
             coreSections=WorldDatabase.decodeCounter(database.get(Family.META,CORE_SECTIONS),"core sections");
             coreCompleteColumns=WorldDatabase.decodeCounter(database.get(Family.META,CORE_COLUMNS),"complete core columns");
+            coldAbsentKnown=epoch==0&&!legacyWrite;
         }catch(IOException|RuntimeException error){try{database.close();}catch(IOException cleanup){error.addSuppressed(cleanup);}throw error;}
     }
     public Path directory(){return database.directory();}
@@ -85,7 +86,11 @@ public final class WorldFactsStorage implements AutoCloseable {
      */
     private long storedRevision(LodNodeKey key)throws IOException{
         long packed=key.packed();
-        if(packed!=LodNodeKey.UNPACKED){long known;synchronized(knownRevisions){known=knownRevisions.get(packed);}if(known>=0)return known;}
+        if(packed!=LodNodeKey.UNPACKED){
+            long known;synchronized(knownRevisions){known=knownRevisions.get(packed);}
+            if(known>=0)return known;
+            if(coldAbsentKnown)return 0;
+        }
         long revision=database.peek(Family.META,revisionKey(key),bytes->{
             if(bytes==null)return 0;
             if(bytes.length!=40&&(bytes.length!=41||bytes[40]!=CoreSourceCodec.VERSION))return -1;
@@ -97,31 +102,50 @@ public final class WorldFactsStorage implements AutoCloseable {
         if(packed!=LodNodeKey.UNPACKED)remember(knownRevisions,packed,revision);
         return revision;
     }
+    /** Returns the per-node stamp (0 when absent), using the in-memory stamp table before hitting RocksDB. */
+    public long nodeStamp(LodNodeKey key)throws IOException{
+        ensureOpen();
+        long packed=key.packed();
+        if(packed!=LodNodeKey.UNPACKED){
+            long known;synchronized(knownNodeStamps){known=knownNodeStamps.get(packed);}
+            if(known>=0)return known;
+            if(coldAbsentKnown)return 0;
+        }
+        long stamp=database.nodeStamp(key);
+        if(packed!=LodNodeKey.UNPACKED)remember(knownNodeStamps,packed,stamp);
+        return stamp;
+    }
     /**
-     * Revision records ('r' + node) and air proofs of sections, as read or written by this storage (the only writer of
-     * both: saveCores, saveBatch and the air-proof refresh in loadNeighborhood). Entries change only after their batch
-     * committed. Live decisions read ~27 revisions per view; the byte-keyed overlay and metadata cache cost more than
-     * the lookups' answers. -1 is unknown; 0 is a known absence. Cleared past KNOWN_LIMIT entries.
+     * Revision records ('r' + node), air proofs, and per-node stamps ('s' + node), as read or written by this storage
+     * (the only writer of them: saveCores, saveBatch, bumpNodeStamps and the air-proof refresh in loadNeighborhood).
+     * -1 is unknown; 0 is a known absence. Cleared past KNOWN_LIMIT entries.
      */
-    private final dev.farfield.lod.LongLongMap knownRevisions=new dev.farfield.lod.LongLongMap(),knownAirProofs=new dev.farfield.lod.LongLongMap();
+    private final dev.farfield.lod.LongLongMap knownRevisions=new dev.farfield.lod.LongLongMap(),
+            knownAirProofs=new dev.farfield.lod.LongLongMap(),knownNodeStamps=new dev.farfield.lod.LongLongMap();
+    private volatile boolean coldAbsentKnown;
     private static final int KNOWN_LIMIT=2_000_000;
-    private static void remember(dev.farfield.lod.LongLongMap map,long packed,long value){
-        synchronized(map){if(map.size()>=KNOWN_LIMIT)map.clear();map.put(packed,value);}
+    private void remember(dev.farfield.lod.LongLongMap map,long packed,long value){
+        synchronized(map){if(map.size()>=KNOWN_LIMIT){coldAbsentKnown=false;map.clear();}map.put(packed,value);}
     }
     private static void forget(dev.farfield.lod.LongLongMap map,long packed){synchronized(map){map.remove(packed);}}
-    /** Any committed write of a revision record or air proof (including one not made here) drops the remembered value. */
+    private void rememberStamps(Collection<LodNodeKey> keys,long stamp){
+        for(var key:keys){long packed=key.packed();if(packed!=LodNodeKey.UNPACKED)remember(knownNodeStamps,packed,stamp);}
+    }
+    /** Any committed write of a revision record, air proof or node stamp (including one not made here) drops the remembered value. */
     private final WorldDatabase.MetadataWatcher knownWatcher=new WorldDatabase.MetadataWatcher(){
         private final byte[] airPrefix=ascii("facts.air.v1/");
-        @Override public boolean watches(byte[] key){return key.length==14&&key[0]=='r'||key.length==airPrefix.length+13&&startsWith(key,airPrefix);}
+        @Override public boolean watches(byte[] key){return key.length==14&&(key[0]=='r'||key[0]=='s')||key.length==airPrefix.length+13&&startsWith(key,airPrefix);}
         @Override public void changed(byte[] key){
             if(ownCommit)return; // this storage records its own writes right after the commit
+            coldAbsentKnown=false;
             forgetAffected();
             try{
                 if(key.length==14&&key[0]=='r'){long packed=WorldDatabase.nodeFromKey(Arrays.copyOfRange(key,1,14)).packed();if(packed!=LodNodeKey.UNPACKED)forget(knownRevisions,packed);}
+                else if(key.length==14&&key[0]=='s'){long packed=WorldDatabase.nodeFromKey(Arrays.copyOfRange(key,1,14)).packed();if(packed!=LodNodeKey.UNPACKED)forget(knownNodeStamps,packed);}
                 else{long packed=WorldDatabase.nodeFromKey(Arrays.copyOfRange(key,airPrefix.length,key.length)).packed();if(packed!=LodNodeKey.UNPACKED)forget(knownAirProofs,packed);}
             }catch(IOException|RuntimeException invalid){cleared();}
         }
-        @Override public void cleared(){forgetAffected();synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}}
+        @Override public void cleared(){coldAbsentKnown=false;forgetAffected();synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}synchronized(knownNodeStamps){knownNodeStamps.clear();}}
     };
     /** Owner: set while this storage commits a batch whose watched keys it records itself afterwards. */
     private boolean ownCommit;
@@ -140,6 +164,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         long packed=key.packed(),proof=-1;
         if(packed!=LodNodeKey.UNPACKED)synchronized(knownAirProofs){proof=knownAirProofs.get(packed);}
         if(proof<0){
+            if(coldAbsentKnown)return false;
             byte[] bytes=database.get(Family.META,airProofKey(key));
             proof=bytes==null||bytes.length!=8?0:ByteBuffer.wrap(bytes).getLong();
             if(packed!=LodNodeKey.UNPACKED&&proof>=0)remember(knownAirProofs,packed,proof);
@@ -163,7 +188,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         var snapshot=loadNeighborhood(key);return snapshot.isEmpty()?Optional.empty():Optional.of(snapshot.get().assemble());
     }
     public long neighborhoodRevisionOf(LodNodeKey key)throws IOException {
-        return revisionOf(key)==0?0:database.nodeStamp(key);
+        return revisionOf(key)==0?0:nodeStamp(key);
     }
     public Optional<CoreSectionSource> loadCore(LodNodeKey key)throws IOException {
         ensureOpen();validateKey(key);var stored=readSource(key);return Optional.ofNullable(stored==null?null:stored.core);
@@ -492,7 +517,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         if(changed.isEmpty()){coresReused+=skipped;return Set.of();}
         database.enableCoreRecords();
         if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");long nextEpoch=epoch+1;
-        CoreCounts counts;Set<LodNodeKey> affected;
+        CoreCounts counts;Set<LodNodeKey> affected;Set<LodNodeKey> writtenStamps;
         try(var batch=database.newBatch()){
             var pageDeltas=new LinkedHashMap<String,Long>();var stamps=new LinkedHashSet<LodNodeKey>();
             for(var core:changed.values()){
@@ -515,7 +540,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             affected=affectedSourceKeys(changed.keySet());
             if(ancestorStamps)addAncestorStamps(affected,stamps);
             else{
-                stamps.addAll(affected);
+                for(var key:affected)if(key.level()!=0||changed.containsKey(key)||storedRevision(key)>0)stamps.add(key);
                 if(!prevMeta.isEmpty()){
                     var editedTargets=new LinkedHashSet<LodNodeKey>();
                     for(var key:changed.keySet())if(prevMeta.containsKey(key))FactDependencies.section(key.x(),key.y(),key.z(),
@@ -526,9 +551,11 @@ public final class WorldFactsStorage implements AutoCloseable {
             counts=updateCoreCounts(batch,changed.keySet(),true);
             byte[] revision=counter(nextEpoch);for(var key:stamps)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
             batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(true);}finally{ownCommit=false;}
+            writtenStamps=stamps;
         }
         epoch=nextEpoch;coresWritten+=changed.size();coresReused+=skipped;savedSections+=changed.size();committedBatches++;
         {var cores=changed;rememberWritten(cores.keySet(),nextEpoch,key->cores.get(key).source().hasKnownAirCore());}
+        rememberStamps(writtenStamps,nextEpoch);
         if(!dev.farfield.lod.ids.IdSource.ENABLED)for(var core:changed.values())encodedBytes+=core.storedBytes();
         coreSections=counts.sections;coreCompleteColumns=counts.columns;
         changed.keySet().forEach(this::evictCore);rejectedKeys.removeAll(changed.keySet());
@@ -544,6 +571,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(false);}finally{ownCommit=false;}
         }
         epoch=nextEpoch;
+        rememberStamps(keys,nextEpoch);
     }
     /** All changed facts, newly allocated IDs, revisions and ancestor invalidations commit together. */
     public Set<LodNodeKey> saveBatch(Collection<WorldSectionFacts> facts)throws IOException {
@@ -568,9 +596,9 @@ public final class WorldFactsStorage implements AutoCloseable {
             skippedUnchanged+=skipped;return Set.of();
         }
         if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");long nextEpoch=epoch+1,totalBytes=0;
-        CoreCounts counts=null;
+        CoreCounts counts=null;Set<LodNodeKey> writtenStamps;
         try(var batch=database.newBatch()){
-            var mappings=new MappingBatch(batch);var stamps=new LinkedHashSet<LodNodeKey>();
+            var mappings=new MappingBatch(batch);var stamps=new LinkedHashSet<LodNodeKey>();writtenStamps=stamps;
             var pageDeltas=new LinkedHashMap<String,Long>();var stagedPages=new LinkedHashMap<String,FactPage>();
             for(var original:changed.values()){
                 var fact=legacyWrite?original:original.asPaged();
@@ -618,6 +646,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         }
         epoch=nextEpoch;savedSections+=changed.size();skippedUnchanged+=skipped;committedBatches++;encodedBytes+=totalBytes;
         {var written=changed;rememberWritten(written.keySet(),nextEpoch,key->written.get(key).hasKnownAirCore());}
+        rememberStamps(writtenStamps,nextEpoch);
         if(counts!=null){coreSections=counts.sections;coreCompleteColumns=counts.columns;}
         rejectedKeys.removeAll(changed.keySet());changed.keySet().forEach(this::evictCore);
         return Collections.unmodifiableSet(new LinkedHashSet<>(changed.keySet()));
@@ -676,6 +705,11 @@ public final class WorldFactsStorage implements AutoCloseable {
         if(rejectedKeys.size()>4096)rejectedKeys.removeFirst();
     }
     private SourceMeta metadata(LodNodeKey key)throws IOException {
+        long packed=key.packed();
+        if(packed!=LodNodeKey.UNPACKED){
+            long known;synchronized(knownRevisions){known=knownRevisions.get(packed);}
+            if(known==0||known<0&&coldAbsentKnown)return null;
+        }
         byte[] bytes=database.get(Family.META,revisionKey(key));if(bytes==null)return null;
         if(bytes.length!=40&&(bytes.length!=41||bytes[40]!=CoreSourceCodec.VERSION))throw new IOException("Invalid source revision metadata");var data=ByteBuffer.wrap(bytes);long revision=data.getLong();
         if(revision<1)throw new IOException("Invalid source revision");byte[] hash=new byte[32];data.get(hash);return new SourceMeta(revision,HexFormat.of().formatHex(hash),bytes.length==41);

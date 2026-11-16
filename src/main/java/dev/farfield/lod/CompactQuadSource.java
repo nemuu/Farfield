@@ -189,13 +189,15 @@ final class CompactQuadSource {
             long y=(long)(axis==1?slice+(face&1):ua==1?u:v)*scale*16;
             long z=(long)(axis==2?slice+(face&1):ua==2?u:v)*scale*16;
             long su=(long)spanU*scale*16,sv=(long)spanV*scale*16;
-            if(x<0||y<0||z<0||x>65535||y>65535||z>65535||su>65535||sv>65535)throw new IllegalArgumentException("Rectangle outside coordinate range");
+            rectangleFixed(face,x,y,z,su,sv,meta,color,light);
+        }
+        void rectangleFixed(int face,long x,long y,long z,long su,long sv,int meta,int color,int light){
+            if(x<0||y<0||z<0||x>65535||y>65535||z>65535||su<=0||sv<=0||su>65535||sv>65535)
+                throw new IllegalArgumentException("Rectangle outside coordinate range");
             long r=CompactQuadSource.rectangle((int)x,(int)y,(int)z,(int)su,(int)sv);
             if((meta&QuadMesh.COARSE_LIGHT_FLAG)!=0)hasCorners=true;
             if(r<0){
-                int bx=axis==0?slice:ua==0?u:v,by=axis==1?slice:ua==1?u:v,bz=axis==2?slice:ua==2?u:v;
-                int sx=axis==0?1:ua==0?spanU:spanV,sy=axis==1?1:ua==1?spanU:spanV,sz=axis==2?1:ua==2?spanU:spanV;
-                TileMesher.writeRectangle(temporary,0,bx,by,bz,sx,sy,sz,scale,meta&65535,(meta>>>16)&255,face,(meta>>>27)&3,color);
+                TileMesher.writeRectangleFixed(temporary,0,face,x,y,z,su,sv,meta&65535,(meta>>>16)&255,(meta>>>27)&3,color);
                 temporary[6]=meta;Arrays.fill(temporaryCorners,0,4,color);temporaryCorners[4]=light;generic(temporary,temporaryCorners);records[(count-1)*2+1]=-1;return;
             }
             for(int c=0;c<4;c++)for(int a=0;a<3;a++)if(fixed(r,face,c,a)>65535)throw new IllegalArgumentException("Rectangle outside coordinate range");

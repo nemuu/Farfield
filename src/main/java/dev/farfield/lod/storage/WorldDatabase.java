@@ -39,6 +39,7 @@ public final class WorldDatabase implements AutoCloseable {
      * thread applies the batches to RocksDB in commit order.
      */
     static final boolean WRITE_BEHIND=!"false".equalsIgnoreCase(System.getProperty("farfield.writeBehind"));
+    private static final boolean FAST_META=Boolean.getBoolean("farfield.dbFastMeta");
     private static final long WRITE_BEHIND_BYTES=Math.max(16L,Long.getLong("farfield.writeBehindMiB",256L))*1024*1024;
     /**
      * farfield.dbMaxOpenFiles (read per open): RocksDB table-reader handles kept open (-1 keeps every SST open).
@@ -94,7 +95,7 @@ public final class WorldDatabase implements AutoCloseable {
             var descriptors=new ArrayList<ColumnFamilyDescriptor>();
             for(Family family:Family.values()){
                 var cf=new ColumnFamilyOptions().setWriteBufferSize(4L*1024*1024).setMaxWriteBufferNumber(2)
-                        .setCompressionType(family==Family.FACTS||family==Family.DERIVED?CompressionType.NO_COMPRESSION:CompressionType.ZSTD_COMPRESSION)
+                        .setCompressionType(family==Family.FACTS||family==Family.DERIVED||(FAST_META&&family==Family.META)?CompressionType.NO_COMPRESSION:CompressionType.ZSTD_COMPRESSION)
                         .setTableFormatConfig(new BlockBasedTableConfig().setBlockCache(cache).setCacheIndexAndFilterBlocks(true).setFilterPolicy(filter));
                 familyOptions.add(cf);
                 descriptors.add(new ColumnFamilyDescriptor(family==Family.META?RocksDB.DEFAULT_COLUMN_FAMILY:

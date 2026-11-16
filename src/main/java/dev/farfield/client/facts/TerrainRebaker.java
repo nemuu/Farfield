@@ -311,7 +311,10 @@ public final class TerrainRebaker {
         return coarseFromIds(key,solid,fluid,palette,biomes,null,minY,height);
     }
     /** A same-level ID node of one channel (IdWorld.SOLID or FLUID), or null when absent. */
-    @FunctionalInterface public interface IdNeighbours{dev.farfield.lod.ids.IdNode node(dev.farfield.lod.hierarchy.LodNodeKey key,int channel);}
+    @FunctionalInterface public interface IdNeighbours{
+        dev.farfield.lod.ids.IdNode node(dev.farfield.lod.hierarchy.LodNodeKey key,int channel);
+        default byte[] fluidDrops(dev.farfield.lod.hierarchy.LodNodeKey key){return null;}
+    }
     /** As above; {@code neighbours} (nullable) supplies the six adjacent nodes so border faces take the adjacent cell's light. */
     public VoxelTile coarseFromIds(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
                                    dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours,int minY,int height){
@@ -357,8 +360,9 @@ public final class TerrainRebaker {
         if(!coarseReady(t,r,solidCells)||fluidCells!=null&&!coarseReady(t,r,fluidCells)){ID_COARSE_FAST_FALLBACKS.increment();return null;}
         var v=t.view;
         int cellSize=1<<key.level(),originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
-        var solidTile=idChannelFast(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),t,v,r,palette,biomes,false,cellSize,originX,originY,originZ);
-        var fluidTile=fluidCells==null?null:idChannelFast(key,fluidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),t,v,r,palette,biomes,true,cellSize,originX,originY,originZ);
+        var solidTile=idChannelFast(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,t,v,r,palette,biomes,false,cellSize,originX,originY,originZ);
+        byte[] fluidDrops=fluidCells==null||neighbours==null?null:neighbours.fluidDrops(key);
+        var fluidTile=fluidCells==null?null:idChannelFast(key,fluidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,t,v,r,palette,biomes,true,cellSize,originX,originY,originZ);
         VoxelTile result=solidTile==null?VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize):solidTile;
         if(fluidTile!=null){
             if(solidTile==null)result=idChannelEmpty(key,cellSize);
@@ -391,7 +395,7 @@ public final class TerrainRebaker {
     }
     private static final ThreadLocal<int[]> ID_FAST_LOCAL=ThreadLocal.withInitial(()->new int[4096]),ID_FAST_STATE=ThreadLocal.withInitial(()->new int[0]);
     /** One channel of a coarse ID brick from the table: the same cells as idChannel, appearance per state (tint per quart biome). */
-    private VoxelTile idChannelFast(dev.farfield.lod.hierarchy.LodNodeKey key,int[] cells,dev.farfield.lod.ids.IdNode[] around,IdBakeTable t,IdBakeTable.View v,Resources r,
+    private VoxelTile idChannelFast(dev.farfield.lod.hierarchy.LodNodeKey key,int[] cells,dev.farfield.lod.ids.IdNode[] around,byte[] fluidDrops,IdBakeTable t,IdBakeTable.View v,Resources r,
                                     dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,boolean fluid,int cellSize,int originX,int originY,int originZ){
         int[] flags=v.flags(),color=fluid?v.fColor():v.color(),tint=fluid?v.fTint():v.tint(),layerOcc=fluid?v.fLayerOcc():v.layerOcc();String[] keys=fluid?v.fKey():v.key();
         int need=fluid?IdBakeTable.FLUID:IdBakeTable.SOLID,tinted=fluid?IdBakeTable.FLUID_TINTED:IdBakeTable.SOLID_TINTED;
@@ -422,7 +426,9 @@ public final class TerrainRebaker {
                     k=state[2*n+id];tn=state[3*n+id];ID_COARSE_TINTED.increment();
                 }else{k=state[id];if(k<0)state[id]=k=localKey(keys[id],keyIds,keyList);tn=tint[id];}
             }else{ID_COARSE_MISSING.increment();continue;}
-            colors[i]=c;tints[i]=tn;lights[i]=(byte)(value&255);layers[i]=(byte)(lo&255);occlusion[i]=(byte)((lo>>>8)&255);local[i]=k;
+            int occ=(lo>>>8)&255;
+            if(FLUID_SEAMS&&fluid&&i>=3840&&around!=null&&around[3]!=null&&(fluidDrops==null||fluidDrops[i]==0)&&(around[3].cell(i&255)>>>8)==id)occ|=8;
+            colors[i]=c;tints[i]=tn;lights[i]=(byte)(value&255);layers[i]=(byte)(lo&255);occlusion[i]=(byte)occ;local[i]=k;
             faceLights[i]=idFaceLights(cells,around,i);if(!exposed)exposed=idExposed(cells,around,i);
             any=true;
         }
@@ -431,8 +437,9 @@ public final class TerrainRebaker {
         String[] sorted=keyList.toArray(String[]::new);java.util.Arrays.sort(sorted);
         int[] remap=new int[keyList.size()];for(int j=0;j<remap.length;j++)remap[j]=java.util.Arrays.binarySearch(sorted,keyList.get(j));
         for(int i=0;i<4096;i++)if(colors[i]!=0)ids[i]=remap[local[i]];
-        return new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,colors,sorted,ids,tints,lights,layers,
+        var result=new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,colors,sorted,ids,tints,lights,layers,
                 new int[0],dev.farfield.lod.QuadMesh.empty(),occlusion).withFaceLights(faceLights).withLodErrors(idErrors(exposed,cellSize));
+        return fluidDrops==null?result:result.withTopDrops(fluidDrops);
     }
     private static int localKey(String key,HashMap<String,Integer> ids,ArrayList<String> list){
         Integer known=ids.get(key);if(known!=null)return known;
@@ -474,8 +481,9 @@ public final class TerrainRebaker {
         long started=System.nanoTime();
         int cellSize=1<<key.level(),originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
         var world=new IdTintWorld(r,biomes,cardinal,blend,fallback,minY,height);
-        var solidTile=idChannel(key,solid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),palette,r,world,false,cellSize,originX,originY,originZ);
-        var fluidTile=fluid==null?null:idChannel(key,fluid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),palette,r,world,true,cellSize,originX,originY,originZ);
+        var solidTile=idChannel(key,solid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,palette,r,world,false,cellSize,originX,originY,originZ);
+        byte[] fluidDrops=fluid==null||neighbours==null?null:neighbours.fluidDrops(key);
+        var fluidTile=fluid==null?null:idChannel(key,fluid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,palette,r,world,true,cellSize,originX,originY,originZ);
         VoxelTile result=solidTile==null?VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize):solidTile;
         if(fluidTile!=null){
             if(solidTile==null)result=idChannelEmpty(key,cellSize);
@@ -529,7 +537,7 @@ public final class TerrainRebaker {
     private static final ThreadLocal<String[]> ID_CELL_KEYS=ThreadLocal.withInitial(()->new String[4096]);
     private static final ThreadLocal<int[]> ID_CHANNEL_CELLS=ThreadLocal.withInitial(()->new int[4096]);
     /** One channel of a coarse ID brick, or null when no cell is occupied. */
-    private VoxelTile idChannel(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,dev.farfield.lod.ids.IdNode[] around,dev.farfield.lod.ids.IdPalette palette,Resources r,
+    private VoxelTile idChannel(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,dev.farfield.lod.ids.IdNode[] around,byte[] fluidDrops,dev.farfield.lod.ids.IdPalette palette,Resources r,
                                 IdTintWorld world,boolean fluid,int cellSize,int originX,int originY,int originZ){
         if(node==null)return null;
         int[] colors=new int[4096],ids=new int[4096],tints=new int[4096];byte[] lights=new byte[4096],layers=new byte[4096],occlusion=new byte[4096];
@@ -549,15 +557,18 @@ public final class TerrainRebaker {
                 pos.set(originX+x*cellSize+cellSize/2,originY+y*cellSize+cellSize/2,originZ+z*cellSize+cellSize/2);
                 var captured=look.template().capture(look.state(),world,pos);tint=captured.tint();material=captured.key();ID_COARSE_TINTED.increment();
             }
-            colors[i]=look.color();tints[i]=tint;lights[i]=(byte)(value&255);layers[i]=(byte)look.layer();occlusion[i]=(byte)look.occlusion();
+            int occ=look.occlusion();
+            if(FLUID_SEAMS&&fluid&&i>=3840&&around!=null&&around[3]!=null&&(fluidDrops==null||fluidDrops[i]==0)&&(around[3].cell(i&255)>>>8)==(value>>>8))occ|=8;
+            colors[i]=look.color();tints[i]=tint;lights[i]=(byte)(value&255);layers[i]=(byte)look.layer();occlusion[i]=(byte)occ;
             faceLights[i]=idFaceLights(cells,around,i);if(!exposed)exposed=idExposed(cells,around,i);
             cellKeys[i]=material;keyIds.putIfAbsent(material,0);any=true;
         }
         if(!any)return null;
         String[] keys=keyIds.keySet().toArray(String[]::new);
         for(int i=0;i<4096;i++)if(colors[i]!=0)ids[i]=java.util.Arrays.binarySearch(keys,cellKeys[i]);
-        return new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,colors,keys,ids,tints,lights,layers,
+        var result=new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,colors,keys,ids,tints,lights,layers,
                 new int[0],dev.farfield.lod.QuadMesh.empty(),occlusion).withFaceLights(faceLights).withLodErrors(idErrors(exposed,cellSize));
+        return fluidDrops==null?result:result.withTopDrops(fluidDrops);
     }
     /**
      * LOD error of an ID brick, which the selector reads as the tile maximum. A merged brick with a surface (an occupied

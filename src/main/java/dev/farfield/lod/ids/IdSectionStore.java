@@ -24,6 +24,8 @@ public final class IdSectionStore implements AutoCloseable {
     public static final String DIRECTORY="id-sections-v1";
     /** A section to store: its cells ({@code state << 8 | light}) and noise biome IDs (64, quart x + z*4 + y*16). */
     public record Put(LodNodeKey key,int[] cells,int[] noise){}
+    /** A pre-encoded section ready to write to RocksDB and insert into IdWorld without re-converting cells. */
+    public record PreparedPut(LodNodeKey key,IdNode node,int[] cells,int[] noise,byte[] value,long encodeNanos){}
     /** A stored section. */
     public record Stored(IdNode node,int[] noise){long bytes(){return node.bytes()+16L+noise.length*4L;}}
 
@@ -63,16 +65,50 @@ public final class IdSectionStore implements AutoCloseable {
      * Stores sections (one write batch) and keeps them cached. Encoding runs outside the store lock, so readers never wait
      * for it; the database write and the cache update happen in that order, under the writer's own lock.
      */
-    public void put(List<Put> sections)throws IOException{
+    /** Pre-encodes one core section into an immutable payload ready for batched DB writes and ID world insertion. */
+    public static PreparedPut prepare(LodNodeKey key,dev.farfield.lod.facts.CoreSectionSource source,IdPalette palette){
         long started=System.nanoTime();
+        var prepared=source.toPreparedNode(palette);
+        int[] noise=source.compactNoiseBiomeIds(palette);
+        byte[] value=encodeValue(prepared.node(),noise);
+        return new PreparedPut(key,prepared.node(),prepared.cells(),noise,value,System.nanoTime()-started);
+    }
+    private static byte[] encodeValue(IdNode node,int[] noise){
+        var value=ByteBuffer.allocate(node.encodedBytes()+1+noise.length*4);
+        value.put((byte)noise.length);for(int id:noise)value.putInt(id);node.write(value);
+        return value.array();
+    }
+    /** Stores sections whose ID nodes and serialized payloads were prepared ahead of the store writer thread. */
+    public void putPrepared(List<PreparedPut> sections)throws IOException{
+        if(sections.isEmpty())return;
+        long started=System.nanoTime();
+        var keys=new LodNodeKey[sections.size()];
+        var nodes=new Stored[sections.size()];
+        var values=new byte[sections.size()][];
+        long prepEncode=0;
+        for(int i=0;i<nodes.length;i++){
+            var s=sections.get(i);
+            keys[i]=s.key();
+            nodes[i]=new Stored(s.node(),s.noise());
+            values[i]=s.value();
+            prepEncode+=s.encodeNanos();
+        }
+        writePrepared(keys,nodes,values,prepEncode,started);
+    }
+    /** Stores multiple changed sections together; each value stores compacted noise IDs followed by its IdNode. */
+    public void put(List<Put> sections)throws IOException{
+        if(sections.isEmpty())return;
+        long started=System.nanoTime();
+        var keys=new LodNodeKey[sections.size()];
         var nodes=new Stored[sections.size()];var values=new byte[sections.size()][];
         for(int i=0;i<nodes.length;i++){
             var section=sections.get(i);var node=IdNode.of(section.cells());int[] noise=compact(section.noise());
-            var value=ByteBuffer.allocate(node.encodedBytes()+1+noise.length*4);
-            value.put((byte)noise.length);for(int id:noise)value.putInt(id);node.write(value);
-            nodes[i]=new Stored(node,noise);values[i]=value.array();
+            keys[i]=section.key();
+            nodes[i]=new Stored(node,noise);values[i]=encodeValue(node,noise);
         }
-        long encoded=System.nanoTime();
+        writePrepared(keys,nodes,values,System.nanoTime()-started,started);
+    }
+    private void writePrepared(LodNodeKey[] keys,Stored[] nodes,byte[][] values,long encodeElapsed,long started)throws IOException{
         synchronized(writer){
             try(var batch=new WriteBatch()){
                 // Palette entries first: a section never refers to an ID the store cannot name.
@@ -80,13 +116,13 @@ public final class IdSectionStore implements AutoCloseable {
                 for(;storedStates<states;storedStates++)batch.put(nameKey('p',storedStates),palette.stateName(storedStates).getBytes(StandardCharsets.UTF_8));
                 int biomes=palette.biomes();
                 for(;storedBiomes<biomes;storedBiomes++)batch.put(nameKey('b',storedBiomes),palette.biomeName(storedBiomes).getBytes(StandardCharsets.UTF_8));
-                long bytes=0;for(int i=0;i<nodes.length;i++){batch.put(nodeKey(sections.get(i).key()),values[i]);bytes+=values[i].length;}
+                long bytes=0;for(int i=0;i<nodes.length;i++){batch.put(nodeKey(keys[i]),values[i]);bytes+=values[i].length;}
                 life.readLock().lock();
                 try{if(closed)throw new IOException("ID section store closed");db.write(writes,batch);}finally{life.readLock().unlock();}
                 // Epoch first: a read that started before this write neither caches what it read nor records it absent.
                 epoch.incrementAndGet();
-                for(int i=0;i<nodes.length;i++){absentKeys.remove(sections.get(i).key());remember(sections.get(i).key(),nodes[i],true);}
-                puts.add(nodes.length);putBytes.add(bytes);encodeNanos.add(encoded-started);putNanos.add(System.nanoTime()-started);
+                for(int i=0;i<nodes.length;i++){absentKeys.remove(keys[i]);remember(keys[i],nodes[i],true);}
+                puts.add(nodes.length);putBytes.add(bytes);encodeNanos.add(encodeElapsed);putNanos.add(System.nanoTime()-started);
             }catch(RocksDBException failure){throw new IOException("Cannot write ID sections",failure);}
         }
     }

@@ -62,18 +62,40 @@ public final class IdNode {
         for(int u=0;u<size;u++)slotKeys[used[u]]=Integer.MIN_VALUE;
         int bits=size<=1?0:32-Integer.numberOfLeadingZeros(size-1);
         long[] packed=bits==0?EMPTY_PACKED:new long[(CELLS*bits+63)/64];
-        if(bits>0)for(int i=0;i<CELLS;i++){
+        if(bits==4){
+            for(int w=0,i=0;w<256;w++,i+=16){
+                packed[w]=((long)index[i])
+                        |((long)index[i+1]<<4)|((long)index[i+2]<<8)|((long)index[i+3]<<12)
+                        |((long)index[i+4]<<16)|((long)index[i+5]<<20)|((long)index[i+6]<<24)|((long)index[i+7]<<28)
+                        |((long)index[i+8]<<32)|((long)index[i+9]<<36)|((long)index[i+10]<<40)|((long)index[i+11]<<44)
+                        |((long)index[i+12]<<48)|((long)index[i+13]<<52)|((long)index[i+14]<<56)|((long)index[i+15]<<60);
+            }
+        }else if(bits>0)for(int i=0;i<CELLS;i++){
             long at=(long)i*bits;int word=(int)(at>>>6),offset=(int)(at&63);
             packed[word]|=(long)index[i]<<offset;
             if(offset+bits>64)packed[word+1]|=(long)index[i]>>>(64-offset);
         }
         // Nibble arrays only for light that varies (most nodes have constant sky or block light).
         byte[] block=blockSame?null:new byte[CELLS/2],sky=skySame?null:new byte[CELLS/2];
-        if(block!=null||sky!=null)for(int i=0;i<CELLS;i++){
-            int v=cells[i];
-            int b=v==UNKNOWN?0:v&15,s=v==UNKNOWN?0:(v>>>4)&15;
-            if(block!=null)block[i>>1]|=(byte)(b<<((i&1)*4));
-            if(sky!=null)sky[i>>1]|=(byte)(s<<((i&1)*4));
+        if(block!=null&&sky!=null){
+            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                int c0=cells[i],c1=cells[i+1];
+                int l0=c0==UNKNOWN?0:c0&255,l1=c1==UNKNOWN?0:c1&255;
+                block[j]=(byte)((l0&15)|((l1&15)<<4));
+                sky[j]=(byte)(((l0>>>4)&15)|(l1&0xf0));
+            }
+        }else if(block!=null){
+            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                int c0=cells[i],c1=cells[i+1];
+                int b0=c0==UNKNOWN?0:c0&15,b1=c1==UNKNOWN?0:c1&15;
+                block[j]=(byte)(b0|(b1<<4));
+            }
+        }else if(sky!=null){
+            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                int c0=cells[i],c1=cells[i+1];
+                int s0=c0==UNKNOWN?0:(c0>>>4)&15,s1=c1==UNKNOWN?0:(c1>>>4)&15;
+                sky[j]=(byte)(s0|(s1<<4));
+            }
         }
         return new IdNode(Arrays.copyOf(palette,size),packed,bits,block,(byte)firstBlock,sky,(byte)firstSky);
     }
@@ -82,6 +104,12 @@ public final class IdNode {
         int state=value==UNKNOWN?UNKNOWN:value>>>8;
         byte b=(byte)(value==UNKNOWN?0:value&15),s=(byte)(value==UNKNOWN?0:(value>>>4)&15);
         return new IdNode(new int[]{state},EMPTY_PACKED,0,null,b,null,s);
+    }
+    /** One uniform state across all 4096 cells with prebuilt nibble layers (null means constant nibble). */
+    public static IdNode ofUniformState(int state,byte[] blockLight,byte constantBlock,byte[] skyLight,byte constantSky){
+        if(state==UNKNOWN)return uniform(UNKNOWN);
+        if(blockLight==null&&skyLight==null)return uniform((state<<8)|(constantBlock&15)|((constantSky&15)<<4));
+        return new IdNode(new int[]{state},EMPTY_PACKED,0,blockLight,constantBlock,skyLight,constantSky);
     }
 
     public int state(int i){
