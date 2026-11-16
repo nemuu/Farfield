@@ -213,6 +213,8 @@ void main() {
     uint lane=gl_GlobalInvocationID.x, level=uint(p.camera.w);
     if(lane>=control[level*4u+3u]) return;
     uint entry=queue[level*p.dimensions.x+lane],id=entry&NODE_MASK,blend=(entry>>21u)&1023u;
+    bool suppressRequest=(p.options.x&32u)!=0u&&(blend&ACTIVE)==0u&&(blend&FINE)!=0u;
+    if((blend&ACTIVE)==0u)blend&=~FINE;
     Node node=nodes[id];
     diagnostic(0u);
     if(p.options.y==0u) diagnostic(8u);
@@ -256,6 +258,7 @@ void main() {
 #endif
     if(freeze)split=h.state.y!=0u;
     else if(node.origin.w>0 && (area>p.fractional.w)!=split)diagnostic(14u);
+    uint requestMask=((p.options.x&32u)!=0u&&(suppressRequest||(node.origin.w>0&&!split)))?FINE:0u;
     if(complete) diagnostic(7u);
     if(!ready) {
         // A missing ancestor never implies empty coverage. Existing descendants
@@ -264,10 +267,10 @@ void main() {
         h.tracking.x=p.options.w;h.tracking.y=childrenBusy(node)?1u:0u;histories[id]=h;
         // Fully resident descendants intentionally replace some intermediate
         // backups. Their absent parent is not an unmet source request.
-        if(!complete)request(id);visitChildren(node,level,0u,freeze);
+        if(!suppressRequest&&!complete)request(id);visitChildren(node,level,requestMask,freeze);
         return;
     }
-    if(split && !complete)for(uint i=0u;i<8u;i++)request(child(node,i));
+    if(!suppressRequest&&split&&!complete)for(uint i=0u;i<8u;i++)request(child(node,i));
     bool busy=childrenBusy(node),settling=!split && progress>=1.0 && busy;
     float before=progress;
     if(!complete)progress=0.0; // Incomplete/evicted children require immediate complete parent coverage.
@@ -288,10 +291,10 @@ void main() {
         selectNode(id,node,ACTIVE|alpha);
         visitChildren(node,level,ACTIVE|FINE|alpha,true);
     } else if(progress>=1.0 && complete) {
-        diagnostic(6u);visitChildren(node,level,0u,freeze||settling);
+        diagnostic(6u);visitChildren(node,level,requestMask,freeze||settling);
     } else if(underlay && !split && (p.options.x&8u)==0u) {
         // Fine enough for its screen size: the underlay replaces its ready subtree instead of
         // drawing it beneath, which would keep the finest resident level at every distance.
         selectNode(id,node,WHOLE);
-    } else {selectNode(id,node,0u);if(underlay)visitChildren(node,level,0u,freeze||settling);}
+    } else {selectNode(id,node,0u);if(underlay)visitChildren(node,level,requestMask,freeze||settling);}
 }

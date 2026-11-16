@@ -3,6 +3,7 @@ package dev.farfield.client;
 /** Execution-only defaults. Source precision and native model detail are independent settings. */
 public final class ExecutionDefaults {
     private ExecutionDefaults() {}
+    public static final boolean GPU_DRIVEN = Boolean.getBoolean("farfield.gpuDriven");
     public static boolean enabled(String option){return Boolean.parseBoolean(System.getProperty(option,"true"));}
     /**
      * Terrain assembly/bake concurrency (farfield.terrainWorkers). It was half the pool: with the pool's other threads

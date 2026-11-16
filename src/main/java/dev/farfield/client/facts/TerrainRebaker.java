@@ -65,6 +65,7 @@ public final class TerrainRebaker {
     private record Resources(long generation,Function<BlockState,BlockStateModel> models,Map<String,KeyResolution> keys,
                              Map<BlockState,StateResources> states,Map<String,Biome> biomes) {}
     private volatile Resources resources;
+    public boolean hasCurrentResources(){var r=resources;return r!=null&&r.generation==MaterialResolver.generation();}
     private BakeRegistry numericRegistry;
     private synchronized BakeRegistry numericRegistry(long generation){
         if(numericRegistry==null||numericRegistry.generation!=generation)numericRegistry=new BakeRegistry(generation);
@@ -368,6 +369,7 @@ public final class TerrainRebaker {
     }
     /** Every state in these cells has a table entry, none missing (unknown and empty cells aside); fills under the lock when needed. */
     private static boolean coarseReady(IdBakeTable t,Resources r,int[] cells){
+        if(t.seen!=r)t.refreshMissing(r);
         var v=t.view;int[] flags=v.flags();boolean filled=true;
         for(int value:cells){
             if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
@@ -377,6 +379,7 @@ public final class TerrainRebaker {
         }
         if(filled)return true;
         synchronized(t){
+            t.refreshMissing(r);
             for(int value:cells){
                 if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
                 int id=value>>>8;if(id>=t.flags.length)t.grow(Math.max(id+1,t.flags.length*2));
@@ -633,9 +636,12 @@ public final class TerrainRebaker {
         }
         /** Fills every ID in the window; returns false when a core cell's state is not resolved yet. */
         /** The snapshot MISSING entries were filled from: a newer one (more keys published) retries them. */
-        private Resources seen;
-        synchronized boolean ensure(int[] window,Resources r){
+        private volatile Resources seen;
+        synchronized void refreshMissing(Resources r){
             if(r!=seen){seen=r;for(int id=0;id<flags.length;id++)if((flags[id]&MISSING)!=0)publish(id,0);}
+        }
+        synchronized boolean ensure(int[] window,Resources r){
+            refreshMissing(r);
             boolean ready=true;
             for(int i=0;i<window.length;i++){
                 int cell=window[i];if(cell==dev.farfield.lod.ids.IdNode.UNKNOWN)continue;
