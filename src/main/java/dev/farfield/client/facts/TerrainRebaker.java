@@ -355,12 +355,18 @@ public final class TerrainRebaker {
     private VoxelTile idTileFast(Resources r,dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
                                  dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours){
         long started=System.nanoTime();
-        var t=idBakeTable(r,palette);
-        int[] solidCells=solid.cellsInto(new int[4096]),fluidCells=fluid==null?null:fluid.cellsInto(ID_CHANNEL_CELLS.get());
-        if(!coarseReady(t,r,solidCells)||fluidCells!=null&&!coarseReady(t,r,fluidCells)){ID_COARSE_FAST_FALLBACKS.increment();return null;}
-        var v=t.view;
+        boolean noSolid=solid.onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE);
+        boolean noFluid=fluid==null||fluid.onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE);
         int cellSize=1<<key.level(),originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
-        var solidTile=idChannelFast(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,t,v,r,palette,biomes,false,cellSize,originX,originY,originZ);
+        if(noSolid&&noFluid){
+            ID_COARSE_TILES.increment();ID_COARSE_FAST_TILES.increment();ID_COARSE_NANOS.add(System.nanoTime()-started);
+            return VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize);
+        }
+        var t=idBakeTable(r,palette);
+        int[] solidCells=noSolid?null:solid.cellsInto(new int[4096]),fluidCells=noFluid?null:fluid.cellsInto(ID_CHANNEL_CELLS.get());
+        if((solidCells!=null&&!coarseReady(t,r,solidCells))||(fluidCells!=null&&!coarseReady(t,r,fluidCells))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
+        var v=t.view;
+        var solidTile=solidCells==null?null:idChannelFast(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,t,v,r,palette,biomes,false,cellSize,originX,originY,originZ);
         byte[] fluidDrops=fluidCells==null||neighbours==null?null:neighbours.fluidDrops(key);
         var fluidTile=fluidCells==null?null:idChannelFast(key,fluidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,t,v,r,palette,biomes,true,cellSize,originX,originY,originZ);
         VoxelTile result=solidTile==null?VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize):solidTile;
@@ -480,10 +486,12 @@ public final class TerrainRebaker {
                              dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours,int minY,int height){
         long started=System.nanoTime();
         int cellSize=1<<key.level(),originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
-        var world=new IdTintWorld(r,biomes,cardinal,blend,fallback,minY,height);
-        var solidTile=idChannel(key,solid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,palette,r,world,false,cellSize,originX,originY,originZ);
-        byte[] fluidDrops=fluid==null||neighbours==null?null:neighbours.fluidDrops(key);
-        var fluidTile=fluid==null?null:idChannel(key,fluid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,palette,r,world,true,cellSize,originX,originY,originZ);
+        boolean noSolid=solid.onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE);
+        boolean noFluid=fluid==null||fluid.onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE);
+        var world=(noSolid&&noFluid)?null:new IdTintWorld(r,biomes,cardinal,blend,fallback,minY,height);
+        var solidTile=noSolid?null:idChannel(key,solid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,palette,r,world,false,cellSize,originX,originY,originZ);
+        byte[] fluidDrops=noFluid||neighbours==null?null:neighbours.fluidDrops(key);
+        var fluidTile=noFluid?null:idChannel(key,fluid,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,palette,r,world,true,cellSize,originX,originY,originZ);
         VoxelTile result=solidTile==null?VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize):solidTile;
         if(fluidTile!=null){
             if(solidTile==null)result=idChannelEmpty(key,cellSize);
@@ -728,7 +736,7 @@ public final class TerrainRebaker {
             int[] noise,boolean sky,java.util.function.BooleanSupplier cancelled){
         long started=System.nanoTime();
         var grid=ID_GRID.get();
-        if(!populateIdGrid(grid,key,window,palette,noise,sky))return null;
+        if(!populateIdGrid(grid,key,window,palette,noise,sky,true))return null;
         var mesh=dev.farfield.lod.TileMesher.quadsFromGrid(grid,cancelled);
         ID_BAKES.increment();ID_BAKE_NANOS.add(System.nanoTime()-started);
         return mesh;
@@ -744,14 +752,14 @@ public final class TerrainRebaker {
     public VoxelTile bakeIds(dev.farfield.lod.hierarchy.LodNodeKey key,int[] window,dev.farfield.lod.ids.IdPalette palette,int[] noise,boolean sky){
         long started=System.nanoTime();
         var grid=ID_GRID.get();
-        if(!populateIdGrid(grid,key,window,palette,noise,sky))return null;
+        if(!populateIdGrid(grid,key,window,palette,noise,sky,false))return null;
         var tile=grid.toVoxelTile(key.x(),key.z(),key.y()*16);
         ID_BAKES.increment();ID_BAKE_NANOS.add(System.nanoTime()-started);
         return tile;
     }
 
     private boolean populateIdGrid(dev.farfield.lod.TileMesher.Grid16 grid,dev.farfield.lod.hierarchy.LodNodeKey key,int[] window,
-            dev.farfield.lod.ids.IdPalette palette,int[] noise,boolean sky){
+            dev.farfield.lod.ids.IdPalette palette,int[] noise,boolean sky,boolean meshOnly){
         var r=resources;if(r==null||r.generation!=MaterialResolver.generation()||key.level()!=0){ID_BAKE_NULLS.increment();return false;}
         var t=idBakeTable(r,palette);
         var v=t.view;
@@ -768,13 +776,31 @@ public final class TerrainRebaker {
         // Per state and channel (solid 2i, fluid 2i+1): bound material ID; for tinted states also the last biome and its
         // material and tint (most sections hold one biome), at 2n+ and 4n+.
         int n2=flags.length*2;java.util.Arrays.fill(materials,0,n2,-1);java.util.Arrays.fill(materials,n2,n2*2,Integer.MIN_VALUE);
-        final int W=18,P=324;
+        boolean checkBoundaryCover=meshOnly&&dev.farfield.lod.TileMesher.usesGridBoundaryCover();
+        final int unknown=dev.farfield.lod.ids.IdNode.UNKNOWN,W=18,P=324;
         for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){
             int at=x+1+(z+1)*W+(y+1)*P,cell=window[at];
-            if(cell==dev.farfield.lod.ids.IdNode.UNKNOWN)continue;
+            if(cell==unknown)continue;
             int id=cell>>>8,f=flags[id];
             if((f&(IdBakeTable.SKIP|IdBakeTable.MISSING))!=0)continue;
-            int index=x+z*16+y*256,c=cell&255;
+            int index=x+z*16+y*256;
+            if(meshOnly&&(f&IdBakeTable.FLUID)==0&&(f&IdBakeTable.SOLID)!=0){
+                int lo=layerOcc[id];
+                if((lo&3)!=2&&(checkBoundaryCover||(x>0&&x<15&&y>0&&y<15&&z>0&&z<15))){
+                    int wc=window[at-1],ec=window[at+1],dc=window[at-P],uc=window[at+P],nc=window[at-W],sc=window[at+W];
+                    if(wc!=unknown&&ec!=unknown&&dc!=unknown&&uc!=unknown&&nc!=unknown&&sc!=unknown){
+                        int wi=wc>>>8,ei=ec>>>8,di=dc>>>8,ui=uc>>>8,ni=nc>>>8,si=sc>>>8;
+                        int wf=x==0?cover[wi]:(layerOcc[wi]>>>8),ef=x==15?cover[ei]:(layerOcc[ei]>>>8),
+                            df=y==0?cover[di]:(layerOcc[di]>>>8),uf=y==15?cover[ui]:(layerOcc[ui]>>>8),
+                            nf=z==0?cover[ni]:(layerOcc[ni]>>>8),sf=z==15?cover[si]:(layerOcc[si]>>>8);
+                        if((wf&2)!=0&&(ef&1)!=0&&(df&8)!=0&&(uf&4)!=0&&(nf&32)!=0&&(sf&16)!=0){
+                            grid.setSolidOccluded(index,lo&255,(lo>>>8)&63);
+                            continue;
+                        }
+                    }
+                }
+            }
+            int c=cell&255;
             int w=lightOf(window[at-1],unknownLight),e=lightOf(window[at+1],unknownLight),d=lightOf(window[at-P],unknownLight),
                     u=lightOf(window[at+P],unknownLight),n=lightOf(window[at-W],unknownLight),s=lightOf(window[at+W],unknownLight);
             int ownLight;

@@ -84,6 +84,11 @@ public final class TileMesher {
             solidMeta[index]=materialId|((ownLight&255)<<16)|(layer<<24)|((occlusion&63)<<26);
             solidFaces[index]=faces;
         }
+        /** Minimal solid entry for a cell occluded on all six faces: keeps presence, layer and occlusion for neighbor checks. */
+        public void setSolidOccluded(int index,int layer,int occlusion){
+            solidApp[index]=0xff000000L;
+            solidMeta[index]=(layer<<24)|((occlusion&63)<<26);
+        }
         public void setFluid(int index,int color,int materialId,int tint,int layer,int occlusion,int ownLight,long faces){
             if(!hasFluid){Arrays.fill(fluidApp,0L);hasFluid=true;}
             fluidApp[index]=Integer.toUnsignedLong(0xff000000|color)|((long)tint<<32);
@@ -121,6 +126,8 @@ public final class TileMesher {
             return tile.withBoundaryCover(cover);
         }
     }
+
+    public static boolean usesGridBoundaryCover(){return boundaryCulling&&BOUNDARY_COVER.get()==null;}
 
     /** Directly meshes a populated 16³ unit-cell grid, byte-identical to {@link #quads(VoxelTile)}. */
     public static QuadMesh quadsFromGrid(Grid16 grid){return quadsFromGrid(grid,NEVER_CANCELLED);}

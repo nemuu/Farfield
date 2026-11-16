@@ -2253,7 +2253,7 @@ final class TerrainCache {
     private static final long ID_FILL_BUDGET_NANOS=Long.getLong("farfield.idFillBudgetMicros",4000L)*1000L;
     private static final long ID_PATH_LEVEL_ZERO_BYTES=Long.getLong("farfield.idPathLevelZeroMiB",0L)*1024*1024;
     private static final int ID_HOT_NODES=Math.max(8,Integer.getInteger("farfield.idHotNodes",
-            Boolean.getBoolean("farfield.server.localFastStream")?8192:4096));
+            Boolean.getBoolean("farfield.server.localFastStream")?16384:4096));
     /**
      * ID world inserts run on one lane thread in commit order, so the owner (the intake's serial stage) only queues them
      * (farfield.idInsertLane, default on). Up to ID_LANE_LIMIT sections wait; past that the owner inserts directly, which
@@ -4590,7 +4590,7 @@ final class TerrainCache {
                     if(loaded.size()+decoding.size()<decodeLimit)loadIdDirectL0(current,key,missing,decoding);
                     continue;
                 }
-                if(idCoarseOnDemandActive(current)&&key.level()>0&&current.idWorld.complete(key,current.minY,current.height)){
+                if(idCoarseOnDemandActive(current)&&key.level()>0&&(current.idAdvertised.contains(key)||current.idWorld.complete(key,current.minY,current.height))){
                     if(loaded.size()+decoding.size()<decodeLimit)loadIdCoarseDirect(current,key,missing,decoding);
                     continue;
                 }
@@ -6360,13 +6360,45 @@ final class TerrainCache {
         final long[] idStoredByLevel=new long[16],idIncompleteByLevel=new long[16];
         /** farfield.idCoarse: this session's coarse source for RegionPyramid, or null. */
         java.util.function.Function<LodNodeKey,VoxelTile> idCoarse;
+        /** Per-worker 64-slot direct-mapped noise biome cache active for one coarseFromIds build call. */
+        private static final class QuartBiomeCache {
+            private static final int SIZE=64,MASK=SIZE-1;
+            private dev.farfield.lod.ids.IdWorld world;
+            private long stamp;
+            private final long[] stamps=new long[SIZE];
+            private final int[] sxs=new int[SIZE],sys=new int[SIZE],szs=new int[SIZE];
+            private final int[][] arrays=new int[SIZE][];
+            void begin(dev.farfield.lod.ids.IdWorld w){
+                if(world!=w){world=w;stamp=0;Arrays.fill(stamps,0L);}
+                if(++stamp<=0){stamp=1;Arrays.fill(stamps,0L);}
+            }
+            int noiseBiome(dev.farfield.lod.ids.IdWorld w,int qx,int qy,int qz){
+                int sx=qx>>2,sy=qy>>2,sz=qz>>2;
+                int[] noise;
+                if(stamp>0&&w==world){
+                    int slot=((sx*73856093)^(sy*19349663)^(sz*83492791))&MASK;
+                    if(stamps[slot]==stamp&&sxs[slot]==sx&&sys[slot]==sy&&szs[slot]==sz){
+                        noise=arrays[slot];
+                    }else{
+                        noise=w.rawNoiseBiomes(new LodNodeKey(0,sx,sy,sz));
+                        stamps[slot]=stamp;sxs[slot]=sx;sys[slot]=sy;szs[slot]=sz;arrays[slot]=noise;
+                    }
+                }else{
+                    noise=w.rawNoiseBiomes(new LodNodeKey(0,sx,sy,sz));
+                }
+                if(noise==null)return -1;
+                return noise.length==1?noise[0]:noise[(qx&3)+(qz&3)*4+(qy&3)*16];
+            }
+            void end(){stamp=0;}
+        }
+        private static final ThreadLocal<QuartBiomeCache> ID_QUART_CACHE=ThreadLocal.withInitial(QuartBiomeCache::new);
         /** Zoomed biomes of the ID world, with the uniform-quart shortcut. */
         final TerrainRebaker.IdBiomes idBiomes=new TerrainRebaker.IdBiomes(){
             @Override public String biomeAt(int x,int y,int z){return idBiomeAt(x,y,z);}
             @Override public String biomeName(int id){return id<0?null:idWorld.palette().biomeName(id);}
             @Override public int quartBiomeId(int x,int y,int z){
                 int qy=Math.clamp(y>>2,minY>>2,(int)(((long)minY+height-1)>>2)),qx=x>>2,qz=z>>2;
-                return idWorld.noiseBiome(new LodNodeKey(0,qx>>2,qy>>2,qz>>2),(qx&3)+(qz&3)*4+(qy&3)*16);
+                return ID_QUART_CACHE.get().noiseBiome(idWorld,qx,qy,qz);
             }
             @Override public boolean biomeIdsAround(int x0,int x1,int y,int z0,int z1,int[] out){
                 return idSeedKnown&&zoomedBiomeIds(idWorld,idSeed,minY,height,x0,x1,y,z0,z1,out);
@@ -6375,9 +6407,10 @@ final class TerrainCache {
                 if(!idSeedKnown)return null;
                 // The zoom picks among the quarts at (p, p+1) per axis, p = (coordinate - 2) >> 2.
                 int qy0=Math.clamp((y-2)>>2,minY>>2,(int)(((long)minY+height-1)>>2)),qy1=Math.clamp(((y-2)>>2)+1,minY>>2,(int)(((long)minY+height-1)>>2));
+                var cache=ID_QUART_CACHE.get();
                 int first=-2;
                 for(int qy=qy0;qy<=qy1;qy++)for(int qz=(z0-2)>>2;qz<=((z1-2)>>2)+1;qz++)for(int qx=(x0-2)>>2;qx<=((x1-2)>>2)+1;qx++){
-                    int id=idWorld.noiseBiome(new LodNodeKey(0,qx>>2,qy>>2,qz>>2),(qx&3)+(qz&3)*4+(qy&3)*16);
+                    int id=cache.noiseBiome(idWorld,qx,qy,qz);
                     if(id<0||first!=-2&&id!=first)return null;
                     first=id;
                 }
@@ -6427,14 +6460,18 @@ final class TerrainCache {
                 idCoarse=key->{
                     var snap=idWorld.nodesAround(key);
                     byte[] drops=idWorld.fluidDrops(key);
-                    return rebaker.coarseFromIds(key,snap[0],snap[7],idWorld.palette(),idBiomes,new TerrainRebaker.IdNeighbours(){
-                        @Override public dev.farfield.lod.ids.IdNode node(dev.farfield.lod.hierarchy.LodNodeKey at,int ch){
-                            int base=ch==dev.farfield.lod.ids.IdWorld.SOLID?1:8;
-                            int dx=at.x()-key.x(),dy=at.y()-key.y(),dz=at.z()-key.z();
-                            return snap[base+(dx<0?0:dx>0?1:dy<0?2:dy>0?3:dz<0?4:5)];
-                        }
-                        @Override public byte[] fluidDrops(dev.farfield.lod.hierarchy.LodNodeKey at){return at.equals(key)?drops:null;}
-                    },minY,height);
+                    var cache=ID_QUART_CACHE.get();
+                    cache.begin(idWorld);
+                    try{
+                        return rebaker.coarseFromIds(key,snap[0],snap[7],idWorld.palette(),idBiomes,new TerrainRebaker.IdNeighbours(){
+                            @Override public dev.farfield.lod.ids.IdNode node(dev.farfield.lod.hierarchy.LodNodeKey at,int ch){
+                                int base=ch==dev.farfield.lod.ids.IdWorld.SOLID?1:8;
+                                int dx=at.x()-key.x(),dy=at.y()-key.y(),dz=at.z()-key.z();
+                                return snap[base+(dx<0?0:dx>0?1:dy<0?2:dy>0?3:dz<0?4:5)];
+                            }
+                            @Override public byte[] fluidDrops(dev.farfield.lod.hierarchy.LodNodeKey at){return at.equals(key)?drops:null;}
+                        },minY,height);
+                    }finally{cache.end();}
                 };
                 // Direct mode builds coarse nodes itself; the merge hook stays off so nothing builds them twice. Parents
                 // whose ID nodes are incomplete (a restart before the ID world is filled, the edge of known terrain) are

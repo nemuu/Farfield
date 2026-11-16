@@ -177,6 +177,18 @@ public final class IdNode {
     public boolean uniformState(int state){return bits==0&&palette[0]==state;}
     /** Whether the node palette contains only {@code emptyState} and/or {@link #UNKNOWN}. */
     public boolean onlyEmptyOrUnknown(int emptyState){for(int state:palette)if(state!=emptyState&&state!=UNKNOWN)return false;return true;}
+    /** Whether all 4096 cells share the same light (UNKNOWN cells carry 0 light). */
+    public boolean lightSame(){return blockLight==null&&skyLight==null;}
+    public int firstLight(){return (constantBlock&15)|((constantSky&15)<<4);}
+    public int stateMask(IdPalette pal){int mask=0;for(int s:palette)if(s!=UNKNOWN)mask|=pal.flags(s);return mask;}
+    /** Same UNKNOWN mask and cell light, with all non-UNKNOWN states replaced by {@code emptyState}. */
+    public IdNode asEmptyChannel(int emptyState){
+        if(!hasUnknown())return ofUniformState(emptyState,blockLight,constantBlock,skyLight,constantSky);
+        if(bits==0)return this;
+        int[] emptyPalette=palette.clone();
+        for(int i=0;i<emptyPalette.length;i++)if(emptyPalette[i]!=UNKNOWN)emptyPalette[i]=emptyState;
+        return new IdNode(emptyPalette,packed,bits,blockLight,constantBlock,skyLight,constantSky);
+    }
     public boolean uniformValue(){return bits==0&&blockLight==null&&skyLight==null;}
     /** Retained bytes, for budgets. */
     public long bytes(){

@@ -43,6 +43,9 @@ public final class WorldFactsStorage implements AutoCloseable {
     private record SourceMeta(long revision,String hash,boolean core) {}
     private record StoredSource(long revision,CoreSectionSource core,WorldSectionFacts facts) {}
     private final LinkedHashMap<LodNodeKey,StoredSource> coreCache=new LinkedHashMap<>(128,.75f,true);
+    private final Map<Long,BitSet> coreColumnBits=new HashMap<>();
+    private static boolean idOnlyStorage(){return Boolean.getBoolean("farfield.idOnlyStorage");}
+    private static boolean idSourceEnabled(){return dev.farfield.lod.ids.IdSource.ENABLED||Boolean.getBoolean("farfield.idDirectL0")||Boolean.getBoolean("farfield.idSource");}
     /**
      * farfield.factsHashMemo (default off): a paged record is immutable for its revision and its pages are verified by
      * their own hashes, so a (key, revision) that already matched its stored content hash is not re-serialized and
@@ -145,7 +148,7 @@ public final class WorldFactsStorage implements AutoCloseable {
                 else{long packed=WorldDatabase.nodeFromKey(Arrays.copyOfRange(key,airPrefix.length,key.length)).packed();if(packed!=LodNodeKey.UNPACKED)forget(knownAirProofs,packed);}
             }catch(IOException|RuntimeException invalid){cleared();}
         }
-        @Override public void cleared(){coldAbsentKnown=false;forgetAffected();synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}synchronized(knownNodeStamps){knownNodeStamps.clear();}}
+        @Override public void cleared(){coldAbsentKnown=false;forgetAffected();synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}synchronized(knownNodeStamps){knownNodeStamps.clear();}coreColumnBits.clear();}
     };
     /** Owner: set while this storage commits a batch whose watched keys it records itself afterwards. */
     private boolean ownCommit;
@@ -460,7 +463,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         }
     }
     private record CoreCounts(long sections,long columns) {}
-    /** Persist exact per-column membership with the same source transaction; known air is also a section. */
+    /** Persist (or maintain in memory when {@code batch == null}) per-column membership; known air is also a section. */
     private CoreCounts updateCoreCounts(WorldDatabase.Batch batch,Collection<LodNodeKey> keys,boolean present)throws IOException{
         var columns=new LinkedHashMap<Long,BitSet>();int sectionCount=height/16;
         long sections=coreSections,complete=coreCompleteColumns;
@@ -468,10 +471,14 @@ public final class WorldFactsStorage implements AutoCloseable {
             long column=(long)key.x()<<32|key.z()&0xffffffffL;
             BitSet bits=columns.get(column);
             if(bits==null){
-                byte[] old=database.get(Family.META,coreColumnKey(column));
-                if(old!=null&&old.length>(sectionCount+7)/8)throw new IOException("Invalid core column bitmap");
-                bits=old==null?new BitSet(sectionCount):BitSet.valueOf(old);
-                if(bits.length()>sectionCount)throw new IOException("Core bitmap outside dimension");
+                bits=coreColumnBits.get(column);
+                if(bits==null){
+                    byte[] old=database.get(Family.META,coreColumnKey(column));
+                    if(old!=null&&old.length>(sectionCount+7)/8)throw new IOException("Invalid core column bitmap");
+                    bits=old==null?new BitSet(sectionCount):BitSet.valueOf(old);
+                    if(bits.length()>sectionCount)throw new IOException("Core bitmap outside dimension");
+                    coreColumnBits.put(column,bits);
+                }
                 columns.put(column,bits);
             }
             int section=key.y()-(minY>>4);boolean previous=bits.get(section);
@@ -482,11 +489,13 @@ public final class WorldFactsStorage implements AutoCloseable {
             if(wasComplete!=nowComplete)complete+=nowComplete?1:-1;
         }
         if(sections<0||complete<0)throw new IOException("Invalid core source counts");
-        for(var entry:columns.entrySet()){
-            byte[] key=coreColumnKey(entry.getKey());
-            if(entry.getValue().isEmpty())batch.delete(Family.META,key);else batch.put(Family.META,key,entry.getValue().toByteArray());
+        if(batch!=null){
+            for(var entry:columns.entrySet()){
+                byte[] key=coreColumnKey(entry.getKey());
+                if(entry.getValue().isEmpty())batch.delete(Family.META,key);else batch.put(Family.META,key,entry.getValue().toByteArray());
+            }
+            batch.put(Family.META,CORE_SECTIONS,counter(sections));batch.put(Family.META,CORE_COLUMNS,counter(complete));
         }
-        batch.put(Family.META,CORE_SECTIONS,counter(sections));batch.put(Family.META,CORE_COLUMNS,counter(complete));
         return new CoreCounts(sections,complete);
     }
     private static byte[] coreColumnKey(long packed){return ByteBuffer.allocate(10).put((byte)'c').put((byte)'c').putLong(packed).array();}
@@ -515,43 +524,53 @@ public final class WorldFactsStorage implements AutoCloseable {
             }
         }
         if(changed.isEmpty()){coresReused+=skipped;return Set.of();}
-        database.enableCoreRecords();
         if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");long nextEpoch=epoch+1;
+        boolean skipDualWrite=idOnlyStorage()&&idSourceEnabled()&&!ancestorStamps&&prevMeta.isEmpty();
+        if(skipDualWrite)for(var key:changed.keySet())if(key.packed()==LodNodeKey.UNPACKED){skipDualWrite=false;break;}
         CoreCounts counts;Set<LodNodeKey> affected;Set<LodNodeKey> writtenStamps;
-        try(var batch=database.newBatch()){
-            var pageDeltas=new LinkedHashMap<String,Long>();var stamps=new LinkedHashSet<LodNodeKey>();
-            for(var core:changed.values()){
-                var prev=prevMeta.get(core.key());
-                if(!dev.farfield.lod.ids.IdSource.ENABLED||prev!=null&&!prev.core)
-                    for(var hash:previousPageHashes(core.key()))pageDeltas.merge(hash,-1L,Long::sum);
-                // farfield.idSource: content lives in the ID store; a marker keeps the key discoverable by window scans.
-                batch.put(Family.FACTS,sectionKey(core.key()),dev.farfield.lod.ids.IdSource.ENABLED?dev.farfield.lod.ids.IdSource.MARKER:core.record(nextEpoch));
-                boolean air=core.source().hasKnownAirCore();
-                if(air||prev!=null)airProof(batch,core.key(),nextEpoch,air);
-                batch.put(Family.META,revisionKey(core.key()),ByteBuffer.allocate(41).putLong(nextEpoch)
-                        .put(HexFormat.of().parseHex(core.hash())).put((byte)CoreSourceCodec.VERSION).array());
-            }
-            for(var entry:pageDeltas.entrySet()){
-                String hash=entry.getKey();long count=Math.addExact(WorldDatabase.decodeCounter(database.get(Family.META,pageRefKey(hash)),"page references"),entry.getValue());
-                if(count<0)throw new IOException("Inconsistent fact page references");
-                if(count==0){batch.delete(Family.MAPPINGS,pageKey(hash));batch.delete(Family.META,pageRefKey(hash));}
-                else batch.put(Family.META,pageRefKey(hash),counter(count));
-            }
+        if(skipDualWrite){
             affected=affectedSourceKeys(changed.keySet());
-            if(ancestorStamps)addAncestorStamps(affected,stamps);
-            else{
-                for(var key:affected)if(key.level()!=0||changed.containsKey(key)||storedRevision(key)>0)stamps.add(key);
-                if(!prevMeta.isEmpty()){
-                    var editedTargets=new LinkedHashSet<LodNodeKey>();
-                    for(var key:changed.keySet())if(prevMeta.containsKey(key))FactDependencies.section(key.x(),key.y(),key.z(),
-                            at->{if(at.originBlockY()>=minY&&(long)at.originBlockY()+16<=(long)minY+height)editedTargets.add(at);});
-                    if(!editedTargets.isEmpty())addAncestorStamps(editedTargets,stamps);
-                }
-            }
-            counts=updateCoreCounts(batch,changed.keySet(),true);
-            byte[] revision=counter(nextEpoch);for(var key:stamps)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
-            batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(true);}finally{ownCommit=false;}
+            var stamps=new LinkedHashSet<LodNodeKey>();
+            for(var key:affected)if(key.level()!=0||changed.containsKey(key)||storedRevision(key)>0)stamps.add(key);
+            counts=updateCoreCounts(null,changed.keySet(),true);
             writtenStamps=stamps;
+        }else{
+            database.enableCoreRecords();
+            try(var batch=database.newBatch()){
+                var pageDeltas=new LinkedHashMap<String,Long>();var stamps=new LinkedHashSet<LodNodeKey>();
+                for(var core:changed.values()){
+                    var prev=prevMeta.get(core.key());
+                    if(!dev.farfield.lod.ids.IdSource.ENABLED||prev!=null&&!prev.core)
+                        for(var hash:previousPageHashes(core.key()))pageDeltas.merge(hash,-1L,Long::sum);
+                    // farfield.idSource: content lives in the ID store; a marker keeps the key discoverable by window scans.
+                    batch.put(Family.FACTS,sectionKey(core.key()),dev.farfield.lod.ids.IdSource.ENABLED?dev.farfield.lod.ids.IdSource.MARKER:core.record(nextEpoch));
+                    boolean air=core.source().hasKnownAirCore();
+                    if(air||prev!=null)airProof(batch,core.key(),nextEpoch,air);
+                    batch.put(Family.META,revisionKey(core.key()),ByteBuffer.allocate(41).putLong(nextEpoch)
+                            .put(HexFormat.of().parseHex(core.hash())).put((byte)CoreSourceCodec.VERSION).array());
+                }
+                for(var entry:pageDeltas.entrySet()){
+                    String hash=entry.getKey();long count=Math.addExact(WorldDatabase.decodeCounter(database.get(Family.META,pageRefKey(hash)),"page references"),entry.getValue());
+                    if(count<0)throw new IOException("Inconsistent fact page references");
+                    if(count==0){batch.delete(Family.MAPPINGS,pageKey(hash));batch.delete(Family.META,pageRefKey(hash));}
+                    else batch.put(Family.META,pageRefKey(hash),counter(count));
+                }
+                affected=affectedSourceKeys(changed.keySet());
+                if(ancestorStamps)addAncestorStamps(affected,stamps);
+                else{
+                    for(var key:affected)if(key.level()!=0||changed.containsKey(key)||storedRevision(key)>0)stamps.add(key);
+                    if(!prevMeta.isEmpty()){
+                        var editedTargets=new LinkedHashSet<LodNodeKey>();
+                        for(var key:changed.keySet())if(prevMeta.containsKey(key))FactDependencies.section(key.x(),key.y(),key.z(),
+                                at->{if(at.originBlockY()>=minY&&(long)at.originBlockY()+16<=(long)minY+height)editedTargets.add(at);});
+                        if(!editedTargets.isEmpty())addAncestorStamps(editedTargets,stamps);
+                    }
+                }
+                counts=updateCoreCounts(batch,changed.keySet(),true);
+                byte[] revision=counter(nextEpoch);for(var key:stamps)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
+                batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(true);}finally{ownCommit=false;}
+                writtenStamps=stamps;
+            }
         }
         epoch=nextEpoch;coresWritten+=changed.size();coresReused+=skipped;savedSections+=changed.size();committedBatches++;
         {var cores=changed;rememberWritten(cores.keySet(),nextEpoch,key->cores.get(key).source().hasKnownAirCore());}
@@ -566,9 +585,11 @@ public final class WorldFactsStorage implements AutoCloseable {
         ensureOpen();if(keys.isEmpty())return;
         if(epoch==Long.MAX_VALUE)throw new IOException("Facts revision exhausted");
         long nextEpoch=epoch+1;byte[] revision=counter(nextEpoch);
-        try(var batch=database.newBatch()){
-            for(var key:keys)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
-            batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(false);}finally{ownCommit=false;}
+        if(!idOnlyStorage()||!idSourceEnabled()){
+            try(var batch=database.newBatch()){
+                for(var key:keys)batch.put(Family.META,WorldDatabase.nodeStampKey(key),revision);
+                batch.put(Family.META,EPOCH,revision);ownCommit=true;try{batch.commit(false);}finally{ownCommit=false;}
+            }
         }
         epoch=nextEpoch;
         rememberStamps(keys,nextEpoch);
