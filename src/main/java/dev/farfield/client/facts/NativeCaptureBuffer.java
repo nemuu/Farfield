@@ -9,6 +9,7 @@ public final class NativeCaptureBuffer {
     public enum Offer { ACCEPTED, UNCHANGED, FULL }
     public record Ticket(LodNodeKey key,long revision,long acceptedAt) {}
     public record Stats(long accepted,long reused,long persisted,int pending,int active,long bytes,long limit,long failures,long superseded) {}
+    private static final long DIRECT_QUIET_NANOS=Math.clamp(Long.getLong("farfield.nativeDirectQuietMicros",10_000L),0L,100_000L)*1000L;
     private final SnapshotBudget budget;
     private final java.util.function.LongSupplier clock;
     private final boolean direct;
@@ -65,11 +66,11 @@ public final class NativeCaptureBuffer {
         return Offer.ACCEPTED;
     }
     public synchronized Batch claim(int count){
-        if(count<1||count>(direct?256:8))throw new IllegalArgumentException("Invalid native batch");
+        if(count<1||count>(direct?1024:8))throw new IllegalArgumentException("Invalid native batch");
         var tickets=new ArrayList<Ticket>();var held=new LinkedHashMap<LodNodeKey,Owned>();long now=clock.getAsLong(),claimedBytes=0;
         for(var key:dirty){
             if(tickets.size()==count)break;var e=entries.get(key);
-            if(e.flight||now<e.retryAt||!retiring&&now-e.changedAt<(direct?10_000_000L:50_000_000L)&&now-e.firstDirty<(direct?50_000_000L:500_000_000L))continue;
+            if(e.flight||now<e.retryAt||!retiring&&now-e.changedAt<(direct?DIRECT_QUIET_NANOS:50_000_000L)&&now-e.firstDirty<(direct?50_000_000L:500_000_000L))continue;
             if(direct&&!tickets.isEmpty()&&claimedBytes+e.owned.core.estimatedBytes()>4L*1024*1024)break;
             e.flight=true;active++;tickets.add(new Ticket(key,e.revision,e.changedAt));
             if(direct){e.owned.references++;held.put(key,e.owned);claimedBytes+=e.owned.core.estimatedBytes();continue;}

@@ -47,9 +47,13 @@ public final class GenerationService implements AutoCloseable {
      * its fsync'd writes and the stream's cache reads. With 64 ahead jobs its 72-slot queue overflowed: 7.6% of jobs
      * failed with RejectedExecutionException and lost their column. They now run here; only file work stays serial.
      */
+    private static final boolean LOCAL_FAST_STREAM = Boolean.getBoolean("farfield.server.localFastStream");
     private final ThreadPoolExecutor encoders=encodeExecutor();
     private static ThreadPoolExecutor encodeExecutor(){
-        int workers=Math.clamp(Integer.getInteger("farfield.server.encodeWorkers",Math.max(1,Runtime.getRuntime().availableProcessors()/4)),1,8);
+        int defaultWorkers=LOCAL_FAST_STREAM&&LocalColumnBridge.ENABLED
+                ?Math.max(2,Runtime.getRuntime().availableProcessors()/2)
+                :Math.max(1,Runtime.getRuntime().availableProcessors()/4);
+        int workers=Math.clamp(Integer.getInteger("farfield.server.encodeWorkers",defaultWorkers),1,12);
         var pool=new ThreadPoolExecutor(workers,workers,30,TimeUnit.SECONDS,new LinkedBlockingQueue<>(),r->{var t=new Thread(r,"FarField-server-encode");t.setDaemon(true);t.setPriority(Thread.NORM_PRIORITY-1);return t;});
         pool.allowCoreThreadTimeOut(true);return pool;
     }
@@ -72,7 +76,8 @@ public final class GenerationService implements AutoCloseable {
      * jobs in flight and used under one core. Ahead work fills its own slots on top of the base concurrency, so online
      * and manual work always keep theirs; the client still pulls at its own pace and then finds verified sources.
      */
-    public static final int AHEAD_IN_FLIGHT=Math.clamp(Integer.getInteger("farfield.server.aheadInFlight",dev.farfield.server.FastDefaults.supply()?64:0),0,256);
+    public static final int AHEAD_IN_FLIGHT=Math.clamp(Integer.getInteger("farfield.server.aheadInFlight",
+            LOCAL_FAST_STREAM&&LocalColumnBridge.ENABLED?256:(dev.farfield.server.FastDefaults.supply()?64:0)),0,512);
     /**
      * farfield.server.drainSaves (default on): once a chunk is serialized and its ticket released, its job waits only for
      * the save copy and the encode, so it gives its generation slot back (up to this many jobs).
@@ -142,8 +147,11 @@ public final class GenerationService implements AutoCloseable {
         // A job mostly waits on server ticks (ticket, lighting, save); fast mode runs more of them at once.
         // Settling columns wait in the drained state, so they add to the drain bound and the shared capacity.
         int settling=SETTLE.enabled()?SETTLE.limit():0;
+        int concurrencyBase=LOCAL_FAST_STREAM&&LocalColumnBridge.ENABLED
+                ?Math.clamp(Integer.getInteger("farfield.server.localGenerationConcurrency",192),8,512)
+                :Math.clamp(Integer.getInteger("farfield.server.generationConcurrency",8),1,32);
         queue=new GenerationQueue<>(512+settling,(dev.farfield.server.FastDefaults.supply()
-                ?Math.max(settings.concurrent(),Math.clamp(Integer.getInteger("farfield.server.generationConcurrency",8),1,32)):settings.concurrent())+AHEAD_IN_FLIGHT,DRAIN_LIMIT+settling);
+                ?Math.max(settings.concurrent(),concurrencyBase):settings.concurrent())+AHEAD_IN_FLIGHT,DRAIN_LIMIT+settling);
         identity = SourceIdentity.open(FMLPaths.CONFIGDIR.get(), root);
         store = new ServerSourceStore(root, identity, UUID.randomUUID().toString());
         columns=new ColumnFiles(root.resolve("farfield-server/columns/"+identity.world()+"/"+identity.epoch()),settings.cacheBytes());
@@ -531,7 +539,7 @@ public final class GenerationService implements AutoCloseable {
                     var old=verified.put(job.key,job.result);if(old!=null){verifiedBytes-=old.data().wireBytes();LocalColumnBridge.release(old.data().hash());}
                     LocalColumnBridge.retain(job.result.data().hash());
                     verifiedBytes+=job.result.data().wireBytes();
-                    int verifiedLimit=LocalColumnBridge.isLocalToken(job.result.data().hash())?1024:256;
+                    int verifiedLimit=LocalColumnBridge.isLocalToken(job.result.data().hash())?(LOCAL_FAST_STREAM?2048:1024):256;
                     while(verified.size()>verifiedLimit||verifiedBytes>32L*1024*1024){var entry=verified.pollFirstEntry();verifiedBytes-=entry.getValue().data().wireBytes();LocalColumnBridge.release(entry.getValue().data().hash());}
                 }
                 if(Boolean.getBoolean("farfield.server.trace")&&!job.reused)FarFieldServer.LOGGER.info("FarField server ready dimension={} x={} z={} revision={} loadMicros={} lightWaitMicros={} saveMicros={} encodeCacheMicros={}",

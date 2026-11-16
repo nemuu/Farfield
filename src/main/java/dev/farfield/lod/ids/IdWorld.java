@@ -37,7 +37,8 @@ public final class IdWorld {
     /** A section's cells on demand, from storage the caller already holds (such as the received core). */
     public interface Section {int[] cells();long bytes();default Object source(){return null;}default IdNode node(){return null;}}
     public record BatchEntry(LodNodeKey key,IdNode node,int[] cells,int[] noise,Section section,boolean knownChanged){}
-    private final ReentrantLock lock=new ReentrantLock(false);
+    private static final boolean FAIR_LOCK=!"false".equalsIgnoreCase(System.getProperty("farfield.idFairLock"));
+    private final ReentrantLock lock=new ReentrantLock(FAIR_LOCK);
     private final LinkedHashMap<LodNodeKey,Section> levelZero=new LinkedHashMap<>(1024,0.75f,true);
     private final HashMap<LodNodeKey,Long> levelZeroHashes=new HashMap<>();
     private final Channel[] channels={new Channel(IdPalette.SOLID),new Channel(IdPalette.FLUID)};

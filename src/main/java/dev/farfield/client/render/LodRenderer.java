@@ -396,7 +396,7 @@ public final class LodRenderer implements AutoCloseable {
     private final java.util.ArrayDeque<RenderTile> transitionUploads=new java.util.ArrayDeque<>();
     private long transitionUploadNanos;
     private final Set<LodNodeKey> debugEvicted = new HashSet<>();
-    private final BoundedRequestQueue<LodNodeKey> streamingFeedback = new BoundedRequestQueue<>(16384);
+    private final BoundedRequestQueue<LodNodeKey> streamingFeedback = new BoundedRequestQueue<>(16384, key -> key.level() > 0);
     private MappableRingBuffer frameStream;
     private MappableRingBuffer readinessStream;
     private final IdentityHashMap<GpuBuffer, GpuFramePayload> gpuFramePayloads = new IdentityHashMap<>();
@@ -882,7 +882,7 @@ public final class LodRenderer implements AutoCloseable {
     }
     public List<LodNodeKey> drainStreamingRequests(Set<LodNodeKey> unavailable,Set<LodNodeKey> alreadyQueued,int maximum) {
         if(gpuDrivenMode()){
-            return streamingFeedback.drain(Set.of(),key->!unavailable.contains(key)&&!alreadyQueued.contains(key),maximum);
+            return streamingFeedback.drainWithPriority(key->!unavailable.contains(key)&&!alreadyQueued.contains(key),Math.max(0,maximum),4096);
         }
         var result=streamingFeedback.drain(refinementSourceRequests,
                 key->!unavailable.contains(key)&&!alreadyQueued.contains(key),maximum);
@@ -1465,9 +1465,11 @@ public final class LodRenderer implements AutoCloseable {
         long uploadByteBudget=hotRestoreUploads?HOT_UPLOAD_BYTES_PER_FRAME:UPLOAD_BYTES_PER_FRAME;
         long uploadTimeBudget=Math.max(0,(hotRestoreUploads?HOT_UPLOAD_NANOS_PER_FRAME:UPLOAD_NANOS_PER_FRAME)-transitionUploadNanos);
         long sharedRemaining=Math.max(0,frameWorkBudget.remainingNanos()-(System.nanoTime()-maintenanceStarted));
-        // An expensive indivisible adoption repays future allowance. A small
-        // periodic upload opportunity still lets replacement coverage advance.
-        if((maintenanceFrames&7)==0)sharedRemaining=Math.max(sharedRemaining,250_000L);
+        // An expensive indivisible adoption repays future allowance. Guarantee a small
+        // periodic upload/encode floor (stronger when queued) so transient spikes never stall uploads.
+        if(!pendingSceneUploads.isEmpty()&&((maintenanceFrames&1)==0||pendingSceneUploads.size()>=128))
+            sharedRemaining=Math.max(sharedRemaining,pendingSceneUploads.size()>=128?1_500_000L:500_000L);
+        else if((maintenanceFrames&7)==0)sharedRemaining=Math.max(sharedRemaining,250_000L);
         uploadTimeBudget=Math.min(uploadTimeBudget,sharedRemaining);
         long repayment=Math.min(uploadDebtNanos,uploadTimeBudget);
         uploadDebtNanos-=repayment;uploadTimeBudget-=repayment;
@@ -3569,18 +3571,32 @@ public final class LodRenderer implements AutoCloseable {
             if(tile!=null&&(current==null||!current.sameSource(tile.mesh())))changedTiles.put(entry.getKey(),tile);
             iterator.remove();
         }
-        // The immutable hash trie intentionally has no draw/load order. Rank only this
-        // transaction's uploads so initial coverage and newly visible replacements stay first.
-        var ordered=new ArrayList<>(changedTiles.values());
+        // The immutable hash trie intentionally has no draw/load order. Rank only non-empty
+        // uploads; zero-vertex (known-air) tiles require no GPU upload and must not trip upload backpressure.
+        var ordered=new ArrayList<RenderTile>(changedTiles.size());
+        var emptyAdoptions=new ArrayList<RenderTile>();
+        for(var tile:changedTiles.values()){
+            if(!(gpuDriven||geometryDemandTargets.contains(tile.key())))continue;
+            if(tile.mesh().vertexCount()==0&&!debugEvicted.contains(tile.key())){
+                pendingSceneUploads.remove(tile.key());emptyAdoptions.add(tile);
+            }else ordered.add(tile);
+        }
         ordered.sort(Comparator.comparingInt((RenderTile tile)->scene.desiredKeys().contains(tile.key())?0:1)
                 .thenComparing(Comparator.comparingInt((RenderTile tile)->tile.key().level()).reversed())
                 .thenComparingDouble(tile->tile.key().distanceSquaredTo(camera.pos.x,camera.pos.y,camera.pos.z)));
-        for(var tile:ordered)if(gpuDriven||geometryDemandTargets.contains(tile.key()))pendingSceneUploads.put(tile.key(),tile);
+        for(var tile:ordered)pendingSceneUploads.put(tile.key(),tile);
         scene.roots().changesFrom(previous.roots(),(root,present)->{
             if(!present&&!VisibleDistance.intersects(root,camera.pos.x,camera.pos.y,camera.pos.z,renderDistanceBlocks))removeResidentRoot(root,false);
         });
         preparedScene=scene;
-        pendingUploads=!pendingSceneUploads.isEmpty();
+        for(var tile:emptyAdoptions){
+            ResidentMesh existing=residents.get(tile.key());
+            if(existing==null||!existing.sameSource(tile.mesh())){
+                if(existing!=null)retire(existing);
+                putResident(tile.key(),new ResidentMesh(tile,List.of(),null,0,0,0,0,0));
+            }
+        }
+        pendingUploads=!pendingSceneUploads.isEmpty()||geometryUploadCursor.pending();
     }
 
     private void updateRefinementCost(RenderTile tile) {

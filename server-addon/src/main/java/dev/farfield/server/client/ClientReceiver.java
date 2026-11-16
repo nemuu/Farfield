@@ -45,6 +45,9 @@ public final class ClientReceiver {
      * opened they waited behind the rest of the window for about a minute.
      */
     private static final int READY_TICKS=Math.clamp(Integer.getInteger("farfield.server.viewReadySeconds",10),1,120)*20;
+    private static final boolean VIEW_GATE_OVERLAP=Boolean.getBoolean("farfield.server.viewGateOverlap");
+    private static final int OVERLAP_READY_TICKS=Math.clamp(Integer.getInteger("farfield.server.viewReadyOverlapTicks",10),1,200);
+    private static final boolean LOCAL_FAST_STREAM=Boolean.getBoolean("farfield.server.localFastStream");
     private static final boolean VIEW_READY_TRACE=Boolean.getBoolean("farfield.server.viewReadyTrace");
     private static final java.lang.reflect.Method OFFER_CORES=optionalMethod("offerCores",RemoteSession.class,int.class,int.class,List.class);
     private static final java.lang.reflect.Method CORE_INTAKE_READY=optionalMethod("coreIntakeReady",RemoteSession.class);
@@ -55,7 +58,10 @@ public final class ClientReceiver {
      */
     static final boolean CORE_INTAKE=OFFER_CORES!=null&&!"false".equalsIgnoreCase(System.getProperty("farfield.server.coreIntake"));
     private static final int CORE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.server.coreInFlight",32)),
-            CORE_PER_TICK=Math.max(1,Integer.getInteger("farfield.server.corePerTick",24));
+            CORE_PER_TICK=Math.max(1,Integer.getInteger("farfield.server.corePerTick",24)),
+            LOCAL_CORE_IN_FLIGHT=Math.max(CORE_IN_FLIGHT,Integer.getInteger("farfield.server.localCoreInFlight",192)),
+            LOCAL_CORE_PER_TICK=Math.max(CORE_PER_TICK,Integer.getInteger("farfield.server.localCorePerTick",128)),
+            LOCAL_COMPLETIONS_PER_DRAIN=Math.max(32,Integer.getInteger("farfield.server.localCompletionsPerDrain",256));
     private static java.lang.reflect.Method optionalMethod(String name,Class<?>... parameters){
         try{return FarFieldRemoteAccess.class.getMethod(name,parameters);}catch(NoSuchMethodException olderApi){return null;}
     }
@@ -144,21 +150,38 @@ public final class ClientReceiver {
      */
     private void viewReady(State s){
         var gauge=VIEW_WORK!=null?VIEW_WORK:OUTSTANDING;
-        if(gauge==null||tick%10!=0||!s.connection.hasChannel(Packets.ViewReady.TYPE))return;
-        long work;try{work=(Long)gauge.invoke(null,s.token);}catch(ReflectiveOperationException|ClassCastException failure){return;}
+        if((!VIEW_GATE_OVERLAP&&gauge==null)||tick%10!=0||!s.connection.hasChannel(Packets.ViewReady.TYPE))return;
+        long work=0;
+        if(!VIEW_GATE_OVERLAP){
+            try{work=(Long)gauge.invoke(null,s.token);}catch(ReflectiveOperationException|ClassCastException failure){return;}
+        }
         // Queued keys count only for columns accepted in this session: the rest (beyond a view gate's edge) wait for data.
         // The frontier lane keeps columns it cannot start yet (their halo is missing); it only counts while it moves.
         int queued=receivedQueued(s,s.pending)+receivedQueued(s,s.refresh)+receivedQueued(s,s.edits);
         boolean frontierStill=s.frontier.size()==s.lastFrontier;s.lastFrontier=s.frontier.size();
-        boolean idle=work>=0&&work<=READY_WORK&&queued<=READY_QUEUED&&frontierStill&&s.incoming.isEmpty()&&s.resumes.isEmpty()&&s.coreInFlight.isEmpty();
-        if(VIEW_READY_TRACE&&tick%200==0)FarFieldServer.LOGGER.info("FarField view readiness work={} queuedReceived={} pending={} frontier={} refresh={} edits={} incoming={} resumes={} coreInFlight={} accepted={} sent={}",
-                work,queued,s.pending.size(),s.frontier.size(),s.refresh.size(),s.edits.size(),s.incoming.size(),s.resumes.size(),s.coreInFlight.size(),s.received+s.validatedCache,s.readySent);
+        long accepted=s.received+s.validatedCache;
+        boolean localReady=s.localColumns.isEmpty()||!hasUnloadedLocalColumns(s);
+        boolean idle=viewReadyIdle(VIEW_GATE_OVERLAP,work,READY_WORK,queued,frontierStill,s.incoming.isEmpty(),s.resumes.isEmpty(),
+                s.coreInFlight.isEmpty(),localReady,accepted>0||s.hintsDone);
+        if(VIEW_READY_TRACE&&tick%200==0)FarFieldServer.LOGGER.info("FarField view readiness work={} queuedReceived={} pending={} frontier={} refresh={} edits={} incoming={} resumes={} coreInFlight={} localReady={} accepted={} sent={}",
+                work,queued,s.pending.size(),s.frontier.size(),s.refresh.size(),s.edits.size(),s.incoming.size(),s.resumes.size(),s.coreInFlight.size(),localReady,accepted,s.readySent);
         if(!idle){s.idleSince=-1;return;}
         if(s.idleSince<0)s.idleSince=tick;
-        long accepted=s.received+s.validatedCache;
-        if(tick-s.idleSince<READY_TICKS||accepted==s.readySent&&tick-s.readyTick<100)return;
+        int settleTicks=VIEW_GATE_OVERLAP?OVERLAP_READY_TICKS:READY_TICKS;
+        if(tick-s.idleSince<settleTicks||accepted==s.readySent&&tick-s.readyTick<100)return;
         s.readySent=accepted;s.readyTick=tick;
         ClientPacketDistributor.sendToServer(new Packets.ViewReady(s.world.nonce(),accepted));
+    }
+    private static boolean hasUnloadedLocalColumns(State s){
+        var source=s.level.getChunkSource();
+        for(long key:s.localColumns.keySet())if(!outsideCenter(s,key)&&!source.hasChunk(ChunkPos.getX(key),ChunkPos.getZ(key)))return true;
+        return false;
+    }
+    static boolean viewReadyIdle(boolean overlap,long work,long readyWork,int queued,boolean frontierStill,boolean incomingEmpty,
+                                 boolean resumesEmpty,boolean coreInFlightEmpty,boolean localColumnsEmpty,boolean readyProgress){
+        if(queued>READY_QUEUED||!frontierStill||!incomingEmpty||!resumesEmpty||!coreInFlightEmpty)return false;
+        if(overlap)return readyProgress&&localColumnsEmpty;
+        return work>=0&&work<=readyWork;
     }
     private static int receivedQueued(State s,Set<Long> keys){
         int count=0;var source=s.level.getChunkSource();
@@ -292,9 +315,11 @@ public final class ClientReceiver {
     }
     private boolean drainCompletions(){
         boolean completed=false;
+        var current=state;
+        int limit=LOCAL_FAST_STREAM&&current!=null&&LocalColumnBridge.isLocalSession(current.world.nonce())?LOCAL_COMPLETIONS_PER_DRAIN:32;
         // One bounded worker and two facts commits normally publish at most a few callbacks.
         // Bound stale-session cleanup too, so reconnect storms cannot monopolize a frame.
-        for(int i=0;i<32;i++){var next=completions.poll();if(next==null)break;next.run();completed=true;}
+        for(int i=0;i<limit;i++){var next=completions.poll();if(next==null)break;next.run();completed=true;}
         return completed;
     }
     private void advance(Minecraft mc,State s){
@@ -439,7 +464,7 @@ public final class ClientReceiver {
                 errors++;receipt(s,offer,2);return;
             }
             boolean existed=s.applied.containsKey(key)||s.cachedNative.contains(key);
-            s.localColumns.put(key,new LocalNative(offer.revision(),localDirect));
+            if(!outsideCenter(s,key))s.localColumns.put(key,new LocalNative(offer.revision(),localDirect));
             receipt(s,offer,1);
             markAccepted(s,offer,false,!existed,existed,false,Set.of());
             return;
@@ -607,6 +632,10 @@ public final class ClientReceiver {
     /** Owner thread: start reading received columns as cores, edits first, then by distance and view priority. */
     private void admitCores(Minecraft mc,State s){
         if(s.coreTick!=tick){s.coreTick=tick;s.coreStarted=0;}
+        boolean localFast=LOCAL_FAST_STREAM&&LocalColumnBridge.isLocalSession(s.world.nonce());
+        int maxInFlight=localFast?LOCAL_CORE_IN_FLIGHT:CORE_IN_FLIGHT;
+        int maxPerTick=localFast?LOCAL_CORE_PER_TICK:CORE_PER_TICK;
+        if(s.coreInFlight.size()>=maxInFlight||s.coreStarted>=maxPerTick)return;
         // Received columns stay in the raw cache while the client's build backlog drains.
         if(CORE_INTAKE_READY!=null)try{if(!(Boolean)CORE_INTAKE_READY.invoke(null,s.token))return;}
         catch(ReflectiveOperationException error){throw new IllegalStateException("Remote core intake API failed",error);}
@@ -619,7 +648,7 @@ public final class ClientReceiver {
         for(var queue:List.of(s.edits,s.frontier,s.pending,s.refresh)){
             if(queue.isEmpty())continue;
             for(long key:ColumnAdmission.candidates(queue,s.laneAdmissions.getOrDefault(queue,0L),queue==s.edits?k->0:score,s.detailSections.keySet())){
-                if(s.coreInFlight.size()>=CORE_IN_FLIGHT||s.coreStarted>=CORE_PER_TICK)return;
+                if(s.coreInFlight.size()>=maxInFlight||s.coreStarted>=maxPerTick)return;
                 if(outside(s,key)){queue.remove(key);continue;}
                 if(s.coreInFlight.contains(key)||s.retry.getOrDefault(key,0L)>tick
                         ||queue==s.refresh&&!s.refreshWindow.ready(key,tick)){ColumnAdmission.rotate(queue,key);continue;}

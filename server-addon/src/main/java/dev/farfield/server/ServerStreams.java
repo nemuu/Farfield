@@ -24,7 +24,12 @@ public final class ServerStreams {
      */
     private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
     private static final boolean DISABLE_COARSE=Boolean.getBoolean("farfield.server.disableCoarse");
+    private static final boolean LOCAL_FAST_STREAM=Boolean.getBoolean("farfield.server.localFastStream");
     private static final int NATIVE_SLOTS=CoarseStream.FAST?TransferBudget.MAX_SLOTS:TransferBudget.SLOTS,FRAGMENTS_PER_TICK=CoarseStream.FAST?16:4;
+    private static final int LOCAL_NATIVE_SLOTS=Math.clamp(Integer.getInteger("farfield.server.localSlots",256),TransferBudget.MAX_SLOTS,1024);
+    public static int effectiveNativeSlots(boolean local,boolean v2,boolean localFastStream,boolean localDirect){
+        return !v2?1:(local&&localFastStream&&localDirect?LOCAL_NATIVE_SLOTS:NATIVE_SLOTS);
+    }
     /**
      * farfield.server.streamSettleTicks (default 100 with ahead generation, 0: off): a new column streams once its eight
      * neighbours are lit (or sent, cached by the client, or outside the window), waiting at most this long. The ahead
@@ -90,9 +95,10 @@ public final class ServerStreams {
         var old=sessions.get(player.getUUID());
         if(old!=null&&old.level==player.level()&&tick-old.started<100)return;
         if(old==null&&sessions.size()>=generation.settings().maxClients())return;
-        var session=new Session(player,StreamRadius.grant(radius,generation.settings().radius()),radius,tick,sendRate(player),v2,wirePool);
+        boolean local=player.connection.getConnection().isMemoryConnection();
+        var session=new Session(player,StreamRadius.grant(radius,generation.settings().radius()),radius,tick,sendRate(player),v2,local,
+                effectiveNativeSlots(local,v2,LOCAL_FAST_STREAM,LocalColumnBridge.ENABLED),wirePool);
         session.gateable=player.connection.hasChannel(Packets.ViewReady.TYPE);
-        session.local=player.connection.getConnection().isMemoryConnection();
         LocalColumnBridge.registerSession(session.nonce,session.local);
         if(!DISABLE_COARSE&&session.radius>64&&player.connection.hasChannel(Packets.CoarseOffer.TYPE)&&player.connection.hasChannel(Packets.CoarseFragment.TYPE))
             // Fast mode gives coarse transfers their own slots instead of sharing the native column window.
@@ -224,7 +230,10 @@ public final class ServerStreams {
             if(s.x!=px||s.z!=pz)pruneAhead=true;
             s.x=px;s.z=pz;s.direction=direction;s.nativeRadius=nativeRadius;s.gated=gated;
             s.order=ColumnOrder.around(px,pz,Math.min(NATIVE_LIMIT,s.radius)+1,nativeRadius,s.player.getYRot());
-            if(gated)s.order=ColumnOrder.inView(s.order,px,pz,s.player.getYRot(),VIEW_GATE_HALF_ANGLE,VIEW_GATE_NEAR);
+            if(gated){
+                s.order=ColumnOrder.inView(s.order,px,pz,s.player.getYRot(),VIEW_GATE_HALF_ANGLE,VIEW_GATE_NEAR);
+                s.orderSet.clear();s.orderSet.addAll(s.order);
+            }else s.orderSet.clear();
             s.ahead.reset();
             s.sent.keySet().removeIf(k->outside(s,k,true));s.retry.keySet().removeIf(k->outside(s,k,true));s.refresh.removeIf(k->outside(s,k,true));s.known.removeIf(k->outside(s,k));
             s.sentOrdinary=(int)s.sent.keySet().stream().filter(k->!outside(s,k)).count();
@@ -259,25 +268,36 @@ public final class ServerStreams {
             }
         }
         s.sendCursor++;
-        if(s.active.size()<(s.v2?NATIVE_SLOTS:1))for(var it=s.pending.values().iterator();it.hasNext();){
-            var p=it.next();if(!p.done||p.error!=null||p.invalidated)continue;
-            it.remove();var column=p.column;
-            if(!p.detail&&s.sent.getOrDefault(p.key,0L)==column.revision()){s.refresh.remove(p.key);p.lease.close();LocalColumnBridge.release(column.data().hash());unchangedRefreshes++;continue;}
-            if(!s.local&&LocalColumnBridge.isLocalToken(column.data().hash())){
-                NativeColumn raw=LocalColumnBridge.get(column.data().hash());
-                if(raw!=null)try{
-                    var encoded=ColumnCodec.encode(raw);
-                    var nextLease=s.window.acquire(encoded.wireBytes());
-                    if(nextLease==null){p.lease.close();LocalColumnBridge.release(column.data().hash());s.retry.put(p.key,tick+2);if(p.refresh)s.refresh.add(p.key);continue;}
-                    p.lease.close();p.lease=nextLease;LocalColumnBridge.release(column.data().hash());column=new VersionedColumn(column.revision(),encoded);
-                }catch(java.io.IOException ignored){}
+        int nativeSlots=s.v2?effectiveNativeSlots(s.local,true,LOCAL_FAST_STREAM,LocalColumnBridge.ENABLED):1;
+        if(s.active.size()<nativeSlots){
+            int wireActive=0;
+            if(nativeSlots>NATIVE_SLOTS){
+                for(var active:s.active.values())if(!LocalColumnBridge.isLocalToken(active.column.data().hash()))wireActive++;
             }
-            var transfer=new Transfer(++transfers,p.key,column,tick,p.lease);s.active.put(transfer.id,transfer);s.activeByKey.put(p.key,transfer);
-            transfer.detail=p.detail;if(p.detail)detailOffers++;
-            send(s,new Packets.Offer(s.nonce,transfer.id,ChunkPos.getX(p.key),ChunkPos.getZ(p.key),column.revision(),column.data().hash(),column.data().rawBytes(),column.data().wireBytes()));
-            if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField stream offer nonce={} x={} z={} revision={} requestTicks={} readyTicks={}",
-                    s.nonce,ChunkPos.getX(p.key),ChunkPos.getZ(p.key),column.revision(),tick-p.started,tick-p.ready);
-            if(s.active.size()>=(s.v2?NATIVE_SLOTS:1))break;
+            for(var it=s.pending.values().iterator();it.hasNext();){
+                var p=it.next();if(!p.done||p.error!=null||p.invalidated)continue;
+                boolean isLocalToken=LocalColumnBridge.isLocalToken(p.column.data().hash());
+                if(!isLocalToken&&nativeSlots>NATIVE_SLOTS&&wireActive>=NATIVE_SLOTS)continue;
+                it.remove();var column=p.column;
+                if(!p.detail&&s.sent.getOrDefault(p.key,0L)==column.revision()){s.refresh.remove(p.key);p.lease.close();LocalColumnBridge.release(column.data().hash());unchangedRefreshes++;continue;}
+                if(!s.local&&isLocalToken){
+                    NativeColumn raw=LocalColumnBridge.get(column.data().hash());
+                    if(raw!=null)try{
+                        var encoded=ColumnCodec.encode(raw);
+                        var nextLease=s.window.acquire(encoded.wireBytes());
+                        if(nextLease==null){p.lease.close();LocalColumnBridge.release(column.data().hash());s.retry.put(p.key,tick+2);if(p.refresh)s.refresh.add(p.key);continue;}
+                        p.lease.close();p.lease=nextLease;LocalColumnBridge.release(column.data().hash());column=new VersionedColumn(column.revision(),encoded);
+                    }catch(java.io.IOException ignored){}
+                    isLocalToken=false;
+                }
+                if(!isLocalToken)wireActive++;
+                var transfer=new Transfer(++transfers,p.key,column,tick,p.lease);s.active.put(transfer.id,transfer);s.activeByKey.put(p.key,transfer);
+                transfer.detail=p.detail;if(p.detail)detailOffers++;
+                send(s,new Packets.Offer(s.nonce,transfer.id,ChunkPos.getX(p.key),ChunkPos.getZ(p.key),column.revision(),column.data().hash(),column.data().rawBytes(),column.data().wireBytes()));
+                if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField stream offer nonce={} x={} z={} revision={} requestTicks={} readyTicks={}",
+                        s.nonce,ChunkPos.getX(p.key),ChunkPos.getZ(p.key),column.revision(),tick-p.started,tick-p.ready);
+                if(s.active.size()>=nativeSlots)break;
+            }
         }
         fillRequests(s);
         feedAhead(s);
@@ -301,7 +321,9 @@ public final class ServerStreams {
     }
     private void fillRequests(Session s){
         if(s.sentOrdinary>=s.order.size()&&s.refresh.isEmpty()&&s.detailSources.size()==0)return;
-        int limit=CoarseStream.FAST&&s.v2?NATIVE_SLOTS:s.v2?(s.coarse!=null&&s.coarse.waitingForSlot()?3:4):2,sources=CoarseStream.FAST&&s.v2?NATIVE_SLOTS:s.v2?4:2;
+        int nativeSlots=effectiveNativeSlots(s.local,s.v2,LOCAL_FAST_STREAM,LocalColumnBridge.ENABLED);
+        int limit=s.v2?(nativeSlots>NATIVE_SLOTS?nativeSlots:(CoarseStream.FAST?NATIVE_SLOTS:(s.coarse!=null&&s.coarse.waitingForSlot()?3:4))):2;
+        int sources=s.v2?(nativeSlots>NATIVE_SLOTS?nativeSlots:(CoarseStream.FAST?NATIVE_SLOTS:4)):2;
         // An inline verified hit may fail byte admission and remove its pending slot immediately.
         // Bound attempts as well as retained slots so a large blocked column cannot spin this tick.
         for(int attempts=0;attempts<sources&&s.pending.size()<sources&&s.window.count()<limit;attempts++){
@@ -350,11 +372,13 @@ public final class ServerStreams {
             for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++){
                 if(dx==0&&dz==0)continue;
                 long neighbour=ChunkPos.pack(x+dx,z+dz);
-                if(!outside(s,neighbour)&&!s.sent.containsKey(neighbour)&&!s.known.contains(neighbour)&&!generation.lit(s.level,x+dx,z+dz))return false;
+                if(!outside(s,neighbour)&&!gatedNeighborExcluded(s.gated,s.orderSet,neighbour)
+                        &&!s.sent.containsKey(neighbour)&&!s.known.contains(neighbour)&&!generation.lit(s.level,x+dx,z+dz))return false;
             }
             return true;
         });
     }
+    public static boolean gatedNeighborExcluded(boolean gated,Set<Long> orderSet,long neighbour){return gated&&!orderSet.contains(neighbour);}
     private boolean eligible(Session s,long key){return !s.pending.containsKey(key)&&!transferring(s,key)
             &&s.retry.getOrDefault(key,0L)<=tick&&!deferred.containsKey(new Change(s.level,ChunkPos.getX(key),ChunkPos.getZ(key)));}
     private static boolean transferring(Session s,long key){return s.activeByKey.containsKey(key);}
@@ -416,8 +440,8 @@ public final class ServerStreams {
         final OrderScan missingScan=new OrderScan(),hintedScan=new OrderScan();
         final StreamSettle settle=new StreamSettle(STREAM_SETTLE_TICKS);
         void resetScans(){missingScan.reset();hintedScan.reset();}
-        int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1,sendCursor,sentOrdinary;List<Long> order=List.of();CoarseStream coarse;boolean gated,gateable,gateDone;long accepted,readyAccepted=-1;
-        Session(ServerPlayer p,int radius,int requested,long tick,int rate,boolean v2,TransferBudget.Pool pool){player=p;level=p.level();this.radius=radius;this.requested=requested;started=tick;budget=new ByteBudget(rate,System.nanoTime());this.v2=v2;window=new TransferBudget(pool,v2?NATIVE_SLOTS:3,TransferBudget.PLAYER_BYTES);}
+        int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1,sendCursor,sentOrdinary;List<Long> order=List.of();final Set<Long> orderSet=new HashSet<>();CoarseStream coarse;boolean gated,gateable,gateDone;long accepted,readyAccepted=-1;
+        Session(ServerPlayer p,int radius,int requested,long tick,int rate,boolean v2,boolean local,int slots,TransferBudget.Pool pool){player=p;level=p.level();this.radius=radius;this.requested=requested;started=tick;budget=new ByteBudget(rate,System.nanoTime());this.v2=v2;this.local=local;window=new TransferBudget(pool,v2?slots:3,TransferBudget.PLAYER_BYTES);}
     }
     private static final class Pending {
         final long key,started;final boolean refresh;VersionedColumn column;Throwable error;boolean done,invalidated,detail;long ready;

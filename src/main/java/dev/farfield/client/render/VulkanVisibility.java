@@ -78,7 +78,7 @@ final class VulkanVisibility implements AutoCloseable {
     private static String byLevel(Collection<LodNodeKey> keys){int[] n=new int[8];for(var k:keys)if(k.level()>=0&&k.level()<8)n[k.level()]++;return Arrays.toString(n);}
     private final TableImage image=new TableImage();
     /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
-    private static int knownStep(){return Integer.getInteger("farfield.knownStep",512);}
+    private static int knownStep(){return Integer.getInteger("farfield.knownStep",Boolean.getBoolean("farfield.server.localFastStream")?4096:512);}
     /** A larger disk-membership gap is a catch-up (join, teleport, cache reopen) and is applied at once. */
     private static final int KNOWN_CATCH_UP=8192;
     private boolean knownLagging;
@@ -106,7 +106,7 @@ final class VulkanVisibility implements AutoCloseable {
     // Keep enough independent tables for a deep graphics queue without falling
     // back to thousands of CPU submissions while earlier frames are in flight.
     private final Slot[] slots=new Slot[6];
-    private final BoundedRequestQueue<LodNodeKey> feedback=new BoundedRequestQueue<>(REQUEST_CAPACITY);
+    private final BoundedRequestQueue<LodNodeKey> feedback=new BoundedRequestQueue<>(REQUEST_CAPACITY,key->key.level()>0);
     private NativeBuffer pyramid;
     private NativeBuffer history,visibility;
     private int historyCapacity,frameSerial;
@@ -769,9 +769,7 @@ final class VulkanVisibility implements AutoCloseable {
         return drainStreamingRequests(Integer.MAX_VALUE);
     }
     List<LodNodeKey> drainStreamingRequests(int maximum) {
-        LinkedHashSet<LodNodeKey> result=new LinkedHashSet<>();
-        LodNodeKey key; while(result.size()<maximum&&(key=feedback.poll())!=null) result.add(key);
-        return List.copyOf(result);
+        return feedback.drainWithPriority(k->true,Math.max(0,maximum),REQUEST_CAPACITY);
     }
     private void poll() {
         for(Slot slot:slots) if(slot!=null && slot.fence!=null && slot.fence.awaitCompletion(0)) {
@@ -1076,14 +1074,19 @@ final class VulkanVisibility implements AutoCloseable {
             rootCount=image.rootCount; fullUpload=false;
         }
         private int copyRanges(NativeBuffer buffer,BitSet dirty,int size,int words,int[] source) {
-            int count=0;
-            for(int start=dirty.nextSetBit(0);start>=0 && start<size;) {
-                int end=Math.min(size,dirty.nextClearBit(start));
-                try(var map=buffer.map((long)start*words*4,(long)(end-start)*words*4,false,true)) {
-                    map.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(source,start*words,(end-start)*words);
+            int first=dirty.nextSetBit(0);
+            if(first<0||first>=size){dirty.clear();return 0;}
+            int last=Math.min(size,dirty.length()),count=0,base=first*words;
+            try(var map=buffer.map((long)base*4,(long)(last-first)*words*4,false,true)) {
+                var dst=map.data().order(ByteOrder.nativeOrder()).asIntBuffer();
+                for(int start=first;start>=0&&start<last;) {
+                    int end=Math.min(last,dirty.nextClearBit(start));
+                    int span=(end-start)*words;
+                    dst.position(start*words-base);
+                    dst.put(source,start*words,span);
+                    count+=end-start; tableUploadBytes+=span*4L;
+                    start=dirty.nextSetBit(end);
                 }
-                count+=end-start; tableUploadBytes+=(long)(end-start)*words*4;
-                start=dirty.nextSetBit(end);
             }
             dirty.clear(); return count;
         }
