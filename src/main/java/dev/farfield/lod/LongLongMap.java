@@ -47,6 +47,23 @@ public final class LongLongMap {
         }
     }
     public void clear() { if (size > 0) { Arrays.fill(keys, EMPTY); size = 0; } }
+    /** Copies all entries as interleaved [key0, val0, key1, val1, ...]. */
+    public long[] exportPairs() {
+        long[] out = new long[size * 2];
+        int p = 0;
+        for (int i = 0; i < keys.length; i++) if (keys[i] != EMPTY) { out[p++] = keys[i]; out[p++] = values[i]; }
+        return p == out.length ? out : Arrays.copyOf(out, p);
+    }
+    /** Inserts interleaved [key0, val0, ...]; when {@code overwrite} is false, existing keys win. */
+    public void importPairs(long[] pairs, boolean overwrite) {
+        if (pairs == null) return;
+        for (int i = 0; i + 1 < pairs.length; i += 2) {
+            long k = pairs[i], v = pairs[i + 1];
+            if (k == EMPTY) continue;
+            if (!overwrite && get(k) >= 0) continue;
+            put(k, v);
+        }
+    }
     private void grow() {
         long[] oldKeys = keys, oldValues = values; allocate(keys.length * 2);
         for (int i = 0; i < oldKeys.length; i++) if (oldKeys[i] != EMPTY) put(oldKeys[i], oldValues[i]);

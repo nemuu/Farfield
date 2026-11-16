@@ -36,7 +36,8 @@ public final class WorldFactsStorage implements AutoCloseable {
      */
     private static final long CORE_CACHE_BYTES=Math.max(4,Long.getLong("farfield.coreCacheMiB",64L))*1024*1024;
     private final int minY,height;
-    private long epoch,savedSections,skippedUnchanged,committedBatches,encodedBytes;
+    private final long initialDiskEpoch;
+    private volatile long epoch,savedSections,skippedUnchanged,committedBatches,encodedBytes;
     private boolean closed;
     private final Set<WindowScan> scans=Collections.newSetFromMap(new IdentityHashMap<>());
     private final LinkedHashSet<LodNodeKey> rejectedKeys=new LinkedHashSet<>();
@@ -44,7 +45,7 @@ public final class WorldFactsStorage implements AutoCloseable {
     private record StoredSource(long revision,CoreSectionSource core,WorldSectionFacts facts) {}
     private final LinkedHashMap<LodNodeKey,StoredSource> coreCache=new LinkedHashMap<>(128,.75f,true);
     private final Map<Long,BitSet> coreColumnBits=new HashMap<>();
-    private static boolean idOnlyStorage(){return Boolean.getBoolean("farfield.idOnlyStorage");}
+    public static boolean idOnlyStorage(){return Boolean.getBoolean("farfield.idOnlyStorage");}
     private static boolean idSourceEnabled(){return dev.farfield.lod.ids.IdSource.ENABLED||Boolean.getBoolean("farfield.idDirectL0")||Boolean.getBoolean("farfield.idSource");}
     /**
      * farfield.factsHashMemo (default off): a paged record is immutable for its revision and its pages are verified by
@@ -70,6 +71,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             if(dimension==null){try(var batch=database.newBatch()){batch.put(Family.META,DIMENSION,expected).commitDurable();}}
             else if(!Arrays.equals(dimension,expected))throw new IOException("World facts dimension mismatch");
             epoch=WorldDatabase.decodeCounter(database.get(Family.META,EPOCH),"facts epoch");
+            initialDiskEpoch=epoch;
             coreSections=WorldDatabase.decodeCounter(database.get(Family.META,CORE_SECTIONS),"core sections");
             coreCompleteColumns=WorldDatabase.decodeCounter(database.get(Family.META,CORE_COLUMNS),"complete core columns");
             coldAbsentKnown=epoch==0&&!legacyWrite;
@@ -124,7 +126,7 @@ public final class WorldFactsStorage implements AutoCloseable {
      * -1 is unknown; 0 is a known absence. Cleared past KNOWN_LIMIT entries.
      */
     private final dev.farfield.lod.LongLongMap knownRevisions=new dev.farfield.lod.LongLongMap(),
-            knownAirProofs=new dev.farfield.lod.LongLongMap(),knownNodeStamps=new dev.farfield.lod.LongLongMap();
+            knownAirProofs=new dev.farfield.lod.LongLongMap(),knownNodeStamps=new dev.farfield.lod.LongLongMap(),knownCoreHashes=new dev.farfield.lod.LongLongMap();
     private volatile boolean coldAbsentKnown;
     private static final int KNOWN_LIMIT=2_000_000;
     private void remember(dev.farfield.lod.LongLongMap map,long packed,long value){
@@ -148,7 +150,7 @@ public final class WorldFactsStorage implements AutoCloseable {
                 else{long packed=WorldDatabase.nodeFromKey(Arrays.copyOfRange(key,airPrefix.length,key.length)).packed();if(packed!=LodNodeKey.UNPACKED)forget(knownAirProofs,packed);}
             }catch(IOException|RuntimeException invalid){cleared();}
         }
-        @Override public void cleared(){coldAbsentKnown=false;forgetAffected();synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}synchronized(knownNodeStamps){knownNodeStamps.clear();}coreColumnBits.clear();}
+        @Override public void cleared(){coldAbsentKnown=false;forgetAffected();synchronized(knownRevisions){knownRevisions.clear();}synchronized(knownAirProofs){knownAirProofs.clear();}synchronized(knownNodeStamps){knownNodeStamps.clear();}synchronized(knownCoreHashes){knownCoreHashes.clear();}coreColumnBits.clear();}
     };
     /** Owner: set while this storage commits a batch whose watched keys it records itself afterwards. */
     private boolean ownCommit;
@@ -511,10 +513,21 @@ public final class WorldFactsStorage implements AutoCloseable {
         var prevMeta=new HashMap<LodNodeKey,SourceMeta>(input.size());long bytes=0,skipped=0;
         narrowedViews.clear(); // only this batch's changes; affectedSourceKeys falls back to the full halo otherwise
         forgetAffected();
+        boolean useCoreHashes=idOnlyStorage()&&idSourceEnabled();
         for(var core:input){
             validateKey(core.key());if(core.minY()!=minY||core.height()!=height||!seen.add(core.key()))throw new IllegalArgumentException("Core identity/duplicate");
             bytes=Math.addExact(bytes,core.estimatedBytes());if(bytes>MAX_BATCH_BYTES)throw new IOException("Encoded core batch exceeds byte bound");
-            var previous=rejectedKeys.contains(core.key())?null:metadata(core.key());
+            boolean rejected=rejectedKeys.contains(core.key());
+            long packed=core.key().packed();
+            if(!rejected&&useCoreHashes&&packed!=LodNodeKey.UNPACKED){
+                long rev,prevHash;
+                synchronized(knownRevisions){rev=knownRevisions.get(packed);}
+                if(rev>0){
+                    synchronized(knownCoreHashes){prevHash=knownCoreHashes.get(packed);}
+                    if(prevHash>0&&prevHash==coreHash63(core.hash())){skipped++;continue;}
+                }
+            }
+            var previous=rejected?null:metadata(core.key());
             if(previous!=null&&previous.core&&previous.hash.equals(core.hash()))skipped++;
             else{
                 changed.put(core.key(),core);
@@ -574,6 +587,10 @@ public final class WorldFactsStorage implements AutoCloseable {
         }
         epoch=nextEpoch;coresWritten+=changed.size();coresReused+=skipped;savedSections+=changed.size();committedBatches++;
         {var cores=changed;rememberWritten(cores.keySet(),nextEpoch,key->cores.get(key).source().hasKnownAirCore());}
+        if(useCoreHashes)for(var core:changed.values()){
+            long packed=core.key().packed(),hash=coreHash63(core.hash());
+            if(packed!=LodNodeKey.UNPACKED&&hash>0)remember(knownCoreHashes,packed,hash);
+        }
         rememberStamps(writtenStamps,nextEpoch);
         if(!dev.farfield.lod.ids.IdSource.ENABLED)for(var core:changed.values())encodedBytes+=core.storedBytes();
         coreSections=counts.sections;coreCompleteColumns=counts.columns;
@@ -667,6 +684,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         }
         epoch=nextEpoch;savedSections+=changed.size();skippedUnchanged+=skipped;committedBatches++;encodedBytes+=totalBytes;
         {var written=changed;rememberWritten(written.keySet(),nextEpoch,key->written.get(key).hasKnownAirCore());}
+        for(var key:changed.keySet()){long p=key.packed();if(p!=LodNodeKey.UNPACKED)remember(knownCoreHashes,p,0L);}
         rememberStamps(writtenStamps,nextEpoch);
         if(counts!=null){coreSections=counts.sections;coreCompleteColumns=counts.columns;}
         rejectedKeys.removeAll(changed.keySet());changed.keySet().forEach(this::evictCore);
@@ -723,6 +741,7 @@ public final class WorldFactsStorage implements AutoCloseable {
 
     private void reject(LodNodeKey key){
         verifiedRevisions.remove(key);rejectedKeys.remove(key);rejectedKeys.add(key);
+        long p=key.packed();if(p!=LodNodeKey.UNPACKED)remember(knownCoreHashes,p,0L);
         if(rejectedKeys.size()>4096)rejectedKeys.removeFirst();
     }
     private SourceMeta metadata(LodNodeKey key)throws IOException {
@@ -783,6 +802,53 @@ public final class WorldFactsStorage implements AutoCloseable {
         if(local>=4096)throw new IOException("Invalid facts local coordinates");
         try{return new LodNodeKey(0,Math.addExact(Math.multiplyExact(x,16),local&15),Math.addExact(Math.multiplyExact(y,16),local>>>8),Math.addExact(Math.multiplyExact(z,16),(local>>>4)&15));}
         catch(IllegalArgumentException|ArithmeticException invalid){throw new IOException("Invalid facts coordinates",invalid);}
+    }
+    public long initialDiskEpoch(){return initialDiskEpoch;}
+    /** Snapshot of in-memory L0/coarse stamps and air proofs (for instant warm reload when idOnlyStorage skips disk writes). */
+    private static long coreHash63(String hex){
+        if(hex==null||hex.length()<16)return 0L;
+        return ((Long.parseUnsignedLong(hex,0,16,16)>>>1)|1L);
+    }
+    public record WarmState(long epoch,long initialDiskEpoch,long coreSections,long coreCompleteColumns,long[] revisions,long[] airProofs,long[] nodeStamps,long[] coreHashes){
+        public WarmState(long epoch,long initialDiskEpoch,long coreSections,long coreCompleteColumns,long[] revisions,long[] airProofs,long[] nodeStamps){
+            this(epoch,initialDiskEpoch,coreSections,coreCompleteColumns,revisions,airProofs,nodeStamps,new long[0]);
+        }
+    }
+    public WarmState exportWarmState(){return exportWarmState(null);}
+    public WarmState exportWarmState(java.util.function.LongPredicate includeHash){
+        ensureOpen();
+        long[] rev,air,stamps,allHashes;long ep,cs,cc;
+        synchronized(knownRevisions){rev=knownRevisions.exportPairs();ep=epoch;cs=coreSections;cc=coreCompleteColumns;}
+        synchronized(knownAirProofs){air=knownAirProofs.exportPairs();}
+        synchronized(knownNodeStamps){stamps=knownNodeStamps.exportPairs();}
+        synchronized(knownCoreHashes){allHashes=knownCoreHashes.exportPairs();}
+        long[] hashes;
+        if(includeHash==null)hashes=allHashes;
+        else{
+            hashes=new long[allHashes.length];int out=0;
+            for(int i=0;i<allHashes.length;i+=2)if(includeHash.test(allHashes[i])){hashes[out++]=allHashes[i];hashes[out++]=allHashes[i+1];}
+            if(out<hashes.length)hashes=Arrays.copyOf(hashes,out);
+        }
+        return new WarmState(ep,initialDiskEpoch,cs,cc,rev,air,stamps,hashes);
+    }
+    public void importWarmState(WarmState state){
+        ensureOpen();
+        if(state==null)return;
+        synchronized(knownRevisions){
+            knownRevisions.importPairs(state.revisions(),false);
+            if(state.epoch()>epoch)epoch=state.epoch();
+            if(state.coreSections()>coreSections)coreSections=state.coreSections();
+            if(state.coreCompleteColumns()>coreCompleteColumns)coreCompleteColumns=state.coreCompleteColumns();
+        }
+        synchronized(knownAirProofs){knownAirProofs.importPairs(state.airProofs(),false);}
+        synchronized(knownNodeStamps){knownNodeStamps.importPairs(state.nodeStamps(),false);}
+        if(state.coreHashes()!=null&&state.coreHashes().length>0)synchronized(knownCoreHashes){knownCoreHashes.importPairs(state.coreHashes(),false);}
+    }
+    /** Fast in-memory check without RocksDB fallback. */
+    public boolean hasInMemoryKnownAirProof(LodNodeKey key){
+        long packed=key.packed();
+        if(packed==LodNodeKey.UNPACKED)return false;
+        synchronized(knownAirProofs){return knownAirProofs.get(packed)>0;}
     }
     public Map<String,Long> storageStats(){var stats=new LinkedHashMap<String,Long>(Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes,"factPagesWritten",pagesWritten,"factPagesReused",pagesReused,"factPageReadHits",pageReadHits,"factPageCacheBytes",pageCacheBytes));stats.put("coresWritten",coresWritten);stats.put("coresReused",coresReused);stats.put("coreReadHits",coreReadHits);stats.put("corePrefetches",prefetchedCores);stats.put("coreCacheBytes",coreCacheBytes);stats.put("coreStoredSections",coreSections);stats.put("coreCompleteColumns",coreCompleteColumns);return stats;}
     public void flush()throws IOException{ensureOpen();database.flush();}

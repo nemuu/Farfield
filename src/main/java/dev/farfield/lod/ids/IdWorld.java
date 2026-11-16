@@ -776,6 +776,61 @@ public final class IdWorld {
         for(int i=1;i<noise.length;i++)if(noise[i]!=noise[0])return noise.clone();
         return new int[]{noise[0]};
     }
+    public record NoiseEntry(LodNodeKey key,int[] noise){}
+    public record NodeEntry(LodNodeKey key,IdNode node){}
+    public record DropEntry(LodNodeKey key,byte[] drops){}
+    public record WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops){}
+
+    /** Snapshots L0 noise biomes and L1..TOP ancestors/drops cleanly with minimal lock time (hot packing runs off-lock). */
+    public WarmData snapshotWarmData(){
+        var solidNodes=new ArrayList<NodeEntry>();
+        var fluidNodes=new ArrayList<NodeEntry>();
+        var fluidDrops=new ArrayList<DropEntry>();
+        record RawHot(LodNodeKey key,int[] cells){}
+        var solidRaw=new ArrayList<RawHot>();
+        var fluidRaw=new ArrayList<RawHot>();
+        lock.lock();
+        try{
+            for(var e:channels[SOLID].ancestors.entrySet())solidNodes.add(new NodeEntry(e.getKey(),e.getValue()));
+            for(var e:channels[SOLID].hot.entrySet())if(!channels[SOLID].ancestors.containsKey(e.getKey()))solidRaw.add(new RawHot(e.getKey(),e.getValue().clone()));
+            for(var e:channels[FLUID].ancestors.entrySet())fluidNodes.add(new NodeEntry(e.getKey(),e.getValue()));
+            for(var e:channels[FLUID].hot.entrySet())if(!channels[FLUID].ancestors.containsKey(e.getKey()))fluidRaw.add(new RawHot(e.getKey(),e.getValue().clone()));
+            for(var e:channels[FLUID].drops.entrySet())fluidDrops.add(new DropEntry(e.getKey(),e.getValue().clone()));
+        }finally{lock.unlock();}
+        for(var r:solidRaw)solidNodes.add(new NodeEntry(r.key(),IdNode.of(r.cells())));
+        for(var r:fluidRaw)fluidNodes.add(new NodeEntry(r.key(),IdNode.of(r.cells())));
+        var noiseList=new ArrayList<NoiseEntry>(noiseBiomes.size());
+        for(var e:noiseBiomes.entrySet())noiseList.add(new NoiseEntry(e.getKey(),e.getValue()));
+        return new WarmData(noiseList,solidNodes,fluidNodes,fluidDrops);
+    }
+    /** Restores warm-reloaded noise biomes and ancestors using putIfAbsent so newer live writes win. */
+    public void restoreWarmData(WarmData data){
+        if(data==null)return;
+        for(var e:data.noiseBiomes())noiseBiomes.putIfAbsent(e.key(),e.noise());
+        lock.lock();
+        try{
+            for(var e:data.solidNodes()){
+                if(!channels[SOLID].hot.containsKey(e.key())&&channels[SOLID].ancestors.putIfAbsent(e.key(),e.node())==null)
+                    channels[SOLID].ancestorBytes+=e.node().bytes();
+            }
+            for(var e:data.fluidNodes()){
+                if(!channels[FLUID].hot.containsKey(e.key())&&channels[FLUID].ancestors.putIfAbsent(e.key(),e.node())==null)
+                    channels[FLUID].ancestorBytes+=e.node().bytes();
+            }
+            for(var e:data.fluidDrops())channels[FLUID].drops.putIfAbsent(e.key(),e.drops());
+        }finally{lock.unlock();}
+    }
+    /** Collects restored L0 and complete L1..TOP keys matching {@code filter} without hitting storage. */
+    public void collectWarmKeys(java.util.function.Predicate<LodNodeKey> filter,int minY,int height,List<LodNodeKey> l0Out,List<LodNodeKey> coarseOut){
+        for(var key:noiseBiomes.keySet())if(filter.test(key))l0Out.add(key);
+        lock.lock();
+        try{
+            for(var key:channels[SOLID].ancestors.keySet())
+                if(key.level()>0&&filter.test(key)&&completeLocked(key,minY,height))coarseOut.add(key);
+            for(var key:channels[SOLID].hot.keySet())
+                if(key.level()>0&&!channels[SOLID].ancestors.containsKey(key)&&filter.test(key)&&completeLocked(key,minY,height))coarseOut.add(key);
+        }finally{lock.unlock();}
+    }
     public boolean hasChanged(){return hasChangedAncestors;}
     public long insertCount(){return inserts.sum();}
     /** Ancestors changed since the last call (each once), and forgets them. */

@@ -285,6 +285,20 @@ public final class IdSectionStore implements AutoCloseable {
         }
         return out;
     }
+    /** Visits every persisted L0 section key sequentially without value decoding or building a key list. */
+    public void forEachKey(java.util.function.Consumer<LodNodeKey> consumer)throws IOException{
+        life.readLock().lock();
+        try{
+            if(closed)throw new IOException("ID section store closed");
+            try(var iterator=db.newIterator(reads)){
+                for(iterator.seek(new byte[]{'n'});iterator.isValid();iterator.next()){
+                    byte[] key=iterator.key();if(key.length!=13||key[0]!='n')break;
+                    var in=ByteBuffer.wrap(key,1,12);int x=in.getInt()^Integer.MIN_VALUE,z=in.getInt()^Integer.MIN_VALUE,y=in.getInt()^Integer.MIN_VALUE;
+                    consumer.accept(new LodNodeKey(0,x,y,z));
+                }
+            }
+        }finally{life.readLock().unlock();}
+    }
     /** Drops every cached section (benches: cold reads). */
     public void clearCache(){evicting.lock();try{cache.clear();order.clear();cacheBytes.set(0);absentKeys.clear();}finally{evicting.unlock();}}
     /**
