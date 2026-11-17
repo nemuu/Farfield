@@ -10,6 +10,7 @@ public final class FarField {
     public static final Logger LOGGER = LogUtils.getLogger();
 
     public FarField() {
+        PipelineOptions.apply();
         LOGGER.info("FarField initialized");
     }
 }

@@ -29,6 +29,7 @@ public final class FarFieldServer {
     private PregenerationMonitor progress;
 
     public FarFieldServer(IEventBus modBus) {
+        FastDefaults.applySavedConfig();
         instance=this;
         modBus.addListener(this::payloads);
         NeoForge.EVENT_BUS.addListener(this::start);

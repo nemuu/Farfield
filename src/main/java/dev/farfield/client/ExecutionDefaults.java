@@ -2,6 +2,7 @@ package dev.farfield.client;
 
 /** Execution-only defaults. Source precision and native model detail are independent settings. */
 public final class ExecutionDefaults {
+    static { dev.farfield.PipelineOptions.apply(); }
     private ExecutionDefaults() {}
     public static final boolean GPU_DRIVEN = Boolean.getBoolean("farfield.gpuDriven");
     public static boolean enabled(String option){return Boolean.parseBoolean(System.getProperty(option,"true"));}

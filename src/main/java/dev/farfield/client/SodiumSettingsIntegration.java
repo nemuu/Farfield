@@ -1,8 +1,10 @@
 package dev.farfield.client;
 
 import dev.farfield.FarField;
+import dev.farfield.PipelineOptions;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Function;
 import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
@@ -57,6 +59,7 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
         var appearance = builder.createOptionGroup().setName(text("appearance_group"));
         appearance.addOption(bool(builder, storage, "ssao", FarFieldConfig::ssaoEnabled, defaults.ssaoEnabled()));
         appearance.addOption(bool(builder, storage, "prefer_oit", FarFieldConfig::preferOit, defaults.preferOit()));
+        appearance.addOption(bool(builder, storage, "seed_preview", FarFieldConfig::seedPreview, defaults.seedPreview()));
         appearance.addOption(integer(builder, storage, "ssao_strength", FarFieldConfig::ssaoStrength, defaults.ssaoStrength(), 0, 100)
                 .setEnabledProvider(state -> state.readBooleanOption(optionId("ssao")), optionId("ssao"))
                 .setControlHiddenWhenDisabled(false));
@@ -65,7 +68,29 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
         appearance.addOption(integer(builder, storage, "lod_pixels", FarFieldConfig::lodPixels,
                 defaults.lodPixels(), 8, 512));
         page.addOptionGroup(appearance);
+        var pipeline = builder.createOptionGroup().setName(text("pipeline_group"));
+        for (var opt : PipelineOptions.OPTIONS) {
+            String key = "pipeline_" + opt.shortKey();
+            var defState = Component.translatable(opt.defaultValue() ? "options.on" : "options.off");
+            var recState = Component.translatable(opt.recommended() ? "options.on" : "options.off");
+            var tip = Component.translatable("farfield.pipeline.tooltip_format",
+                    Component.translatable(opt.tooltipKey()), opt.property(), defState, recState);
+            pipeline.addOption(builder.createBooleanOption(optionId(key))
+                    .setName(Component.translatable(opt.langKey()))
+                    .setTooltip(PipelineOptions.fixedByJvm(opt) ? Component.translatable("farfield.pipeline.tooltip_locked", tip) : tip)
+                    .setDefaultValue(opt.defaultValue())
+                    .setEnabledProvider(state -> !PipelineOptions.fixedByJvm(opt), ConfigState.UPDATE_ON_REBUILD)
+                    .setControlHiddenWhenDisabled(false)
+                    .setStorageHandler(storage)
+                    .setBinding(value -> storage.stagedPipeline.put(opt.property(), value),
+                            () -> PipelineOptions.saved().getOrDefault(opt.property(), opt.defaultValue())));
+        }
+        page.addOptionGroup(pipeline);
         var actions = builder.createOptionGroup().setName(text("actions_group"));
+        actions.addOption(builder.createExternalButtonOption(optionId("pipeline_screen"))
+                .setName(Component.translatable("farfield.pipeline.title"))
+                .setTooltip(Component.translatable("farfield.pipeline.hint"))
+                .setScreenConsumer(parent -> Minecraft.getInstance().gui.setScreen(FarFieldSettingsScreen.openPipelineScreen(parent))));
         actions.addOption(builder.createExternalButtonOption(optionId("monitor"))
                 .setName(Component.translatable("farfield.monitor.title"))
                 .setTooltip(Component.translatable("farfield.monitor.entry_hint"))
@@ -128,18 +153,27 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
     /** All changed bindings stage values; Sodium calls this shared storage once after the Apply batch. */
     private static final class SettingsStorage implements StorageEventHandler {
         private final Map<String, Object> staged = new HashMap<>();
+        private final Map<String, Boolean> stagedPipeline = new LinkedHashMap<>();
         @Override public void afterSave() {
-            if (staged.isEmpty()) return;
+            if (staged.isEmpty() && stagedPipeline.isEmpty()) return;
             var current = FarFieldClient.currentConfig();
             var next = new FarFieldConfig(number("distance", current.distanceChunks()), number("nodes", current.maxResidentTiles()),
                     number("memory", current.maxCpuMemoryMiB()), number("sections", current.sectionsPerTick()),
                     number("refresh", current.refreshSeconds()), bool("render", current.enabled()), bool("capture", current.captureEnabled()),
                     bool("ssao", current.ssaoEnabled()), number("ssao_strength", current.ssaoStrength()),
                     number("gpu_budget",current.gpuBudgetMiB()),number("lod_pixels",current.lodPixels()),
-                    bool("prefer_oit",current.preferOit()),number("visible_distance",current.visibleDistanceChunks()),current.seedPreview());
+                    bool("prefer_oit",current.preferOit()),number("visible_distance",current.visibleDistanceChunks()),
+                    bool("seed_preview",current.seedPreview()));
+            var pipelineCopy = new LinkedHashMap<>(stagedPipeline);
             staged.clear();
+            stagedPipeline.clear();
             try {
                 FarFieldClient.applyConfig(next);
+                if (!pipelineCopy.isEmpty()) {
+                    var merged = PipelineOptions.saved();
+                    merged.putAll(pipelineCopy);
+                    PipelineOptions.save(merged);
+                }
             } catch (IOException error) {
                 FarField.LOGGER.warn("Cannot save FarField settings from Sodium; keeping the unapplied draft", error);
                 pendingFailure = new FailedSave(Minecraft.getInstance().gui.screen(), next);
@@ -167,7 +201,7 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
         restore("memory", draft.maxCpuMemoryMiB()); restore("sections", draft.sectionsPerTick());
         restore("refresh", draft.refreshSeconds());
         restore("ssao", draft.ssaoEnabled()); restore("ssao_strength", draft.ssaoStrength());
-        restore("prefer_oit",draft.preferOit());
+        restore("prefer_oit",draft.preferOit()); restore("seed_preview",draft.seedPreview());
         restore("gpu_budget",draft.gpuBudgetMiB()); restore("lod_pixels",draft.lodPixels());
         notice(returnScreen, Component.translatable("farfield.settings.title"), text("save_failed"));
     }
