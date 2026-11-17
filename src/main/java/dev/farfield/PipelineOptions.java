@@ -67,7 +67,10 @@ public final class PipelineOptions {
         applied = true;
         Properties values;
         try { values = read(path()); }
-        catch (IOException | RuntimeException error) { FarField.LOGGER.warn("Cannot read FarField pipeline options", error); values = new Properties(); }
+        catch (IOException | RuntimeException error) {
+            try { FarField.LOGGER.warn("Cannot read FarField pipeline options", error); } catch (LinkageError ignored) {}
+            values = new Properties();
+        }
         for (var option : OPTIONS) {
             String saved = values.getProperty(PREFIX + option.property());
             String jvm = System.getProperty(option.property());
@@ -90,7 +93,7 @@ public final class PipelineOptions {
             APPLIED.put(option.property(), value);
             SAVED.put(option.property(), value);
         }
-        FarField.LOGGER.info("FarField pipeline options: {}", APPLIED);
+        try { FarField.LOGGER.info("FarField pipeline options: {}", APPLIED); } catch (LinkageError ignored) {}
     }
 
     /** Value active in this session. */

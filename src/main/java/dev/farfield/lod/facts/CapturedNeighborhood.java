@@ -472,10 +472,11 @@ public class CapturedNeighborhood {
                 return new CoreSectionSource.PreparedNode(node, lightSame ? null : node.cells(), stateMask, lightSame, firstLight);
             }
             boolean needCells = !lightSame || (stateMask & (dev.farfield.lod.ids.IdPalette.SOLID | dev.farfield.lod.ids.IdPalette.FLUID)) != 0;
-            if (globalIds == null && (bits == 1 || bits == 2 || bits == 4 || bits == 8) && storage.length == (4096 * bits + 63) / 64) {
+            if (globalIds == null && bits >= 1 && bits <= 12 && storage.length == (4096 + 64 / bits - 1) / (64 / bits)) {
                 var bByte = (byte) Math.max(0, bConst);
                 var sByte = (byte) Math.max(0, sConst);
-                var node = (bits == 1 || stateIds.length > (1 << (bits - 1)))
+                int targetBits = 32 - Integer.numberOfLeadingZeros(stateIds.length - 1);
+                var node = ((bits == 1 || bits == 2 || bits == 4 || bits == 8) && targetBits == bits)
                         ? dev.farfield.lod.ids.IdNode.ofDirect(stateIds.clone(), bits, storage.clone(), bLayer, bByte, sLayer, sByte)
                         : dev.farfield.lod.ids.IdNode.repackLocal(stateIds.clone(), bits, storage, bLayer, bByte, sLayer, sByte);
                 int[] cells = needCells ? fillIdCells(ids, blockLight, skyLight, new int[4096]) : null;

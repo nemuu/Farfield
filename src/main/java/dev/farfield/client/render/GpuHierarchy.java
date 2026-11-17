@@ -46,7 +46,7 @@ final class GpuHierarchy {
             final LodNodeKey key;
             final int id;
             int references, coverage, firstPart, capacity, errorCode;
-            boolean terminalEmpty, underlay;
+            boolean isReady, onDisk, terminalEmpty, underlay;
             List<Integer> parts = List.of();
             Node record;
             Entry(LodNodeKey key, int id) { this.key=key; this.id=id; }
@@ -132,14 +132,18 @@ final class GpuHierarchy {
             Object2IntOpenHashMap<LodNodeKey> refs=new Object2IntOpenHashMap<>(), coverage=new Object2IntOpenHashMap<>();
             ArrayList<LodNodeKey> covAdded=null, covRemoved=null;
             for(var key:changedMembership) {
-                boolean wasReady=ready.contains(key), isReady=resident.contains(key);
+                Entry existing=entries.get(key);
+                boolean wasReady=existing!=null?existing.isReady:ready.contains(key);
+                boolean wasOnDisk=existing!=null?existing.onDisk:known.contains(key);
+                boolean isReady=resident.contains(key), isOnDisk=disk.contains(key);
+                if(existing!=null){existing.isReady=isReady;existing.onDisk=isOnDisk;}
                 if (wasReady != isReady) {
                     pathDelta(coverage,key,isReady?1:-1);
                     if (isReady) { if (covAdded==null) covAdded=new ArrayList<>(); covAdded.add(key); }
                     else { if (covRemoved==null) covRemoved=new ArrayList<>(); covRemoved.add(key); }
                 }
-                boolean before=wasReady||known.contains(key);
-                boolean after=isReady||disk.contains(key);
+                boolean before=wasReady||wasOnDisk;
+                boolean after=isReady||isOnDisk;
                 if(before!=after) pathDelta(refs,key,after?1:-1);
             }
             int nextSize=entries.size();
@@ -185,6 +189,8 @@ final class GpuHierarchy {
                     var key=toCreate.get(i);
                     int id=freeIds.isEmpty()?slots.size():freeIds.pollFirst();
                     Entry entry=new Entry(key,id); entries.put(key,entry);
+                    entry.isReady=resident.contains(key);
+                    entry.onDisk=disk.contains(key);
                     // A slot recreated between two frames must not lose a flag whose set never changed.
                     entry.underlay=underlayKeys.contains(key);
                     if(id==slots.size()) slots.add(entry); else slots.set(id,entry);
@@ -233,7 +239,7 @@ final class GpuHierarchy {
                     }
                     children=List.copyOf(children);
                 }
-                int flags=(resident.contains(key)?READY:0)|(disk.contains(key)?ON_DISK:0)|(entry.coverage>0?HAS_READY_DESCENDANT:0)
+                int flags=(entry.isReady?READY:0)|(entry.onDisk?ON_DISK:0)|(entry.coverage>0?HAS_READY_DESCENDANT:0)
                         |(entry.terminalEmpty?TERMINAL_EMPTY:0)|(entry.underlay?UNDERLAY:0)|(dev.farfield.lod.MeshGroups.isOwner(key)?GROUP_OWNER:0)|(entry.errorCode<<8);
                 // Invalidate a completed cut when coverage is lost, even if this
                 // node is offscreen throughout the eviction and later refill.

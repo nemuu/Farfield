@@ -120,18 +120,36 @@ public final class IdNode {
         int per=64/srcBits;
         long srcMask=(1L<<srcBits)-1;
         int i=0;
-        for(int w=0;w<srcStorage.length;w++){
-            long v=srcStorage[w];
-            int end=Math.min(CELLS,i+per);
-            while(i<end){
-                int idx=(int)(v&srcMask);
-                if(idx>=palette.length)throw new IllegalArgumentException("Missing copied block palette entry");
-                v>>>=srcBits;
-                long at=(long)i*targetBits;
-                int word=(int)(at>>>6),offset=(int)(at&63);
-                packed[word]|=(long)idx<<offset;
-                if(offset+targetBits>64)packed[word+1]|=(long)idx>>>(64-offset);
-                i++;
+        // Word-aligned only when targetBits divides 64 (a power of two); 3, 5, 6, 7 ... bits straddle words.
+        if((targetBits&(targetBits-1))==0){
+            int outWordIdx=0,outShift=0;long outWord=0;
+            for(int w=0;w<srcStorage.length;w++){
+                long v=srcStorage[w];
+                int end=Math.min(CELLS,i+per);
+                while(i<end){
+                    int idx=(int)(v&srcMask);
+                    if(idx>=palette.length)throw new IllegalArgumentException("Missing copied block palette entry");
+                    v>>>=srcBits;
+                    outWord|=(long)idx<<outShift;
+                    outShift+=targetBits;
+                    if(outShift==64){packed[outWordIdx++]=outWord;outWord=0;outShift=0;}
+                    i++;
+                }
+            }
+        }else{
+            for(int w=0;w<srcStorage.length;w++){
+                long v=srcStorage[w];
+                int end=Math.min(CELLS,i+per);
+                while(i<end){
+                    int idx=(int)(v&srcMask);
+                    if(idx>=palette.length)throw new IllegalArgumentException("Missing copied block palette entry");
+                    v>>>=srcBits;
+                    long at=(long)i*targetBits;
+                    int word=(int)(at>>>6),offset=(int)(at&63);
+                    packed[word]|=(long)idx<<offset;
+                    if(offset+targetBits>64)packed[word+1]|=(long)idx>>>(64-offset);
+                    i++;
+                }
             }
         }
         return new IdNode(palette,packed,targetBits,blockLight,constantBlock,skyLight,constantSky);

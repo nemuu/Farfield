@@ -6545,9 +6545,9 @@ final class TerrainCache {
         }
         /** farfield.idCoarse: this session's coarse source for RegionPyramid, or null. */
         java.util.function.Function<LodNodeKey,VoxelTile> idCoarse;
-        /** Per-worker 64-slot direct-mapped noise biome cache active for one coarseFromIds build call. */
+        /** Per-worker 512-slot direct-mapped noise biome cache active for one coarseFromIds build call. */
         private static final class QuartBiomeCache {
-            private static final int SIZE=64,MASK=SIZE-1;
+            private static final int SIZE=512,MASK=SIZE-1;
             private dev.farfield.lod.ids.IdWorld world;
             private long stamp;
             private final long[] stamps=new long[SIZE];
@@ -6670,8 +6670,8 @@ final class TerrainCache {
             this.nativeSky=level.dimensionType().hasSkyLight();this.nativeJournal=new dev.farfield.client.facts.NativeCaptureJournal(facts.directory().getParent());this.lease=lease;this.worldLease=worldLease;this.facts=facts;if(dev.farfield.lod.ids.IdSource.ENABLED)facts.changedCells(this::changedCells);this.geometry=new GeometryPageStore(facts.database(),resourceSignature);this.derived=derived;this.rebaker=new TerrainRebaker(level);
             if(ID_COARSE&&idWorld!=null){
                 idCoarse=key->{
-                    var snap=idWorld.nodesAround(key);
-                    byte[] drops=idWorld.fluidDrops(key);
+                    var snap=idWorld.nodesAroundForCoarse(key);
+                    byte[] drops=snap[7]!=null&&!snap[7].onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE)?idWorld.fluidDrops(key):null;
                     var cache=ID_QUART_CACHE.get();
                     cache.begin(idWorld);
                     try{

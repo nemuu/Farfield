@@ -335,6 +335,7 @@ public final class TerrainRebaker {
                     ID_COARSE_PROBE_COUNTS[0].increment();if(a.contentHash()==b.contentHash())ID_COARSE_PROBE_COUNTS[1].increment();
                     if(a.quadCount()==b.quadCount())ID_COARSE_PROBE_COUNTS[2].increment();
                     ID_COARSE_PROBE_COUNTS[3].add(a.quadCount());ID_COARSE_PROBE_COUNTS[4].add(b.quadCount());
+                    if(java.util.Arrays.equals(general.lodErrors(),fast.lodErrors()))ID_COARSE_PROBE_COUNTS[5].increment();
                 }
                 return fast;
             }
@@ -352,11 +353,11 @@ public final class TerrainRebaker {
     private static final java.util.concurrent.atomic.LongAdder ID_COARSE_FAST_TILES=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_FAST_FALLBACKS=new java.util.concurrent.atomic.LongAdder();
     public static Map<String,Long> idCoarseFastStats(){return Map.of("idCoarseFastTiles",ID_COARSE_FAST_TILES.sum(),"idCoarseFastFallbacks",ID_COARSE_FAST_FALLBACKS.sum(),
             "probeSamples",ID_COARSE_PROBE_COUNTS[0].sum(),"probeSameHash",ID_COARSE_PROBE_COUNTS[1].sum(),"probeSameQuads",ID_COARSE_PROBE_COUNTS[2].sum(),
-            "probeGeneralQuads",ID_COARSE_PROBE_COUNTS[3].sum(),"probeFastQuads",ID_COARSE_PROBE_COUNTS[4].sum());}
+            "probeGeneralQuads",ID_COARSE_PROBE_COUNTS[3].sum(),"probeFastQuads",ID_COARSE_PROBE_COUNTS[4].sum(),"probeSameErrors",ID_COARSE_PROBE_COUNTS[5].sum());}
     /** farfield.idCoarseProbe=N: every Nth fast coarse brick is also built by the general path and the meshes compared. */
     private static final int ID_COARSE_PROBE=Integer.getInteger("farfield.idCoarseProbe",0);
     private static final java.util.concurrent.atomic.AtomicLong ID_COARSE_PROBE_SEQ=new java.util.concurrent.atomic.AtomicLong();
-    private static final java.util.concurrent.atomic.LongAdder[] ID_COARSE_PROBE_COUNTS=java.util.stream.Stream.generate(java.util.concurrent.atomic.LongAdder::new).limit(5).toArray(java.util.concurrent.atomic.LongAdder[]::new);
+    private static final java.util.concurrent.atomic.LongAdder[] ID_COARSE_PROBE_COUNTS=java.util.stream.Stream.generate(java.util.concurrent.atomic.LongAdder::new).limit(6).toArray(java.util.concurrent.atomic.LongAdder[]::new);
     private VoxelTile idTileFast(Resources r,dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
                                  dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours){
         long started=System.nanoTime();
@@ -404,26 +405,60 @@ public final class TerrainRebaker {
         }
         return true;
     }
-    private static final ThreadLocal<int[]> ID_FAST_LOCAL=ThreadLocal.withInitial(()->new int[4096]),ID_FAST_STATE=ThreadLocal.withInitial(()->new int[0]),
-            ID_SOLID_CELLS=ThreadLocal.withInitial(()->new int[4096]);
+    private static final class FastChannelScratch {
+        final long[] app=new long[4096],faces=new long[4096];
+        final int[] meta=new int[4096],occupied=new int[4096];
+        int[] state=new int[0];
+    }
+    private static final ThreadLocal<FastChannelScratch> ID_FAST_SCRATCH=ThreadLocal.withInitial(FastChannelScratch::new);
+    private static final ThreadLocal<int[]> ID_SOLID_CELLS=ThreadLocal.withInitial(()->new int[4096]);
+    private static int faceLightByte(int own,int value){
+        return value==dev.farfield.lod.ids.IdNode.UNKNOWN?own:Math.max(own&15,value&15)|Math.max(own>>>4,(value>>>4)&15)<<4;
+    }
     /** One channel of a coarse ID brick from the table: the same cells as idChannel, appearance per state (tint per quart biome). */
     private VoxelTile idChannelFast(dev.farfield.lod.hierarchy.LodNodeKey key,int[] cells,dev.farfield.lod.ids.IdNode[] around,byte[] fluidDrops,IdBakeTable t,IdBakeTable.View v,Resources r,
                                     dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,boolean fluid,int cellSize,int originX,int originY,int originZ){
         int[] flags=v.flags(),color=fluid?v.fColor():v.color(),tint=fluid?v.fTint():v.tint(),layerOcc=fluid?v.fLayerOcc():v.layerOcc();String[] keys=fluid?v.fKey():v.key();
         int need=fluid?IdBakeTable.FLUID:IdBakeTable.SOLID,tinted=fluid?IdBakeTable.FLUID_TINTED:IdBakeTable.SOLID_TINTED;
-        int[] colors=new int[4096],ids=new int[4096],tints=new int[4096];byte[] lights=new byte[4096],layers=new byte[4096],occlusion=new byte[4096];long[] faceLights=new long[4096];
-        int[] local=ID_FAST_LOCAL.get();
-        // Per state: [0,n) local key of a constant state, [n,2n) last biome, [2n,3n) its local key, [3n,4n) its tint.
-        int n=flags.length;int[] state=ID_FAST_STATE.get();
-        if(state.length<n*4){state=new int[n*4];ID_FAST_STATE.set(state);}
-        java.util.Arrays.fill(state,0,n,-1);java.util.Arrays.fill(state,n,2*n,Integer.MIN_VALUE);
+        var scratch=ID_FAST_SCRATCH.get();
+        long[] app=scratch.app,faces=scratch.faces;int[] meta=scratch.meta,occupied=scratch.occupied;
+        // Per state: [0,n) local key of a constant state; [n,4n) slot 0 (biome, key, tint); [4n,7n) slot 1 (biome, key, tint).
+        int n=flags.length;int[] state=scratch.state;
+        if(state.length<n*7){state=new int[n*7];scratch.state=state;}
+        java.util.Arrays.fill(state,0,n,-1);
+        java.util.Arrays.fill(state,n,2*n,Integer.MIN_VALUE);
+        java.util.Arrays.fill(state,4*n,5*n,Integer.MIN_VALUE);
         int singleBiome=ID_FAST_SINGLE_TINT?biomes.quartBiomeId(originX+cellSize*8,originY+cellSize*8,originZ+cellSize*8):Integer.MIN_VALUE;
+        int lastQx=Integer.MIN_VALUE,lastQy=Integer.MIN_VALUE,lastQz=Integer.MIN_VALUE,lastBiome=Integer.MIN_VALUE;
         var keyIds=new HashMap<String,Integer>();var keyList=new ArrayList<String>();keyIds.put("",0);keyList.add("");
-        boolean any=false,exposed=false;
+        boolean exposed=false,allowOccludedSkip=!fluid&&ID_COARSE_PROBE<=0;
+        int occupiedCount=0,tintedCount=0,missingCount=0,halfCell=cellSize>>1;
         for(int i=0;i<4096;i++){
             int value=cells[i];
             if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
             int id=value>>>8,f=flags[id];
+            int x=i&15,z=(i>>>4)&15,y=i>>>8;
+            boolean interior=x>0&&x<15&&y>0&&y<15&&z>0&&z<15;
+            int wc=0,ec=0,dc=0,uc=0,nc=0,sc=0;
+            if(interior){
+                wc=cells[i-1];ec=cells[i+1];dc=cells[i-256];uc=cells[i+256];nc=cells[i-16];sc=cells[i+16];
+                if(allowOccludedSkip&&(f&need)!=0&&(f&IdBakeTable.PROXY)==0){
+                    int lo=layerOcc[id];
+                    if((lo&3)!=2&&(wc|ec|dc|uc|nc|sc)>=0){
+                        int wf=layerOcc[wc>>>8]>>>8,ef=layerOcc[ec>>>8]>>>8,
+                            df=layerOcc[dc>>>8]>>>8,uf=layerOcc[uc>>>8]>>>8,
+                            nf=layerOcc[nc>>>8]>>>8,sf=layerOcc[sc>>>8]>>>8;
+                        if((wf&2)!=0&&(ef&1)!=0&&(df&8)!=0&&(uf&4)!=0&&(nf&32)!=0&&(sf&16)!=0){
+                            int own=value&255;
+                            app[i]=Integer.toUnsignedLong(0xff000000|color[id])|0xffffffff00000000L;
+                            meta[i]=(own<<16)|((lo&3)<<24)|(((lo>>>8)&63)<<26);
+                            faces[i]=(own&255L)*0x010101010101L;
+                            occupied[occupiedCount++]=i;
+                            continue;
+                        }
+                    }
+                }
+            }
             int c,k,tn,lo;
             if(!fluid&&(f&IdBakeTable.PROXY)!=0){c=0xff000000|color[id];k=0;tn=-1;lo=0;}
             else if((f&need)!=0){
@@ -432,30 +467,64 @@ public final class TerrainRebaker {
                     int biome;
                     if(ID_FAST_SINGLE_TINT&&singleBiome!=Integer.MIN_VALUE)biome=singleBiome;
                     else{
-                        int x=i&15,z=(i>>>4)&15,y=i>>>8;
-                        biome=biomes.quartBiomeId(originX+x*cellSize+cellSize/2,originY+y*cellSize+cellSize/2,originZ+z*cellSize+cellSize/2);
-                        if(biome==Integer.MIN_VALUE)return null;
+                        int bx=originX+x*cellSize+halfCell,by=originY+y*cellSize+halfCell,bz=originZ+z*cellSize+halfCell;
+                        int qx=bx>>2,qy=by>>2,qz=bz>>2;
+                        if(qx==lastQx&&qy==lastQy&&qz==lastQz)biome=lastBiome;
+                        else{
+                            biome=biomes.quartBiomeId(bx,by,bz);
+                            if(biome==Integer.MIN_VALUE){
+                                if(tintedCount>0)ID_COARSE_TINTED.add(tintedCount);
+                                if(missingCount>0)ID_COARSE_MISSING.add(missingCount);
+                                return null;
+                            }
+                            lastQx=qx;lastQy=qy;lastQz=qz;lastBiome=biome;
+                        }
                     }
-                    if(state[n+id]!=biome){
+                    if(state[n+id]==biome){
+                        k=state[2*n+id];tn=state[3*n+id];
+                    }else if(state[4*n+id]==biome){
+                        k=state[5*n+id];tn=state[6*n+id];
+                    }else{
                         var captured=idTinted(t,r,palette,id,biome,fluid,key);
-                        state[n+id]=biome;state[2*n+id]=localKey(captured.key(),keyIds,keyList);state[3*n+id]=captured.tint();
+                        k=localKey(captured.key(),keyIds,keyList);tn=captured.tint();
+                        state[4*n+id]=state[n+id];state[5*n+id]=state[2*n+id];state[6*n+id]=state[3*n+id];
+                        state[n+id]=biome;state[2*n+id]=k;state[3*n+id]=tn;
                     }
-                    k=state[2*n+id];tn=state[3*n+id];ID_COARSE_TINTED.increment();
+                    tintedCount++;
                 }else{k=state[id];if(k<0)state[id]=k=localKey(keys[id],keyIds,keyList);tn=tint[id];}
-            }else{ID_COARSE_MISSING.increment();continue;}
-            int occ=(lo>>>8)&255;
+            }else{missingCount++;continue;}
+            int occ=(lo>>>8)&63;
             if(FLUID_SEAMS&&fluid&&i>=3840&&around!=null&&around[3]!=null&&(fluidDrops==null||fluidDrops[i]==0)&&(around[3].cell(i&255)>>>8)==id)occ|=8;
-            colors[i]=c;tints[i]=tn;lights[i]=(byte)(value&255);layers[i]=(byte)(lo&255);occlusion[i]=(byte)occ;local[i]=k;
-            faceLights[i]=idFaceLights(cells,around,i);if(!exposed)exposed=idExposed(cells,around,i);
-            any=true;
+            int own=value&255;
+            app[i]=Integer.toUnsignedLong(c)|((long)tn<<32);
+            meta[i]=k|(own<<16)|((lo&3)<<24)|(occ<<26);
+            if(interior){
+                faces[i]=Integer.toUnsignedLong(faceLightByte(own,wc)|(faceLightByte(own,ec)<<8)|(faceLightByte(own,dc)<<16)|(faceLightByte(own,uc)<<24))
+                        |((long)(faceLightByte(own,nc)|(faceLightByte(own,sc)<<8))<<32);
+                // As idExposed: a known empty neighbour. UNKNOWN (-1) has state 0xFFFFFF, never EMPTY_STATE.
+                if(!exposed){
+                    final int empty=dev.farfield.lod.ids.IdWorld.EMPTY_STATE;
+                    exposed=(wc>>>8)==empty||(ec>>>8)==empty||(dc>>>8)==empty||(uc>>>8)==empty||(nc>>>8)==empty||(sc>>>8)==empty;
+                }
+            }else{
+                faces[i]=idFaceLights(cells,around,i);
+                if(!exposed)exposed=idExposed(cells,around,i);
+            }
+            occupied[occupiedCount++]=i;
         }
-        if(!any)return null;
+        if(tintedCount>0)ID_COARSE_TINTED.add(tintedCount);
+        if(missingCount>0)ID_COARSE_MISSING.add(missingCount);
+        if(occupiedCount==0)return null;
         // Keys sorted, as idChannel's TreeMap orders them: local key index -> sorted index.
         String[] sorted=keyList.toArray(String[]::new);java.util.Arrays.sort(sorted);
         int[] remap=new int[keyList.size()];for(int j=0;j<remap.length;j++)remap[j]=java.util.Arrays.binarySearch(sorted,keyList.get(j));
-        for(int i=0;i<4096;i++)if(colors[i]!=0)ids[i]=remap[local[i]];
-        var result=new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,colors,sorted,ids,tints,lights,layers,
-                new int[0],dev.farfield.lod.QuadMesh.empty(),occlusion).withFaceLights(faceLights).withLodErrors(idErrors(exposed,cellSize));
+        var builder=new VoxelTile.Builder(4096);
+        for(int j=0;j<occupiedCount;j++){
+            int i=occupied[j],m=meta[i];
+            builder.setPacked(i,app[i],(m&~65535)|remap[m&65535],faces[i]);
+        }
+        var result=builder.build(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,sorted,new int[0],dev.farfield.lod.QuadMesh.empty())
+                .withLodErrors(idErrors(exposed,cellSize));
         return fluidDrops==null?result:result.withTopDrops(fluidDrops);
     }
     private static int localKey(String key,HashMap<String,Integer> ids,ArrayList<String> list){
