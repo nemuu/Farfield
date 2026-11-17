@@ -49,6 +49,7 @@ public final class PipelineOptions {
 
     private static final Set<String> JVM_SET = new HashSet<>();
     private static final Map<String, Boolean> APPLIED = new HashMap<>();
+    private static final Map<String, Boolean> SAVED = new LinkedHashMap<>();
     private static boolean applied;
 
     public static Path path() {
@@ -73,13 +74,20 @@ public final class PipelineOptions {
                 if (saved == null || !Boolean.toString(Boolean.parseBoolean(saved.trim())).equalsIgnoreCase(jvm.trim())) {
                     JVM_SET.add(option.property());
                 }
-                APPLIED.put(option.property(), Boolean.parseBoolean(jvm.trim()));
+                boolean activeValue = Boolean.parseBoolean(jvm.trim());
+                APPLIED.put(option.property(), activeValue);
+                SAVED.put(option.property(), activeValue);
                 continue;
             }
-            if (saved == null) { APPLIED.put(option.property(), option.defaultValue()); continue; }
+            if (saved == null) {
+                APPLIED.put(option.property(), option.defaultValue());
+                SAVED.put(option.property(), option.defaultValue());
+                continue;
+            }
             boolean value = Boolean.parseBoolean(saved.trim());
             System.setProperty(option.property(), Boolean.toString(value));
             APPLIED.put(option.property(), value);
+            SAVED.put(option.property(), value);
         }
         FarField.LOGGER.info("FarField pipeline options: {}", APPLIED);
     }
@@ -93,8 +101,12 @@ public final class PipelineOptions {
     public static boolean fixedByJvm(Option option) { apply(); return JVM_SET.contains(option.property()); }
 
     /** Saved values (or the active session value) for the settings screen draft. */
-    public static Map<String, Boolean> saved() { return saved(path()); }
+    public static synchronized Map<String, Boolean> saved() {
+        apply();
+        return new LinkedHashMap<>(SAVED);
+    }
 
+    /** Saved values read directly from the given path (used by tests and explicit path inspection). */
     public static Map<String, Boolean> saved(Path path) {
         apply();
         Properties values;
@@ -128,7 +140,7 @@ public final class PipelineOptions {
         save(path(), draft, true);
     }
 
-    public static void save(Path path, Map<String, Boolean> draft, boolean updateSystemProperties) throws IOException {
+    public static synchronized void save(Path path, Map<String, Boolean> draft, boolean updateSystemProperties) throws IOException {
         apply();
         path = path.toAbsolutePath();
         var values = read(path);
@@ -138,6 +150,7 @@ public final class PipelineOptions {
             values.setProperty(PREFIX + option.property(), Boolean.toString(value));
             if (updateSystemProperties && !fixedByJvm(option)) {
                 System.setProperty(option.property(), Boolean.toString(value));
+                SAVED.put(option.property(), value);
             }
         }
         Files.createDirectories(path.getParent());
