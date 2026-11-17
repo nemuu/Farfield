@@ -69,6 +69,20 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
                 defaults.lodPixels(), 8, 512));
         page.addOptionGroup(appearance);
         var pipeline = builder.createOptionGroup().setName(text("pipeline_group"));
+        pipeline.addOption(builder.createExternalButtonOption(optionId("pipeline_preset_fast"))
+                .setName(Component.translatable("farfield.pipeline.preset_fast"))
+                .setTooltip(Component.translatable("farfield.pipeline.preset_fast.hint"))
+                .setScreenConsumer(parent -> {
+                    applyPipelinePresetInSodium(PipelineOptions.recommendedMap());
+                    Minecraft.getInstance().gui.setScreen(parent);
+                }));
+        pipeline.addOption(builder.createExternalButtonOption(optionId("pipeline_preset_default"))
+                .setName(Component.translatable("farfield.pipeline.preset_default"))
+                .setTooltip(Component.translatable("farfield.pipeline.preset_default.hint"))
+                .setScreenConsumer(parent -> {
+                    applyPipelinePresetInSodium(PipelineOptions.defaultsMap());
+                    Minecraft.getInstance().gui.setScreen(parent);
+                }));
         for (var opt : PipelineOptions.OPTIONS) {
             String key = opt.sodiumKey();
             var defState = Component.translatable(opt.defaultValue() ? "options.on" : "options.off");
@@ -87,10 +101,18 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
         }
         page.addOptionGroup(pipeline);
         var actions = builder.createOptionGroup().setName(text("actions_group"));
+        actions.addOption(builder.createExternalButtonOption(optionId("restore_defaults"))
+                .setName(Component.translatable("farfield.settings.defaults"))
+                .setTooltip(Component.translatable("farfield.settings.defaults_hint"))
+                .setScreenConsumer(parent -> {
+                    restoreAllDefaultsInSodium();
+                    Minecraft.getInstance().gui.setScreen(parent);
+                }));
         actions.addOption(builder.createExternalButtonOption(optionId("pipeline_screen"))
                 .setName(Component.translatable("farfield.pipeline.title"))
                 .setTooltip(Component.translatable("farfield.pipeline.hint"))
-                .setScreenConsumer(parent -> Minecraft.getInstance().gui.setScreen(FarFieldSettingsScreen.openPipelineScreen(parent))));
+                .setScreenConsumer(parent -> Minecraft.getInstance().gui.setScreen(
+                        FarFieldSettingsScreen.openPipelineScreen(parent, SodiumSettingsIntegration::pipelineScreenSaved))));
         actions.addOption(builder.createExternalButtonOption(optionId("monitor"))
                 .setName(Component.translatable("farfield.monitor.title"))
                 .setTooltip(Component.translatable("farfield.monitor.entry_hint"))
@@ -132,6 +154,47 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
             for(var group:options.groups())for(var option:group.options())
                 if(option instanceof StatefulOption stateful&&stateful.hasChanged()&&!replaced.contains(option))drafts.put(stateful,stateful.getValidatedValue());
         config.resetAllOptionsFromBindings();drafts.forEach(StatefulOption::modifyValue);
+    }
+
+    @SuppressWarnings({"rawtypes","unchecked"})
+    private static void pipelineScreenSaved() {
+        var config=ConfigManager.CONFIG;if(config==null)return;
+        var replaced=new java.util.HashSet<net.caffeinemc.mods.sodium.client.config.structure.Option>();
+        for(var opt:PipelineOptions.OPTIONS)replaced.add(config.getOption(optionId(opt.sodiumKey())));
+        var drafts=new java.util.IdentityHashMap<StatefulOption,Object>();
+        for(var mod:config.getModOptions())for(var page:mod.pages())if(page instanceof OptionPage options)
+            for(var group:options.groups())for(var option:group.options())
+                if(option instanceof StatefulOption stateful&&stateful.hasChanged()&&!replaced.contains(option))drafts.put(stateful,stateful.getValidatedValue());
+        config.resetAllOptionsFromBindings();drafts.forEach(StatefulOption::modifyValue);
+    }
+
+    private static void applyPipelinePresetInSodium(Map<String, Boolean> preset) {
+        if (ConfigManager.CONFIG == null) return;
+        for (var opt : PipelineOptions.OPTIONS) {
+            if (PipelineOptions.fixedByJvm(opt)) continue;
+            Boolean val = preset.get(opt.property());
+            if (val != null) restore(opt.sodiumKey(), val);
+        }
+    }
+
+    private static void restoreAllDefaultsInSodium() {
+        if (ConfigManager.CONFIG == null) return;
+        var d = FarFieldConfig.defaults();
+        restore("render", d.enabled());
+        restore("capture", d.captureEnabled());
+        restore("distance", d.distanceChunks());
+        restore("visible_distance", d.visibleDistanceChunks());
+        restore("nodes", d.maxResidentTiles());
+        restore("memory", d.maxCpuMemoryMiB());
+        restore("sections", d.sectionsPerTick());
+        restore("refresh", d.refreshSeconds());
+        restore("ssao", d.ssaoEnabled());
+        restore("prefer_oit", d.preferOit());
+        restore("seed_preview", d.seedPreview());
+        restore("ssao_strength", d.ssaoStrength());
+        restore("gpu_budget", d.gpuBudgetMiB());
+        restore("lod_pixels", d.lodPixels());
+        applyPipelinePresetInSodium(PipelineOptions.defaultsMap());
     }
 
     private static BooleanOptionBuilder bool(ConfigBuilder builder, SettingsStorage storage, String name,

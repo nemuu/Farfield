@@ -33,7 +33,11 @@ public final class FarFieldSettingsScreen extends Screen {
     }
 
     public static Screen openPipelineScreen(Screen parent) {
-        return new StandalonePipelineScreen(parent);
+        return new StandalonePipelineScreen(parent, null);
+    }
+
+    public static Screen openPipelineScreen(Screen parent, Runnable onSaved) {
+        return new StandalonePipelineScreen(parent, onSaved);
     }
 
     private void draft(FarFieldConfig config) {
@@ -105,7 +109,8 @@ public final class FarFieldSettingsScreen extends Screen {
             draft(FarFieldConfig.defaults());
             pipelineDraft = PipelineOptions.defaultsMap();
             rebuildWidgets();
-        }).bounds(x, y + 176, actionWidth, 20).build());
+        }).bounds(x, y + 176, actionWidth, 20)
+                .tooltip(Tooltip.create(Component.translatable("farfield.settings.defaults_hint"))).build());
         addRenderableWidget(Button.builder(Component.translatable("gui.cancel"), button -> onClose())
                 .bounds(x + actionWidth + gap, y + 176, actionWidth, 20).build());
         addRenderableWidget(Button.builder(Component.translatable("farfield.settings.save"), button -> save())
@@ -181,8 +186,19 @@ public final class FarFieldSettingsScreen extends Screen {
             addRenderableWidget(strength);
             addRenderableWidget(new IntSlider(x, y + 72, panel, "gpu_budget", 8, FarFieldConfig.MAX_GPU_MEMORY_MIB, gpuBudget, value -> gpuBudget = value));
             addRenderableWidget(new IntSlider(x, y + 96, panel, "lod_pixels", 8, 512, lodPixels, value -> lodPixels = value));
+            var def = FarFieldConfig.defaults();
+            addRenderableWidget(Button.builder(Component.translatable("farfield.settings.defaults"), button -> {
+                ssao = def.ssaoEnabled();
+                preferOit = def.preferOit();
+                seedPreview = def.seedPreview();
+                ssaoStrength = def.ssaoStrength();
+                gpuBudget = def.gpuBudgetMiB();
+                lodPixels = def.lodPixels();
+                rebuildWidgets();
+            }).bounds(x, y + 122, half, 20)
+                    .tooltip(Tooltip.create(Component.translatable("farfield.settings.defaults_hint"))).build());
             addRenderableWidget(Button.builder(Component.translatable("gui.back"), button -> onClose())
-                    .bounds(x, y + 122, panel, 20).build());
+                    .bounds(x + half + gap, y + 122, panel - half - gap, 20).build());
         }
         @Override public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
             super.extractRenderState(graphics, mouseX, mouseY, delta);
@@ -192,8 +208,8 @@ public final class FarFieldSettingsScreen extends Screen {
     }
 
     private static final class StandalonePipelineScreen extends PipelineScreen {
-        StandalonePipelineScreen(Screen parent) {
-            super(parent, PipelineOptions.saved(), true);
+        StandalonePipelineScreen(Screen parent, Runnable onSaved) {
+            super(parent, PipelineOptions.saved(), true, onSaved);
         }
     }
 
@@ -203,14 +219,20 @@ public final class FarFieldSettingsScreen extends Screen {
         private final Screen returnScreen;
         private final Map<String, Boolean> draft;
         private final boolean saveOnClose;
+        private final Runnable onSaved;
         private String currentGroup = "client";
         private Component errorStatus;
 
         PipelineScreen(Screen returnScreen, Map<String, Boolean> draft, boolean saveOnClose) {
+            this(returnScreen, draft, saveOnClose, null);
+        }
+
+        PipelineScreen(Screen returnScreen, Map<String, Boolean> draft, boolean saveOnClose, Runnable onSaved) {
             super(Component.translatable("farfield.pipeline.title"));
             this.returnScreen = returnScreen;
             this.draft = draft;
             this.saveOnClose = saveOnClose;
+            this.onSaved = onSaved;
         }
 
         @Override protected void init() {
@@ -308,6 +330,7 @@ public final class FarFieldSettingsScreen extends Screen {
             if (saveOnClose) {
                 try {
                     PipelineOptions.save(draft);
+                    if (onSaved != null) onSaved.run();
                 } catch (IOException ex) {
                     FarField.LOGGER.warn("Cannot save FarField pipeline options", ex);
                     errorStatus = Component.translatable("farfield.settings.save_failed");
