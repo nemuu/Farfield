@@ -47,6 +47,8 @@ public final class IdPalette {
     }
     /** Class flags of a state ID (0 for IDs outside the palette). */
     public int flags(int state){var f=flags;return state>=0&&state<f.length?f[state]:0;}
+    /** Point-in-time read-only snapshot of per-state class flags for hot loops. */
+    public byte[] flagsSnapshot(){return flags;}
     public boolean air(int state){return (flags(state)&AIR)!=0;}
     public synchronized String stateName(int id){return stateNames.get(id);}
     public synchronized String biomeName(int id){return biomeNames.get(id);}

@@ -36,7 +36,7 @@ final class SceneSet<K> extends AbstractSet<K> {
             int bit=1<<((hash>>>shift)&31);if((b.bitmap&bit)==0)return false;
             node=b.children[Integer.bitCount(b.bitmap&(bit-1))];shift+=5;
         }
-        if(node instanceof Leaf l&&l.hash()==hash)for(int i=0;i<l.count();i++)if(key.equals(l.key(i)))return true;
+        if(node instanceof Leaf l&&l.hash()==hash)for(int i=0;i<l.count();i++){Object loc=l.key(i);if(key==loc||key.equals(loc))return true;}
         return false;
     }
     SceneSet<K> with(K key){

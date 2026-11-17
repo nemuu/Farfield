@@ -2,6 +2,7 @@ package dev.farfield.client.render;
 
 import dev.farfield.client.cache.WorkingSetCheckpoint.Source;
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.util.Map;
 import java.util.*;
 
@@ -10,13 +11,14 @@ public final class CheckpointIndex {
     public static final long MAX_BYTES=16L*1024*1024;
     public record Snapshot(Map<LodNodeKey,Source> entries,long bytes) {}
     private SceneMap<LodNodeKey,Source> entries=SceneMap.empty();
+    private final ObjectOpenHashSet<LodNodeKey> present=new ObjectOpenHashSet<>();
     private static final class Material {final String value;int references;Material(String value){this.value=value;}}
     private final Map<String,Material> materials=new HashMap<>();
     private long bytes,skipped;
     private static long references(Source source){return 160L+source.materials().size()*8L;}
     private static long stringBytes(String value){return 160L+value.length()*2L;}
     public void put(RenderTile tile) {
-        var old=entries.get(tile.key());
+        var old=present.contains(tile.key())?entries.get(tile.key()):null;
         // A stamp names immutable content; geometry packing does not change its materials.
         if(old!=null&&java.util.Objects.equals(old.stamp(),tile.cacheStamp()))return;
         var raw=Source.of(tile);long cost=references(raw),previous=old==null?0:references(old);
@@ -30,14 +32,16 @@ public final class CheckpointIndex {
             if(material==null){material=new Material(value);materials.put(value,material);bytes+=stringBytes(value);}
             material.references++;canonical.add(material.value);
         }
-        var next=new Source(raw.stamp(),canonical);entries=entries.with(tile.key(),next);bytes+=references(next);
+        var next=new Source(raw.stamp(),canonical);entries=entries.with(tile.key(),next);present.add(tile.key());bytes+=references(next);
     }
-    public void remove(LodNodeKey key){var old=entries.get(key);if(old!=null){
+    public void remove(LodNodeKey key){
+        if(!present.remove(key))return;
+        var old=entries.get(key);if(old!=null){
         bytes-=references(old);entries=entries.without(key);
         for(String value:old.materials()){var material=materials.get(value);if(--material.references==0){materials.remove(value);bytes-=stringBytes(value);}}
     }}
     public Snapshot snapshot(){return new Snapshot(entries,bytes);}
     public long bytes(){return bytes;}
     public long skipped(){return skipped;}
-    public void clear(){entries=SceneMap.empty();materials.clear();bytes=skipped=0;}
+    public void clear(){entries=SceneMap.empty();present.clear();materials.clear();bytes=skipped=0;}
 }

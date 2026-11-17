@@ -1,8 +1,13 @@
 package dev.farfield.lod.ids;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,7 +17,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Direct path: the in-memory ID pyramid (levels 0..{@link #TOP}).
+ * Direct ID path: the in-memory ID pyramid (levels 0..{@link #TOP}).
  * <p>
  * L0 is each section's cells ({@code state << 8 | light}). Every ancestor has two channels, coarsened separately like
  * the baked tiles' solid and fluid channels: {@link #SOLID} votes among {@link IdPalette#SOLID} states and
@@ -20,11 +25,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link IdNode#UNKNOWN} when no child is known, {@link #EMPTY_STATE} (with the known children's light) when no child is
  * a candidate, else the representative ({@link #representative}).
  * <p>
- * Inserting a section recomputes only the box of each ancestor it covers (512, 64, 8, 1, 1 cells) and stops per channel
- * at the first ancestor that did not change. L0 sections are kept up to a byte budget (a parent update needs only the
- * inserted child); ancestors are always kept, the most recently touched as plain arrays and the rest compact. Noise
- * biomes are kept for every section ever inserted (one value when uniform). One owner inserts; reads may come from any
- * thread (coarse tiles are built on encode threads), so public methods lock this world.
+ * An update inserts a slice of L0 sections under a single lock with primitive {@code long} packed keys, propagates L1..L3
+ * via minimal bounding boxes and L4..{@link #TOP} via 64-long octant bitmasks, and shares one {@code hotLimit} pool
+ * across the entire pyramid.
  */
 public final class IdWorld {
     /** Top level: the hierarchy's (HierarchyStorage.DEFAULT_MAX_LEVEL); a coarse source above it would have no node. */
@@ -36,11 +39,18 @@ public final class IdWorld {
     private final int hotLimit;
     /** A section's cells on demand, from storage the caller already holds (such as the received core). */
     public interface Section {int[] cells();long bytes();default Object source(){return null;}default IdNode node(){return null;}}
-    public record BatchEntry(LodNodeKey key,IdNode node,int[] cells,int[] noise,Section section,boolean knownChanged){}
+    public record BatchEntry(LodNodeKey key,IdNode node,int[] cells,int[] noise,Section section,boolean knownChanged,
+                             boolean hasSummary,int stateMask,boolean lightSame,int firstLight){
+        public BatchEntry(LodNodeKey key,IdNode node,int[] cells,int[] noise,Section section,boolean knownChanged){
+            this(key,node,cells,noise,section,knownChanged,false,0,false,0);
+        }
+    }
     private static final boolean FAIR_LOCK=!"false".equalsIgnoreCase(System.getProperty("farfield.idFairLock"));
     private final ReentrantLock lock=new ReentrantLock(FAIR_LOCK);
-    private final LinkedHashMap<LodNodeKey,Section> levelZero=new LinkedHashMap<>(1024,0.75f,true);
-    private final HashMap<LodNodeKey,Long> levelZeroHashes=new HashMap<>();
+    private final Long2ObjectLinkedOpenHashMap<Section> levelZero=new Long2ObjectLinkedOpenHashMap<>(1024,0.75f);
+    private final Long2LongOpenHashMap levelZeroHashes=new Long2LongOpenHashMap();
+    private LinkedHashMap<LodNodeKey,Section> unpackedLevelZero;
+    private HashMap<LodNodeKey,Long> unpackedLevelZeroHashes;
     private final Channel[] channels={new Channel(IdPalette.SOLID),new Channel(IdPalette.FLUID)};
     private final Map<LodNodeKey,int[]> noiseBiomes=new ConcurrentHashMap<>();
     /** Ancestors whose solid or fluid channel changed since the last {@link #drainChanged}, in first-change order. */
@@ -49,70 +59,171 @@ public final class IdWorld {
     private long levelZeroBytes;
     private final LongAdder inserts=new LongAdder(),unchanged=new LongAdder(),parentUpdates=new LongAdder(),evicted=new LongAdder(),insertNanos=new LongAdder(),
             parentNanos=new LongAdder(),hotNanos=new LongAdder();
+    private final int[] samples=new int[8],rawSamples=new int[8],dropSamples=new int[4],childScratch=new int[IdNode.CELLS];
+
+    private static LodNodeKey unpackKey(long packed){
+        return new LodNodeKey((int)(packed>>>59),(int)(packed<<14>>39),(int)(packed<<5>>55),(int)(packed<<39>>39));
+    }
+    private static long parentPacked(long packed){
+        int lvl=(int)(packed>>>59)+1,py=(int)(packed<<5>>55)>>1,px=(int)(packed<<14>>39)>>1,pz=(int)(packed<<39>>39)>>1;
+        return (long)lvl<<59|(long)(py&0x1ff)<<50|(long)(px&0x1ffffff)<<25|(pz&0x1ffffffL);
+    }
+    private static long childPacked(long parentPacked,int oct){
+        int lvl=(int)(parentPacked>>>59)-1,py=(int)(parentPacked<<5>>55),px=(int)(parentPacked<<14>>39),pz=(int)(parentPacked<<39>>39);
+        return (long)lvl<<59|(long)((py*2+(oct>>>2))&0x1ff)<<50|(long)((px*2+(oct&1))&0x1ffffff)<<25|((pz*2+((oct>>>1)&1))&0x1ffffffL);
+    }
+    private static int packedOctant(long packed){
+        return (((int)(packed>>>25))&1)|((((int)packed)&1)<<1)|((((int)(packed>>>50))&1)<<2);
+    }
+    private static int packedLevel(long packed){return (int)(packed>>>59);}
+    private static int packedX(long packed){return (int)(packed<<14>>39);}
+    private static int packedY(long packed){return (int)(packed<<5>>55);}
+    private static int packedZ(long packed){return (int)(packed<<39>>39);}
 
     private final class Channel {
         final int flag;
-        final HashMap<LodNodeKey,IdNode> ancestors=new HashMap<>();
-        final HashMap<LodNodeKey,byte[]> drops=new HashMap<>();
-        final LinkedHashMap<LodNodeKey,int[]> hot=new LinkedHashMap<>(1024,0.75f,true);
+        final Long2ObjectOpenHashMap<IdNode> ancestors=new Long2ObjectOpenHashMap<>();
+        final Long2ObjectOpenHashMap<byte[]> drops=new Long2ObjectOpenHashMap<>();
+        final Long2ObjectLinkedOpenHashMap<int[]> hot=new Long2ObjectLinkedOpenHashMap<>(1024,0.75f);
+        HashMap<LodNodeKey,IdNode> unpackedAncestors;
+        HashMap<LodNodeKey,byte[]> unpackedDrops;
+        LinkedHashMap<LodNodeKey,int[]> unpackedHot;
         long ancestorBytes;
         Channel(int flag){this.flag=flag;}
-        boolean hasNode(LodNodeKey key){return hot.containsKey(key)||ancestors.containsKey(key);}
-        int[] hotCells(LodNodeKey key){return hotCells(key,null);}
+        boolean hasNode(LodNodeKey key,long packed){
+            if(packed!=LodNodeKey.UNPACKED)return hot.containsKey(packed)||ancestors.containsKey(packed);
+            return key!=null&&((unpackedHot!=null&&unpackedHot.containsKey(key))||(unpackedAncestors!=null&&unpackedAncestors.containsKey(key)));
+        }
+        int[] lookupHot(LodNodeKey key,long packed){
+            if(packed!=LodNodeKey.UNPACKED)return hot.get(packed);
+            return unpackedHot==null||key==null?null:unpackedHot.get(key);
+        }
+        IdNode lookupAncestor(LodNodeKey key,long packed){
+            if(packed!=LodNodeKey.UNPACKED)return ancestors.get(packed);
+            return unpackedAncestors==null||key==null?null:unpackedAncestors.get(key);
+        }
+        byte[] lookupDrops(LodNodeKey key,long packed){
+            if(packed!=LodNodeKey.UNPACKED)return drops.get(packed);
+            return unpackedDrops==null||key==null?null:unpackedDrops.get(key);
+        }
+        void putDrops(LodNodeKey key,long packed,byte[] d){
+            if(packed!=LodNodeKey.UNPACKED){drops.put(packed,d);return;}
+            if(unpackedDrops==null)unpackedDrops=new HashMap<>();
+            unpackedDrops.put(key,d);
+        }
+        void touchHot(LodNodeKey key,long packed){
+            if(packed!=LodNodeKey.UNPACKED)hot.getAndMoveToLast(packed);
+            else if(unpackedHot!=null&&key!=null)unpackedHot.get(key);
+        }
         /** An ancestor's cells to update in place: from the hot set, else decoded (or initialized from solid / unknown). */
-        int[] hotCells(LodNodeKey key,Channel solidInit){
-            int[] cells=hot.get(key);if(cells!=null)return cells;
+        int[] hotCells(LodNodeKey key,long packed,Channel solidInit){
+            if(packed==LodNodeKey.UNPACKED)return hotCellsUnpacked(key,solidInit);
+            int[] cells=hot.getAndMoveToLast(packed);if(cells!=null)return cells;
             long started=System.nanoTime();
             // Evict first and reuse the evicted array: the eldest is never one of the few ancestors propagate is
             // holding (they were touched last), and nothing outside this lock keeps a hot array.
             int[] reuse=null;
             while(hot.size()>=hotLimit){
-                var eldest=hot.entrySet().iterator().next();var ek=eldest.getKey();hot.remove(ek);
+                long ek=hot.firstLongKey();int[] ev=hot.removeFirst();
                 if(!ancestors.containsKey(ek)){
-                    var packed=IdNode.of(eldest.getValue());ancestors.put(ek,packed);ancestorBytes+=packed.bytes();
+                    var packedNode=IdNode.of(ev);ancestors.put(ek,packedNode);ancestorBytes+=packedNode.bytes();
                 }
-                reuse=eldest.getValue();
+                reuse=ev;
             }
-            var compact=ancestors.get(key);
+            var compact=ancestors.get(packed);
             if(compact!=null)cells=compact.cellsInto(reuse!=null?reuse:new int[IdNode.CELLS]);
             else{
                 cells=reuse!=null?reuse:new int[IdNode.CELLS];
-                if(solidInit==null||!solidInit.readEmptyFluidInto(key,cells))Arrays.fill(cells,IdNode.UNKNOWN);
+                if(solidInit==null||!solidInit.readEmptyFluidInto(key,packed,cells))Arrays.fill(cells,IdNode.UNKNOWN);
             }
-            hot.put(key,cells);
+            hot.putAndMoveToLast(packed,cells);
             hotNanos.add(System.nanoTime()-started);
             return cells;
         }
-        boolean readEmptyFluidInto(LodNodeKey key,int[] out){
-            int[] src=hot.get(key);
+        private int[] hotCellsUnpacked(LodNodeKey key,Channel solidInit){
+            if(unpackedHot==null)unpackedHot=new LinkedHashMap<>(16,0.75f,true);
+            int[] cells=unpackedHot.get(key);if(cells!=null)return cells;
+            long started=System.nanoTime();
+            int[] reuse=null;
+            while(unpackedHot.size()>=hotLimit){
+                var eldest=unpackedHot.entrySet().iterator().next();var ek=eldest.getKey();unpackedHot.remove(ek);
+                if(unpackedAncestors==null)unpackedAncestors=new HashMap<>();
+                if(!unpackedAncestors.containsKey(ek)){
+                    var packedNode=IdNode.of(eldest.getValue());unpackedAncestors.put(ek,packedNode);ancestorBytes+=packedNode.bytes();
+                }
+                reuse=eldest.getValue();
+            }
+            var compact=unpackedAncestors==null?null:unpackedAncestors.get(key);
+            if(compact!=null)cells=compact.cellsInto(reuse!=null?reuse:new int[IdNode.CELLS]);
+            else{
+                cells=reuse!=null?reuse:new int[IdNode.CELLS];
+                if(solidInit==null||!solidInit.readEmptyFluidInto(key,LodNodeKey.UNPACKED,cells))Arrays.fill(cells,IdNode.UNKNOWN);
+            }
+            unpackedHot.put(key,cells);
+            hotNanos.add(System.nanoTime()-started);
+            return cells;
+        }
+        boolean readEmptyFluidInto(LodNodeKey key,long packed,int[] out){
+            int[] src=lookupHot(key,packed);
             if(src==null){
-                var packed=ancestors.get(key);if(packed==null)return false;
-                packed.cellsInto(out);src=out;
+                var packedNode=lookupAncestor(key,packed);if(packedNode==null)return false;
+                packedNode.cellsInto(out);src=out;
             }
             for(int i=0;i<IdNode.CELLS;i++){int v=src[i];out[i]=v==IdNode.UNKNOWN?IdNode.UNKNOWN:(EMPTY_STATE<<8|(v&255));}
             return true;
         }
-        int[] readExistingCells(LodNodeKey key,int[] scratch){
-            int[] src=hot.get(key);if(src!=null)return src;
-            var packed=ancestors.get(key);
-            return packed==null?null:packed.cellsInto(scratch);
+        int[] readExistingCells(LodNodeKey key,long packed,int[] scratch){
+            int[] src=lookupHot(key,packed);if(src!=null)return src;
+            var packedNode=lookupAncestor(key,packed);
+            return packedNode==null?null:packedNode.cellsInto(scratch);
         }
-        void invalidate(LodNodeKey key){var stale=ancestors.remove(key);if(stale!=null)ancestorBytes-=stale.bytes();}
-        IdNode node(LodNodeKey key){
-            IdNode packed=ancestors.get(key);
-            if(packed!=null)return packed;
-            int[] cells=hot.get(key);
+        void invalidate(LodNodeKey key,long packed){
+            if(packed!=LodNodeKey.UNPACKED){var stale=ancestors.remove(packed);if(stale!=null)ancestorBytes-=stale.bytes();}
+            else if(unpackedAncestors!=null&&key!=null){var stale=unpackedAncestors.remove(key);if(stale!=null)ancestorBytes-=stale.bytes();}
+        }
+        IdNode node(LodNodeKey key,long packed){
+            if(packed!=LodNodeKey.UNPACKED){
+                IdNode packedNode=ancestors.get(packed);
+                if(packedNode!=null)return packedNode;
+                int[] cells=hot.get(packed);
+                if(cells==null)return null;
+                packedNode=IdNode.of(cells);
+                ancestors.put(packed,packedNode);
+                ancestorBytes+=packedNode.bytes();
+                return packedNode;
+            }
+            if(key==null)return null;
+            IdNode packedNode=unpackedAncestors==null?null:unpackedAncestors.get(key);
+            if(packedNode!=null)return packedNode;
+            int[] cells=unpackedHot==null?null:unpackedHot.get(key);
             if(cells==null)return null;
-            packed=IdNode.of(cells);
-            ancestors.put(key,packed);
-            ancestorBytes+=packed.bytes();
-            return packed;
+            packedNode=IdNode.of(cells);
+            if(unpackedAncestors==null)unpackedAncestors=new HashMap<>();
+            unpackedAncestors.put(key,packedNode);
+            ancestorBytes+=packedNode.bytes();
+            return packedNode;
+        }
+        void putAncestorIfAbsent(LodNodeKey key,long packed,IdNode node){
+            if(packed!=LodNodeKey.UNPACKED){
+                if(!hot.containsKey(packed)&&!ancestors.containsKey(packed)){ancestors.put(packed,node);ancestorBytes+=node.bytes();}
+                return;
+            }
+            if(unpackedHot==null||!unpackedHot.containsKey(key)){
+                if(unpackedAncestors==null)unpackedAncestors=new HashMap<>();
+                if(unpackedAncestors.putIfAbsent(key,node)==null)ancestorBytes+=node.bytes();
+            }
+        }
+        void putDropsIfAbsent(LodNodeKey key,long packed,byte[] d){
+            if(packed!=LodNodeKey.UNPACKED){if(!drops.containsKey(packed))drops.put(packed,d);return;}
+            if(unpackedDrops==null)unpackedDrops=new HashMap<>();
+            unpackedDrops.putIfAbsent(key,d);
         }
     }
 
     public IdWorld(IdPalette palette,long levelZeroBudget){this(palette,levelZeroBudget,4096);}
     public IdWorld(IdPalette palette,long levelZeroBudget,int hotAncestors){
-        this.palette=palette;this.levelZeroBudget=levelZeroBudget;this.hotLimit=Math.max(8,hotAncestors);
+        this.palette=palette;this.levelZeroBudget=levelZeroBudget;this.hotLimit=Math.max(4,hotAncestors);
+        levelZeroHashes.defaultReturnValue(0L);
     }
     public IdPalette palette(){return palette;}
 
@@ -136,8 +247,8 @@ public final class IdWorld {
         if(cells.length!=IdNode.CELLS)throw new IllegalArgumentException("A section has 4096 cells");
         insertBatch(List.of(new BatchEntry(key,section.node(),cells,noise,section,knownChanged)),silent);
     }
-    private record PreparedEntry(LodNodeKey key,IdNode node,int[] cells,int[] noise,Section section,boolean knownChanged,boolean uniformValue,long hash,L0Summary summary){}
-    private record SyntheticUpper(LodNodeKey grandKey,int grandOct,long[] bits){}
+    private record PreparedEntry(LodNodeKey key,long packed,IdNode node,int[] cells,int[] noise,Section section,boolean knownChanged,boolean uniformValue,long hash,L0Summary summary){}
+    private record SyntheticUpper(LodNodeKey grandKey,long grandPacked,int grandOct,long[] bits){}
 
     /** Inserts a batch of L0 sections under one lock, propagating level-by-level across shared ancestors. */
     public void insertBatch(List<BatchEntry> batch,boolean silent){
@@ -147,8 +258,8 @@ public final class IdWorld {
         for(var entry:batch){
             var key=entry.key();var node=entry.node();int[] cells=entry.cells();var section=entry.section();
             if(key.level()!=0)throw new IllegalArgumentException("Sections are level 0");
-            if(cells==null?node==null:cells.length!=IdNode.CELLS)
-                throw new IllegalArgumentException("A section has 4096 cells");
+            if(cells==null?node==null:cells.length!=IdNode.CELLS)throw new IllegalArgumentException("A section has 4096 cells");
+            long packed=key.packed();
             boolean uniformValue=cells==null&&node!=null&&node.uniformValue();
             long hash=0;
             if(!entry.knownChanged()){
@@ -158,43 +269,67 @@ public final class IdWorld {
                     if(cmpCells==null){if(scratch==null)scratch=new int[IdNode.CELLS];cmpCells=node.cellsInto(scratch);}
                     hash=hash(cmpCells);
                 }
+                hash|=1L;
             }
             int[] noise=compactNoise(entry.noise());
-            var summary=summarize(key,node,cells);
-            prepared.add(new PreparedEntry(key,node,cells,noise,section,entry.knownChanged(),uniformValue,hash,summary));
+            var summary=summarize(entry,packed,uniformValue);
+            prepared.add(new PreparedEntry(key,packed,node,cells,noise,section,entry.knownChanged(),uniformValue,hash,summary));
         }
+        byte[] paletteFlags=palette.flagsSnapshot();
         int n=prepared.size();
-        for(int from=0;from<n;from+=128){
-            var slice=n<=128?prepared:prepared.subList(from,Math.min(n,from+128));
+        for(int from=0;from<n;from+=256){
+            var slice=n<=256?prepared:prepared.subList(from,Math.min(n,from+256));
             lock.lock();
-            try{insertBatchUnlocked(slice,silent);}finally{lock.unlock();}
+            try{insertBatchUnlocked(slice,paletteFlags,silent);}finally{lock.unlock();}
         }
     }
     /** Whether a section was ever inserted (and not evicted). */
     public boolean hasSection(LodNodeKey key){return noiseBiomes.containsKey(key);}
+    private static int retainChannel(Channel ch,java.util.function.Predicate<LodNodeKey> keep){
+        int removed=0;
+        for(var it=ch.hot.long2ObjectEntrySet().fastIterator();it.hasNext();)if(!keep.test(unpackKey(it.next().getLongKey())))it.remove();
+        for(var it=ch.drops.long2ObjectEntrySet().fastIterator();it.hasNext();)if(!keep.test(unpackKey(it.next().getLongKey())))it.remove();
+        for(var it=ch.ancestors.long2ObjectEntrySet().fastIterator();it.hasNext();){
+            var e=it.next();if(!keep.test(unpackKey(e.getLongKey()))){ch.ancestorBytes-=e.getValue().bytes();it.remove();removed++;}
+        }
+        if(ch.unpackedHot!=null)ch.unpackedHot.keySet().removeIf(k->!keep.test(k));
+        if(ch.unpackedDrops!=null)ch.unpackedDrops.keySet().removeIf(k->!keep.test(k));
+        if(ch.unpackedAncestors!=null)for(var it=ch.unpackedAncestors.entrySet().iterator();it.hasNext();){
+            var e=it.next();if(!keep.test(e.getKey())){ch.ancestorBytes-=e.getValue().bytes();it.remove();removed++;}
+        }
+        return removed;
+    }
     /** Drops sections and ancestors {@code keep} rejects (outside the streaming window); they read as unknown again. */
     public int retain(java.util.function.Predicate<LodNodeKey> keep){
         lock.lock();
         try{
             int removed=0;
-            for(var iterator=noiseBiomes.keySet().iterator();iterator.hasNext();)if(!keep.test(iterator.next())){iterator.remove();removed++;}
-            levelZeroHashes.keySet().removeIf(key->!keep.test(key));
-            for(var iterator=levelZero.entrySet().iterator();iterator.hasNext();){var e=iterator.next();if(!keep.test(e.getKey())){levelZeroBytes-=e.getValue().bytes();iterator.remove();}}
-            for(var channel:channels){
-                channel.hot.keySet().removeIf(key->!keep.test(key));
-                channel.drops.keySet().removeIf(key->!keep.test(key));
-                for(var iterator=channel.ancestors.entrySet().iterator();iterator.hasNext();){var e=iterator.next();if(!keep.test(e.getKey())){channel.ancestorBytes-=e.getValue().bytes();iterator.remove();removed++;}}
+            for(var it=noiseBiomes.keySet().iterator();it.hasNext();)if(!keep.test(it.next())){it.remove();removed++;}
+            for(var it=levelZeroHashes.long2LongEntrySet().fastIterator();it.hasNext();)if(!keep.test(unpackKey(it.next().getLongKey())))it.remove();
+            for(var it=levelZero.long2ObjectEntrySet().fastIterator();it.hasNext();){
+                var e=it.next();if(!keep.test(unpackKey(e.getLongKey()))){levelZeroBytes-=e.getValue().bytes();it.remove();}
             }
+            if(unpackedLevelZeroHashes!=null)unpackedLevelZeroHashes.keySet().removeIf(key->!keep.test(key));
+            if(unpackedLevelZero!=null)for(var it=unpackedLevelZero.entrySet().iterator();it.hasNext();){
+                var e=it.next();if(!keep.test(e.getKey())){levelZeroBytes-=e.getValue().bytes();it.remove();}
+            }
+            for(var channel:channels)removed+=retainChannel(channel,keep);
             changedAncestors.removeIf(key->!keep.test(key));hasChangedAncestors=!changedAncestors.isEmpty();
             return removed;
         }finally{lock.unlock();}
     }
-    private record L0Summary(LodNodeKey key,int[] cells,boolean uniform,int first,boolean hasUnknown,boolean lightSame,int firstLight,int stateMask){}
-    private L0Summary summarize(LodNodeKey key,IdNode node,int[] cells){
-        boolean uniformVal=cells==null&&node!=null&&node.uniformValue();
+
+    private record L0Summary(LodNodeKey key,long packed,int[] cells,boolean uniform,int first,boolean hasUnknown,boolean lightSame,int firstLight,int stateMask){}
+    private L0Summary summarize(BatchEntry entry,long packed,boolean uniformVal){
+        var key=entry.key();var node=entry.node();int[] cells=entry.cells();
+        if(entry.hasSummary()){
+            boolean uniform=cells==null&&node!=null&&node.uniformValue();
+            int first=node!=null?node.cell(0):cells[0];
+            return new L0Summary(key,packed,uniform?null:cells,uniform,first,false,entry.lightSame(),entry.firstLight(),entry.stateMask());
+        }
         if(uniformVal){
             int first=node.cell(0);boolean hasUnknown=first==IdNode.UNKNOWN;
-            return new L0Summary(key,null,true,first,hasUnknown,true,hasUnknown?0:first&255,hasUnknown?0:palette.flags(first>>>8));
+            return new L0Summary(key,packed,null,true,first,hasUnknown,true,hasUnknown?0:first&255,hasUnknown?0:palette.flags(first>>>8));
         }
         if(node!=null){
             boolean lightSame=node.lightSame();
@@ -203,7 +338,7 @@ public final class IdWorld {
             boolean hasUnknown=node.hasUnknown();
             boolean uniform=node.uniformValue();
             int[] rawCells=uniform?null:(cells!=null?cells:node.cells());
-            return new L0Summary(key,rawCells,uniform,node.cell(0),hasUnknown,lightSame,firstLight,stateMask);
+            return new L0Summary(key,packed,rawCells,uniform,node.cell(0),hasUnknown,lightSame,firstLight,stateMask);
         }
         int first=cells[0];boolean uniform=true,hasUnknown=first==IdNode.UNKNOWN,lightSame=true;
         int firstLight=hasUnknown?0:first&255,stateMask=hasUnknown?0:palette.flags(first>>>8);
@@ -218,79 +353,113 @@ public final class IdWorld {
                 if(st!=lastState){lastState=st;stateMask|=palette.flags(st);}
             }
         }
-        return new L0Summary(key,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask);
+        return new L0Summary(key,packed,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask);
     }
     private static final class DirtyChild {
         final LodNodeKey key;
+        final long packed;
         final int[] l0Cells;
         final int rx0,ry0,rz0,rx1,ry1,rz1;
         final boolean octantUniform;
         final int uniformValue;
         final boolean noCandidate;
-        DirtyChild(LodNodeKey key,int[] l0Cells,int rx0,int ry0,int rz0,int rx1,int ry1,int rz1,boolean octantUniform,int uniformValue,boolean noCandidate){
-            this.key=key;this.l0Cells=l0Cells;this.rx0=rx0;this.ry0=ry0;this.rz0=rz0;this.rx1=rx1;this.ry1=ry1;this.rz1=rz1;
+        DirtyChild(LodNodeKey key,long packed,int[] l0Cells,int rx0,int ry0,int rz0,int rx1,int ry1,int rz1,boolean octantUniform,int uniformValue,boolean noCandidate){
+            this.key=key;this.packed=packed;this.l0Cells=l0Cells;this.rx0=rx0;this.ry0=ry0;this.rz0=rz0;this.rx1=rx1;this.ry1=ry1;this.rz1=rz1;
             this.octantUniform=octantUniform;this.uniformValue=uniformValue;this.noCandidate=noCandidate;
         }
     }
-    private void insertBatchUnlocked(List<PreparedEntry> batch,boolean silent){
+
+    private void insertBatchUnlocked(List<PreparedEntry> batch,byte[] paletteFlags,boolean silent){
         long started=System.nanoTime();
-        var activeL0=new LinkedHashMap<LodNodeKey,L0Summary>(batch.size());
+        var activeL0=new Long2ObjectLinkedOpenHashMap<L0Summary>(batch.size());
+        ArrayList<L0Summary> unpackedActive=null;
         int[] scratch=null;
         for(var entry:batch){
-            var key=entry.key();var node=entry.node();int[] cells=entry.cells();var section=entry.section();
+            var key=entry.key();long packed=entry.packed();var node=entry.node();int[] cells=entry.cells();var section=entry.section();
             inserts.increment();
             noiseBiomes.put(key,entry.noise());
             if(!entry.knownChanged()){
-                Long previousHash=levelZeroHashes.get(key);
-                if(previousHash!=null&&previousHash==entry.hash()){
-                    var previous=levelZero.get(key);
-                    boolean same;
-                    if(previous==null)same=true;
-                    else if(entry.uniformValue()){
-                        var prevNode=previous.node();
-                        if(prevNode!=null&&prevNode.uniformValue())same=prevNode.cell(0)==node.cell(0);
-                        else{if(scratch==null)scratch=new int[IdNode.CELLS];same=Arrays.equals(previous.cells(),node.cellsInto(scratch));}
-                    }else{
-                        int[] cmpCells=cells;
-                        if(cmpCells==null){if(scratch==null)scratch=new int[IdNode.CELLS];cmpCells=node.cellsInto(scratch);}
-                        same=Arrays.equals(previous.cells(),cmpCells);
+                if(packed!=LodNodeKey.UNPACKED){
+                    long previousHash=levelZeroHashes.get(packed);
+                    if(previousHash!=0L&&previousHash==entry.hash()){
+                        var previous=levelZero.getAndMoveToLast(packed);
+                        if(isSameL0(previous,entry,node,cells,scratch==null?(scratch=new int[IdNode.CELLS]):scratch)){unchanged.increment();continue;}
                     }
-                    if(same){unchanged.increment();continue;}
+                    levelZeroHashes.put(packed,entry.hash());
+                }else{
+                    Long previousHash=unpackedLevelZeroHashes==null?null:unpackedLevelZeroHashes.get(key);
+                    if(previousHash!=null&&previousHash==entry.hash()){
+                        var previous=unpackedLevelZero==null?null:unpackedLevelZero.get(key);
+                        if(isSameL0(previous,entry,node,cells,scratch==null?(scratch=new int[IdNode.CELLS]):scratch)){unchanged.increment();continue;}
+                    }
+                    if(unpackedLevelZeroHashes==null)unpackedLevelZeroHashes=new HashMap<>();
+                    unpackedLevelZeroHashes.put(key,entry.hash());
                 }
-                levelZeroHashes.put(key,entry.hash());
             }
-            var replaced=levelZero.put(key,section);if(replaced!=null)levelZeroBytes-=replaced.bytes();
-            levelZeroBytes+=section.bytes();
+            if(levelZeroBudget>0){
+                if(packed!=LodNodeKey.UNPACKED){
+                    var replaced=levelZero.putAndMoveToLast(packed,section);if(replaced!=null)levelZeroBytes-=replaced.bytes();
+                }else{
+                    if(unpackedLevelZero==null)unpackedLevelZero=new LinkedHashMap<>(16,0.75f,true);
+                    var replaced=unpackedLevelZero.put(key,section);if(replaced!=null)levelZeroBytes-=replaced.bytes();
+                }
+                levelZeroBytes+=section.bytes();
+            }else evicted.increment();
             if(!silent){var ancestor=key;for(int level=1;level<=TOP;level++){ancestor=ancestor.parent();changedAncestors.add(ancestor);}hasChangedAncestors=true;}
-            activeL0.put(key,entry.summary());
+            if(packed!=LodNodeKey.UNPACKED)activeL0.put(packed,entry.summary());
+            else{if(unpackedActive==null)unpackedActive=new ArrayList<>(2);unpackedActive.add(entry.summary());}
         }
-        if(!activeL0.isEmpty()){
+        if(!activeL0.isEmpty()||unpackedActive!=null){
             long parentStarted=System.nanoTime();
-            var summaries=new ArrayList<>(activeL0.values());
+            Collection<L0Summary> summaries;
+            if(unpackedActive==null)summaries=activeL0.values();
+            else{
+                var merged=new ArrayList<L0Summary>(activeL0.size()+unpackedActive.size());
+                merged.addAll(activeL0.values());merged.addAll(unpackedActive);summaries=merged;
+            }
             if(VIRTUAL_EMPTY_FLUID){
-                @SuppressWarnings("unchecked")
-                ArrayList<DirtyChild>[] synLow=new ArrayList[4];
-                @SuppressWarnings("unchecked")
-                ArrayList<SyntheticUpper>[] synUp=new ArrayList[TOP+1];
-                propagateChannelBatch(channels[SOLID],summaries,silent,null,synLow,synUp,null,null);
+                @SuppressWarnings("unchecked") ArrayList<DirtyChild>[] synLow=new ArrayList[4];
+                @SuppressWarnings("unchecked") ArrayList<SyntheticUpper>[] synUp=new ArrayList[TOP+1];
+                propagateChannelBatch(channels[SOLID],summaries,paletteFlags,silent,null,synLow,synUp,null,null);
                 var fluidSummaries=new ArrayList<L0Summary>(summaries.size());
-                for(var s:summaries)if((s.stateMask()&IdPalette.FLUID)!=0||channels[FLUID].hasNode(s.key().parent()))fluidSummaries.add(s);
-                propagateChannelBatch(channels[FLUID],fluidSummaries,silent,channels[SOLID],null,null,synLow,synUp);
+                for(var s:summaries){
+                    boolean hasFl=(s.stateMask()&IdPalette.FLUID)!=0;
+                    if(!hasFl){
+                        hasFl=s.packed()!=LodNodeKey.UNPACKED?channels[FLUID].hasNode(null,parentPacked(s.packed()))
+                                :channels[FLUID].hasNode(s.key().parent(),LodNodeKey.UNPACKED);
+                    }
+                    if(hasFl)fluidSummaries.add(s);
+                }
+                propagateChannelBatch(channels[FLUID],fluidSummaries,paletteFlags,silent,channels[SOLID],null,null,synLow,synUp);
             }else{
-                for(var channel:channels)propagateChannelBatch(channel,summaries,silent,null,null,null,null,null);
+                for(var channel:channels)propagateChannelBatch(channel,summaries,paletteFlags,silent,null,null,null,null,null);
             }
             parentNanos.add(System.nanoTime()-parentStarted);
         }
         while(levelZeroBytes>levelZeroBudget&&!levelZero.isEmpty()){
-            var eldest=levelZero.entrySet().iterator().next();
-            levelZeroBytes-=eldest.getValue().bytes();levelZero.remove(eldest.getKey());evicted.increment();
+            levelZeroBytes-=levelZero.removeFirst().bytes();evicted.increment();
+        }
+        while(levelZeroBytes>levelZeroBudget&&unpackedLevelZero!=null&&!unpackedLevelZero.isEmpty()){
+            var eldest=unpackedLevelZero.entrySet().iterator().next();
+            levelZeroBytes-=eldest.getValue().bytes();unpackedLevelZero.remove(eldest.getKey());evicted.increment();
         }
         insertNanos.add(System.nanoTime()-started);
     }
-    private final int[] childScratch=new int[IdNode.CELLS];
-    private void propagateChannelBatch(Channel channel,List<L0Summary> summaries,boolean silent,Channel solidFallback,
-            ArrayList<DirtyChild>[] outSynLow,ArrayList<SyntheticUpper>[] outSynUp,
-            ArrayList<DirtyChild>[] inSynLow,ArrayList<SyntheticUpper>[] inSynUp){
+
+    private static boolean isSameL0(Section previous,PreparedEntry entry,IdNode node,int[] cells,int[] scratch){
+        if(previous==null)return true;
+        if(entry.uniformValue()){
+            var prevNode=previous.node();
+            if(prevNode!=null&&prevNode.uniformValue())return prevNode.cell(0)==node.cell(0);
+            return Arrays.equals(previous.cells(),node.cellsInto(scratch));
+        }
+        int[] cmpCells=cells!=null?cells:node.cellsInto(scratch);
+        return Arrays.equals(previous.cells(),cmpCells);
+    }
+
+    private void propagateChannelBatch(Channel channel,Collection<L0Summary> summaries,byte[] paletteFlags,boolean silent,Channel solidFallback,
+                                       ArrayList<DirtyChild>[] outSynLow,ArrayList<SyntheticUpper>[] outSynUp,
+                                       ArrayList<DirtyChild>[] inSynLow,ArrayList<SyntheticUpper>[] inSynUp){
         boolean trackDrops=channel.flag==IdPalette.FLUID;
         Channel fluidPeer=outSynLow!=null?channels[FLUID]:null;
         var curDirty=new ArrayList<DirtyChild>(summaries.size());
@@ -298,194 +467,115 @@ public final class IdWorld {
             boolean octantUniform=s.uniform()||(!s.hasUnknown()&&s.lightSame()&&(s.stateMask()&channel.flag)==0);
             int uniformValue=0;
             if(octantUniform){
-                uniformValue=s.uniform()
-                        ?(s.first()==IdNode.UNKNOWN||((palette.flags(s.first()>>>8)&channel.flag)!=0)?s.first():(EMPTY_STATE<<8|(s.first()&255)))
-                        :(EMPTY_STATE<<8|s.firstLight());
+                if(s.uniform()){
+                    int first=s.first();
+                    if(first==IdNode.UNKNOWN)uniformValue=IdNode.UNKNOWN;
+                    else{int st=first>>>8;int fl=st<paletteFlags.length?paletteFlags[st]:0;uniformValue=(fl&channel.flag)!=0?first:(EMPTY_STATE<<8|(first&255));}
+                }else uniformValue=(EMPTY_STATE<<8|s.firstLight());
             }
             boolean noCandidate=(s.stateMask()&channel.flag)==0;
-            curDirty.add(new DirtyChild(s.key(),s.cells(),0,0,0,15,15,15,octantUniform,uniformValue,noCandidate));
+            curDirty.add(new DirtyChild(s.key(),s.packed(),s.cells(),0,0,0,15,15,15,octantUniform,uniformValue,noCandidate));
         }
         for(int level=1;level<=3;level++){
             if(inSynLow!=null&&level>=2&&inSynLow[level-1]!=null&&!inSynLow[level-1].isEmpty())curDirty.addAll(inSynLow[level-1]);
             if(curDirty.isEmpty()){curDirty=new ArrayList<>();continue;}
             boolean levelZeroChild=level==1;
             int childCellSize=1<<(level-1);
-            var groups=new LinkedHashMap<LodNodeKey,ArrayList<DirtyChild>>(curDirty.size());
-            for(var d:curDirty)groups.computeIfAbsent(d.key.parent(),k->new ArrayList<>(4)).add(d);
-            var nextDirty=new ArrayList<DirtyChild>(groups.size());
-            for(var group:groups.entrySet()){
-                var parentKey=group.getKey();var children=group.getValue();
-                int[] parent=channel.hotCells(parentKey,solidFallback);
-                byte[] parentDrops=trackDrops?channel.drops.get(parentKey):null;
-                boolean parentChanged=false;
-                int pMinX=16,pMinY=16,pMinZ=16,pMaxX=-1,pMaxY=-1,pMaxZ=-1;
-                for(var c:children){
-                    int ox=(c.key.x()&1)*8,oy=(c.key.y()&1)*8,oz=(c.key.z()&1)*8;
-                    int x0=c.rx0>>1,x1=c.rx1>>1,y0=c.ry0>>1,y1=c.ry1>>1,z0=c.rz0>>1,z1=c.rz1>>1;
-                    int cMinX=16,cMinY=16,cMinZ=16,cMaxX=-1,cMaxY=-1,cMaxZ=-1;
-                    if(c.octantUniform&&(c.rx0&1)==0&&(c.ry0&1)==0&&(c.rz0&1)==0&&(c.rx1&1)==1&&(c.ry1&1)==1&&(c.rz1&1)==1){
-                        int val=c.uniformValue;
-                        for(int y=y0;y<=y1;y++){
-                            int pyOff=(oy+y)*256;
-                            for(int z=z0;z<=z1;z++){
-                                int pRow=(oz+z)*16+pyOff+ox;
-                                for(int x=x0;x<=x1;x++){
-                                    int at=pRow+x;
-                                    boolean diff=parent[at]!=val||(parentDrops!=null&&parentDrops[at]!=0);
-                                    if(diff){
-                                        parent[at]=val;if(parentDrops!=null)parentDrops[at]=0;
-                                        parentChanged=true;
-                                        int px=ox+x,py=oy+y,pz=oz+z;
-                                        if(px<cMinX)cMinX=px;if(px>cMaxX)cMaxX=px;
-                                        if(py<cMinY)cMinY=py;if(py>cMaxY)cMaxY=py;
-                                        if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
-                                    }
-                                }
-                            }
-                        }
-                    }else if(levelZeroChild&&c.noCandidate){
-                        int[] child=c.l0Cells;
-                        for(int y=y0;y<=y1;y++){
-                            int pyOff=(oy+y)*256,cyBase=(y*2)*256;
-                            for(int z=z0;z<=z1;z++){
-                                int pRow=(oz+z)*16+pyOff+ox,czBase=cyBase+(z*2)*16;
-                                for(int x=x0;x<=x1;x++){
-                                    int at=pRow+x,v=emptyRepresentative(child,czBase+x*2);
-                                    boolean diff=parent[at]!=v||(parentDrops!=null&&parentDrops[at]!=0);
-                                    if(diff){
-                                        parent[at]=v;if(parentDrops!=null)parentDrops[at]=0;
-                                        parentChanged=true;
-                                        int px=ox+x,py=oy+y,pz=oz+z;
-                                        if(px<cMinX)cMinX=px;if(px>cMaxX)cMaxX=px;
-                                        if(py<cMinY)cMinY=py;if(py>cMaxY)cMaxY=py;
-                                        if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
-                                    }
-                                }
-                            }
-                        }
-                    }else{
-                        boolean fluidDryChild=!levelZeroChild&&solidFallback!=null&&!channel.hasNode(c.key);
-                        int[] child;byte[] childDrops;
-                        if(levelZeroChild){child=c.l0Cells;childDrops=null;}
-                        else if(fluidDryChild){child=solidFallback.readExistingCells(c.key,childScratch);childDrops=null;}
-                        else{child=channel.hotCells(c.key,solidFallback);channel.hot.get(parentKey);childDrops=trackDrops?channel.drops.get(c.key):null;}
-                        if(fluidDryChild){
-                            for(int y=y0;y<=y1;y++){
-                                int pyOff=(oy+y)*256,cyBase=(y*2)*256;
-                                for(int z=z0;z<=z1;z++){
-                                    int pRow=(oz+z)*16+pyOff+ox,czBase=cyBase+(z*2)*16;
-                                    for(int x=x0;x<=x1;x++){
-                                        int at=pRow+x,v=emptyRepresentative(child,czBase+x*2);
-                                        boolean diff=parent[at]!=v||(parentDrops!=null&&parentDrops[at]!=0);
-                                        if(diff){
-                                            parent[at]=v;if(parentDrops!=null)parentDrops[at]=0;
-                                            parentChanged=true;
-                                            int px=ox+x,py=oy+y,pz=oz+z;
-                                            if(px<cMinX)cMinX=px;if(px>cMaxX)cMaxX=px;
-                                            if(py<cMinY)cMinY=py;if(py>cMaxY)cMaxY=py;
-                                            if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
-                                        }
-                                    }
-                                }
-                            }
-                        }else{
-                            int flag=levelZeroChild?channel.flag:0;
-                            for(int y=y0;y<=y1;y++){
-                                int pyOff=(oy+y)*256,cyBase=(y*2)*256;
-                                for(int z=z0;z<=z1;z++){
-                                    int pRow=(oz+z)*16+pyOff+ox,czBase=cyBase+(z*2)*16;
-                                    for(int x=x0;x<=x1;x++){
-                                        int at=pRow+x,cx=x*2,cy=y*2,cz=z*2;
-                                        int value=representative(child,cx,cy,cz,flag);
-                                        boolean diff=parent[at]!=value;
-                                        if(diff)parent[at]=value;
-                                        if(trackDrops){
-                                            int drop=computeFluidDrop(value,child,childDrops,cx,cy,cz,childCellSize,levelZeroChild,channel.flag);
-                                            if(drop!=0){
-                                                if(parentDrops==null){parentDrops=new byte[4096];channel.drops.put(parentKey,parentDrops);}
-                                                if((parentDrops[at]&255)!=drop){parentDrops[at]=(byte)drop;diff=true;}
-                                            }else if(parentDrops!=null&&parentDrops[at]!=0){parentDrops[at]=0;diff=true;}
-                                        }
-                                        if(diff){
-                                            parentChanged=true;
-                                            int px=ox+x,py=oy+y,pz=oz+z;
-                                            if(px<cMinX)cMinX=px;if(px>cMaxX)cMaxX=px;
-                                            if(py<cMinY)cMinY=py;if(py>cMaxY)cMaxY=py;
-                                            if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if(cMaxX<0)continue;
-                    if(cMinX<pMinX)pMinX=cMinX;if(cMaxX>pMaxX)pMaxX=cMaxX;
-                    if(cMinY<pMinY)pMinY=cMinY;if(cMaxY>pMaxY)pMaxY=cMaxY;
-                    if(cMinZ<pMinZ)pMinZ=cMinZ;if(cMaxZ>pMaxZ)pMaxZ=cMaxZ;
-                    if(c.octantUniform&&level<3){
-                        int px0=ox+x0,px1=ox+x1,py0=oy+y0,py1=oy+y1,pz0=oz+z0,pz1=oz+z1;
-                        nextDirty.add(new DirtyChild(parentKey,null,px0,py0,pz0,px1,py1,pz1,true,c.uniformValue,false));
-                    }else{
-                        nextDirty.add(new DirtyChild(parentKey,null,cMinX,cMinY,cMinZ,cMaxX,cMaxY,cMaxZ,false,0,false));
-                    }
+            var groups=new Long2ObjectLinkedOpenHashMap<ArrayList<DirtyChild>>(curDirty.size());
+            LinkedHashMap<LodNodeKey,ArrayList<DirtyChild>> unpackedGroups=null;
+            for(var d:curDirty){
+                if(d.packed!=LodNodeKey.UNPACKED){
+                    long pp=parentPacked(d.packed);
+                    var list=groups.get(pp);if(list==null){list=new ArrayList<>(4);groups.put(pp,list);}
+                    list.add(d);
+                }else{
+                    var pk=d.key.parent();
+                    if(unpackedGroups==null)unpackedGroups=new LinkedHashMap<>(4);
+                    unpackedGroups.computeIfAbsent(pk,k->new ArrayList<>(4)).add(d);
                 }
-                if(!parentChanged)continue;
-                channel.invalidate(parentKey);parentUpdates.increment();
-                if(!silent){changedAncestors.add(parentKey);hasChangedAncestors=true;}
-                if(fluidPeer!=null&&!fluidPeer.hasNode(parentKey)&&fluidPeer.hasNode(parentKey.parent())){
-                    var syn=outSynLow[level];if(syn==null)outSynLow[level]=syn=new ArrayList<>();
-                    syn.add(new DirtyChild(parentKey,null,pMinX,pMinY,pMinZ,pMaxX,pMaxY,pMaxZ,false,0,true));
+            }
+            var nextDirty=new ArrayList<DirtyChild>(groups.size()+(unpackedGroups==null?0:unpackedGroups.size()));
+            for(var it=groups.long2ObjectEntrySet().fastIterator();it.hasNext();){
+                var group=it.next();
+                propagateGroup(channel,level,levelZeroChild,childCellSize,trackDrops,fluidPeer,solidFallback,paletteFlags,silent,outSynLow,outSynUp,nextDirty,null,group.getLongKey(),group.getValue());
+            }
+            if(unpackedGroups!=null){
+                for(var group:unpackedGroups.entrySet()){
+                    var pk=group.getKey();
+                    propagateGroup(channel,level,levelZeroChild,childCellSize,trackDrops,fluidPeer,solidFallback,paletteFlags,silent,outSynLow,outSynUp,nextDirty,pk,pk.packed(),group.getValue());
                 }
             }
             curDirty=nextDirty;
         }
-        if(inSynLow!=null&&inSynLow[3]!=null&&!inSynLow[3].isEmpty())curDirty.addAll(inSynLow[3]);
         if(curDirty.isEmpty()){
-            if(inSynUp==null)return;
-            boolean anyUp=false;for(int l=4;l<=TOP;l++)if(inSynUp[l]!=null){anyUp=true;break;}
+            boolean anyUp=false;if(inSynUp!=null)for(int l=4;l<=TOP;l++)if(inSynUp[l]!=null&&!inSynUp[l].isEmpty()){anyUp=true;break;}
             if(!anyUp)return;
         }
-        var curUpper=new LinkedHashMap<LodNodeKey,long[]>(curDirty.size());
+        var curUpper=new Long2ObjectLinkedOpenHashMap<long[]>(Math.max(4,curDirty.size()));
+        LinkedHashMap<LodNodeKey,long[]> unpackedUpper=null;
         for(var d:curDirty){
-            var pKey=d.key.parent();
-            long[] bits=curUpper.computeIfAbsent(pKey,k->new long[64]);
-            int oct=(d.key.x()&1)|((d.key.z()&1)<<1)|((d.key.y()&1)<<2);
-            int octOff=oct<<3;
-            int x0=d.rx0>>1,x1=d.rx1>>1,y0=d.ry0>>1,y1=d.ry1>>1,z0=d.rz0>>1,z1=d.rz1>>1;
-            for(int y=y0;y<=y1;y++)for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){
-                int bit=x|(z<<3)|(y<<6);
-                bits[octOff+(bit>>>6)]|=1L<<(bit&63);
+            if(d.packed!=LodNodeKey.UNPACKED){
+                long pp=parentPacked(d.packed);
+                long[] bits=curUpper.get(pp);if(bits==null){bits=new long[64];curUpper.put(pp,bits);}
+                int octOff=packedOctant(d.packed)<<3;
+                int x0=d.rx0>>1,x1=d.rx1>>1,y0=d.ry0>>1,y1=d.ry1>>1,z0=d.rz0>>1,z1=d.rz1>>1;
+                for(int y=y0;y<=y1;y++)for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){
+                    int bit=x|(z<<3)|(y<<6);
+                    bits[octOff+(bit>>>6)]|=1L<<(bit&63);
+                }
+            }else{
+                var pk=d.key.parent();
+                if(unpackedUpper==null)unpackedUpper=new LinkedHashMap<>(4);
+                long[] bits=unpackedUpper.computeIfAbsent(pk,k->new long[64]);
+                int oct=(d.key.x()&1)|((d.key.z()&1)<<1)|((d.key.y()&1)<<2),octOff=oct<<3;
+                int x0=d.rx0>>1,x1=d.rx1>>1,y0=d.ry0>>1,y1=d.ry1>>1,z0=d.rz0>>1,z1=d.rz1>>1;
+                for(int y=y0;y<=y1;y++)for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){
+                    int bit=x|(z<<3)|(y<<6);
+                    bits[octOff+(bit>>>6)]|=1L<<(bit&63);
+                }
             }
         }
         for(int level=4;level<=TOP;level++){
             if(inSynUp!=null&&inSynUp[level]!=null){
                 for(var syn:inSynUp[level]){
-                    long[] bits=curUpper.computeIfAbsent(syn.grandKey,k->new long[64]);
-                    int octOff=syn.grandOct<<3;
-                    for(int w=0;w<8;w++)bits[octOff+w]|=syn.bits[w];
+                    if(syn.grandPacked!=LodNodeKey.UNPACKED){
+                        long[] bits=curUpper.get(syn.grandPacked);if(bits==null){bits=new long[64];curUpper.put(syn.grandPacked,bits);}
+                        int octOff=syn.grandOct<<3;for(int w=0;w<8;w++)bits[octOff+w]|=syn.bits[w];
+                    }else{
+                        if(unpackedUpper==null)unpackedUpper=new LinkedHashMap<>(4);
+                        long[] bits=unpackedUpper.computeIfAbsent(syn.grandKey,k->new long[64]);
+                        int octOff=syn.grandOct<<3;for(int w=0;w<8;w++)bits[octOff+w]|=syn.bits[w];
+                    }
                 }
             }
-            if(curUpper.isEmpty()){if(inSynUp==null)break;boolean more=false;for(int l=level+1;l<=TOP;l++)if(inSynUp[l]!=null){more=true;break;}if(!more)break;curUpper=new LinkedHashMap<>();continue;}
+            if(curUpper.isEmpty()&&(unpackedUpper==null||unpackedUpper.isEmpty())){
+                if(inSynUp==null)break;
+                boolean more=false;for(int l=level+1;l<=TOP;l++)if(inSynUp[l]!=null){more=true;break;}
+                if(!more)break;
+                curUpper=new Long2ObjectLinkedOpenHashMap<>();continue;
+            }
             int childCellSize=1<<(level-1);
-            var nextUpper=level<TOP?new LinkedHashMap<LodNodeKey,long[]>(curUpper.size()):null;
-            for(var group:curUpper.entrySet()){
-                var parentKey=group.getKey();long[] octBits=group.getValue();
-                int[] parent=channel.hotCells(parentKey,solidFallback);
-                byte[] parentDrops=trackDrops?channel.drops.get(parentKey):null;
+            var nextUpper=level<TOP?new Long2ObjectLinkedOpenHashMap<long[]>(Math.max(4,curUpper.size())):null;
+            LinkedHashMap<LodNodeKey,long[]> nextUnpacked=null;
+            for(var it=curUpper.long2ObjectEntrySet().fastIterator();it.hasNext();){
+                var group=it.next();
+                long parentPacked=group.getLongKey();long[] octBits=group.getValue();
+                int[] parent=channel.hotCells(null,parentPacked,solidFallback);
+                byte[] parentDrops=trackDrops?channel.lookupDrops(null,parentPacked):null;
                 boolean parentChanged=false;
-                LodNodeKey grandKey=nextUpper!=null?parentKey.parent():null;
-                int grandOct=nextUpper!=null?((parentKey.x()&1)|((parentKey.z()&1)<<1)|((parentKey.y()&1)<<2)):0;
+                long grandPacked=nextUpper!=null?parentPacked(parentPacked):LodNodeKey.UNPACKED;
+                int grandOct=nextUpper!=null?packedOctant(parentPacked):0;
                 int grandOff=grandOct<<3;long[] grandBits=null;
-                boolean trackSynGrand=outSynUp!=null&&grandKey!=null&&!fluidPeer.hasNode(parentKey)&&fluidPeer.hasNode(grandKey);
+                boolean trackSynGrand=outSynUp!=null&&grandPacked!=LodNodeKey.UNPACKED&&!fluidPeer.hasNode(null,parentPacked)&&fluidPeer.hasNode(null,grandPacked);
                 for(int o=0;o<8;o++){
                     int octOff=o<<3;
                     if((octBits[octOff]|octBits[octOff+1]|octBits[octOff+2]|octBits[octOff+3]
                             |octBits[octOff+4]|octBits[octOff+5]|octBits[octOff+6]|octBits[octOff+7])==0)continue;
-                    var childKey=new LodNodeKey(level-1,parentKey.x()*2+(o&1),parentKey.y()*2+(o>>>2),parentKey.z()*2+((o>>>1)&1));
-                    boolean fluidDryChild=solidFallback!=null&&!channel.hasNode(childKey);
+                    long childPacked=childPacked(parentPacked,o);
+                    boolean fluidDryChild=solidFallback!=null&&!channel.hasNode(null,childPacked);
                     int[] child;byte[] childDrops;
-                    if(fluidDryChild){child=solidFallback.readExistingCells(childKey,childScratch);childDrops=null;}
-                    else{child=channel.hotCells(childKey,solidFallback);channel.hot.get(parentKey);childDrops=trackDrops?channel.drops.get(childKey):null;}
+                    if(fluidDryChild){child=solidFallback.readExistingCells(null,childPacked,childScratch);childDrops=null;}
+                    else{child=channel.hotCells(null,childPacked,solidFallback);channel.touchHot(null,parentPacked);childDrops=trackDrops?channel.lookupDrops(null,childPacked):null;}
                     int ox=(o&1)*8,oy=(o>>>2)*8,oz=((o>>>1)&1)*8;
                     for(int w=0;w<8;w++){
                         long word=octBits[octOff+w];
@@ -497,20 +587,20 @@ public final class IdWorld {
                             int px=ox+lx,py=oy+ly,pz=oz+lz;
                             int at=px+(pz<<4)+(py<<8);
                             int cx=lx<<1,cy=ly<<1,cz=lz<<1;
-                            int value=fluidDryChild?emptyRepresentative(child,cx+cz*16+cy*256):representative(child,cx,cy,cz,0);
+                            int value=fluidDryChild?emptyRepresentative(child,cx+cz*16+cy*256):representative(child,cx,cy,cz,0,paletteFlags);
                             boolean diff=parent[at]!=value;
                             if(diff)parent[at]=value;
                             if(trackDrops){
-                                int drop=fluidDryChild?0:computeFluidDrop(value,child,childDrops,cx,cy,cz,childCellSize,false,channel.flag);
+                                int drop=fluidDryChild?0:computeFluidDrop(paletteFlags,value,child,childDrops,cx,cy,cz,childCellSize,false,channel.flag);
                                 if(drop!=0){
-                                    if(parentDrops==null){parentDrops=new byte[4096];channel.drops.put(parentKey,parentDrops);}
+                                    if(parentDrops==null){parentDrops=new byte[4096];channel.putDrops(null,parentPacked,parentDrops);}
                                     if((parentDrops[at]&255)!=drop){parentDrops[at]=(byte)drop;diff=true;}
                                 }else if(parentDrops!=null&&parentDrops[at]!=0){parentDrops[at]=0;diff=true;}
                             }
                             if(diff){
                                 parentChanged=true;
                                 if(nextUpper!=null){
-                                    if(grandBits==null)grandBits=nextUpper.computeIfAbsent(grandKey,k->new long[64]);
+                                    if(grandBits==null){grandBits=nextUpper.get(grandPacked);if(grandBits==null){grandBits=new long[64];nextUpper.put(grandPacked,grandBits);}}
                                     int gBit=(px>>>1)|((pz>>>1)<<3)|((py>>>1)<<6);
                                     grandBits[grandOff+(gBit>>>6)]|=1L<<(gBit&63);
                                 }
@@ -519,16 +609,265 @@ public final class IdWorld {
                     }
                 }
                 if(!parentChanged)continue;
-                channel.invalidate(parentKey);parentUpdates.increment();
-                if(!silent){changedAncestors.add(parentKey);hasChangedAncestors=true;}
+                channel.invalidate(null,parentPacked);parentUpdates.increment();
+                if(!silent){changedAncestors.add(unpackKey(parentPacked));hasChangedAncestors=true;}
                 if(trackSynGrand&&grandBits!=null){
                     var list=outSynUp[level+1];if(list==null)outSynUp[level+1]=list=new ArrayList<>();
-                    list.add(new SyntheticUpper(grandKey,grandOct,Arrays.copyOfRange(grandBits,grandOff,grandOff+8)));
+                    list.add(new SyntheticUpper(null,grandPacked,grandOct,Arrays.copyOfRange(grandBits,grandOff,grandOff+8)));
                 }
             }
-            curUpper=nextUpper;
+            if(unpackedUpper!=null){
+                for(var group:unpackedUpper.entrySet()){
+                    var parentKey=group.getKey();long parentPacked=parentKey.packed();long[] octBits=group.getValue();
+                    int[] parent=channel.hotCells(parentKey,parentPacked,solidFallback);
+                    byte[] parentDrops=trackDrops?channel.lookupDrops(parentKey,parentPacked):null;
+                    boolean parentChanged=false;
+                    LodNodeKey grandKey=level<TOP?parentKey.parent():null;long grandPacked=grandKey==null?LodNodeKey.UNPACKED:grandKey.packed();
+                    int grandOct=grandKey!=null?((parentKey.x()&1)|((parentKey.z()&1)<<1)|((parentKey.y()&1)<<2)):0;
+                    int grandOff=grandOct<<3;long[] grandBits=null;
+                    boolean trackSynGrand=outSynUp!=null&&grandKey!=null&&!fluidPeer.hasNode(parentKey,parentPacked)&&fluidPeer.hasNode(grandKey,grandPacked);
+                    for(int o=0;o<8;o++){
+                        int octOff=o<<3;
+                        if((octBits[octOff]|octBits[octOff+1]|octBits[octOff+2]|octBits[octOff+3]
+                                |octBits[octOff+4]|octBits[octOff+5]|octBits[octOff+6]|octBits[octOff+7])==0)continue;
+                        var childKey=new LodNodeKey(level-1,parentKey.x()*2+(o&1),parentKey.y()*2+(o>>>2),parentKey.z()*2+((o>>>1)&1));
+                        long childPacked=childKey.packed();
+                        boolean fluidDryChild=solidFallback!=null&&!channel.hasNode(childKey,childPacked);
+                        int[] child;byte[] childDrops;
+                        if(fluidDryChild){child=solidFallback.readExistingCells(childKey,childPacked,childScratch);childDrops=null;}
+                        else{child=channel.hotCells(childKey,childPacked,solidFallback);channel.touchHot(parentKey,parentPacked);childDrops=trackDrops?channel.lookupDrops(childKey,childPacked):null;}
+                        int ox=(o&1)*8,oy=(o>>>2)*8,oz=((o>>>1)&1)*8;
+                        for(int w=0;w<8;w++){
+                            long word=octBits[octOff+w];
+                            while(word!=0){
+                                int tz=Long.numberOfTrailingZeros(word);word&=word-1;
+                                int local=(w<<6)|tz,lx=local&7,lz=(local>>>3)&7,ly=local>>>6;
+                                int px=ox+lx,py=oy+ly,pz=oz+lz,at=px+(pz<<4)+(py<<8),cx=lx<<1,cy=ly<<1,cz=lz<<1;
+                                int value=fluidDryChild?emptyRepresentative(child,cx+cz*16+cy*256):representative(child,cx,cy,cz,0,paletteFlags);
+                                boolean diff=parent[at]!=value;
+                                if(diff)parent[at]=value;
+                                if(trackDrops){
+                                    int drop=fluidDryChild?0:computeFluidDrop(paletteFlags,value,child,childDrops,cx,cy,cz,childCellSize,false,channel.flag);
+                                    if(drop!=0){
+                                        if(parentDrops==null){parentDrops=new byte[4096];channel.putDrops(parentKey,parentPacked,parentDrops);}
+                                        if((parentDrops[at]&255)!=drop){parentDrops[at]=(byte)drop;diff=true;}
+                                    }else if(parentDrops!=null&&parentDrops[at]!=0){parentDrops[at]=0;diff=true;}
+                                }
+                                if(diff){
+                                    parentChanged=true;
+                                    if(level<TOP){
+                                        if(grandPacked!=LodNodeKey.UNPACKED){
+                                            if(grandBits==null){grandBits=nextUpper.get(grandPacked);if(grandBits==null){grandBits=new long[64];nextUpper.put(grandPacked,grandBits);}}
+                                        }else{
+                                            if(nextUnpacked==null)nextUnpacked=new LinkedHashMap<>(4);
+                                            if(grandBits==null)grandBits=nextUnpacked.computeIfAbsent(grandKey,k->new long[64]);
+                                        }
+                                        int gBit=(px>>>1)|((pz>>>1)<<3)|((py>>>1)<<6);
+                                        grandBits[grandOff+(gBit>>>6)]|=1L<<(gBit&63);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if(!parentChanged)continue;
+                    channel.invalidate(parentKey,parentPacked);parentUpdates.increment();
+                    if(!silent){changedAncestors.add(parentKey);hasChangedAncestors=true;}
+                    if(trackSynGrand&&grandBits!=null){
+                        var list=outSynUp[level+1];if(list==null)outSynUp[level+1]=list=new ArrayList<>();
+                        list.add(new SyntheticUpper(grandKey,grandPacked,grandOct,Arrays.copyOfRange(grandBits,grandOff,grandOff+8)));
+                    }
+                }
+            }
+            curUpper=nextUpper;unpackedUpper=nextUnpacked;
         }
     }
+
+    private void propagateGroup(Channel channel,int level,boolean levelZeroChild,int childCellSize,boolean trackDrops,
+                                Channel fluidPeer,Channel solidFallback,byte[] paletteFlags,boolean silent,
+                                ArrayList<DirtyChild>[] outSynLow,ArrayList<SyntheticUpper>[] outSynUp,ArrayList<DirtyChild> nextDirty,
+                                LodNodeKey parentKey,long parentPacked,ArrayList<DirtyChild> children){
+        int[] parent=channel.hotCells(parentKey,parentPacked,solidFallback);
+        byte[] parentDrops=trackDrops?channel.lookupDrops(parentKey,parentPacked):null;
+        boolean parentChanged=false;
+        int pMinX=16,pMinY=16,pMinZ=16,pMaxX=-1,pMaxY=-1,pMaxZ=-1;
+        for(var c:children){
+            int cxCoord=c.packed!=LodNodeKey.UNPACKED?packedX(c.packed):c.key.x();
+            int cyCoord=c.packed!=LodNodeKey.UNPACKED?packedY(c.packed):c.key.y();
+            int czCoord=c.packed!=LodNodeKey.UNPACKED?packedZ(c.packed):c.key.z();
+            int ox=(cxCoord&1)*8,oy=(cyCoord&1)*8,oz=(czCoord&1)*8;
+            int x0=c.rx0>>1,x1=c.rx1>>1,y0=c.ry0>>1,y1=c.ry1>>1,z0=c.rz0>>1,z1=c.rz1>>1;
+            int cMinX=16,cMinY=16,cMinZ=16,cMaxX=-1,cMaxY=-1,cMaxZ=-1;
+            if(c.octantUniform&&(c.rx0&1)==0&&(c.ry0&1)==0&&(c.rz0&1)==0&&(c.rx1&1)==1&&(c.ry1&1)==1&&(c.rz1&1)==1){
+                int val=c.uniformValue;
+                if(parentDrops==null){
+                    for(int y=y0;y<=y1;y++){
+                        int pyOff=(oy+y)*256;boolean yDiff=false;
+                        for(int z=z0;z<=z1;z++){
+                            int pRow=(oz+z)*16+pyOff+ox,rMinX=16,rMaxX=-1;
+                            for(int x=x0;x<=x1;x++){
+                                int at=pRow+x;
+                                if(parent[at]!=val){parent[at]=val;if(rMaxX<0)rMinX=ox+x;rMaxX=ox+x;}
+                            }
+                            if(rMaxX>=0){
+                                if(rMinX<cMinX)cMinX=rMinX;if(rMaxX>cMaxX)cMaxX=rMaxX;
+                                int pz=oz+z;if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
+                                yDiff=true;
+                            }
+                        }
+                        if(yDiff){int py=oy+y;if(cMaxY<0)cMinY=py;cMaxY=py;parentChanged=true;}
+                    }
+                }else{
+                    for(int y=y0;y<=y1;y++){
+                        int pyOff=(oy+y)*256;boolean yDiff=false;
+                        for(int z=z0;z<=z1;z++){
+                            int pRow=(oz+z)*16+pyOff+ox,rMinX=16,rMaxX=-1;
+                            for(int x=x0;x<=x1;x++){
+                                int at=pRow+x;
+                                if(parent[at]!=val||parentDrops[at]!=0){parent[at]=val;parentDrops[at]=0;if(rMaxX<0)rMinX=ox+x;rMaxX=ox+x;}
+                            }
+                            if(rMaxX>=0){
+                                if(rMinX<cMinX)cMinX=rMinX;if(rMaxX>cMaxX)cMaxX=rMaxX;
+                                int pz=oz+z;if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
+                                yDiff=true;
+                            }
+                        }
+                        if(yDiff){int py=oy+y;if(cMaxY<0)cMinY=py;cMaxY=py;parentChanged=true;}
+                    }
+                }
+            }else if(levelZeroChild&&c.noCandidate){
+                int[] child=c.l0Cells;
+                if(parentDrops==null){
+                    for(int y=y0;y<=y1;y++){
+                        int pyOff=(oy+y)*256,cyBase=(y*2)*256;boolean yDiff=false;
+                        for(int z=z0;z<=z1;z++){
+                            int pRow=(oz+z)*16+pyOff+ox,czBase=cyBase+(z*2)*16,rMinX=16,rMaxX=-1;
+                            for(int x=x0;x<=x1;x++){
+                                int at=pRow+x,v=emptyRepresentative(child,czBase+x*2);
+                                if(parent[at]!=v){parent[at]=v;if(rMaxX<0)rMinX=ox+x;rMaxX=ox+x;}
+                            }
+                            if(rMaxX>=0){
+                                if(rMinX<cMinX)cMinX=rMinX;if(rMaxX>cMaxX)cMaxX=rMaxX;
+                                int pz=oz+z;if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
+                                yDiff=true;
+                            }
+                        }
+                        if(yDiff){int py=oy+y;if(cMaxY<0)cMinY=py;cMaxY=py;parentChanged=true;}
+                    }
+                }else{
+                    for(int y=y0;y<=y1;y++){
+                        int pyOff=(oy+y)*256,cyBase=(y*2)*256;boolean yDiff=false;
+                        for(int z=z0;z<=z1;z++){
+                            int pRow=(oz+z)*16+pyOff+ox,czBase=cyBase+(z*2)*16,rMinX=16,rMaxX=-1;
+                            for(int x=x0;x<=x1;x++){
+                                int at=pRow+x,v=emptyRepresentative(child,czBase+x*2);
+                                if(parent[at]!=v||parentDrops[at]!=0){parent[at]=v;parentDrops[at]=0;if(rMaxX<0)rMinX=ox+x;rMaxX=ox+x;}
+                            }
+                            if(rMaxX>=0){
+                                if(rMinX<cMinX)cMinX=rMinX;if(rMaxX>cMaxX)cMaxX=rMaxX;
+                                int pz=oz+z;if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
+                                yDiff=true;
+                            }
+                        }
+                        if(yDiff){int py=oy+y;if(cMaxY<0)cMinY=py;cMaxY=py;parentChanged=true;}
+                    }
+                }
+            }else{
+                boolean fluidDryChild=!levelZeroChild&&solidFallback!=null&&!channel.hasNode(c.key,c.packed);
+                int[] child;byte[] childDrops;
+                if(levelZeroChild){child=c.l0Cells;childDrops=null;}
+                else if(fluidDryChild){child=solidFallback.readExistingCells(c.key,c.packed,childScratch);childDrops=null;}
+                else{child=channel.hotCells(c.key,c.packed,solidFallback);channel.touchHot(parentKey,parentPacked);childDrops=trackDrops?channel.lookupDrops(c.key,c.packed):null;}
+                if(fluidDryChild){
+                    for(int y=y0;y<=y1;y++){
+                        int pyOff=(oy+y)*256,cyBase=(y*2)*256;boolean yDiff=false;
+                        for(int z=z0;z<=z1;z++){
+                            int pRow=(oz+z)*16+pyOff+ox,czBase=cyBase+(z*2)*16,rMinX=16,rMaxX=-1;
+                            for(int x=x0;x<=x1;x++){
+                                int at=pRow+x,v=emptyRepresentative(child,czBase+x*2);
+                                if(parent[at]!=v||(parentDrops!=null&&parentDrops[at]!=0)){
+                                    parent[at]=v;if(parentDrops!=null)parentDrops[at]=0;
+                                    if(rMaxX<0)rMinX=ox+x;rMaxX=ox+x;
+                                }
+                            }
+                            if(rMaxX>=0){
+                                if(rMinX<cMinX)cMinX=rMinX;if(rMaxX>cMaxX)cMaxX=rMaxX;
+                                int pz=oz+z;if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
+                                yDiff=true;
+                            }
+                        }
+                        if(yDiff){int py=oy+y;if(cMaxY<0)cMinY=py;cMaxY=py;parentChanged=true;}
+                    }
+                }else{
+                    int flag=levelZeroChild?channel.flag:0;
+                    for(int y=y0;y<=y1;y++){
+                        int pyOff=(oy+y)*256,cyBase=(y*2)*256;boolean yDiff=false;
+                        for(int z=z0;z<=z1;z++){
+                            int pRow=(oz+z)*16+pyOff+ox,czBase=cyBase+(z*2)*16,rMinX=16,rMaxX=-1;
+                            for(int x=x0;x<=x1;x++){
+                                int at=pRow+x,cx=x*2,cy=y*2,cz=z*2;
+                                int value=representative(child,cx,cy,cz,flag,paletteFlags);
+                                boolean diff=parent[at]!=value;
+                                if(diff)parent[at]=value;
+                                if(trackDrops){
+                                    int drop=computeFluidDrop(paletteFlags,value,child,childDrops,cx,cy,cz,childCellSize,levelZeroChild,channel.flag);
+                                    if(drop!=0){
+                                        if(parentDrops==null){parentDrops=new byte[4096];channel.putDrops(parentKey,parentPacked,parentDrops);}
+                                        if((parentDrops[at]&255)!=drop){parentDrops[at]=(byte)drop;diff=true;}
+                                    }else if(parentDrops!=null&&parentDrops[at]!=0){parentDrops[at]=0;diff=true;}
+                                }
+                                if(diff){if(rMaxX<0)rMinX=ox+x;rMaxX=ox+x;}
+                            }
+                            if(rMaxX>=0){
+                                if(rMinX<cMinX)cMinX=rMinX;if(rMaxX>cMaxX)cMaxX=rMaxX;
+                                int pz=oz+z;if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
+                                yDiff=true;
+                            }
+                        }
+                        if(yDiff){int py=oy+y;if(cMaxY<0)cMinY=py;cMaxY=py;parentChanged=true;}
+                    }
+                }
+            }
+            if(cMaxX<0)continue;
+            if(cMinX<pMinX)pMinX=cMinX;if(cMaxX>pMaxX)pMaxX=cMaxX;
+            if(cMinY<pMinY)pMinY=cMinY;if(cMaxY>pMaxY)pMaxY=cMaxY;
+            if(cMinZ<pMinZ)pMinZ=cMinZ;if(cMaxZ>pMaxZ)pMaxZ=cMaxZ;
+            if(parentKey==null&&parentPacked==LodNodeKey.UNPACKED)throw new IllegalStateException("Missing parent key");
+            if(c.octantUniform&&level<3){
+                int px0=ox+x0,px1=ox+x1,py0=oy+y0,py1=oy+y1,pz0=oz+z0,pz1=oz+z1;
+                nextDirty.add(new DirtyChild(parentKey,parentPacked,null,px0,py0,pz0,px1,py1,pz1,true,c.uniformValue,false));
+            }else{
+                nextDirty.add(new DirtyChild(parentKey,parentPacked,null,cMinX,cMinY,cMinZ,cMaxX,cMaxY,cMaxZ,false,0,false));
+            }
+        }
+        if(!parentChanged)return;
+        channel.invalidate(parentKey,parentPacked);parentUpdates.increment();
+        if(!silent){
+            if(parentKey==null)parentKey=unpackKey(parentPacked);
+            changedAncestors.add(parentKey);hasChangedAncestors=true;
+        }
+        if(fluidPeer!=null&&!fluidPeer.hasNode(parentKey,parentPacked)){
+            long gp=parentPacked!=LodNodeKey.UNPACKED?parentPacked(parentPacked):LodNodeKey.UNPACKED;
+            LodNodeKey gk=gp!=LodNodeKey.UNPACKED?null:(parentKey!=null?parentKey.parent():unpackKey(parentPacked).parent());
+            if(fluidPeer.hasNode(gk,gp)){
+                if(level<3){
+                    var syn=outSynLow[level];if(syn==null)outSynLow[level]=syn=new ArrayList<>();
+                    syn.add(new DirtyChild(parentKey,parentPacked,null,pMinX,pMinY,pMinZ,pMaxX,pMaxY,pMaxZ,false,0,true));
+                }else{
+                    var pKey=parentKey!=null?parentKey:unpackKey(parentPacked);
+                    long[] bits=new long[8];
+                    int x0=pMinX>>1,x1=pMaxX>>1,y0=pMinY>>1,y1=pMaxY>>1,z0=pMinZ>>1,z1=pMaxZ>>1;
+                    for(int y=y0;y<=y1;y++)for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){
+                        int bit=x|(z<<3)|(y<<6);bits[bit>>>6]|=1L<<(bit&63);
+                    }
+                    int oct=(pKey.x()&1)|((pKey.z()&1)<<1)|((pKey.y()&1)<<2);
+                    long grandPacked=pKey.parent().packed();
+                    var list=outSynUp[4];if(list==null)outSynUp[4]=list=new ArrayList<>();
+                    list.add(new SyntheticUpper(grandPacked==LodNodeKey.UNPACKED?pKey.parent():null,grandPacked,oct,bits));
+                }
+            }
+        }
+    }
+
     private static long uniformHash(int value){
         long h=0x9E3779B97F4A7C15L;
         for(int i=0;i<IdNode.CELLS;i++){h^=value;h*=0xBF58476D1CE4E5B9L;h^=h>>>31;}
@@ -539,6 +878,14 @@ public final class IdWorld {
                 v4=child[base+256],v5=child[base+257],v6=child[base+272],v7=child[base+273];
         if(v0==v1&&v0==v2&&v0==v3&&v0==v4&&v0==v5&&v0==v6&&v0==v7)
             return v0==IdNode.UNKNOWN?IdNode.UNKNOWN:(EMPTY_STATE<<8|(v0&255));
+        if(v0!=IdNode.UNKNOWN&&v1!=IdNode.UNKNOWN&&v2!=IdNode.UNKNOWN&&v3!=IdNode.UNKNOWN
+                &&v4!=IdNode.UNKNOWN&&v5!=IdNode.UNKNOWN&&v6!=IdNode.UNKNOWN&&v7!=IdNode.UNKNOWN){
+            int b0=Math.max(Math.max(v0&15,v1&15),Math.max(v2&15,v3&15));
+            int b1=Math.max(Math.max(v4&15,v5&15),Math.max(v6&15,v7&15));
+            int s0=Math.max(Math.max(v0&0xF0,v1&0xF0),Math.max(v2&0xF0,v3&0xF0));
+            int s1=Math.max(Math.max(v4&0xF0,v5&0xF0),Math.max(v6&0xF0,v7&0xF0));
+            return (EMPTY_STATE<<8)|Math.max(b0,b1)|Math.max(s0,s1);
+        }
         int l=-1;
         if(v0!=IdNode.UNKNOWN)l=v0&255;
         if(v1!=IdNode.UNKNOWN)l=l<0?(v1&255):nibbleMax(l,v1&255);
@@ -563,52 +910,85 @@ public final class IdWorld {
      * Light is the nibble-wise maximum over candidates, or over all known children for an empty cell.
      */
     int representative(int[] child,int x,int y,int z,int classFlag){
+        return representative(child,x,y,z,classFlag,palette.flagsSnapshot());
+    }
+    private int representative(int[] child,int x,int y,int z,int classFlag,byte[] paletteFlags){
         int base=x+z*16+y*256;
         int v0=child[base],v1=child[base+1],v2=child[base+16],v3=child[base+17],
                 v4=child[base+256],v5=child[base+257],v6=child[base+272],v7=child[base+273];
         if(v0==v1&&v0==v2&&v0==v3&&v0==v4&&v0==v5&&v0==v6&&v0==v7){
-            // Eight identical children: the vote below returns that value, or that light as empty.
-            if(v0==IdNode.UNKNOWN||classFlag==0||(palette.flags(v0>>>8)&classFlag)!=0)return v0;
-            return EMPTY_STATE<<8|v0&255;
+            if(v0==IdNode.UNKNOWN||classFlag==0)return v0;
+            int st=v0>>>8;int fl=st<paletteFlags.length?paletteFlags[st]:0;
+            return (fl&classFlag)!=0?v0:(EMPTY_STATE<<8|(v0&255));
+        }
+        int st0=v0>>>8;
+        if(v0!=IdNode.UNKNOWN&&st0!=0xFFFFFF&&(((v0^v1)|(v0^v2)|(v0^v3)|(v0^v4)|(v0^v5)|(v0^v6)|(v0^v7))>>>8)==0){
+            int b0=Math.max(Math.max(v0&15,v1&15),Math.max(v2&15,v3&15));
+            int b1=Math.max(Math.max(v4&15,v5&15),Math.max(v6&15,v7&15));
+            int s0=Math.max(Math.max(v0&0xF0,v1&0xF0),Math.max(v2&0xF0,v3&0xF0));
+            int s1=Math.max(Math.max(v4&0xF0,v5&0xF0),Math.max(v6&0xF0,v7&0xF0));
+            int light=Math.max(b0,b1)|Math.max(s0,s1);
+            if(classFlag==0)return (st0<<8)|light;
+            int fl=st0<paletteFlags.length?paletteFlags[st0]:0;
+            return ((fl&classFlag)!=0?(st0<<8):(EMPTY_STATE<<8))|light;
         }
         int[] raw=this.rawSamples,samples=this.samples;
         raw[0]=v0;raw[1]=v1;raw[2]=v2;raw[3]=v3;raw[4]=v4;raw[5]=v5;raw[6]=v6;raw[7]=v7;
         int known=0,occupied=0,lightMax=0,knownLight=0,ys=0;
         int lastState=Integer.MIN_VALUE;boolean lastCand=false;
+        int firstCandState=-1;boolean oneCandState=true;
         for(int k=0;k<8;k++){
             int value=raw[k];
             if(value==IdNode.UNKNOWN)continue;
-            known++;knownLight=nibbleMax(knownLight,value&255);
+            known++;int vl=value&255;knownLight=nibbleMax(knownLight,vl);
             int state=value>>>8;
             boolean candidate;
             if(state==lastState)candidate=lastCand;
             else{
                 lastState=state;
-                candidate=classFlag!=0?(palette.flags(state)&classFlag)!=0:state!=EMPTY_STATE;
+                candidate=classFlag!=0?(state<paletteFlags.length&&(paletteFlags[state]&classFlag)!=0):state!=EMPTY_STATE;
                 lastCand=candidate;
             }
             if(!candidate)continue;
+            if(occupied==0)firstCandState=state;
+            else if(state!=firstCandState)oneCandState=false;
             samples[occupied]=value;ys|=(k>>>2)<<occupied;occupied++;
-            lightMax=nibbleMax(lightMax,value&255);
+            if(!LIGHT_ALL)lightMax=nibbleMax(lightMax,vl);
         }
         if(known==0)return IdNode.UNKNOWN;
         if(occupied==0)return EMPTY_STATE<<8|knownLight;
         int light=LIGHT_ALL?knownLight:lightMax;
-        if(occupied==1)return (samples[0]>>>8)<<8|light;
+        if(oneCandState)return (firstCandState<<8)|light;
         if(occupied==2){
-            int st0=samples[0]>>>8,st1=samples[1]>>>8;
-            return ((st0!=st1&&(ys&3)==2)?st1:st0)<<8|light;
+            int st1=samples[1]>>>8;
+            return ((ys&3)==2?st1:firstCandState)<<8|light;
         }
-        int best=0,bestCount=-1;
-        for(int a=0;a<occupied;a++){
-            int state=samples[a]>>>8,count=0;for(int b=0;b<occupied;b++)if(samples[b]>>>8==state)count++;
-            if(count>bestCount||count==bestCount&&((ys>>>a)&1)>((ys>>>best)&1)){best=a;bestCount=count;}
+        int firstSt=samples[0]>>>8;
+        raw[0]=firstSt;
+        int uniq=1;
+        samples[0]=(1<<5)|((ys&1)!=0?15:7);
+        for(int a=1;a<occupied;a++){
+            int st=samples[a]>>>8,top=(ys>>>a)&1;
+            int hit=-1;
+            for(int u=0;u<uniq;u++)if(raw[u]==st){hit=u;break;}
+            if(hit>=0){
+                int sc=samples[hit]+(1<<5);
+                if(top!=0&&(sc&31)<8)sc=(sc&~31)|(15-a);
+                samples[hit]=sc;
+            }else{
+                raw[uniq]=st;
+                samples[uniq]=(1<<5)|(top!=0?(15-a):(7-a));
+                uniq++;
+            }
         }
-        // Light is every known child's maximum, air included: an opaque block's own light is zero, so a surface cell
-        // would otherwise be dark (coarse faces take it where no neighbour lights them).
-        return (samples[best]>>>8)<<8|light;
+        int bestState=raw[0],bestScore=samples[0];
+        for(int u=1;u<uniq;u++){
+            int sc=samples[u];
+            if(sc>bestScore){bestScore=sc;bestState=raw[u];}
+        }
+        return (bestState<<8)|light;
     }
-    private final int[] samples=new int[8],rawSamples=new int[8];
+
     /** farfield.idLightAll (default true): occupied ancestor cells take all known children's light, not only candidates'. */
     static final boolean LIGHT_ALL=!"false".equalsIgnoreCase(System.getProperty("farfield.idLightAll"));
     /** farfield.idVirtualFluid (default true with LIGHT_ALL): skips storing non-fluid ancestors separately in FLUID. */
@@ -616,88 +996,90 @@ public final class IdWorld {
     private static int nibbleMax(int a,int b){return Math.max(a&15,b&15)|Math.max(a>>>4,b>>>4)<<4;}
 
     /** The section at L0 (its cells), or null when not held. */
-    public Section section(LodNodeKey key){lock.lock();try{return levelZero.get(key);}finally{lock.unlock();}}
+    public Section section(LodNodeKey key){
+        long packed=key.packed();lock.lock();
+        try{return packed!=LodNodeKey.UNPACKED?levelZero.get(packed):(unpackedLevelZero==null?null:unpackedLevelZero.get(key));}
+        finally{lock.unlock();}
+    }
     /** Coarse fluid top-drop offsets in blocks (0..cellSize-1) when any exposed fluid surface lies below a coarse cell top; null otherwise. */
     public byte[] fluidDrops(LodNodeKey key){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section; fluid drops are zero");
-        lock.lock();try{byte[] d=channels[FLUID].drops.get(key);return d==null?null:d.clone();}finally{lock.unlock();}
+        long packed=key.packed();lock.lock();
+        try{byte[] d=channels[FLUID].lookupDrops(key,packed);return d==null?null:d.clone();}
+        finally{lock.unlock();}
     }
-    private boolean isFluidCandidate(int cell,boolean levelZeroChild,int classFlag){
+    private static boolean isFluidCandidate(byte[] paletteFlags,int cell,boolean levelZeroChild,int classFlag){
         if(cell==IdNode.UNKNOWN)return false;
         int state=cell>>>8;if(state==EMPTY_STATE)return false;
-        return !levelZeroChild||(palette.flags(state)&classFlag)!=0;
+        return !levelZeroChild||(state<paletteFlags.length&&(paletteFlags[state]&classFlag)!=0);
     }
-    private final int[] dropSamples=new int[4];
-    private int computeFluidDrop(int value,int[] child,byte[] childDrops,int cx,int cy,int cz,int childCellSize,boolean levelZeroChild,int classFlag){
-        return (value==IdNode.UNKNOWN||(value>>>8)==EMPTY_STATE)?0:fluidTopDrop(child,childDrops,cx,cy,cz,childCellSize,levelZeroChild,classFlag);
+    private int computeFluidDrop(byte[] paletteFlags,int value,int[] child,byte[] childDrops,int cx,int cy,int cz,int childCellSize,boolean levelZeroChild,int classFlag){
+        return (value==IdNode.UNKNOWN||(value>>>8)==EMPTY_STATE)?0:fluidTopDrop(paletteFlags,child,childDrops,cx,cy,cz,childCellSize,levelZeroChild,classFlag);
     }
-    private int fluidTopDrop(int[] child,byte[] childDrops,int x,int y,int z,int childCellSize,boolean levelZeroChild,int classFlag){
-        int[] colDrops=this.dropSamples;int count=0;
+    private int fluidTopDrop(byte[] paletteFlags,int[] child,byte[] childDrops,int x,int y,int z,int childCellSize,boolean levelZeroChild,int classFlag){
+        int count=0;
         for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++){
-            int upperIdx=x+dx+(z+dz)*16+(y+1)*256;
-            int lowerIdx=upperIdx-256;
-            if(isFluidCandidate(child[upperIdx],levelZeroChild,classFlag)){
-                colDrops[count++]=childDrops==null?0:Byte.toUnsignedInt(childDrops[upperIdx]);
-            }else if(isFluidCandidate(child[lowerIdx],levelZeroChild,classFlag)){
-                colDrops[count++]=childCellSize+(childDrops==null?0:Byte.toUnsignedInt(childDrops[lowerIdx]));
+            int upper=x+dx+(z+dz)*16+(y+1)*256,lower=upper-256;
+            if(isFluidCandidate(paletteFlags,child[upper],levelZeroChild,classFlag)){
+                dropSamples[count++]=childDrops==null?0:Byte.toUnsignedInt(childDrops[upper]);
+            }else if(isFluidCandidate(paletteFlags,child[lower],levelZeroChild,classFlag)){
+                dropSamples[count++]=childCellSize+(childDrops==null?0:Byte.toUnsignedInt(childDrops[lower]));
             }
         }
-        return dev.farfield.lod.VoxelTile.selectMajorityDrop(colDrops,count);
+        return dev.farfield.lod.VoxelTile.selectMajorityDrop(dropSamples,count);
     }
-    private IdNode readChannelNode(LodNodeKey key,int ch){
-        IdNode node=channels[ch].node(key);
+    private IdNode readChannelNode(LodNodeKey key,long packed,int ch){
+        IdNode node=channels[ch].node(key,packed);
         if(node!=null||ch==SOLID||!VIRTUAL_EMPTY_FLUID)return node;
-        IdNode solid=channels[SOLID].node(key);
+        IdNode solid=channels[SOLID].node(key,packed);
         return solid==null?null:solid.asEmptyChannel(EMPTY_STATE);
     }
     /** An ancestor's channel node, compact; null when never written. */
     public IdNode node(LodNodeKey key,int channel){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section; use section()");
-        lock.lock();try{return readChannelNode(key,channel);}finally{lock.unlock();}
+        long packed=key.packed();lock.lock();
+        try{return readChannelNode(key,packed,channel);}finally{lock.unlock();}
     }
-    /** Self and six face-adjacent nodes for both channels (0..6 SOLID, 7..13 FLUID) under one lock. */
+    /** Self and six face-adjacent nodes for both channels (0..6 SOLID, 7..13 FLUID). */
     public IdNode[] nodesAround(LodNodeKey key){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section; use section()");
-        var out=new IdNode[14];
+        var out=new IdNode[14];int lvl=key.level(),x=key.x(),y=key.y(),z=key.z();
+        long p=key.packed();
         lock.lock();
         try{
-            out[0]=channels[SOLID].node(key);
-            out[7]=readChannelNode(key,FLUID);
-            int lvl=key.level(),x=key.x(),y=key.y(),z=key.z();
+            out[0]=channels[SOLID].node(key,p);out[7]=readChannelNode(key,p,FLUID);
             for(int f=0;f<6;f++){
                 int axis=f>>>1,step=(f&1)==0?-1:1;
                 var at=new LodNodeKey(lvl,x+(axis==0?step:0),y+(axis==1?step:0),z+(axis==2?step:0));
-                out[1+f]=channels[SOLID].node(at);
-                out[8+f]=readChannelNode(at,FLUID);
+                long ap=at.packed();
+                out[1+f]=channels[SOLID].node(at,ap);out[8+f]=readChannelNode(at,ap,FLUID);
             }
             return out;
         }finally{lock.unlock();}
     }
-    /**
-     * Whether ancestor {@code key} has no unknown cell inside the dimension [minY, minY+height) in either channel, i.e.
-     * every section below it that the dimension holds has been inserted. False for a node never written.
-     */
+    /** Whether ancestor {@code key} has no unknown cell inside [minY, minY+height) in either channel. */
     public boolean complete(LodNodeKey key,int minY,int height){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
-        lock.lock();try{return completeLocked(key,minY,height);}finally{lock.unlock();}
+        long packed=key.packed();lock.lock();
+        try{return completeLocked(key,packed,minY,height);}finally{lock.unlock();}
     }
-    /** Batch {@link #complete} under a single lock; returns only keys complete inside [minY, minY+height). */
+    /** Calls {@link #complete} for every key under one lock. */
     public java.util.List<LodNodeKey> filterComplete(java.util.Collection<LodNodeKey> keys,int minY,int height){
-        var out=new java.util.ArrayList<LodNodeKey>(keys.size());
+        var out=new ArrayList<LodNodeKey>(keys.size());
         lock.lock();
-        try{for(var key:keys)if(key.level()>0&&completeLocked(key,minY,height))out.add(key);return out;}
+        try{for(var key:keys)if(key.level()>0&&completeLocked(key,key.packed(),minY,height))out.add(key);return out;}
         finally{lock.unlock();}
     }
     /** True when both channels have no unknown cell inside [minY, minY+height) and every cell inside is {@link #EMPTY_STATE}. */
     public boolean isEmptyComplete(LodNodeKey key,int minY,int height){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
-        int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
-        lock.lock();
+        long packed=key.packed();lock.lock();
         try{
+            int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
             for(int ch=0;ch<=1;ch++){
                 Channel channel=channels[ch];
-                int[] hotCells=channel.hot.get(key);
-                IdNode node=hotCells!=null?null:channel.ancestors.get(key);
+                int[] hotCells=channel.lookupHot(key,packed);
+                IdNode node=hotCells!=null?null:channel.lookupAncestor(key,packed);
                 if(hotCells==null&&node==null){if(ch==FLUID&&VIRTUAL_EMPTY_FLUID)continue;return false;}
                 if(node!=null&&node.uniformState(EMPTY_STATE))continue;
                 if(node!=null&&!node.onlyEmptyOrUnknown(EMPTY_STATE))return false;
@@ -711,14 +1093,15 @@ public final class IdWorld {
             return true;
         }finally{lock.unlock();}
     }
-    private boolean completeLocked(LodNodeKey key,int minY,int height){
+    private boolean completeLocked(LodNodeKey key,long packed,int minY,int height){
+        int level=key!=null?key.level():packedLevel(packed),ky=key!=null?key.y():packedY(packed);
+        int cellSize=1<<level;long originY=(long)ky*16*cellSize;
         for(int ch=0;ch<=1;ch++){
             Channel channel=channels[ch];
-            int[] hotCells=channel.hot.get(key);
-            IdNode node=hotCells!=null?null:channel.ancestors.get(key);
+            int[] hotCells=channel.lookupHot(key,packed);
+            IdNode node=hotCells!=null?null:channel.lookupAncestor(key,packed);
             if(hotCells==null&&node==null){if(ch==FLUID&&VIRTUAL_EMPTY_FLUID)continue;return false;}
             if(node!=null&&!node.hasUnknown())continue;
-            int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
             for(int y=0;y<16;y++){
                 long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
                 if(top<=minY||bottom>=(long)minY+height)continue;
@@ -730,11 +1113,14 @@ public final class IdWorld {
     }
     /** L0 as a compact node, or the solid channel above it. */
     public IdNode node(LodNodeKey key){
-        lock.lock();
-        try{
-            if(key.level()==0){var section=levelZero.get(key);if(section==null)return null;var existing=section.node();return existing!=null?existing:IdNode.of(section.cells());}
-            return channels[SOLID].node(key);
-        }finally{lock.unlock();}
+        if(key.level()==0){
+            long packed=key.packed();lock.lock();
+            try{
+                var section=packed!=LodNodeKey.UNPACKED?levelZero.get(packed):(unpackedLevelZero==null?null:unpackedLevelZero.get(key));
+                if(section==null)return null;var existing=section.node();return existing!=null?existing:IdNode.of(section.cells());
+            }finally{lock.unlock();}
+        }
+        return node(key,SOLID);
     }
     public int[] noiseBiomes(LodNodeKey key){
         int[] noise=noiseBiomes.get(key);if(noise==null)return null;
@@ -747,12 +1133,8 @@ public final class IdWorld {
     public int noiseBiome(LodNodeKey key,int index){
         int[] noise=noiseBiomes.get(key);return noise==null?-1:noise[noise.length==1?0:index];
     }
-    /**
-     * Noise biome IDs (-1 unknown) of the quarts x in [qx0, qx0+nx), z in [qz0, qz0+nz) at each quart Y of {@code qys},
-     * into out[x + z*nx + i*nx*nz]: {@link #noiseBiome} for a block of quarts in one pass.
-     */
+    /** Noise biome IDs (-1 unknown) of the quarts x in [qx0, qx0+nx), z in [qz0, qz0+nz) at each quart Y of {@code qys}. */
     public void noiseBiomes(int qx0,int qz0,int[] qys,int nx,int nz,int[] out){
-        // Each section is looked up once per call: rows re-enter the sections the previous row crossed.
         int sections=0;int[] sx=new int[8],sy=new int[8],sz=new int[8];int[][] found=new int[8][];
         int[] noise=null;int lastX=Integer.MIN_VALUE,lastY=0,lastZ=0;
         for(int i=0;i<qys.length;i++){int qy=qys[i];
@@ -764,7 +1146,7 @@ public final class IdWorld {
                     if(s<sections)noise=found[s];
                     else{
                         noise=noiseBiomes.get(new LodNodeKey(0,lastX,lastY,lastZ));
-                        if(sections==sx.length){sx=java.util.Arrays.copyOf(sx,sections*2);sy=java.util.Arrays.copyOf(sy,sections*2);sz=java.util.Arrays.copyOf(sz,sections*2);found=java.util.Arrays.copyOf(found,sections*2);}
+                        if(sections==sx.length){sx=Arrays.copyOf(sx,sections*2);sy=Arrays.copyOf(sy,sections*2);sz=Arrays.copyOf(sz,sections*2);found=Arrays.copyOf(found,sections*2);}
                         sx[sections]=lastX;sy[sections]=lastY;sz[sections]=lastZ;found[sections++]=noise;
                     }
                 }
@@ -781,24 +1163,29 @@ public final class IdWorld {
     public record DropEntry(LodNodeKey key,byte[] drops){}
     public record WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops){}
 
+    private static void snapshotChannel(Channel ch,List<NodeEntry> nodes,List<Map.Entry<LodNodeKey,int[]>> raw){
+        for(var it=ch.ancestors.long2ObjectEntrySet().fastIterator();it.hasNext();){var e=it.next();nodes.add(new NodeEntry(unpackKey(e.getLongKey()),e.getValue()));}
+        for(var it=ch.hot.long2ObjectEntrySet().fastIterator();it.hasNext();){var e=it.next();long k=e.getLongKey();if(!ch.ancestors.containsKey(k))raw.add(Map.entry(unpackKey(k),e.getValue().clone()));}
+        if(ch.unpackedAncestors!=null)for(var e:ch.unpackedAncestors.entrySet())nodes.add(new NodeEntry(e.getKey(),e.getValue()));
+        if(ch.unpackedHot!=null)for(var e:ch.unpackedHot.entrySet())if(ch.unpackedAncestors==null||!ch.unpackedAncestors.containsKey(e.getKey()))raw.add(Map.entry(e.getKey(),e.getValue().clone()));
+    }
+
     /** Snapshots L0 noise biomes and L1..TOP ancestors/drops cleanly with minimal lock time (hot packing runs off-lock). */
     public WarmData snapshotWarmData(){
         var solidNodes=new ArrayList<NodeEntry>();
         var fluidNodes=new ArrayList<NodeEntry>();
         var fluidDrops=new ArrayList<DropEntry>();
-        record RawHot(LodNodeKey key,int[] cells){}
-        var solidRaw=new ArrayList<RawHot>();
-        var fluidRaw=new ArrayList<RawHot>();
+        var solidRaw=new ArrayList<Map.Entry<LodNodeKey,int[]>>();
+        var fluidRaw=new ArrayList<Map.Entry<LodNodeKey,int[]>>();
         lock.lock();
         try{
-            for(var e:channels[SOLID].ancestors.entrySet())solidNodes.add(new NodeEntry(e.getKey(),e.getValue()));
-            for(var e:channels[SOLID].hot.entrySet())if(!channels[SOLID].ancestors.containsKey(e.getKey()))solidRaw.add(new RawHot(e.getKey(),e.getValue().clone()));
-            for(var e:channels[FLUID].ancestors.entrySet())fluidNodes.add(new NodeEntry(e.getKey(),e.getValue()));
-            for(var e:channels[FLUID].hot.entrySet())if(!channels[FLUID].ancestors.containsKey(e.getKey()))fluidRaw.add(new RawHot(e.getKey(),e.getValue().clone()));
-            for(var e:channels[FLUID].drops.entrySet())fluidDrops.add(new DropEntry(e.getKey(),e.getValue().clone()));
+            snapshotChannel(channels[SOLID],solidNodes,solidRaw);
+            snapshotChannel(channels[FLUID],fluidNodes,fluidRaw);
+            for(var it=channels[FLUID].drops.long2ObjectEntrySet().fastIterator();it.hasNext();){var e=it.next();fluidDrops.add(new DropEntry(unpackKey(e.getLongKey()),e.getValue().clone()));}
+            if(channels[FLUID].unpackedDrops!=null)for(var e:channels[FLUID].unpackedDrops.entrySet())fluidDrops.add(new DropEntry(e.getKey(),e.getValue().clone()));
         }finally{lock.unlock();}
-        for(var r:solidRaw)solidNodes.add(new NodeEntry(r.key(),IdNode.of(r.cells())));
-        for(var r:fluidRaw)fluidNodes.add(new NodeEntry(r.key(),IdNode.of(r.cells())));
+        for(var r:solidRaw)solidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
+        for(var r:fluidRaw)fluidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
         var noiseList=new ArrayList<NoiseEntry>(noiseBiomes.size());
         for(var e:noiseBiomes.entrySet())noiseList.add(new NoiseEntry(e.getKey(),e.getValue()));
         return new WarmData(noiseList,solidNodes,fluidNodes,fluidDrops);
@@ -809,15 +1196,9 @@ public final class IdWorld {
         for(var e:data.noiseBiomes())noiseBiomes.putIfAbsent(e.key(),e.noise());
         lock.lock();
         try{
-            for(var e:data.solidNodes()){
-                if(!channels[SOLID].hot.containsKey(e.key())&&channels[SOLID].ancestors.putIfAbsent(e.key(),e.node())==null)
-                    channels[SOLID].ancestorBytes+=e.node().bytes();
-            }
-            for(var e:data.fluidNodes()){
-                if(!channels[FLUID].hot.containsKey(e.key())&&channels[FLUID].ancestors.putIfAbsent(e.key(),e.node())==null)
-                    channels[FLUID].ancestorBytes+=e.node().bytes();
-            }
-            for(var e:data.fluidDrops())channels[FLUID].drops.putIfAbsent(e.key(),e.drops());
+            for(var e:data.solidNodes())channels[SOLID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
+            for(var e:data.fluidNodes())channels[FLUID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
+            for(var e:data.fluidDrops())channels[FLUID].putDropsIfAbsent(e.key(),e.key().packed(),e.drops());
         }finally{lock.unlock();}
     }
     /** Collects restored L0 and complete L1..TOP keys matching {@code filter} without hitting storage. */
@@ -825,10 +1206,17 @@ public final class IdWorld {
         for(var key:noiseBiomes.keySet())if(filter.test(key))l0Out.add(key);
         lock.lock();
         try{
-            for(var key:channels[SOLID].ancestors.keySet())
-                if(key.level()>0&&filter.test(key)&&completeLocked(key,minY,height))coarseOut.add(key);
-            for(var key:channels[SOLID].hot.keySet())
-                if(key.level()>0&&!channels[SOLID].ancestors.containsKey(key)&&filter.test(key)&&completeLocked(key,minY,height))coarseOut.add(key);
+            var solid=channels[SOLID];
+            for(LongIterator it=solid.ancestors.keySet().iterator();it.hasNext();){
+                long pk=it.nextLong();if(packedLevel(pk)<=0)continue;
+                var key=unpackKey(pk);if(filter.test(key)&&completeLocked(key,pk,minY,height))coarseOut.add(key);
+            }
+            for(LongIterator it=solid.hot.keySet().iterator();it.hasNext();){
+                long pk=it.nextLong();if(packedLevel(pk)<=0||solid.ancestors.containsKey(pk))continue;
+                var key=unpackKey(pk);if(filter.test(key)&&completeLocked(key,pk,minY,height))coarseOut.add(key);
+            }
+            if(solid.unpackedAncestors!=null)for(var key:solid.unpackedAncestors.keySet())if(key.level()>0&&filter.test(key)&&completeLocked(key,LodNodeKey.UNPACKED,minY,height))coarseOut.add(key);
+            if(solid.unpackedHot!=null)for(var key:solid.unpackedHot.keySet())if(key.level()>0&&(solid.unpackedAncestors==null||!solid.unpackedAncestors.containsKey(key))&&filter.test(key)&&completeLocked(key,LodNodeKey.UNPACKED,minY,height))coarseOut.add(key);
         }finally{lock.unlock();}
     }
     public boolean hasChanged(){return hasChangedAncestors;}
@@ -841,18 +1229,26 @@ public final class IdWorld {
         finally{lock.unlock();}
     }
     public int pendingChanged(){lock.lock();try{return changedAncestors.size();}finally{lock.unlock();}}
+    private static long channelNodeCount(Channel c){
+        long nodes=c.ancestors.size()+(c.unpackedAncestors==null?0:c.unpackedAncestors.size());
+        for(LongIterator it=c.hot.keySet().iterator();it.hasNext();)if(!c.ancestors.containsKey(it.nextLong()))nodes++;
+        if(c.unpackedHot!=null)for(var k:c.unpackedHot.keySet())if(c.unpackedAncestors==null||!c.unpackedAncestors.containsKey(k))nodes++;
+        return nodes;
+    }
+    private static long channelHotBytes(Channel c){
+        long hotCount=c.hot.size()+(c.unpackedHot==null?0:c.unpackedHot.size());
+        long dropsCount=c.drops.size()+(c.unpackedDrops==null?0:c.unpackedDrops.size());
+        return c.ancestorBytes+hotCount*16384L+dropsCount*4096L;
+    }
     public Map<String,Long> stats(){
         lock.lock();
         try{
             var out=new LinkedHashMap<String,Long>();
             out.put("idInserts",inserts.sum());out.put("idUnchanged",unchanged.sum());out.put("idParentUpdates",parentUpdates.sum());
             out.put("idInsertNanos",insertNanos.sum());out.put("idParentNanos",parentNanos.sum());out.put("idHotNanos",hotNanos.sum());
-            out.put("idEvicted",evicted.sum());out.put("idLevelZeroNodes",(long)levelZero.size());out.put("idLevelZeroBytes",levelZeroBytes);
+            out.put("idEvicted",evicted.sum());out.put("idLevelZeroNodes",(long)(levelZero.size()+(unpackedLevelZero==null?0:unpackedLevelZero.size())));out.put("idLevelZeroBytes",levelZeroBytes);
             long nodes=0,bytes=0;
-            for(var c:channels){
-                nodes+=c.ancestors.size();bytes+=c.ancestorBytes+c.hot.size()*16384L+c.drops.size()*4096L;
-                for(var k:c.hot.keySet())if(!c.ancestors.containsKey(k))nodes++;
-            }
+            for(var c:channels){nodes+=channelNodeCount(c);bytes+=channelHotBytes(c);}
             out.put("idAncestorNodes",nodes);out.put("idAncestorBytes",bytes);out.put("idStates",(long)palette.states());
             return out;
         }finally{lock.unlock();}

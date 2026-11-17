@@ -136,9 +136,11 @@ public final class NativeCaptureBuffer {
         public List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> encodeCores(boolean lite)throws java.io.IOException {
             if(!direct)throw new IllegalStateException("Expected direct core intake");
             var result=new ArrayList<dev.farfield.lod.facts.CoreSourceCodec.Encoded>(tickets.size());
+            boolean idOnly=lite&&dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()&&dev.farfield.lod.ids.IdSource.ENABLED;
             for(var ticket:tickets){
                 var core=held.get(ticket.key()).core;
-                result.add(lite?dev.farfield.lod.facts.CoreSourceCodec.encodeLite(core):dev.farfield.lod.facts.CoreSourceCodec.encode(core));
+                result.add(idOnly?dev.farfield.lod.facts.CoreSourceCodec.encodeIdOnly(core)
+                        :(lite?dev.farfield.lod.facts.CoreSourceCodec.encodeLite(core):dev.farfield.lod.facts.CoreSourceCodec.encode(core)));
             }
             return result;
         }

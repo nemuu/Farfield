@@ -21,19 +21,29 @@ public final class CoreSourceCodec {
         private final long sourceBytes;
         private final CoreSectionSource source;
         private final byte[] compressed;
-        private final String hash;
+        private volatile String hash;
+        private final long fastHash63;
         private Encoded(CoreSectionSource core,byte[] raw,byte[] compressed){
             key=core.key();minY=core.minY();height=core.height();rawBytes=raw.length;this.compressed=compressed;sourceBytes=core.estimatedBytes();source=core;
-            var checksum=new CRC32C();checksum.update(raw);crc=(int)checksum.getValue();hash=CoreSourceCodec.hash(raw);
+            var checksum=new CRC32C();checksum.update(raw);crc=(int)checksum.getValue();hash=CoreSourceCodec.hash(raw);fastHash63=0L;
         }
-        private Encoded(CoreSectionSource core,int rawBytes,String hash){
+        private Encoded(CoreSectionSource core,int rawBytes,String hash,long fastHash63){
             key=core.key();minY=core.minY();height=core.height();this.rawBytes=rawBytes;this.compressed=EMPTY_BYTES;this.sourceBytes=core.estimatedBytes();this.source=core;
-            this.crc=0;this.hash=hash;
+            this.crc=0;this.hash=hash;this.fastHash63=fastHash63;
         }
         public LodNodeKey key(){return key;}
         public int minY(){return minY;}
         public int height(){return height;}
-        public String hash(){return hash;}
+        public String hash(){
+            String h=hash;
+            if(h==null){
+                try{h=encodeLite(source).hash();}
+                catch(IOException error){throw new UncheckedIOException(error);}
+                hash=h;
+            }
+            return h;
+        }
+        public long fastHash63(){return fastHash63;}
         public long estimatedBytes(){return 256L+compressed.length;}
         public int storedBytes(){return compressed.length==0?0:28+compressed.length;}
         /** In-memory ownership of the encoded core (diagnostics; not part of the record). */
@@ -54,8 +64,12 @@ public final class CoreSourceCodec {
         try{
             core.write(state.out);state.out.flush();
             if(state.count<1||state.count>MAX_BYTES)throw new IOException("Core payload exceeds byte limit");
-            return new Encoded(core,state.count,state.finish());
+            return new Encoded(core,state.count,state.finish(),0L);
         }finally{state.digest.reset();}
+    }
+    /** ID-only encoding: skips SHA-256 serialization on workers and hashes structurally in-memory, computing SHA-256 lazily only if DB metadata exists. */
+    public static Encoded encodeIdOnly(CoreSectionSource core){
+        return new Encoded(core,1,null,(core.fastContentHash()>>>1)|1L);
     }
     private static final class DigestState extends OutputStream {
         final MessageDigest digest;

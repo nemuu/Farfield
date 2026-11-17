@@ -171,7 +171,7 @@ final class TerrainCache {
             error->FarField.LOGGER.warn("Cannot complete rebuildable geometry writeback",error));
     private final dev.farfield.client.cache.CheckpointWriteback checkpointWrites=new dev.farfield.client.cache.CheckpointWriteback(
             error->FarField.LOGGER.warn("Cannot save FarField working set directory",error));
-    private long nextCheckpointTick;
+    private long nextCheckpointTick,sessionStartTick;
     private boolean checkpointQueued;
     /** Size and window of the working set this session restored; a partial reload must not replace it. */
     private int restoredCheckpointNodes;private StreamingWindow restoredCheckpointWindow;
@@ -242,7 +242,7 @@ final class TerrainCache {
     };
     private final it.unimi.dsi.fastutil.longs.LongSet pendingColumnChecks = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
     private long ticks;
-    private boolean hotLoading;
+    private volatile boolean hotLoading;
     private final dev.farfield.client.cache.SavedReadCursor savedReads=new dev.farfield.client.cache.SavedReadCursor(dev.farfield.client.cache.WorkingSetCheckpoint.MAX_NODES);
     private long hotLoadingUntilTick;
     private long hotBackgroundResumeTick;
@@ -563,7 +563,7 @@ final class TerrainCache {
         drainCompletions();
         tickStep=tickWorkStep(0,tickStep);
         if(!pendingHotMaterials.isEmpty()||dev.farfield.client.material.MaterialResolver.needsPump())pumpHotMaterials();
-        if(hotRestoreDeadlineTick>0&&(ticks>=hotRestoreDeadlineTick||(savedReads.isEmpty()&&pendingJobs.isEmpty()&&completions.isEmpty()&&priorityCompletions.isEmpty()))){
+        if(hotRestoreDeadlineTick>0&&(ticks>=hotRestoreDeadlineTick||(savedReads.isEmpty()&&pendingJobs.isEmpty()&&priorityCompletions.isEmpty()))){
             renderer.setHotRestoreActive(false);hotRestoreDeadlineTick=0;hotLoading=false;nextIndexTick=ticks;nextFactsIndexTick=ticks;
         }
         if(hotLoading&&hotRestoreDeadlineTick==0&&ticks>=hotBackgroundResumeTick
@@ -643,9 +643,13 @@ final class TerrainCache {
         }
         if(ticks%20==0&&!maintenanceQueued)queueMaintenance();
         if(ticks>=nextCheckpointTick&&!checkpointQueued&&!CACHE_REPLAY&&GeometryPageStore.enabled()){
-            int step=session!=null&&session.idWorld!=null&&session.idWorld.insertCount()-session.idWarmSavedInserts>=100_000L?300:600;
-            nextCheckpointTick=ticks+step;
-            queueWorkingSetCheckpoint(session,false);
+            if((ticks-sessionStartTick)<900&&session!=null&&!session.idWarmRestored
+                    &&(session.nativeCapture.stats().pending()>0||session.idLanePending.get()>0||!pendingRebakes.isEmpty())){
+                nextCheckpointTick=ticks+100;
+            }else{
+                nextCheckpointTick=ticks+600;
+                queueWorkingSetCheckpoint(session,false);
+            }
         }
         if (!enabled) {tickWorkStep(3,tickStep);if(!gpuDrivenActive()&&ticks%20==0)preloadService.maintain();return;}
         tickStep=tickWorkStep(3,tickStep);
@@ -738,6 +742,9 @@ final class TerrainCache {
     }
     private void completePriority(Runnable action) {
         enqueueCompletion(priorityCompletions,action);
+    }
+    private void completeHot(Runnable action) {
+        enqueueCompletion(hotLoading?priorityCompletions:completions,action);
     }
     private static void enqueueCompletion(ConcurrentLinkedQueue<Runnable> queue,Runnable action) {
         if(!PerformanceMetrics.enabled()){queue.add(action);return;}
@@ -1089,6 +1096,7 @@ final class TerrainCache {
     }
     /** Client owner: invalidate old data first, then publish the current certificate without a mesh task. */
     private void publishEmptyPublications(Session current,Map<LodNodeKey,EmptyPublication> values){
+        if(values.isEmpty())return;
         if(session==current){addSourceKeys(values.keySet());addDiskKeys(values.keySet());}
         for(var entry:values.entrySet()){
             var key=entry.getKey();var value=entry.getValue();
@@ -1712,7 +1720,7 @@ final class TerrainCache {
             if(hot!=null)try{prebuilt=HotGpuTopology.build(hot.tiles().keySet(),hot.known());}
             catch(RuntimeException error){FarField.LOGGER.warn("Cannot prebuild FarField GPU hierarchy",error);}
             var restored=hot;var preparedTopology=prebuilt;long topologyElapsed=System.nanoTime()-started-readElapsed;
-            complete(()->applyHotSnapshot(current,epoch,restored,preparedTopology,
+            completePriority(()->applyHotSnapshot(current,epoch,restored,preparedTopology,
                     readElapsed,topologyElapsed,"world I/O"));
         });
     }
@@ -1807,7 +1815,7 @@ final class TerrainCache {
         session = next;recentlyRendered=Set.of();geometryWorkingSet=Set.of();
         memoryPressure.reset();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
         rebuildSourceChecks.clear();rebuildSourceCheckAfter.clear();rebuildDemandNodes=Set.of();
-        nextCheckpointTick=ticks+200;checkpointQueued=false;
+        sessionStartTick=ticks;nextCheckpointTick=ticks+600;checkpointQueued=false;
         window=null;diskPriority=null;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
         hotSnapshotRoute="pending";hotSnapshotMissing=0;restoredCheckpointNodes=0;restoredCheckpointWindow=null;
         hotLoading=false;hotLoadingUntilTick=hotBackgroundResumeTick=hotRestoreDeadlineTick=0;
@@ -2314,7 +2322,8 @@ final class TerrainCache {
      */
     private static final boolean ID_INSERT_LANE=!"false".equalsIgnoreCase(System.getProperty("farfield.idInsertLane"));
     private static final int ID_LANE_LIMIT=Math.max(64,Integer.getInteger("farfield.idLaneLimit",4096));
-    private static final int ID_BATCH_COALESCE=Math.clamp(Integer.getInteger("farfield.idBatchCoalesce",512),16,2048);
+    private static final int ID_BATCH_COALESCE=Math.clamp(Integer.getInteger("farfield.idBatchCoalesce",1024),16,4096);
+    private static final boolean ID_STORE_WINDOW_PROBE=Boolean.getBoolean("farfield.idStoreWindowProbe");
     private static final int ID_PREP_THREADS=Math.clamp(Integer.getInteger("farfield.idPrepThreads",
             Math.max(2,Math.min(4,Runtime.getRuntime().availableProcessors()/2))),1,8);
     private static final java.util.concurrent.ExecutorService ID_PREP_POOL=java.util.concurrent.Executors.newFixedThreadPool(ID_PREP_THREADS,new ThreadFactory(){
@@ -2437,7 +2446,7 @@ final class TerrainCache {
             if(current.idStore==null)return;
             long started=System.nanoTime();
             current.idStore.putPrepared(puts);
-            if(++current.idStoreBatches%16==0)current.idStore.window(puts.get(0).key(),ID_STORE_WINDOW.get());
+            if(++current.idStoreBatches%16==0&&ID_STORE_WINDOW_PROBE)current.idStore.window(puts.get(0).key(),ID_STORE_WINDOW.get());
             current.idStoreNanos+=System.nanoTime()-started;
         }catch(IOException|RuntimeException failure){
             if(!current.idStoreFailed)FarField.LOGGER.warn("FarField ID section store failed",failure);current.idStoreFailed=true;
@@ -2625,7 +2634,8 @@ final class TerrainCache {
             if(puts!=null){
                 for(var put:puts){
                     var node=put.node();
-                    entries.add(new dev.farfield.lod.ids.IdWorld.BatchEntry(put.key(),node,put.cells(),put.noise(),preparedSection(node),true));
+                    entries.add(new dev.farfield.lod.ids.IdWorld.BatchEntry(put.key(),node,put.cells(),put.noise(),preparedSection(node),true,
+                            true,put.stateMask(),put.lightSame(),put.firstLight()));
                 }
             }else{
                 for(var core:item.batch()){
@@ -2633,7 +2643,8 @@ final class TerrainCache {
                     var source=core.source();var prepared=source.toPreparedNode(palette);var node=prepared.node();
                     int[] noise=source.compactNoiseBiomeIds(palette);
                     convert+=System.nanoTime()-started;
-                    entries.add(new dev.farfield.lod.ids.IdWorld.BatchEntry(core.key(),node,prepared.cells(),noise,preparedSection(node),true));
+                    entries.add(new dev.farfield.lod.ids.IdWorld.BatchEntry(core.key(),node,prepared.cells(),noise,preparedSection(node),true,
+                            true,prepared.stateMask(),prepared.lightSame(),prepared.firstLight()));
                 }
             }
         }
@@ -4708,7 +4719,7 @@ final class TerrainCache {
                 if(current.storage.exterior(key)) {
                     var empty=RenderTile.empty(key)
                             .withCacheStamp(current.facts.nodeStamp(key),derivedVersion(current,key));
-                    complete(()->{if(session==current&&wanted(current,key)) {
+                    completeHot(()->{if(session==current&&wanted(current,key)) {
                         addDiskKeys(List.of(key));putResident(key,empty);
                     }});
                     continue;
@@ -4716,7 +4727,7 @@ final class TerrainCache {
                 if(derivedEmpty(current,key)){
                     var empty=RenderTile.empty(key).withCacheStamp(current.facts.nodeStamp(key),derivedVersion(current,key));
                     long version=current.sequence.incrementAndGet();current.versions.put(key,version);
-                    complete(()->{try{if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
+                    completeHot(()->{try{if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
                         addDiskKeys(List.of(key));putResident(key,empty);failedLoads.remove(key);emptyMeshPublications++;
                     }}finally{current.versions.remove(key,version);}});continue;
                 }
@@ -4782,7 +4793,7 @@ final class TerrainCache {
         // Publish the I/O result in owner order, before asynchronous meshing. A delayed
         // callback must not invalidate a newer capture that has already completed.
         loaded.keySet().removeAll(invalidated.keys());
-        complete(()->{
+        completeHot(()->{
             if(session!=current)return;
             invalidateNodes(invalidated);failedLoads.addAll(failed);failedLoads.addAll(missing);
             renderer.streamingSourceAvailable(failed,false);renderer.streamingSourceAvailable(missing,false);
@@ -5118,7 +5129,7 @@ final class TerrainCache {
                         ()->{try{return !current.cancelled&&!diskUsage.overBudget()&&current.facts.nodeStamp(node)==sourceStamp
                                 &&derivedVersion(current,node)==derivedVersion;}catch(IOException error){return false;}},
                         ()->{release.run();recordStorageStats(current);},
-                        ()->complete(()->releaseCpuGeometry(current,cpuProof))));
+                        ()->completeHot(()->releaseCpuGeometry(current,cpuProof))));
                 transferred=true;
             }catch(IOException|RuntimeException error){FarField.LOGGER.debug("Geometry cache encoding skipped for {}",tile.key(),error);}
             finally{if(!transferred)release.run();}
@@ -6542,6 +6553,30 @@ final class TerrainCache {
             private final long[] stamps=new long[SIZE];
             private final int[] sxs=new int[SIZE],sys=new int[SIZE],szs=new int[SIZE];
             private final int[][] arrays=new int[SIZE][];
+            Session boundSession;
+            final TerrainRebaker.IdBiomes asBiomes=new TerrainRebaker.IdBiomes(){
+                @Override public String biomeAt(int x,int y,int z){return boundSession.idBiomeAt(x,y,z);}
+                @Override public String biomeName(int id){return id<0?null:boundSession.idWorld.palette().biomeName(id);}
+                @Override public int quartBiomeId(int x,int y,int z){
+                    int qy=Math.clamp(y>>2,boundSession.minY>>2,(int)(((long)boundSession.minY+boundSession.height-1)>>2)),qx=x>>2,qz=z>>2;
+                    return noiseBiome(boundSession.idWorld,qx,qy,qz);
+                }
+                @Override public boolean biomeIdsAround(int x0,int x1,int y,int z0,int z1,int[] out){
+                    return boundSession.idSeedKnown&&zoomedBiomeIds(boundSession.idWorld,boundSession.idSeed,boundSession.minY,boundSession.height,x0,x1,y,z0,z1,out);
+                }
+                @Override public String uniformAround(int x0,int x1,int y,int z0,int z1){
+                    if(!boundSession.idSeedKnown)return null;
+                    int qy0=Math.clamp((y-2)>>2,boundSession.minY>>2,(int)(((long)boundSession.minY+boundSession.height-1)>>2)),
+                        qy1=Math.clamp(((y-2)>>2)+1,boundSession.minY>>2,(int)(((long)boundSession.minY+boundSession.height-1)>>2));
+                    int first=-2;
+                    for(int qy=qy0;qy<=qy1;qy++)for(int qz=(z0-2)>>2;qz<=((z1-2)>>2)+1;qz++)for(int qx=(x0-2)>>2;qx<=((x1-2)>>2)+1;qx++){
+                        int id=noiseBiome(boundSession.idWorld,qx,qy,qz);
+                        if(id<0||first!=-2&&id!=first)return null;
+                        first=id;
+                    }
+                    return boundSession.idWorld.palette().biomeName(first);
+                }
+            };
             void begin(dev.farfield.lod.ids.IdWorld w){
                 if(world!=w){world=w;stamp=0;Arrays.fill(stamps,0L);}
                 if(++stamp<=0){stamp=1;Arrays.fill(stamps,0L);}
@@ -6568,6 +6603,9 @@ final class TerrainCache {
         private static final ThreadLocal<QuartBiomeCache> ID_QUART_CACHE=ThreadLocal.withInitial(QuartBiomeCache::new);
         /** Zoomed biomes of the ID world, with the uniform-quart shortcut. */
         final TerrainRebaker.IdBiomes idBiomes=new TerrainRebaker.IdBiomes(){
+            @Override public TerrainRebaker.IdBiomes bindThread(){
+                var cache=ID_QUART_CACHE.get();cache.boundSession=Session.this;return cache.asBiomes;
+            }
             @Override public String biomeAt(int x,int y,int z){return idBiomeAt(x,y,z);}
             @Override public String biomeName(int id){return id<0?null:idWorld.palette().biomeName(id);}
             @Override public int quartBiomeId(int x,int y,int z){

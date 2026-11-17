@@ -13,10 +13,11 @@ public final class IdNode {
     public static final int CELLS=4096,UNKNOWN=-1;
     private static final int SLOTS=8192;
     private static final long[] EMPTY_PACKED=new long[0];
-    private static final ThreadLocal<int[]> SLOT_KEYS=ThreadLocal.withInitial(()->{int[] a=new int[SLOTS];Arrays.fill(a,Integer.MIN_VALUE);return a;}),
-            SLOT_VALUES=ThreadLocal.withInitial(()->new int[SLOTS]),
-            INDEX=ThreadLocal.withInitial(()->new int[CELLS]),
-            USED_SLOTS=ThreadLocal.withInitial(()->new int[CELLS]);
+    private static final class PackScratch{
+        final int[] slotKeys=new int[SLOTS],slotValues=new int[SLOTS],index=new int[CELLS],used=new int[CELLS];
+        PackScratch(){Arrays.fill(slotKeys,Integer.MIN_VALUE);}
+    }
+    private static final ThreadLocal<PackScratch> PACK_SCRATCH=ThreadLocal.withInitial(PackScratch::new);
     private final int[] palette;
     private final long[] packed;
     private final int bits;
@@ -35,9 +36,10 @@ public final class IdNode {
         for(int i=1;i<CELLS;i++)if(cells[i]!=first){uniform=false;break;}
         if(uniform)return uniform(first);
         // States: first-use palette; UNKNOWN keeps its own palette entry and reads back as UNKNOWN.
-        int[] palette=new int[16];int size=0;int[] index=INDEX.get(); // every entry is written below
+        var s=PACK_SCRATCH.get();
+        int[] palette=new int[16];int size=0;int[] index=s.index; // every entry is written below
         // Open-addressed state -> palette index (at most 4096 states, so 8192 slots never fill).
-        int[] slotKeys=SLOT_KEYS.get(),slotValues=SLOT_VALUES.get(),used=USED_SLOTS.get();
+        int[] slotKeys=s.slotKeys,slotValues=s.slotValues,used=s.used;
         int lastValue=Integer.MIN_VALUE,lastIndex=-1;
         boolean blockSame=true,skySame=true;
         int firstBlock=first==UNKNOWN?0:first&15,firstSky=first==UNKNOWN?0:(first>>>4)&15;
@@ -104,6 +106,35 @@ public final class IdNode {
         int state=value==UNKNOWN?UNKNOWN:value>>>8;
         byte b=(byte)(value==UNKNOWN?0:value&15),s=(byte)(value==UNKNOWN?0:(value>>>4)&15);
         return new IdNode(new int[]{state},EMPTY_PACKED,0,null,b,null,s);
+    }
+    /** Builds an IdNode directly from already-mapped palette IDs, bit-packed indices and light layers. */
+    public static IdNode ofDirect(int[] palette,int bits,long[] packed,byte[] blockLight,byte constantBlock,byte[] skyLight,byte constantSky){
+        if(palette.length==1)return ofUniformState(palette[0],blockLight,constantBlock,skyLight,constantSky);
+        return new IdNode(palette,packed,bits,blockLight,constantBlock,skyLight,constantSky);
+    }
+    /** Re-packs power-of-two aligned block indices directly to minimal IdNode bits without unpacking/hashing 4096 cells. */
+    public static IdNode repackLocal(int[] palette,int srcBits,long[] srcStorage,byte[] blockLight,byte constantBlock,byte[] skyLight,byte constantSky){
+        if(palette.length==1)return ofUniformState(palette[0],blockLight,constantBlock,skyLight,constantSky);
+        int targetBits=32-Integer.numberOfLeadingZeros(palette.length-1);
+        long[] packed=new long[(CELLS*targetBits+63)/64];
+        int per=64/srcBits;
+        long srcMask=(1L<<srcBits)-1;
+        int i=0;
+        for(int w=0;w<srcStorage.length;w++){
+            long v=srcStorage[w];
+            int end=Math.min(CELLS,i+per);
+            while(i<end){
+                int idx=(int)(v&srcMask);
+                if(idx>=palette.length)throw new IllegalArgumentException("Missing copied block palette entry");
+                v>>>=srcBits;
+                long at=(long)i*targetBits;
+                int word=(int)(at>>>6),offset=(int)(at&63);
+                packed[word]|=(long)idx<<offset;
+                if(offset+targetBits>64)packed[word+1]|=(long)idx>>>(64-offset);
+                i++;
+            }
+        }
+        return new IdNode(palette,packed,targetBits,blockLight,constantBlock,skyLight,constantSky);
     }
     /** One uniform state across all 4096 cells with prebuilt nibble layers (null means constant nibble). */
     public static IdNode ofUniformState(int state,byte[] blockLight,byte constantBlock,byte[] skyLight,byte constantSky){

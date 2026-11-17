@@ -25,7 +25,8 @@ public final class IdSectionStore implements AutoCloseable {
     /** A section to store: its cells ({@code state << 8 | light}) and noise biome IDs (64, quart x + z*4 + y*16). */
     public record Put(LodNodeKey key,int[] cells,int[] noise){}
     /** A pre-encoded section ready to write to RocksDB and insert into IdWorld without re-converting cells. */
-    public record PreparedPut(LodNodeKey key,IdNode node,int[] cells,int[] noise,byte[] value,long encodeNanos){}
+    public record PreparedPut(LodNodeKey key,IdNode node,int[] cells,int[] noise,byte[] value,long encodeNanos,
+                              int stateMask,boolean lightSame,int firstLight){}
     /** A stored section. */
     public record Stored(IdNode node,int[] noise){long bytes(){return node.bytes()+16L+noise.length*4L;}}
 
@@ -71,7 +72,8 @@ public final class IdSectionStore implements AutoCloseable {
         var prepared=source.toPreparedNode(palette);
         int[] noise=source.compactNoiseBiomeIds(palette);
         byte[] value=encodeValue(prepared.node(),noise);
-        return new PreparedPut(key,prepared.node(),prepared.cells(),noise,value,System.nanoTime()-started);
+        return new PreparedPut(key,prepared.node(),prepared.cells(),noise,value,System.nanoTime()-started,
+                prepared.stateMask(),prepared.lightSame(),prepared.firstLight());
     }
     private static byte[] encodeValue(IdNode node,int[] noise){
         var value=ByteBuffer.allocate(node.encodedBytes()+1+noise.length*4);

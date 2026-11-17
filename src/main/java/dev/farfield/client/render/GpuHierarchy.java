@@ -1,6 +1,10 @@
 package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.util.*;
 
 /** Camera-independent topology and stable-slot incremental node/part tables. */
@@ -47,7 +51,28 @@ final class GpuHierarchy {
             Node record;
             Entry(LodNodeKey key, int id) { this.key=key; this.id=id; }
         }
-        private final Map<LodNodeKey, Entry> entries = new HashMap<>();
+        private static final class EntryMap {
+            private final Long2ObjectOpenHashMap<Entry> packed = new Long2ObjectOpenHashMap<>(1024);
+            private HashMap<LodNodeKey, Entry> unpacked;
+            int size() { return packed.size() + (unpacked == null ? 0 : unpacked.size()); }
+            Entry get(LodNodeKey key) {
+                long p = key.packed();
+                if (p != LodNodeKey.UNPACKED) return packed.get(p);
+                return unpacked == null ? null : unpacked.get(key);
+            }
+            void put(LodNodeKey key, Entry entry) {
+                long p = key.packed();
+                if (p != LodNodeKey.UNPACKED) { packed.put(p, entry); return; }
+                if (unpacked == null) unpacked = new HashMap<>(4);
+                unpacked.put(key, entry);
+            }
+            void remove(LodNodeKey key) {
+                long p = key.packed();
+                if (p != LodNodeKey.UNPACKED) { packed.remove(p); return; }
+                if (unpacked != null) unpacked.remove(key);
+            }
+        }
+        private final EntryMap entries = new EntryMap();
         private final ArrayList<Entry> slots = new ArrayList<>();
         private final TreeSet<Integer> freeIds = new TreeSet<>();
         private final ArrayList<Integer> roots = new ArrayList<>();
@@ -68,10 +93,10 @@ final class GpuHierarchy {
 
         Changes update(SceneSet<LodNodeKey> resident, SceneSet<LodNodeKey> disk,
                        SceneMap<LodNodeKey,List<Integer>> owners) {
-            Set<LodNodeKey> changed=new HashSet<>();
+            Set<LodNodeKey> changed=new ObjectOpenHashSet<>();
             resident.changesFrom(SceneSet.copyOf(ready),(key,present)->changed.add(key));
             disk.changesFrom(SceneSet.copyOf(known),(key,present)->changed.add(key));
-            Map<LodNodeKey,List<Integer>> parts=new HashMap<>();
+            Map<LodNodeKey,List<Integer>> parts=new Object2ObjectOpenHashMap<>();
             owners.changesFrom(sceneOwners,(key,value)->parts.put(key,value==null?List.of():value));
             var result=apply(resident,disk,changed,parts);
             sceneOwners=owners;
@@ -87,10 +112,10 @@ final class GpuHierarchy {
             // generating membership deltas and copies for those revisions.
             readyChanged = readyChanged && ready!=resident;
             diskChanged = diskChanged && known!=disk;
-            Set<LodNodeKey> changedMembership=new HashSet<>();
+            Set<LodNodeKey> changedMembership=new ObjectOpenHashSet<>();
             if(readyChanged) symmetricDifference(ready,resident,changedMembership);
             if(diskChanged) symmetricDifference(known,disk,changedMembership);
-            Map<LodNodeKey,List<Integer>> grouped=new HashMap<>();
+            Map<LodNodeKey,List<Integer>> grouped=new Object2ObjectOpenHashMap<>();
             if(partsChanged) {
                 for(var owner:partOwners)grouped.put(owner,new ArrayList<>());
                 for(int i=0;i<partNodes.size();i++) {
@@ -104,50 +129,73 @@ final class GpuHierarchy {
         }
         private Changes apply(Set<LodNodeKey> resident,Set<LodNodeKey> disk,
                               Set<LodNodeKey> changedMembership,Map<LodNodeKey,List<Integer>> grouped) {
-            Map<LodNodeKey,Integer> refs=new HashMap<>(), coverage=new HashMap<>();
+            Object2IntOpenHashMap<LodNodeKey> refs=new Object2IntOpenHashMap<>(), coverage=new Object2IntOpenHashMap<>();
+            ArrayList<LodNodeKey> covAdded=null, covRemoved=null;
             for(var key:changedMembership) {
-                if (ready.contains(key) != resident.contains(key))
-                    pathDelta(coverage,key,resident.contains(key)?1:-1);
-                boolean before=ready.contains(key)||known.contains(key);
-                boolean after=resident.contains(key)||disk.contains(key);
+                boolean wasReady=ready.contains(key), isReady=resident.contains(key);
+                if (wasReady != isReady) {
+                    pathDelta(coverage,key,isReady?1:-1);
+                    if (isReady) { if (covAdded==null) covAdded=new ArrayList<>(); covAdded.add(key); }
+                    else { if (covRemoved==null) covRemoved=new ArrayList<>(); covRemoved.add(key); }
+                }
+                boolean before=wasReady||known.contains(key);
+                boolean after=isReady||disk.contains(key);
                 if(before!=after) pathDelta(refs,key,after?1:-1);
             }
             int nextSize=entries.size();
-            for(var delta:refs.entrySet()) {
+            for(var it=refs.object2IntEntrySet().fastIterator();it.hasNext();) {
+                var delta=it.next();
                 Entry previous=entries.get(delta.getKey());
-                int before=previous==null?0:previous.references, after=before+delta.getValue();
+                int before=previous==null?0:previous.references, after=before+delta.getIntValue();
                 if(before==0 && after>0) nextSize++;
                 else if(before>0 && after==0) nextSize--;
             }
             if(nextSize>MAX_NODES) throw new IllegalArgumentException("GPU node table exceeds "+MAX_NODES+" nodes");
-            for(var key:changedMembership)if(ready.contains(key)!=resident.contains(key))coverageProof.set(key,resident.contains(key));
+            if(covAdded!=null) for(int i=0,n=covAdded.size();i<n;i++) coverageProof.set(covAdded.get(i),true);
+            if(covRemoved!=null) for(int i=0,n=covRemoved.size();i<n;i++) coverageProof.set(covRemoved.get(i),false);
             Changes changes=new Changes(new BitSet(),new BitSet(),new BitSet());
-            Set<LodNodeKey> affected=new HashSet<>(refs.keySet()); affected.addAll(coverage.keySet());
+            Set<LodNodeKey> affected=new ObjectOpenHashSet<>(refs.size()+coverage.size()+changedMembership.size());
+            affected.addAll(refs.keySet()); affected.addAll(coverage.keySet());
             affected.addAll(changedMembership);
             // Remove first so an equally sized replacement forest needs no transient growth.
-            for(var delta:refs.entrySet()) {
+            for(var it=refs.object2IntEntrySet().fastIterator();it.hasNext();) {
+                var delta=it.next();
                 Entry entry=entries.get(delta.getKey());
-                if(entry!=null && entry.references+delta.getValue()==0) {
+                if(entry!=null && entry.references+delta.getIntValue()==0) {
                     entries.remove(entry.key); slots.set(entry.id,null); freeIds.add(entry.id); changes.nodes.set(entry.id);
                     releaseParts(entry.firstPart,entry.capacity);
                     if(entry.key.level()==ROOT_LEVEL) removeRoot(entry.id,changes.roots);
                 }
             }
-            for(var key:refs.keySet().stream().sorted(ORDER).toList()) {
+            ArrayList<LodNodeKey> toCreate=null;
+            for(var it=refs.object2IntEntrySet().fastIterator();it.hasNext();) {
+                var e=it.next();
+                var key=e.getKey();
+                int delta=e.getIntValue();
                 Entry entry=entries.get(key);
-                if(entry==null && refs.get(key)>0) {
+                if(entry!=null) entry.references+=delta;
+                else if(delta>0) {
+                    if(toCreate==null) toCreate=new ArrayList<>(16);
+                    toCreate.add(key);
+                }
+            }
+            if(toCreate!=null) {
+                if(toCreate.size()>1) toCreate.sort(ORDER);
+                for(int i=0,n=toCreate.size();i<n;i++) {
+                    var key=toCreate.get(i);
                     int id=freeIds.isEmpty()?slots.size():freeIds.pollFirst();
-                    entry=new Entry(key,id); entries.put(key,entry);
+                    Entry entry=new Entry(key,id); entries.put(key,entry);
                     // A slot recreated between two frames must not lose a flag whose set never changed.
                     entry.underlay=underlayKeys.contains(key);
                     if(id==slots.size()) slots.add(entry); else slots.set(id,entry);
                     if(key.level()==ROOT_LEVEL) { rootPositions.put(id,roots.size()); changes.roots.set(roots.size()); roots.add(id); }
+                    entry.references=refs.getInt(key);
                 }
-                if(entry!=null) entry.references+=refs.get(key);
             }
             while(!slots.isEmpty() && slots.getLast()==null) { freeIds.remove(slots.size()-1); slots.removeLast(); }
-            for(var delta:coverage.entrySet()) {
-                Entry entry=entries.get(delta.getKey()); if(entry!=null) entry.coverage+=delta.getValue();
+            for(var it=coverage.object2IntEntrySet().fastIterator();it.hasNext();) {
+                var delta=it.next();
+                Entry entry=entries.get(delta.getKey()); if(entry!=null) entry.coverage+=delta.getIntValue();
             }
             for(var owner:grouped.keySet()) {
                 Entry entry=entries.get(owner); if(entry==null) continue;

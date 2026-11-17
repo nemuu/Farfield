@@ -71,19 +71,10 @@ public class CoreSectionSource {
         blocks.fillIdCells(ids,blockLight,skyLight,out);
         return out;
     }
-    public record PreparedNode(dev.farfield.lod.ids.IdNode node,int[] cells){}
-    /** Builds an immutable IdNode directly (zero 4096-loop when uniform blocks) plus cells when non-uniform. */
+    public record PreparedNode(dev.farfield.lod.ids.IdNode node,int[] cells,int stateMask,boolean lightSame,int firstLight){}
+    /** Builds an immutable IdNode directly from block/light sections plus cells only when coarse propagation reads them. */
     public PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids){
-        if(blocks.uniform()){
-            int state=blocks.idStates(ids)[0];
-            int bConst=blockLight.uniformNibbleValue(),sConst=skyLight.uniformNibbleValue();
-            byte[] bLayer=bConst>=0?null:blockLight.toLayerBytes(),sLayer=sConst>=0?null:skyLight.toLayerBytes();
-            var node=dev.farfield.lod.ids.IdNode.ofUniformState(state,bLayer,(byte)Math.max(0,bConst),sLayer,(byte)Math.max(0,sConst));
-            return new PreparedNode(node,null);
-        }
-        int[] cells=idCells(ids);
-        var node=dev.farfield.lod.ids.IdNode.of(cells);
-        return new PreparedNode(node,node.uniformValue()?null:cells);
+        return blocks.toPreparedNode(ids,blockLight,skyLight);
     }
     /** Direct path: the 64 noise biomes (quart x fastest, then z, then y) as IDs; -1 where unknown. */
     public int[] noiseBiomeIds(dev.farfield.lod.ids.IdPalette ids){
@@ -147,6 +138,17 @@ public class CoreSectionSource {
     public boolean same(CoreSectionSource other){
         return key.equals(other.key)&&minY==other.minY&&height==other.height&&sky==other.sky&&seed==other.seed
                 &&blocks.same(other.blocks)&&blockLight.same(other.blockLight)&&skyLight.same(other.skyLight)&&Arrays.equals(biomes,other.biomes);
+    }
+    /** Fast non-cryptographic 64-bit content hash covering every state, light and biome field. */
+    long fastContentHash(){
+        long h=key.hashCode()*0x9E3779B97F4A7C15L;
+        h=(h^minY)*0xBF58476D1CE4E5B9L^(height*(sky?0x94D049BB133111EBL:0xD6E8FEB86659FD93L))^seed;
+        h^=blocks.fastHash();h*=0xBF58476D1CE4E5B9L;h^=h>>>31;
+        h^=blockLight.fastHash();h*=0x94D049BB133111EBL;h^=h>>>31;
+        h^=skyLight.fastHash();h*=0xBF58476D1CE4E5B9L;h^=h>>>31;
+        if(uniformBiome){String b=biomes[0];h^=(b==null?0:b.hashCode());h*=0x94D049BB133111EBL;h^=h>>>31;}
+        else for(String b:biomes){h^=(b==null?0:b.hashCode());h*=0x94D049BB133111EBL;h^=h>>>31;}
+        return h^(h>>>31);
     }
     /** Includes last accepted neighbors after vanilla unload; absent input stays unknown. */
     public CapturedNeighborhood captureNeighborhood(Map<LodNodeKey,? extends CoreSectionSource> sources,FactsAssembler.PageBatch pages){

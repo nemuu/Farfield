@@ -64,17 +64,19 @@ public final class TileMesher {
         boolean hasCover,hasFluid;
         String[] keys=new String[64];
         int keyCount=1;
-        final java.util.HashMap<String,Integer> keyIds=new java.util.HashMap<>();
+        final it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<String> keyIds=new it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<>();
         int[] emptyMasks=new int[64];
 
-        public Grid16(){keys[0]="";keyIds.put("",0);}
+        public Grid16(){keys[0]="";keyIds.defaultReturnValue(-1);keyIds.put("",0);}
         public void reset(){
             Arrays.fill(solidApp,0L);Arrays.fill(cover,0L);
             hasCover=false;hasFluid=false;keyCount=1;keys[0]="";keyIds.clear();keyIds.put("",0);
         }
         public int bindMaterial(String key){
             if(key==null||key.isEmpty())return 0;
-            Integer existing=keyIds.get(key);if(existing!=null)return existing;
+            int limit=Math.min(keyCount,8);
+            for(int i=1;i<limit;i++)if(keys[i]==key)return i;
+            int existing=keyIds.getInt(key);if(existing>=0)return existing;
             int id=keyCount++;
             if(id==keys.length)keys=Arrays.copyOf(keys,keys.length*2);
             keys[id]=key;keyIds.put(key,id);return id;
@@ -215,8 +217,10 @@ public final class TileMesher {
     public static long[] exposureCensus(VoxelTile tile,long[] marked){
         var out=new long[5];
         if(tile.width()!=16||tile.height()!=16||tile.depth()!=16)return out;
-        Scratch scratch=SCRATCH.get();scratch.empty.tile=null;
-        scratch.buildMasks(tile,NEVER_CANCELLED);
+        BoundaryCover localCover=BOUNDARY_COVER.get();
+        Scratch scratch=SCRATCH.get();
+        scratch.empty.begin(tile,emptyFaceCulling?emptyFaces:null);
+        scratch.buildMasks(tile,localCover,localCover==null&&boundaryCulling&&tile.hasBoundaryCover(),NEVER_CANCELLED);
         long[] exposed=new long[64];
         for(int f=0;f<6;f++){
             long[] rows=scratch.faces[f];
@@ -347,12 +351,14 @@ public final class TileMesher {
     /** The bit path changes candidate enumeration, not greedy order or surface equivalence. */
     private static void packedRectangles(VoxelTile tile, VoxelTile owner, Scratch out,
                                          java.util.function.BooleanSupplier cancelled) {
-        out.empty.tile=null; // masks are read once per call: the source only grows
+        BoundaryCover localCover=BOUNDARY_COVER.get();
+        boolean useTileCover=localCover==null&&boundaryCulling&&tile.hasBoundaryCover();
+        out.empty.begin(tile,emptyFaceCulling?emptyFaces:null);
         var surfaces=tile.surfaceView();
         // Candidate faces as bit rows (bit u of row slice*size(vAxis)+v); the greedy merge below is the same for bit rows
         // and for the per-cell mask (lowest u first, extended while the next cell is a candidate with an equal key).
         boolean bits=tile.width()<=64 && tile.height()<=64 && tile.depth()<=64;
-        if(bits){long m=PHASES!=null?System.nanoTime():0;if(tile==owner)out.buildMasks(tile,cancelled);else out.buildChannelMasks(tile,owner,cancelled);if(PHASES!=null)out.maskNanos+=System.nanoTime()-m;}
+        if(bits){long m=PHASES!=null?System.nanoTime():0;if(tile==owner)out.buildMasks(tile,localCover,useTileCover,cancelled);else out.buildChannelMasks(tile,owner,localCover,useTileCover,cancelled);if(PHASES!=null)out.maskNanos+=System.nanoTime()-m;}
         for(int face=0;face<6;face++) {
             int axis=face/2,uAxis=(axis+1)%3,vAxis=(axis+2)%3;
             int width=axisSize(tile,uAxis),height=axisSize(tile,vAxis);
@@ -365,8 +371,8 @@ public final class TileMesher {
                 if(!bits)for(int v=0;v<height;v++)for(int u=0;u<width;u++) {
                     int x=axis==0?slice:uAxis==0?u:v,y=axis==1?slice:uAxis==1?u:v,z=axis==2?slice:uAxis==2?u:v;
                     int cell=slice*ds+u*du+v*dv;
-                    out.mask[u+v*width]=!owner.isDetailedCell(cell)&&tile.colorAt(cell)!=0&&!emptyFace(out.empty,tile,cell,face)
-                            &&!solidOccludesFluid(tile,owner,cell,face)&&exposedMaterial(tile,owner,x,y,z,cell,face)?cell+1:0;
+                    out.mask[u+v*width]=!owner.isDetailedCell(cell)&&tile.colorAt(cell)!=0&&!out.empty.isEmptyFace(tile.materialIdAt(cell),face)
+                            &&!solidOccludesFluid(tile,owner,cell,face)&&exposedMaterial(tile,owner,localCover,useTileCover,x,y,z,cell,face)?cell+1:0;
                 }
                 long[] rows=out.faces[face];
                 for(int v=0;v<height;v++)for(int u=0;u<width;) {
@@ -392,7 +398,7 @@ public final class TileMesher {
                         }
                         spanV++;
                     }
-                    out.emit(tile,owner,face,slice,u,v,spanU,spanV,cell,surfaces);
+                    out.emit(tile,owner,localCover,useTileCover,face,slice,u,v,spanU,spanV,cell,surfaces);
                     if(MESH_STATS&&tile.cellSize()==1){meshStat(face,spanU*spanV,u==0||v==0||u+spanU==width||v+spanV==height,tile.layerAt(cell));
                         int material=tile.materialIdAt(cell);if(material!=0)materialStat(tile.materialKeys()[material],face,spanU*spanV);}
                     for(int y=0;y<spanV;y++) {
@@ -446,7 +452,7 @@ public final class TileMesher {
          * Candidate rows of a channel meshed under another owner (the fluid channel under its solid tile): the per-cell
          * test of the mask path, evaluated for occupied cells only (it is false for an empty one).
          */
-        void buildChannelMasks(VoxelTile tile,VoxelTile owner,java.util.function.BooleanSupplier cancelled){
+        void buildChannelMasks(VoxelTile tile,VoxelTile owner,BoundaryCover localCover,boolean useTileCover,java.util.function.BooleanSupplier cancelled){
             int w=tile.width(),h=tile.height(),d=tile.depth();
             for(int f=0;f<6;f++){
                 int planeRows=axisSize(tile,f/2)*axisSize(tile,(f/2+2)%3);
@@ -474,12 +480,13 @@ public final class TileMesher {
                 for(int z=0;z<d;z++)for(int x=0;x<w;x++){
                     int cell=x+z*w+y*w*d;
                     if((int)appearance[cell]==0||ownerDetails&&owner.isDetailedCell(cell))continue;
+                    int mat=metadata[cell]&65535;
                     for(int f=0;f<6;f++){
                         if(filter){
                             int other=switch(f){case 0->x>0?cell-1:-1;case 1->x+1<w?cell+1:-1;case 2->y>0?cell-plane:-1;case 3->y+1<h?cell+plane:-1;case 4->z>0?cell-w:-1;default->z+1<d?cell+w:-1;};
                             if(other>=0&&((blockers[other]>>>(f^1)&1)!=0||media[other]==media[cell]))continue;
                         }
-                        if(emptyFace(empty,tile,cell,f)||solidOccludesFluid(tile,owner,cell,f)||!exposedMaterial(tile,owner,x,y,z,cell,f))continue;
+                        if(empty.isEmptyFace(mat,f)||solidOccludesFluid(tile,owner,cell,f)||!exposedMaterial(tile,owner,localCover,useTileCover,x,y,z,cell,f))continue;
                         int slice=f/2==0?x:f/2==1?y:z,u=f/2==0?y:f/2==1?z:x,v=f/2==0?z:f/2==1?x:y;
                         faces[f][slice*axisSize(tile,(f/2+2)%3)+v]|=1L<<u;
                     }
@@ -488,7 +495,7 @@ public final class TileMesher {
         }
         void reset(int materials){count=0;lit=false;if(used.length<materials)used=new boolean[materials];else Arrays.fill(used,0,materials,false);}
         void trim(){if(words.length>65536)words=new int[2048];if(lights.length>8192)lights=new int[256];if(mask.length>65536)mask=new int[0];}
-        void emit(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV,int cell,VoxelTile.SurfaceView surfaces) {
+        void emit(VoxelTile tile,VoxelTile owner,BoundaryCover localCover,boolean useTileCover,int face,int slice,int u,int v,int spanU,int spanV,int cell,VoxelTile.SurfaceView surfaces) {
             int scale=tile.cellSize(),drop=tile.topDropAt(cell);
             int axis=face/2,uAxis=(axis+1)%3;
             long x16=(long)(axis==0?slice+(face&1):uAxis==0?u:v)*scale*16;
@@ -503,7 +510,7 @@ public final class TileMesher {
             if(direct!=null){
                 int material=tile.materialIdAt(cell),faceLight=surfaces.light(cell,face);
                 int meta=remap[material]|faceLight<<16|face<<24|tile.layerAt(cell)<<27,light=0;
-                if(scale>1&&material!=0){int sampled=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);if(lightRange(sampled)>1){meta|=QuadMesh.COARSE_LIGHT_FLAG;light=sampled;}}
+                if(scale>1&&material!=0){int sampled=cornerLights(tile,owner,surfaces,localCover,useTileCover,face,slice,u,v,spanU,spanV);if(lightRange(sampled)>1){meta|=QuadMesh.COARSE_LIGHT_FLAG;light=sampled;}}
                 int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
                 direct.rectangleFixed(face,x16,y16,z16,su16,sv16,meta,color,light);return;
             }
@@ -513,7 +520,7 @@ public final class TileMesher {
             int color=material==0?shade(tile.colorAt(cell),FACE_BRIGHTNESS[face]):tile.tintAt(cell);
             writeRectangleFixed(words,count,face,x16,y16,z16,su16,sv16,material,surfaces.light(cell,face),tile.layerAt(cell),color);
             if(scale>1 && material!=0) {
-                int light=cornerLights(tile,owner,face,slice,u,v,spanU,spanV);
+                int light=cornerLights(tile,owner,surfaces,localCover,useTileCover,face,slice,u,v,spanU,spanV);
                 if(lightRange(light)>1) {
                     if(count>=lights.length)lights=Arrays.copyOf(lights,Math.max(count+1,lights.length*2));
                     words[count*8+6]|=QuadMesh.COARSE_LIGHT_FLAG;lights[count]=light;lit=true;
@@ -521,7 +528,7 @@ public final class TileMesher {
             }
             count++;
         }
-        void buildMasks(VoxelTile tile,java.util.function.BooleanSupplier cancelled) {
+        void buildMasks(VoxelTile tile,BoundaryCover localCover,boolean useTileCover,java.util.function.BooleanSupplier cancelled) {
             int w=tile.width(),h=tile.height(),d=tile.depth(),size=h*d;
             if(occupied.length<size)occupied=new long[size];else Arrays.fill(occupied,0,size,0L);
             for(int f=0;f<6;f++) {
@@ -547,7 +554,7 @@ public final class TileMesher {
                     occupied[row]=rowOccupied;o0[row]=r0;o1[row]=r1;o2[row]=r2;o3[row]=r3;o4[row]=r4;o5[row]=r5;
                 }
             }
-            var cover=cover(tile);
+            boolean hasCover=localCover!=null||useTileCover;
             for(int f=0;f<6;f++)for(int y=0;y<h;y++)for(int z=0;z<d;z++) {
                 int row=z+y*d;
                 long hidden=switch(f) {
@@ -559,13 +566,13 @@ public final class TileMesher {
                     default -> z+1==d?0:occlusion[4][row+1];
                 };
                 // coveredBoundary is 0 off the boundary rows of faces 2-5; skip the call there.
-                if(cover!=null&&(f<2||f==2&&y==0||f==3&&y+1==h||f==4&&z==0||f==5&&z+1==d))hidden|=coveredBoundary(cover,f,y,z,w,h,d);
+                if(hasCover&&(f<2||f==2&&y==0||f==3&&y+1==h||f==4&&z==0||f==5&&z+1==d))hidden|=coveredBoundary(localCover,tile,f,y,z,w,h,d);
                 long visible=occupied[row]&~hidden;
                 while(visible!=0) {
                     int x=Long.numberOfTrailingZeros(visible);visible&=visible-1;
-                    int cell=x+row*w;
-                    if(tile.layerAt(cell)==2&&!exposedMaterial(tile,tile,x,y,z,cell,f))continue;
-                    if(emptyFace(empty,tile,cell,f))continue;
+                    int cell=x+row*w,m=metadata[cell];
+                    if(((m>>>24)&3)==2&&!exposedMaterial(tile,tile,localCover,useTileCover,x,y,z,cell,f))continue;
+                    if(empty.isEmptyFace(m&65535,f))continue;
                     int slice=f/2==0?x:f/2==1?y:z;
                     int u=f/2==0?y:f/2==1?z:x;
                     int v=f/2==0?z:f/2==1?x:y;
@@ -601,8 +608,8 @@ public final class TileMesher {
                     occupied[row]=rowOccupied;o0[row]=r0;o1[row]=r1;o2[row]=r2;o3[row]=r3;o4[row]=r4;o5[row]=r5;
                 }
             }
-            boolean useCover=grid.hasCover&&boundaryCulling&&BOUNDARY_COVER.get()==null;
             BoundaryCover localCover=BOUNDARY_COVER.get();
+            boolean useCover=grid.hasCover&&boundaryCulling&&localCover==null;
             for(int f=0;f<6;f++)for(int y=0;y<16;y++)for(int z=0;z<16;z++){
                 int row=z+y*16;
                 long hidden=switch(f){
@@ -613,7 +620,7 @@ public final class TileMesher {
                     case 4 -> z==0?0:o5[row-1];
                     default -> z==15?0:o4[row+1];
                 };
-                if(localCover!=null&&(f<2||f==2&&y==0||f==3&&y==15||f==4&&z==0||f==5&&z==15))hidden|=coveredBoundary(localCover,f,y,z,16,16,16);
+                if(localCover!=null&&(f<2||f==2&&y==0||f==3&&y==15||f==4&&z==0||f==5&&z==15))hidden|=coveredBoundary(localCover,null,f,y,z,16,16,16);
                 else if(useCover&&(f<2||f==2&&y==0||f==3&&y==15||f==4&&z==0||f==5&&z==15)){
                     if(f==0){int bit=VoxelTile.boundaryIndex(0,0,y,z);if((grid.cover[bit>>>6]&(1L<<bit))!=0)hidden|=1L;}
                     else if(f==1){int bit=VoxelTile.boundaryIndex(1,15,y,z);if((grid.cover[bit>>>6]&(1L<<bit))!=0)hidden|=1L<<15;}
@@ -673,30 +680,60 @@ public final class TileMesher {
     }
 
     /** Average exposed surface cells around each vertex; keep the uniform fast path for tiny differences. */
-    private static int cornerLights(VoxelTile tile,VoxelTile owner,int face,int slice,int u,int v,int spanU,int spanV) {
+    private static int cornerLights(VoxelTile tile,VoxelTile owner,VoxelTile.SurfaceView surfaces,BoundaryCover localCover,boolean useTileCover,
+                                    int face,int slice,int u,int v,int spanU,int spanV) {
         int axis=face/2,uAxis=(axis+1)%3,vAxis=(axis+2)%3;
+        int w=tile.width(),h=tile.height(),d=tile.depth(),plane=w*d;
+        int uSize=uAxis==0?w:uAxis==1?h:d,vSize=vAxis==0?w:vAxis==1?h:d;
+        int axisLimit=axis==0?w:axis==1?h:d;
+        int ds=axis==0?1:axis==1?plane:w,du=uAxis==0?1:uAxis==1?plane:w,dv=vAxis==0?1:vAxis==1?plane:w;
+        int sliceBase=slice*ds;
+        boolean atBoundary=(face&1)==0?slice==0:slice+1==axisLimit;
+        int oppFace=face^1,oppBit=1<<oppFace,stepOffset=((face&1)==0?-1:1)*ds;
+        boolean sameTile=tile==owner,hasDetails=owner.detailCellCount()!=0;
+        long[] app=tile.packedCells().appearance;int[] meta=tile.packedCells().metadata;
         int packed=0;
         for(int corner=0;corner<4;corner++) {
             int[] point=FACE_CORNERS[face][corner];
             int vertexU=u+(point[uAxis]==0?0:spanU),vertexV=v+(point[vAxis]==0?0:spanV);
             int block=0,sky=0,samples=0;
-            for(int dv=-1;dv<=0;dv++)for(int du=-1;du<=0;du++) {
-                int su=vertexU+du,sv=vertexV+dv;
-                if(su<0||su>=axisSize(tile,uAxis)||sv<0||sv>=axisSize(tile,vAxis))continue;
-                int x=axis==0?slice:uAxis==0?su:sv;
-                int y=axis==1?slice:uAxis==1?su:sv;
-                int z=axis==2?slice:uAxis==2?su:sv;
-                int index=x+z*tile.width()+y*tile.width()*tile.depth();
-                if(tile.colorAt(index)==0||owner.isDetailedCell(index)||!exposedMaterial(tile,owner,x,y,z,index,face))continue;
-                int light=tile.faceLight(index,face);block+=light&15;sky+=(light>>>4)&15;samples++;
+            for(int dvOff=-1;dvOff<=0;dvOff++) {
+                int sv=vertexV+dvOff;
+                if(sv<0||sv>=vSize)continue;
+                int vBase=sliceBase+sv*dv;
+                for(int duOff=-1;duOff<=0;duOff++) {
+                    int su=vertexU+duOff;
+                    if(su<0||su>=uSize)continue;
+                    int index=vBase+su*du;
+                    if((int)app[index]==0||(hasDetails&&owner.isDetailedCell(index)))continue;
+                    boolean exposed;
+                    if(atBoundary){
+                        if(!sameTile)exposed=!FLUID_SEAMS||(face==3&&(meta[index]>>>29&1)==0);
+                        else if(localCover!=null||useTileCover){
+                            int x=axis==0?slice:uAxis==0?su:sv,y=axis==1?slice:uAxis==1?su:sv,z=axis==2?slice:uAxis==2?su:sv;
+                            exposed=localCover!=null?!localCover.covers(face,x,y,z):!tile.boundaryCovered(face,x,y,z);
+                        }else exposed=true;
+                    }else{
+                        int other=index+stepOffset;
+                        if(hasDetails&&owner.isDetailedCell(other))exposed=true;
+                        else if(!sameTile&&solidOccludesFluid(tile,owner,other,oppFace))exposed=false;
+                        else if((int)app[other]==0)exposed=true;
+                        else if(((meta[other]>>>26)&oppBit)!=0)exposed=false;
+                        else{
+                            int ms=meta[index],mo=meta[other];
+                            exposed=((ms>>>24)&3)!=2||((mo>>>24)&3)!=2
+                                    ||(ms&65535)!=(mo&65535)
+                                    ||((ms&65535)==0&&(int)app[index]!=(int)app[other]);
+                        }
+                    }
+                    if(!exposed)continue;
+                    int light=surfaces.light(index,face);block+=light&15;sky+=(light>>>4)&15;samples++;
+                }
             }
             if(samples==0) {
-                int centerU=Math.clamp(vertexU==u+spanU?vertexU-1:vertexU,0,axisSize(tile,uAxis)-1);
-                int centerV=Math.clamp(vertexV==v+spanV?vertexV-1:vertexV,0,axisSize(tile,vAxis)-1);
-                int x=axis==0?slice:uAxis==0?centerU:centerV;
-                int y=axis==1?slice:uAxis==1?centerU:centerV;
-                int z=axis==2?slice:uAxis==2?centerU:centerV;
-                int fallback=tile.faceLight(x+z*tile.width()+y*tile.width()*tile.depth(),face);block=fallback&15;sky=(fallback>>>4)&15;samples=1;
+                int centerU=Math.clamp(vertexU==u+spanU?vertexU-1:vertexU,0,uSize-1);
+                int centerV=Math.clamp(vertexV==v+spanV?vertexV-1:vertexV,0,vSize-1);
+                int fallback=surfaces.light(sliceBase+centerU*du+centerV*dv,face);block=fallback&15;sky=(fallback>>>4)&15;samples=1;
             }
             packed|=((Math.round((float)block/samples)&15)|((Math.round((float)sky/samples)&15)<<4))<<(corner*8);
         }
@@ -732,10 +769,18 @@ public final class TileMesher {
     private static final boolean FLUID_SEAMS = Boolean.parseBoolean(System.getProperty("farfield.fluidSeams","true"));
     private static boolean boundaryExposed(VoxelTile tile, VoxelTile detailOwner, int index, int face) {
         if (tile == detailOwner) {
-            var cover = cover(tile);
-            if (cover == null) return true;
+            var local = BOUNDARY_COVER.get();
+            if (local == null && !(boundaryCulling && tile.hasBoundaryCover())) return true;
             int x = index % tile.width(), z = index / tile.width() % tile.depth(), y = index / (tile.width() * tile.depth());
-            return !cover.covers(face, x, y, z);
+            return local != null ? !local.covers(face, x, y, z) : !tile.boundaryCovered(face, x, y, z);
+        }
+        return !FLUID_SEAMS || face == 3 && (tile.occlusionAt(index) & 8) == 0;
+    }
+    private static boolean boundaryExposed(VoxelTile tile, VoxelTile detailOwner, BoundaryCover localCover, boolean useTileCover, int index, int face) {
+        if (tile == detailOwner) {
+            if (localCover == null && !useTileCover) return true;
+            int x = index % tile.width(), z = index / tile.width() % tile.depth(), y = index / (tile.width() * tile.depth());
+            return localCover != null ? !localCover.covers(face, x, y, z) : !tile.boundaryCovered(face, x, y, z);
         }
         return !FLUID_SEAMS || face == 3 && (tile.occlusionAt(index) & 8) == 0;
     }
@@ -757,23 +802,22 @@ public final class TileMesher {
     public static java.util.Set<String> meshKeys(VoxelTile tile) { var keys=new TreeSet<String>(); collectKeys(tile,keys); if(tile.hasFluid())collectKeys(tile.fluid(),keys); return keys; }
     /** The installed empty-face mask of a material key (0 without a source); measurement dumps record it. */
     public static int emptyFaceMask(String materialKey) { var source = emptyFaces; return source == null || materialKey == null || materialKey.isEmpty() ? 0 : source.mask(materialKey); }
-    private static boolean emptyFace(EmptyMasks cache, VoxelTile tile, int cell, int face) {
-        var source = emptyFaces;
-        if (source == null || !emptyFaceCulling) return false;
-        int material = tile.materialIdAt(cell);
-        if (material == 0) return false;
-        // Per material ID, not per face: a source lookup hashes the material key string.
-        if (cache.tile != tile) {
-            String[] keys = tile.materialKeys();
-            if (cache.masks.length < keys.length) cache.masks = new int[Math.max(keys.length, cache.masks.length * 2)];
-            java.util.Arrays.fill(cache.masks, 0, keys.length, -1);
-            cache.tile = tile;
+    private static final class EmptyMasks {
+        VoxelTile tile; EmptyFaces source; boolean active; int[] masks = new int[64];
+        void begin(VoxelTile t, EmptyFaces src) {
+            tile = t; source = src; active = src != null;
+            if (!active) return;
+            int count = t.materialKeyCount();
+            if (masks.length < count) masks = new int[Math.max(count, masks.length * 2)];
+            Arrays.fill(masks, 0, count, -1);
         }
-        int mask = cache.masks[material];
-        if (mask < 0) cache.masks[material] = mask = source.mask(tile.materialKeys()[material]) & 63;
-        return (mask & (1 << face)) != 0;
+        boolean isEmptyFace(int material, int face) {
+            if (!active || material == 0) return false;
+            int mask = masks[material];
+            if (mask < 0) masks[material] = mask = source.mask(tile.materialKeyAt(material)) & 63;
+            return (mask & (1 << face)) != 0;
+        }
     }
-    private static final class EmptyMasks { VoxelTile tile; int[] masks = new int[64]; }
     public static final ThreadLocal<BoundaryCover> BOUNDARY_COVER = new ThreadLocal<>();
     /** farfield.boundaryCulling (default on; =false draws every boundary face): use a leaf's baked boundary cover. The thread-local (benches) wins. */
     static boolean boundaryCulling = !"false".equalsIgnoreCase(System.getProperty("farfield.boundaryCulling"));
@@ -783,24 +827,39 @@ public final class TileMesher {
         return boundaryCulling && tile.hasBoundaryCover() ? tile::boundaryCovered : null;
     }
     /** Bits of one row (fixed y, z; x along the row) whose boundary face {@code face} is covered. */
-    private static long coveredBoundary(BoundaryCover cover, int face, int y, int z, int w, int h, int d) {
+    private static long coveredBoundary(BoundaryCover cover, VoxelTile tile, int face, int y, int z, int w, int h, int d) {
         long bits = 0;
-        switch (face) {
-            case 0 -> { if (cover.covers(0, 0, y, z)) bits = 1L; }
-            case 1 -> { if (cover.covers(1, w - 1, y, z)) bits = 1L << (w - 1); }
-            case 2 -> { if (y == 0) for (int x = 0; x < w; x++) if (cover.covers(2, x, y, z)) bits |= 1L << x; }
-            case 3 -> { if (y == h - 1) for (int x = 0; x < w; x++) if (cover.covers(3, x, y, z)) bits |= 1L << x; }
-            case 4 -> { if (z == 0) for (int x = 0; x < w; x++) if (cover.covers(4, x, y, z)) bits |= 1L << x; }
-            default -> { if (z == d - 1) for (int x = 0; x < w; x++) if (cover.covers(5, x, y, z)) bits |= 1L << x; }
+        if (cover != null) {
+            switch (face) {
+                case 0 -> { if (cover.covers(0, 0, y, z)) bits = 1L; }
+                case 1 -> { if (cover.covers(1, w - 1, y, z)) bits = 1L << (w - 1); }
+                case 2 -> { if (y == 0) for (int x = 0; x < w; x++) if (cover.covers(2, x, y, z)) bits |= 1L << x; }
+                case 3 -> { if (y == h - 1) for (int x = 0; x < w; x++) if (cover.covers(3, x, y, z)) bits |= 1L << x; }
+                case 4 -> { if (z == 0) for (int x = 0; x < w; x++) if (cover.covers(4, x, y, z)) bits |= 1L << x; }
+                default -> { if (z == d - 1) for (int x = 0; x < w; x++) if (cover.covers(5, x, y, z)) bits |= 1L << x; }
+            }
+        } else {
+            switch (face) {
+                case 0 -> { if (tile.boundaryCovered(0, 0, y, z)) bits = 1L; }
+                case 1 -> { if (tile.boundaryCovered(1, w - 1, y, z)) bits = 1L << (w - 1); }
+                case 2 -> { if (y == 0) for (int x = 0; x < w; x++) if (tile.boundaryCovered(2, x, y, z)) bits |= 1L << x; }
+                case 3 -> { if (y == h - 1) for (int x = 0; x < w; x++) if (tile.boundaryCovered(3, x, y, z)) bits |= 1L << x; }
+                case 4 -> { if (z == 0) for (int x = 0; x < w; x++) if (tile.boundaryCovered(4, x, y, z)) bits |= 1L << x; }
+                default -> { if (z == d - 1) for (int x = 0; x < w; x++) if (tile.boundaryCovered(5, x, y, z)) bits |= 1L << x; }
+            }
         }
         return bits;
     }
 
     private static boolean exposedMaterial(VoxelTile tile, VoxelTile detailOwner, int x, int y, int z, int index, int face) {
+        var local = BOUNDARY_COVER.get();
+        return exposedMaterial(tile, detailOwner, local, local == null && boundaryCulling && tile.hasBoundaryCover(), x, y, z, index, face);
+    }
+    private static boolean exposedMaterial(VoxelTile tile, VoxelTile detailOwner, BoundaryCover localCover, boolean useTileCover, int x, int y, int z, int index, int face) {
         int[] step = NEIGHBORS[face];
         int nx = x + step[0], ny = y + step[1], nz = z + step[2];
         if (nx < 0 || nx >= tile.width() || ny < 0 || ny >= tile.height() || nz < 0 || nz >= tile.depth())
-            return boundaryExposed(tile, detailOwner, index, face);
+            return boundaryExposed(tile, detailOwner, localCover, useTileCover, index, face);
         int other = nx + nz * tile.width() + ny * tile.width() * tile.depth();
         // Sparse details do not prove full coverage of a coarse neighbor face.
         if (detailOwner.isDetailedCell(other)) return true;
@@ -832,7 +891,8 @@ public final class TileMesher {
         int lights=light*0x01010101;
         if(tile.cellSize()>1&&material!=0){
             int axis=face/2,slice=axis==0?x:axis==1?y:z,u=axis==0?y:axis==1?z:x,v=axis==0?z:axis==1?x:y;
-            int sampled=cornerLights(tile,owner,face,slice,u,v,1,1);
+            var localCover=BOUNDARY_COVER.get();
+            int sampled=cornerLights(tile,owner,tile.surfaceView(),localCover,localCover==null&&boundaryCulling&&tile.hasBoundaryCover(),face,slice,u,v,1,1);
             if(lightRange(sampled)>1){words[quad*8+6]|=QuadMesh.COARSE_LIGHT_FLAG;lights=sampled;}
         }
         Arrays.fill(attributes,quad*5,quad*5+4,color);attributes[quad*5+4]=lights;

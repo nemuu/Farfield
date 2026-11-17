@@ -524,7 +524,8 @@ public final class WorldFactsStorage implements AutoCloseable {
                 synchronized(knownRevisions){rev=knownRevisions.get(packed);}
                 if(rev>0){
                     synchronized(knownCoreHashes){prevHash=knownCoreHashes.get(packed);}
-                    if(prevHash>0&&prevHash==coreHash63(core.hash())){skipped++;continue;}
+                    long hash=core.fastHash63();if(hash==0L)hash=coreHash63(core.hash());
+                    if(prevHash>0&&prevHash==hash){skipped++;continue;}
                 }
             }
             var previous=rejected?null:metadata(core.key());
@@ -588,7 +589,7 @@ public final class WorldFactsStorage implements AutoCloseable {
         epoch=nextEpoch;coresWritten+=changed.size();coresReused+=skipped;savedSections+=changed.size();committedBatches++;
         {var cores=changed;rememberWritten(cores.keySet(),nextEpoch,key->cores.get(key).source().hasKnownAirCore());}
         if(useCoreHashes)for(var core:changed.values()){
-            long packed=core.key().packed(),hash=coreHash63(core.hash());
+            long packed=core.key().packed(),h=core.fastHash63(),hash=h>0L?h:coreHash63(core.hash());
             if(packed!=LodNodeKey.UNPACKED&&hash>0)remember(knownCoreHashes,packed,hash);
         }
         rememberStamps(writtenStamps,nextEpoch);

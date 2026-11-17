@@ -286,6 +286,8 @@ public final class TerrainRebaker {
         default String biomeName(int id){return null;}
         /** Fast appearance: the palette biome ID of the quart cell containing (x, y, z), unzoomed; MIN_VALUE when not supported. */
         default int quartBiomeId(int x,int y,int z){return Integer.MIN_VALUE;}
+        /** Returns a worker-thread-bound view that avoids per-voxel ThreadLocal lookups during one tile build. */
+        default IdBiomes bindThread(){return this;}
     }
     private static final java.util.concurrent.atomic.LongAdder ID_COARSE_FALLBACKS=new java.util.concurrent.atomic.LongAdder();
     static final java.util.concurrent.atomic.LongAdder BOUNDARY_COVERS=new java.util.concurrent.atomic.LongAdder();
@@ -322,6 +324,7 @@ public final class TerrainRebaker {
         // Only a complete ID node replaces the merge: a missing node, or unknown cells (sources this pyramid has not seen,
         // such as sections stored by an earlier session), keep the merged parent.
         if(solid==null||fluid==null||unknownInside(key,solid,minY,height)||unknownInside(key,fluid,minY,height)){ID_COARSE_FALLBACKS.increment();return null;}
+        if(biomes!=null)biomes=biomes.bindThread();
         if(ID_COARSE_FAST&&dev.farfield.lod.facts.FastAppearance.ENABLED){
             var fast=idTileFast(r,key,solid,fluid,palette,biomes,neighbours);
             if(fast!=null){
@@ -344,6 +347,8 @@ public final class TerrainRebaker {
      * instead of resolving every cell through maps. Null (the general path runs) when a state is not in the table.
      */
     static final boolean ID_COARSE_FAST=!"false".equalsIgnoreCase(System.getProperty("farfield.idCoarseFast"));
+    /** Opt-in (default off, preserving exact-terrain-default): coarse bricks reuse one center-quart biome tint per block state. */
+    static final boolean ID_FAST_SINGLE_TINT=Boolean.getBoolean("farfield.idFastSingleTint");
     private static final java.util.concurrent.atomic.LongAdder ID_COARSE_FAST_TILES=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_FAST_FALLBACKS=new java.util.concurrent.atomic.LongAdder();
     public static Map<String,Long> idCoarseFastStats(){return Map.of("idCoarseFastTiles",ID_COARSE_FAST_TILES.sum(),"idCoarseFastFallbacks",ID_COARSE_FAST_FALLBACKS.sum(),
             "probeSamples",ID_COARSE_PROBE_COUNTS[0].sum(),"probeSameHash",ID_COARSE_PROBE_COUNTS[1].sum(),"probeSameQuads",ID_COARSE_PROBE_COUNTS[2].sum(),
@@ -363,7 +368,7 @@ public final class TerrainRebaker {
             return VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize);
         }
         var t=idBakeTable(r,palette);
-        int[] solidCells=noSolid?null:solid.cellsInto(new int[4096]),fluidCells=noFluid?null:fluid.cellsInto(ID_CHANNEL_CELLS.get());
+        int[] solidCells=noSolid?null:solid.cellsInto(ID_SOLID_CELLS.get()),fluidCells=noFluid?null:fluid.cellsInto(ID_CHANNEL_CELLS.get());
         if((solidCells!=null&&!coarseReady(t,r,solidCells))||(fluidCells!=null&&!coarseReady(t,r,fluidCells))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
         var v=t.view;
         var solidTile=solidCells==null?null:idChannelFast(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,t,v,r,palette,biomes,false,cellSize,originX,originY,originZ);
@@ -399,7 +404,8 @@ public final class TerrainRebaker {
         }
         return true;
     }
-    private static final ThreadLocal<int[]> ID_FAST_LOCAL=ThreadLocal.withInitial(()->new int[4096]),ID_FAST_STATE=ThreadLocal.withInitial(()->new int[0]);
+    private static final ThreadLocal<int[]> ID_FAST_LOCAL=ThreadLocal.withInitial(()->new int[4096]),ID_FAST_STATE=ThreadLocal.withInitial(()->new int[0]),
+            ID_SOLID_CELLS=ThreadLocal.withInitial(()->new int[4096]);
     /** One channel of a coarse ID brick from the table: the same cells as idChannel, appearance per state (tint per quart biome). */
     private VoxelTile idChannelFast(dev.farfield.lod.hierarchy.LodNodeKey key,int[] cells,dev.farfield.lod.ids.IdNode[] around,byte[] fluidDrops,IdBakeTable t,IdBakeTable.View v,Resources r,
                                     dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,boolean fluid,int cellSize,int originX,int originY,int originZ){
@@ -411,6 +417,7 @@ public final class TerrainRebaker {
         int n=flags.length;int[] state=ID_FAST_STATE.get();
         if(state.length<n*4){state=new int[n*4];ID_FAST_STATE.set(state);}
         java.util.Arrays.fill(state,0,n,-1);java.util.Arrays.fill(state,n,2*n,Integer.MIN_VALUE);
+        int singleBiome=ID_FAST_SINGLE_TINT?biomes.quartBiomeId(originX+cellSize*8,originY+cellSize*8,originZ+cellSize*8):Integer.MIN_VALUE;
         var keyIds=new HashMap<String,Integer>();var keyList=new ArrayList<String>();keyIds.put("",0);keyList.add("");
         boolean any=false,exposed=false;
         for(int i=0;i<4096;i++){
@@ -422,9 +429,13 @@ public final class TerrainRebaker {
             else if((f&need)!=0){
                 c=0xff000000|color[id];lo=layerOcc[id];
                 if((f&tinted)!=0){
-                    int x=i&15,z=(i>>>4)&15,y=i>>>8;
-                    int biome=biomes.quartBiomeId(originX+x*cellSize+cellSize/2,originY+y*cellSize+cellSize/2,originZ+z*cellSize+cellSize/2);
-                    if(biome==Integer.MIN_VALUE)return null;
+                    int biome;
+                    if(ID_FAST_SINGLE_TINT&&singleBiome!=Integer.MIN_VALUE)biome=singleBiome;
+                    else{
+                        int x=i&15,z=(i>>>4)&15,y=i>>>8;
+                        biome=biomes.quartBiomeId(originX+x*cellSize+cellSize/2,originY+y*cellSize+cellSize/2,originZ+z*cellSize+cellSize/2);
+                        if(biome==Integer.MIN_VALUE)return null;
+                    }
                     if(state[n+id]!=biome){
                         var captured=idTinted(t,r,palette,id,biome,fluid,key);
                         state[n+id]=biome;state[2*n+id]=localKey(captured.key(),keyIds,keyList);state[3*n+id]=captured.tint();
