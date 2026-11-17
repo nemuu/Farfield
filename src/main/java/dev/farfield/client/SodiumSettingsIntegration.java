@@ -70,7 +70,7 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
         page.addOptionGroup(appearance);
         var pipeline = builder.createOptionGroup().setName(text("pipeline_group"));
         for (var opt : PipelineOptions.OPTIONS) {
-            String key = "pipeline_" + opt.shortKey();
+            String key = opt.sodiumKey();
             var defState = Component.translatable(opt.defaultValue() ? "options.on" : "options.off");
             var recState = Component.translatable(opt.recommended() ? "options.on" : "options.off");
             var tip = Component.translatable("farfield.pipeline.tooltip_format",

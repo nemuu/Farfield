@@ -20,6 +20,7 @@ public final class PipelineOptions {
     /** {@code defaultValue} is the code default used when neither the JVM nor the file sets the property. */
     public record Option(String property, boolean defaultValue, boolean recommended, String group) {
         public String shortKey() { return property.substring("farfield.".length()).replace('.', '_'); }
+        public String sodiumKey() { return "pipeline_" + shortKey().toLowerCase(Locale.ROOT); }
         public String langKey() { return "farfield.pipeline." + shortKey(); }
         public String tooltipKey() { return langKey() + ".tooltip"; }
     }
