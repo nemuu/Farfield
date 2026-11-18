@@ -22,14 +22,43 @@ final class IncrementalCoverage {
     private final SceneNodeIndex<LodNodeKey> targetIndex = new SceneNodeIndex<>(), activeIndex = new SceneNodeIndex<>();
     private final SceneNodeIndex<Region> regions = new SceneNodeIndex<>();
     private SceneSet<LodNodeKey> desired = SceneSet.empty(), ready = SceneSet.empty(), cut = SceneSet.empty();
+    private PersistentEmptyMap emptyReady = PersistentEmptyMap.EMPTY;
     private long visited;
 
     SceneSet<LodNodeKey> resolve(SceneSet<LodNodeKey> nextDesired, SceneSet<LodNodeKey> nextReady) {
+        return resolve(nextDesired, nextReady, PersistentEmptyMap.EMPTY);
+    }
+
+    SceneSet<LodNodeKey> resolve(SceneSet<LodNodeKey> nextDesired, SceneSet<LodNodeKey> nextReady, PersistentEmptyMap nextEmpty) {
+        if (nextDesired.isEmpty() && desired.isEmpty()) {
+            ready = nextReady; emptyReady = nextEmpty;
+            return cut;
+        }
         var targetChanges = new HashMap<LodNodeKey,Boolean>();
         var readyChanges = new HashMap<LodNodeKey,Boolean>();
         nextDesired.changesFrom(desired, targetChanges::put);
-        nextReady.changesFrom(ready, readyChanges::put);
-        if (targetChanges.isEmpty() && readyChanges.isEmpty()) return cut;
+        PersistentEmptyMap prevEmpty = emptyReady;
+        nextReady.changesFrom(ready, (key, present) -> {
+            boolean before = !present || prevEmpty.contains(key);
+            boolean after = present || nextEmpty.contains(key);
+            if (before != after) readyChanges.put(key, after);
+        });
+        nextEmpty.changesFrom(prevEmpty,
+                (packed, oldF, newF) -> {
+                    LodNodeKey key = LodNodeKey.unpack(packed);
+                    boolean before = (oldF != 0) || ready.contains(key);
+                    boolean after = (newF != 0) || nextReady.contains(key);
+                    if (before != after) readyChanges.put(key, after);
+                },
+                (key, oldF, newF) -> {
+                    boolean before = (oldF != 0) || ready.contains(key);
+                    boolean after = (newF != 0) || nextReady.contains(key);
+                    if (before != after) readyChanges.put(key, after);
+                });
+        if (targetChanges.isEmpty() && readyChanges.isEmpty()) {
+            desired = nextDesired; ready = nextReady; emptyReady = nextEmpty;
+            return cut;
+        }
 
         Set<LodNodeKey> anchors = new HashSet<>();
         for (var key : targetChanges.keySet()) {
@@ -42,7 +71,7 @@ final class IncrementalCoverage {
         for (var anchor : anchors) regions.under(anchor, (key,region) -> removedRegions.add(region));
         for (var region : removedRegions) regions.remove(region.anchor);
         targetChanges.forEach((key, present) -> { if (present) targetIndex.put(key,key); else targetIndex.remove(key); });
-        desired = nextDesired; ready = nextReady;
+        desired = nextDesired; ready = nextReady; emptyReady = nextEmpty;
 
         Set<Region> created = new HashSet<>();
         for (var anchor : anchors) rebuild(anchor,created);
@@ -78,7 +107,7 @@ final class IncrementalCoverage {
             if (parent == null) groups.add(new Region(key,Kind.DIRECT));
             else {
                 Region region = splits.get(parent); region.targets.add(key); region.volume += key.volumeSections();
-                if (!ready.contains(key)) region.missing++;
+                if (!isReady(key)) region.missing++;
             }
         }
         for (var region : splits.values()) if (!region.targets.isEmpty()) groups.add(region);
@@ -89,9 +118,9 @@ final class IncrementalCoverage {
     private void evaluate(Region region, Set<Region> created) {
         visited++;
         switch (region.kind) {
-            case DIRECT -> select(region.anchor, ready.contains(region.anchor));
+            case DIRECT -> select(region.anchor, isReady(region.anchor));
             case SPLIT -> {
-                if (ready.contains(region.anchor) && (region.missing != 0 || region.volume != region.anchor.volumeSections())) {
+                if (isReady(region.anchor) && (region.missing != 0 || region.volume != region.anchor.volumeSections())) {
                     select(region.anchor,true);
                 } else {
                     select(region.anchor,false); regions.remove(region.anchor);
@@ -99,12 +128,12 @@ final class IncrementalCoverage {
                 }
             }
             case MERGE -> {
-                if (ready.contains(region.anchor)) {
+                if (isReady(region.anchor)) {
                     for (var key : region.fallback) select(key,false);
                     regions.remove(region.anchor); direct(region.anchor,created);
                 } else {
                     if (!region.initialized) {
-                        region.fallback.removeIf(key -> !ready.contains(key));
+                        region.fallback.removeIf(key -> !isReady(key));
                         for (var key : region.fallback) select(key,true);
                         region.initialized = true;
                     }
@@ -113,9 +142,11 @@ final class IncrementalCoverage {
         }
     }
 
+    private boolean isReady(LodNodeKey key) { return ready.contains(key) || emptyReady.contains(key); }
+
     private void direct(LodNodeKey key, Set<Region> created) {
         Region next = new Region(key,Kind.DIRECT); regions.put(key,next); created.add(next);
-        select(key,ready.contains(key));
+        select(key,isReady(key));
     }
 
     private void select(LodNodeKey key, boolean selected) {
@@ -136,6 +167,6 @@ final class IncrementalCoverage {
     SceneSet<LodNodeKey> cut() { return cut; }
     void clear() {
         targetIndex.clear(); activeIndex.clear(); regions.clear();
-        desired = ready = cut = SceneSet.empty(); visited = 0;
+        desired = ready = cut = SceneSet.empty(); emptyReady = PersistentEmptyMap.EMPTY; visited = 0;
     }
 }

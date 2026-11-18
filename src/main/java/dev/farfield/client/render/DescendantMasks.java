@@ -1,6 +1,7 @@
 package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
 import java.util.*;
 
 /** Owner-thread sparse index. Each column stores native readiness then a separate 128-bit descendant plane. */
@@ -8,44 +9,173 @@ final class DescendantMasks {
     /** GPU publication membership is independent of the composition index used by the CPU fallback. */
     static final class Changes {
         private SceneSet<LodNodeKey> ready=SceneSet.empty();
+        private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
+
         void replace(SceneSet<LodNodeKey> next,java.util.function.Consumer<LodNodeKey> changed){
-            if(next==ready)return;
-            next.changesFrom(ready,(key,present)->{
-                for(var ancestor=key;ancestor.level()<GpuHierarchy.ROOT_LEVEL;){
-                    ancestor=ancestor.parent();
-                    if(next.contains(ancestor)){changed.accept(ancestor);break;}
-                }
-            });
+            replace(next,PersistentEmptyMap.EMPTY,changed);
+        }
+
+        void replace(SceneSet<LodNodeKey> next,PersistentEmptyMap nextEmpty,java.util.function.Consumer<LodNodeKey> changed){
+            PersistentEmptyMap effectiveEmpty=nextEmpty==null?PersistentEmptyMap.EMPTY:nextEmpty;
+            if(next==ready&&effectiveEmpty==emptyReady)return;
+            if(next!=ready){
+                next.changesFrom(ready,(key,present)->notifyNearestAncestor(key,next,effectiveEmpty,changed));
+            }
+            if(effectiveEmpty!=emptyReady){
+                effectiveEmpty.changesFrom(emptyReady,
+                        (pk,oldF,newF)->{
+                            if((oldF==0)!=(newF==0))notifyNearestAncestor(LodNodeKey.unpack(pk),next,effectiveEmpty,changed);
+                        },
+                        (key,oldF,newF)->{
+                            if((oldF==0)!=(newF==0))notifyNearestAncestor(key,next,effectiveEmpty,changed);
+                        });
+            }
+            ready=next;
+            emptyReady=effectiveEmpty;
+        }
+
+        private static void notifyNearestAncestor(LodNodeKey key,SceneSet<LodNodeKey> next,PersistentEmptyMap empty,
+                                                  java.util.function.Consumer<LodNodeKey> changed){
+            for(var ancestor=key;ancestor.level()<GpuHierarchy.ROOT_LEVEL;){
+                ancestor=ancestor.parent();
+                if(next.contains(ancestor)||empty.contains(ancestor)){changed.accept(ancestor);break;}
+            }
+        }
+
+        void clear(){ready=SceneSet.empty();emptyReady=PersistentEmptyMap.EMPTY;}
+    }
+
+    private Set<LodNodeKey> ready=Set.of();
+    private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
+    private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
+    private final Long2ByteOpenHashMap emptyChildMasks=new Long2ByteOpenHashMap(4096);
+    private Set<LodNodeKey> emptyOverflow;
+
+    DescendantMasks(){
+        emptyChildMasks.defaultReturnValue((byte)0);
+    }
+
+    void replace(Set<LodNodeKey> next){
+        replace(next,PersistentEmptyMap.EMPTY);
+    }
+
+    void replace(Set<LodNodeKey> next,PersistentEmptyMap nextEmpty){
+        PersistentEmptyMap effectiveEmpty=nextEmpty==null?PersistentEmptyMap.EMPTY:nextEmpty;
+        if(next==ready&&effectiveEmpty==emptyReady)return;
+        if(next!=ready){
+            if(next instanceof SceneSet<LodNodeKey> n&&ready instanceof SceneSet<LodNodeKey> old)n.changesFrom(old,this::set);
+            else {for(var k:ready)if(!next.contains(k))index.remove(k);for(var k:next)if(!ready.contains(k))index.put(k,true);}
             ready=next;
         }
-        void clear(){ready=SceneSet.empty();}
+        if(effectiveEmpty!=emptyReady){
+            PersistentEmptyMap prev=emptyReady;
+            emptyReady=effectiveEmpty;
+            effectiveEmpty.changesFrom(prev,
+                    (pk,oldF,newF)->{
+                        boolean before=oldF!=0,after=newF!=0;
+                        if(before!=after)setEmptyPacked(pk,after);
+                    },
+                    (key,oldF,newF)->{
+                        boolean before=oldF!=0,after=newF!=0;
+                        if(before!=after){
+                            if(after){if(emptyOverflow==null)emptyOverflow=new HashSet<>(4);emptyOverflow.add(key);}
+                            else if(emptyOverflow!=null)emptyOverflow.remove(key);
+                        }
+                    });
+        }
     }
-    private Set<LodNodeKey> ready=Set.of();
-    private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
-    void replace(Set<LodNodeKey> next){
-        if(next==ready)return;
-        if(next instanceof SceneSet<LodNodeKey> n&&ready instanceof SceneSet<LodNodeKey> old)n.changesFrom(old,this::set);
-        else {for(var k:ready)if(!next.contains(k))index.remove(k);for(var k:next)if(!ready.contains(k))index.put(k,true);}
-        ready=next;
-    }
+
     private void set(LodNodeKey key,boolean present){if(present)index.put(key,true);else index.remove(key);}
-    void clear(){ready=Set.of();index.clear();}
+
+    private void setEmptyPacked(long packed,boolean present){
+        long cur=packed;
+        boolean curAfter=present||(emptyChildMasks.get(cur)!=0);
+        int level=LodNodeKey.unpackLevel(cur);
+        while(level<GpuHierarchy.ROOT_LEVEL){
+            int x=LodNodeKey.unpackX(cur),y=LodNodeKey.unpackY(cur),z=LodNodeKey.unpackZ(cur);
+            int bit=1<<((x&1)|((z&1)<<1)|((y&1)<<2));
+            int pLevel=level+1,px=x>>1,py=y>>1,pz=z>>1;
+            long parent=LodNodeKey.pack(pLevel,px,py,pz);
+            if(parent==LodNodeKey.UNPACKED)break;
+            int prevMask=emptyChildMasks.get(parent)&255;
+            int nextMask=curAfter?(prevMask|bit):(prevMask&~bit);
+            if(nextMask==prevMask)break;
+            if(nextMask==0)emptyChildMasks.remove(parent);else emptyChildMasks.put(parent,(byte)nextMask);
+            boolean parentWasEmpty=emptyReady.containsPacked(parent);
+            boolean beforeParent=parentWasEmpty||(prevMask!=0);
+            boolean afterParent=parentWasEmpty||(nextMask!=0);
+            if(beforeParent==afterParent)break;
+            cur=parent;level=pLevel;curAfter=afterParent;
+        }
+    }
+
+    void clear(){
+        ready=Set.of();emptyReady=PersistentEmptyMap.EMPTY;
+        index.clear();emptyChildMasks.clear();
+        if(emptyOverflow!=null)emptyOverflow.clear();
+    }
+
     int[] compose(LodNodeKey key,int[] nativeMask,boolean underlay){
         int span=dev.farfield.lod.MeshGroups.maskSpan(key),area=span*span;
         final int[][] result={nativeMask.length==0?null:new int[area*8]};
         if(result[0]!=null)for(int i=0;i<area;i++)System.arraycopy(nativeMask,i*4,result[0],i*8,4);
-        if(underlay)index.frontierBelow(key,(below,ignored)->{
-            if(result[0]==null)result[0]=new int[area*8];
-            int x0=below.originChunkX()-key.originChunkX(),z0=below.originChunkZ()-key.originChunkZ();
-            int first=below.originSectionY()-key.originSectionY(),last=first+below.spanSections()-1;
-            for(int z=z0;z<z0+below.spanChunks();z++)for(int x=x0;x<x0+below.spanChunks();x++){
-                int base=(z*span+x)*8+4;
-                for(int w=first>>>5;w<=last>>>5;w++){
-                    int lo=Math.max(first,w*32)-w*32,hi=Math.min(last,w*32+31)-w*32;
-                    result[0][base+w]|=(int)((0xffffffffL<<lo)&(0xffffffffL>>>(31-hi)));
+        if(underlay){
+            index.frontierBelow(key,(below,ignored)->fillDescendantBits(key,span,area,below,result));
+            if(!emptyReady.isEmpty()){
+                long packed=key.packed();
+                if(packed!=LodNodeKey.UNPACKED&&key.level()<=GpuHierarchy.ROOT_LEVEL&&key.level()>0){
+                    int rootChunkX=key.originChunkX(),rootSecY=key.originSectionY(),rootChunkZ=key.originChunkZ();
+                    composeEmptyPacked(packed,key.level(),key.x(),key.y(),key.z(),rootChunkX,rootSecY,rootChunkZ,span,area,result);
+                }else if(key.level()>0){
+                    emptyReady.forEachKey(below->{
+                        if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
+                    });
+                }
+                if(emptyOverflow!=null&&!emptyOverflow.isEmpty()&&packed!=LodNodeKey.UNPACKED&&key.level()<=GpuHierarchy.ROOT_LEVEL){
+                    for(var below:emptyOverflow){
+                        if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
+                    }
                 }
             }
-        });
+        }
         return result[0]==null?new int[0]:result[0];
+    }
+
+    private void composeEmptyPacked(long packed,int level,int kx,int ky,int kz,
+                                    int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,int[][] result){
+        int mask=emptyChildMasks.get(packed)&255;
+        if(mask==0||level==0)return;
+        int cLevel=level-1;
+        for(int octant=0;octant<8;octant++){
+            if((mask&(1<<octant))==0)continue;
+            int cx=kx*2+(octant&1),cy=ky*2+(octant>>>2),cz=kz*2+((octant>>>1)&1);
+            long child=LodNodeKey.pack(cLevel,cx,cy,cz);
+            if(child==LodNodeKey.UNPACKED)continue;
+            if(emptyReady.containsPacked(child)){
+                fillPackedBits(rootChunkX,rootSecY,rootChunkZ,span,area,cLevel,cx,cy,cz,result);
+            }else if(cLevel>0){
+                composeEmptyPacked(child,cLevel,cx,cy,cz,rootChunkX,rootSecY,rootChunkZ,span,area,result);
+            }
+        }
+    }
+
+    private static void fillDescendantBits(LodNodeKey root,int span,int area,LodNodeKey below,int[][] result){
+        fillPackedBits(root.originChunkX(),root.originSectionY(),root.originChunkZ(),span,area,
+                below.level(),below.x(),below.y(),below.z(),result);
+    }
+
+    private static void fillPackedBits(int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,
+                                       int bLevel,int bx,int by,int bz,int[][] result){
+        if(result[0]==null)result[0]=new int[area*8];
+        int bSpan=1<<bLevel;
+        int x0=(bx<<bLevel)-rootChunkX,z0=(bz<<bLevel)-rootChunkZ;
+        int first=(by<<bLevel)-rootSecY,last=first+bSpan-1;
+        for(int z=z0;z<z0+bSpan;z++)for(int x=x0;x<x0+bSpan;x++){
+            int base=(z*span+x)*8+4;
+            for(int w=first>>>5;w<=last>>>5;w++){
+                int lo=Math.max(first,w*32)-w*32,hi=Math.min(last,w*32+31)-w*32;
+                result[0][base+w]|=(int)((0xffffffffL<<lo)&(0xffffffffL>>>(31-hi)));
+            }
+        }
     }
 }

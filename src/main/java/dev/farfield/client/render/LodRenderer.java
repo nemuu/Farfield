@@ -270,6 +270,7 @@ public final class LodRenderer implements AutoCloseable {
     private long lastRefinementPlan,refinementPlanNanos,refinementPlannedBytes,refinementCoverageBytes,refinementAppliedRevision=-1,refinementApplyNanos;
     private int refinementGroups,refinementDeferredGroups,geometryBudgetWaiting;
     private dev.farfield.lod.selection.RefinementPlanner.Status refinementStatus=dev.farfield.lod.selection.RefinementPlanner.Status.EMPTY;
+    private Set<LodNodeKey> refinementSubmittedReady=Set.of();
     private record GeometryCost(Object identity,long bytes) {}
     private final CoverageResolver.ReadyFallbackCache cpuReadyCoverage = new CoverageResolver.ReadyFallbackCache();
     private SceneInputService.State preparedScene = SceneInputService.State.empty(-1);
@@ -278,7 +279,10 @@ public final class LodRenderer implements AutoCloseable {
     private final Set<LodNodeKey> orphanCandidates = new HashSet<>();
     private SceneSet<LodNodeKey> activeCut = SceneSet.empty(), adoptedCut = SceneSet.empty();
     private SceneSet<LodNodeKey> gpuReadyKeys = SceneSet.empty();
-    private SceneSet<LodNodeKey> gpuTerminalEmptyKeys = SceneSet.empty();
+    private final PersistentEmptyMap.Mutable emptyResidents = new PersistentEmptyMap.Mutable();
+    private final Map<LodNodeKey, it.unimi.dsi.fastutil.longs.LongOpenHashSet> emptyRootKeys = new HashMap<>();
+    private Map<LodNodeKey, Set<LodNodeKey>> emptyOverflowRootKeys;
+    private final Set<LodNodeKey> emptyOrphanCandidates = new HashSet<>();
     private SceneSet<LodNodeKey> gpuUnderlayKeys = SceneSet.empty();
     private SceneSet<LodNodeKey> maskedUnderlayKeys=SceneSet.empty();
     private final DescendantMasks descendantMasks=new DescendantMasks();
@@ -523,13 +527,24 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     public synchronized void setTiles(List<RenderTile> tiles, Set<LodNodeKey> desiredKeys, Set<LodNodeKey> knownDiskKeys) {
-        if (!closed) sceneInputs.replace(tiles,desiredKeys,knownDiskKeys);
+        setTiles(tiles, PersistentEmptyMap.EmptyDelta.EMPTY, desiredKeys, knownDiskKeys);
+    }
+
+    public synchronized void setTiles(List<RenderTile> tiles, PersistentEmptyMap.EmptyDelta emptyDelta,
+                                      Set<LodNodeKey> desiredKeys, Set<LodNodeKey> knownDiskKeys) {
+        if (!closed) sceneInputs.replace(tiles,emptyDelta,desiredKeys,knownDiskKeys);
     }
 
     /** Ordinary updates carry only changed geometry and disk membership; the target cut is optional. */
     public void updateTiles(Collection<RenderTile> changed,Set<LodNodeKey> removed,
                             Set<LodNodeKey> desired,Set<LodNodeKey> knownAdded,Set<LodNodeKey> knownRemoved) {
-        if(!closed)sceneInputs.updateDelta(changed,removed,desired,knownAdded,knownRemoved);
+        updateTiles(changed,removed,PersistentEmptyMap.EmptyDelta.EMPTY,desired,knownAdded,knownRemoved);
+    }
+
+    public void updateTiles(Collection<RenderTile> changed,Set<LodNodeKey> removed,
+                            PersistentEmptyMap.EmptyDelta emptyDelta,
+                            Set<LodNodeKey> desired,Set<LodNodeKey> knownAdded,Set<LodNodeKey> knownRemoved) {
+        if(!closed)sceneInputs.updateDelta(changed,removed,emptyDelta,desired,knownAdded,knownRemoved);
     }
 
     /** Invalidate stale geometry without flushing unrelated coverage or GPU pages. */
@@ -547,7 +562,7 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     int shaderPackTerrainRangeBlocks() {
-        return closed || input.tiles().isEmpty() ? 0 : renderDistanceBlocks;
+        return closed || !input.hasNodes() ? 0 : renderDistanceBlocks;
     }
 
     public void setSsao(boolean enabled, int strength) {
@@ -592,7 +607,7 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private void extendDistanceFog(ViewportEvent.RenderFog event) {
-        if (closed || input.tiles().isEmpty()) {
+        if (closed || !input.hasNodes()) {
             return;
         }
         // This event runs before Sodium captures FogParameters at setupFog's
@@ -626,16 +641,35 @@ public final class LodRenderer implements AutoCloseable {
     /** Spend a bounded startup burst on already validated, premeshed terrain. */
     public void prioritizeInitialUpload(Map<LodNodeKey,RenderTile> tiles,
                                         Map<LodNodeKey,PackedGeometry> packed,HotGpuTopology topology) {
+        prioritizeInitialUpload(tiles,packed,PersistentEmptyMap.EMPTY,topology);
+    }
+    public void prioritizeInitialUpload(Map<LodNodeKey,RenderTile> tiles,
+                                        Map<LodNodeKey,PackedGeometry> packed,
+                                        PersistentEmptyMap empty,HotGpuTopology topology) {
         clearEncodedResults();
         prepackedGeometry.clear();
         hotPackedBytes=0;
         pendingHotTopology=topology;
         if (GEOMETRY_MODE == GeometryMode.COMPACT) for (var entry : packed.entrySet()) {
             RenderTile tile = tiles.get(entry.getKey());
-            if (tile != null && entry.getValue().quads() == tile.mesh().quadCount()) {
+            if (tile != null && !tile.knownEmpty() && entry.getValue().quads() == tile.mesh().quadCount()) {
                 prepackedGeometry.put(tile.mesh(), entry.getValue());
                 hotPackedBytes+=entry.getValue().bytes();
             }
+        }
+        if (empty != null && !empty.isEmpty()) {
+            boolean gpuDriven = gpuDrivenMode();
+            empty.forEachPacked(
+                    (pk, flags) -> {
+                        if (gpuDriven) putEmptyPacked(pk, flags);
+                        else {
+                            LodNodeKey k = LodNodeKey.unpack(pk);
+                            if (geometryDemandTargets.contains(k)) putEmptyPacked(pk, flags);
+                        }
+                    },
+                    (k, flags) -> {
+                        if (gpuDriven || geometryDemandTargets.contains(k)) putEmptyOverflow(k, flags);
+                    });
         }
         hotRestoreUploads=true; invalidateUploadQueue();
     }
@@ -691,7 +725,7 @@ public final class LodRenderer implements AutoCloseable {
         var player=Minecraft.getInstance().player;
         if(player==null)return;
         transitionUploads.clear();
-        restored.stream().filter(tile->rootOf(tile.key()).distanceSquaredTo(
+        restored.stream().filter(tile->!tile.knownEmpty()&&rootOf(tile.key()).distanceSquaredTo(
                 player.getX(),player.getY(),player.getZ())<=(double)loadingDistanceBlocks*loadingDistanceBlocks)
                 .sorted(Comparator.comparingInt((RenderTile tile)->tile.key().level()).reversed()
                         .thenComparingDouble(tile->tile.key().distanceSquaredTo(player.getX(),player.getY(),player.getZ())))
@@ -773,12 +807,16 @@ public final class LodRenderer implements AutoCloseable {
     public Set<LodNodeKey> recentGeometryUse(){return recentGeometry;}
     public Set<LodNodeKey> geometryWorkingSet(){return gpuDrivenMode()?Set.copyOf(residentKeys):geometryTargets;}
     public boolean geometryReady(RenderTile tile){
+        if(tile.knownEmpty())return emptyResidents.contains(tile.key());
         var uploaded=residents.get(tile.key());
         return uploaded!=null&&uploaded.sameSource(tile.mesh())
                 &&(!gpuCullingEnabled||gpuVisibility==null||gpuReadyKeys.contains(tile.key()));
     }
     /** Copy ownership has transferred; GPU visibility feedback is intentionally independent. */
-    public boolean geometryUploaded(RenderTile tile){var gpu=residents.get(tile.key());return gpu!=null&&gpu.sameSource(tile.mesh());}
+    public boolean geometryUploaded(RenderTile tile){
+        if(tile.knownEmpty())return emptyResidents.contains(tile.key());
+        var gpu=residents.get(tile.key());return gpu!=null&&gpu.sameSource(tile.mesh());
+    }
     /** A current GPU descriptor can satisfy demand after CPU metadata eviction. */
     public boolean geometryUploaded(LodNodeKey key){return uploadReadyKeys.contains(key);}
     public void setCpuGeometrySinks(java.util.function.Consumer<RenderTile> uploaded,java.util.function.Consumer<RenderTile> missing,
@@ -832,7 +870,13 @@ public final class LodRenderer implements AutoCloseable {
         return Map.of("beginFrameCalls",beginFrameTraceCalls,"beginFrameNanos",beginFrameTraceNanos,
                 "endFrameCalls",endFrameTraceCalls,"endFrameNanos",endFrameTraceNanos);
     }
-    public String debugInputFingerprint() { return fingerprint(input.tiles()); }
+    public String debugInputFingerprint() {
+        if (input.emptyMap().isEmpty()) return fingerprint(input.tiles());
+        var all = new ArrayList<RenderTile>(input.tiles().size() + input.emptyMap().size());
+        all.addAll(input.tiles());
+        input.emptyMap().forEachKey(k -> all.add(RenderTile.empty(k)));
+        return fingerprint(all);
+    }
     public String debugActiveFingerprint() { updateActiveFingerprint(); return activeFingerprint; }
     public String debugFrameFingerprint() {
         PreparedFrame frame = fingerprintFrame;
@@ -940,9 +984,15 @@ public final class LodRenderer implements AutoCloseable {
         RenderSystem.assertOnRenderThread();
         if (!input.knownDiskKeys().contains(key)) return false;
         ResidentMesh resident = removeResident(key);
-        if (resident == null) return false;
-        retire(resident); debugEvicted.add(key); activeFingerprintDirty = true;
-        return true;
+        if (resident != null) {
+            retire(resident); debugEvicted.add(key); activeFingerprintDirty = true;
+            return true;
+        }
+        if (removeEmptyKey(key)) {
+            debugEvicted.add(key); activeFingerprintDirty = true;
+            return true;
+        }
+        return false;
     }
 
     /** GUI-only scalar snapshot. Does not inspect visibility readback or create timestamp queries. */
@@ -954,7 +1004,7 @@ public final class LodRenderer implements AutoCloseable {
                 pagedGeometry==null?0:pagedGeometry.retiredBytes(),
                 pagedGeometry==null?residentBudgetBytes:pagedGeometry.dataCapacityBytes(),maxArenaBytes,
                 pendingSceneUploads.size(),refinementDeferredGroups,geometryMigrations.size(),
-                gpuCullingEnabled&&gpuVisibility!=null?gpuCoveredChunks:residents.isEmpty()?0:-1,
+                gpuCullingEnabled&&gpuVisibility!=null?gpuCoveredChunks:residents.isEmpty()&&emptyResidents.isEmpty()?0:-1,
                 refinementCoverageBytes,residentBudgetBytes,refinementGroups,refinementStatus);
     }
 
@@ -1105,7 +1155,7 @@ public final class LodRenderer implements AutoCloseable {
     /** Bounded UI query. No sampling or history exists while the panel is closed. */
     public int monitorCoveringLevel(LodNodeKey requested){
         for(var key=requested;;key=key.parent()){
-            if(residents.containsKey(key))return key.level();
+            if(residents.containsKey(key)||emptyResidents.contains(key))return key.level();
             if(key.level()==GpuHierarchy.ROOT_LEVEL)return -1;
         }
     }
@@ -1128,7 +1178,7 @@ public final class LodRenderer implements AutoCloseable {
         applyInvalidations();
         drainEncodedResults();
         if(pagedGeometry!=null){pagedGeometry.poll();pagedGeometry.prepare();}
-        if(hotRestoreUploads&&preparedScene.tileMap().isEmpty())pumpTransitionUploads();
+        if(hotRestoreUploads&&!preparedScene.hasNodes())pumpTransitionUploads();
         else transitionUploads.clear();
         if (!closed) {
             if (disabledAo == null) disabledAo = VulkanSsao.createDisabledData();
@@ -1150,6 +1200,10 @@ public final class LodRenderer implements AutoCloseable {
             if (debugEvicted.remove(key)) {
                 RenderTile tile=input.tileMap().get(key);
                 if(tile!=null){pendingSceneUploads.put(key,tile);pendingUploads=true;}
+                else {
+                    byte emptyFlags = input.emptyMap().get(key);
+                    if (emptyFlags != 0) putEmptyKey(key, emptyFlags);
+                }
             }
             if (input.knownDiskKeys().contains(key)) streamingFeedback.add(key);
         }
@@ -1220,7 +1274,7 @@ public final class LodRenderer implements AutoCloseable {
         event.getRenderState().setRenderData(SNAPSHOT,
                 new Snapshot(snapshotGeneration, published.revision(), published.membershipRevision(),
                         event.getLevel(), currentTiles, published.desiredKeys(), published.knownDiskKeys(),published));
-        if (currentTiles.isEmpty()) {
+        if (!published.hasNodes()) {
             return;
         }
         // The streaming window admits roots whose nearest face is within the
@@ -1347,11 +1401,12 @@ public final class LodRenderer implements AutoCloseable {
             long readinessEpoch, int renderDistance, int cameraChunkX, int cameraChunkZ) {
         // Geometry replacement does not change coverage. Only the nearest ready ancestor's
         // descendant plane can change; higher planes already cover that ancestor's whole region.
-        descendantMaskChanges.replace(gpuReadyKeys,key->{
+        PersistentEmptyMap emptySnapshot=emptyResidents.snapshot();
+        descendantMaskChanges.replace(gpuReadyKeys,emptySnapshot,key->{
             int index=gpuUnderlayKeys.contains(key)?gpuNodeIndices.getOrDefault(key,-1):-1;
             if(index>=0)dirtyFrameNodes.add(index);
         });
-        descendantMasks.replace(gpuReadyKeys);
+        descendantMasks.replace(gpuReadyKeys,emptySnapshot);
         GpuFrameTemplate old = cachedGpuFrameTemplate;
         boolean windowChanged = old == null || old.level() != level || old.rawPages() != rawPages
                 || old.renderDistance() != renderDistance || old.cameraChunkX() != cameraChunkX || old.cameraChunkZ() != cameraChunkZ;
@@ -1600,12 +1655,12 @@ public final class LodRenderer implements AutoCloseable {
         // completed restore. Keep the existing startup allowance until that
         // plan has been applied and its ready geometry has drained.
         if(gpuDriven){
-            if(!externalHotRestore&&!pendingUploads&&sceneInputs.idle()&&!preparedScene.tileMap().isEmpty())hotRestoreUploads=false;
+            if(!externalHotRestore&&!pendingUploads&&sceneInputs.idle()&&preparedScene.hasNodes())hotRestoreUploads=false;
         }else{
             var initialPlan=refinementService.latest();
             if(!externalHotRestore&&!pendingUploads&&!refinementDirty&&refinementService.idle()&&sceneInputs.idle()
                     &&initialPlan!=null&&initialPlan.revision()==refinementAppliedRevision
-                    &&!preparedScene.tileMap().isEmpty())hotRestoreUploads=false;
+                    &&preparedScene.hasNodes())hotRestoreUploads=false;
         }
         long profileUploadEnd=profileHot?System.nanoTime():0;
         boolean useGpuCulling=gpuCullingEnabled&&gpuVisibility!=null;
@@ -1721,8 +1776,14 @@ public final class LodRenderer implements AutoCloseable {
                 var cpuView=new dev.farfield.lod.selection.ScreenSpaceView(camera.pos.x,camera.pos.y,camera.pos.z,
                         camera.viewRotationMatrix,camera.projectionMatrix,Minecraft.getInstance().gameRenderer.mainRenderTarget().width,
                         Minecraft.getInstance().gameRenderer.mainRenderTarget().height,lodPixels);
-                frameCut=cpuReadyCoverage.resolve(snapshot.desiredKeys(),residentKeys,activeCut,cpuView,
-                        key->residents.get(key).tile().lodCode(),residentRevision,gpuUnderlayKeys::contains,uploadReadyKeys);
+                PersistentEmptyMap cpuEmpty = emptyResidents.snapshot();
+                Set<LodNodeKey> cpuReady = combineReadyKeys(residentKeys, cpuEmpty);
+                Set<LodNodeKey> cpuUploadReady = combineReadyKeys(uploadReadyKeys, cpuEmpty);
+                frameCut=cpuReadyCoverage.resolve(snapshot.desiredKeys(),cpuReady,activeCut,cpuView,
+                        key->{var r=residents.get(key);return r!=null?r.tile().lodCode():dev.farfield.lod.selection.ContentLod.EMPTY_CODE;},
+                        residentRevision,
+                        key->gpuUnderlayKeys.contains(key)||PersistentEmptyMap.isUnderlay(cpuEmpty.get(key)),
+                        cpuUploadReady);
                 var blockedUnderlays=new java.util.HashSet<LodNodeKey>();
                 List<LodNodeKey> visibleKeys = frameCut.stream()
                         .sorted(Comparator.comparingInt(LodNodeKey::level).reversed()
@@ -1730,7 +1791,7 @@ public final class LodRenderer implements AutoCloseable {
                                 .thenComparingInt(LodNodeKey::y).thenComparingInt(LodNodeKey::z)).toList();
                 if(visibleKeys.size()>MAX_DRAW_TILES){deferredTiles+=visibleKeys.size()-MAX_DRAW_TILES;visibleKeys=visibleKeys.subList(0,MAX_DRAW_TILES);}
                 var currentDrawn=new java.util.HashSet<LodNodeKey>();for(var k:visibleKeys)if(uploadReadyKeys.contains(k))currentDrawn.add(k);
-                descendantMasks.replace(currentDrawn);
+                descendantMasks.replace(currentDrawn,cpuEmpty);
                 frameNodes = new ArrayList<>();
                 for (int keyIndex = 0; keyIndex < visibleKeys.size(); keyIndex++) {
                     LodNodeKey key = visibleKeys.get(keyIndex);
@@ -1806,7 +1867,7 @@ public final class LodRenderer implements AutoCloseable {
                         frameNodes, preparedNodes, visibleCount, coarseCount, maskTexels, deferredTiles,
                         texturedQuads, detailQuads, cutoutQuads, translucentQuads);
         }
-        residentTileCount = residents.size();
+        residentTileCount = residents.size() + emptyResidents.size();
         uploadedBytesLastFrame = uploadedBytes;
         List<LayoutBatch> layout;
         if (useGpuCulling) layout = gpuLayout;
@@ -1870,9 +1931,10 @@ public final class LodRenderer implements AutoCloseable {
             framePayloadWrites++;
         }
         frameStreamUsed = true;
-        if(useGpuCulling&&pendingHotTopology!=null&&(!pendingUploads||pendingHotTopology.ready().isEmpty())) {
+        PersistentEmptyMap emptySnapshot = useGpuCulling ? emptyResidents.snapshot() : PersistentEmptyMap.EMPTY;
+        if(useGpuCulling&&pendingHotTopology!=null&&(!pendingUploads||(pendingHotTopology.ready().isEmpty()&&pendingHotTopology.empty().isEmpty()))) {
             // The prebuilt tree has no geometry ownership; bind our stable part slots below.
-            gpuVisibility.primeTopology(pendingHotTopology,gpuReadyKeys,snapshot.knownDiskKeys(),residentRevision);
+            gpuVisibility.primeTopology(pendingHotTopology,gpuReadyKeys,emptySnapshot,snapshot.knownDiskKeys(),residentRevision);
             pendingHotTopology=null;
         }
         Matrix4f view = new Matrix4f(camera.viewRotationMatrix);
@@ -1883,7 +1945,7 @@ public final class LodRenderer implements AutoCloseable {
                 texturedQuads, detailQuads, cutoutQuads, translucentQuads,
                 useGpuCulling?batches:List.copyOf(batches), layout, frameNodes, view, new Matrix4f(camera.projectionMatrix), frameCut,
                 camera.pos.x, camera.pos.y, camera.pos.z,
-                useGpuCulling ? gpuVisibility.prepare(gpuCandidates, preparedNodes, snapshot.knownDiskKeys(), gpuTerminalEmptyKeys, maskedUnderlayKeys, batches.size(), stableSlots.owners(),
+                useGpuCulling ? gpuVisibility.prepare(gpuCandidates, preparedNodes, emptySnapshot, snapshot.knownDiskKeys(), maskedUnderlayKeys, batches.size(), stableSlots.owners(),
                         snapshot.revision(), residentRevision, camera.pos.x, camera.pos.y, camera.pos.z,
                         !Minecraft.getInstance().gameRenderer.useImprovedTransparency(),staticSceneEpoch,
                         Minecraft.getInstance().gameRenderer.mainRenderTarget().width,
@@ -3090,7 +3152,7 @@ public final class LodRenderer implements AutoCloseable {
             var source=input.tileMap().get(result.tile().key());
             if(!requested||result.generation()!=generation.get()||result.materials()!=MaterialResolver.generation()
                     ||(source==null?!(hotRestoreUploads&&prepackedGeometry.containsKey(mesh)):source.mesh()!=mesh)||result.packed()==null
-                    ||!gpuDrivenMode()&&refinementAppliedRevision>=0&&!preparedScene.tileMap().isEmpty()&&!geometryDemandTargets.contains(result.tile().key())
+                    ||!gpuDrivenMode()&&refinementAppliedRevision>=0&&preparedScene.hasNodes()&&!geometryDemandTargets.contains(result.tile().key())
                     ||residents.containsKey(result.tile().key())&&residents.get(result.tile().key()).sameSource(mesh)) {
                 result.lease().close();encodedDiscards++;
                 if(result.failure()!=null){backgroundEncodingFailures++;FarField.LOGGER.warn("Background geometry encoding failed",result.failure());}
@@ -3571,14 +3633,14 @@ public final class LodRenderer implements AutoCloseable {
                 var gpu=residents.get(key);
                 boolean saved=gpu!=null&&gpu.tile().cacheStamp()!=null
                         &&VisibleDistance.intersects(key,camera.pos.x,camera.pos.y,camera.pos.z,renderDistanceBlocks);
-                if(gpu!=null&&gpu.geometry().currentSource(null,saved,invalidatedSources.containsKey(key))){
+                if(!scene.emptyMap().contains(key)&&gpu!=null&&gpu.geometry().currentSource(null,saved,invalidatedSources.containsKey(key))){
                     // A CPU cache eviction does not revoke a current GPU copy.
                     orphanCandidates.add(key);pendingSceneUploads.remove(key);return;
                 }
                 updateUploadReady(key,false);
-                if(!gpuDriven)forgetRefinementCost(key);
+                if(!gpuDriven&&!scene.emptyMap().contains(key))forgetRefinementCost(key);
                 pendingSceneUploads.remove(key);
-                if(activeCut.contains(key)||(!gpuDriven&&geometryTargets.contains(key)))orphanCandidates.add(key);
+                if(!scene.emptyMap().contains(key)&&(activeCut.contains(key)||(!gpuDriven&&geometryTargets.contains(key))))orphanCandidates.add(key);
                 else {ResidentMesh stale=removeResident(key);if(stale!=null)retire(stale);}
             }
             else {
@@ -3590,18 +3652,31 @@ public final class LodRenderer implements AutoCloseable {
                         &&(current==null||!current.sameSource(tile.mesh())))changedTiles.put(key,tile);
             }
         });
+        if(scene.emptyMap()!=previous.emptyMap()){
+            scene.emptyMap().changesFrom(previous.emptyMap(),
+                    (pk,oldF,newF)->adoptEmptyPacked(pk,newF,scene,changedTiles,gpuDriven),
+                    (key,oldF,newF)->adoptEmptyObject(key,newF,scene,changedTiles,gpuDriven));
+        }
         scene.knownDiskKeys().changesFrom(previous.knownDiskKeys(),(key,present)->{
-            if(!present&&scene.tileMap().get(key)==null
+            if(!present&&!scene.containsNode(key)
                     &&!VisibleDistance.intersects(key,camera.pos.x,camera.pos.y,camera.pos.z,renderDistanceBlocks)){
                 ResidentMesh old=removeResident(key);if(old!=null)retire(old);
+                removeEmptyKey(key);
                 if(!gpuDriven)forgetRefinementCost(key);
-                orphanCandidates.remove(key);
+                orphanCandidates.remove(key);emptyOrphanCandidates.remove(key);
             }
         });
         for(var iterator=invalidatedSources.entrySet().iterator();iterator.hasNext();) {
             var entry=iterator.next();if(scene.inputVersion()<entry.getValue())continue;
-            var tile=scene.tileMap().get(entry.getKey());var current=residents.get(entry.getKey());
-            if(tile!=null&&(current==null||!current.sameSource(tile.mesh())))changedTiles.put(entry.getKey(),tile);
+            var key=entry.getKey();
+            var tile=scene.tileMap().get(key);var current=residents.get(key);
+            if(tile!=null&&(current==null||!current.sameSource(tile.mesh())))changedTiles.put(key,tile);
+            else if(tile==null){
+                byte ef=scene.emptyMap().get(key);
+                if(ef!=0&&!debugEvicted.contains(key)&&(gpuDriven||geometryDemandTargets.contains(key))){
+                    putEmptyKey(key,ef);
+                }
+            }
             iterator.remove();
         }
         // The immutable hash trie intentionally has no draw/load order. Rank only non-empty
@@ -3630,6 +3705,66 @@ public final class LodRenderer implements AutoCloseable {
             }
         }
         pendingUploads=!pendingSceneUploads.isEmpty()||geometryUploadCursor.pending();
+    }
+
+    private void adoptEmptyPacked(long pk,byte newF,SceneInputService.State scene,
+                                  Map<LodNodeKey,RenderTile> changedTiles,boolean gpuDriven){
+        if(newF!=0){
+            LodNodeKey unpacked=!gpuDriven||!debugEvicted.isEmpty()||scene.inputVersion()<invalidatedSourcesMax()?LodNodeKey.unpack(pk):null;
+            if(unpacked!=null){
+                emptyOrphanCandidates.remove(unpacked);
+                if(!gpuDriven)updateEmptyRefinementCost(unpacked);
+                if(scene.inputVersion()<invalidatedSources.getOrDefault(unpacked,0L))return;
+                if(debugEvicted.contains(unpacked))return;
+                if(!gpuDriven&&!geometryDemandTargets.contains(unpacked))return;
+            }
+            putEmptyPacked(pk,newF);
+            return;
+        }
+        LodNodeKey key=LodNodeKey.unpack(pk);
+        if(changedTiles.containsKey(key)||scene.tileMap().containsKey(key)||pendingSceneUploads.containsKey(key))return;
+        if(!gpuDriven){
+            forgetRefinementCost(key);
+            if(activeCut.contains(key)||geometryTargets.contains(key)){
+                emptyOrphanCandidates.add(key);
+                return;
+            }
+        }
+        removeEmptyPacked(pk,key);
+    }
+
+    private void adoptEmptyObject(LodNodeKey key,byte newF,SceneInputService.State scene,
+                                  Map<LodNodeKey,RenderTile> changedTiles,boolean gpuDriven){
+        if(newF!=0){
+            emptyOrphanCandidates.remove(key);
+            if(!gpuDriven)updateEmptyRefinementCost(key);
+            if(scene.inputVersion()<invalidatedSources.getOrDefault(key,0L))return;
+            if(!debugEvicted.contains(key)&&(gpuDriven||geometryDemandTargets.contains(key)))putEmptyOverflow(key,newF);
+            return;
+        }
+        if(changedTiles.containsKey(key)||scene.tileMap().containsKey(key)||pendingSceneUploads.containsKey(key))return;
+        if(!gpuDriven){
+            forgetRefinementCost(key);
+            if(activeCut.contains(key)||geometryTargets.contains(key)){
+                emptyOrphanCandidates.add(key);
+                return;
+            }
+        }
+        removeEmptyKey(key);
+    }
+
+    private long invalidatedSourcesMax(){
+        if(invalidatedSources.isEmpty())return -1L;
+        long max=-1L;for(long v:invalidatedSources.values())if(v>max)max=v;return max;
+    }
+
+    private void updateEmptyRefinementCost(LodNodeKey key){
+        var state=refinementStates.get(key);
+        if(state==null||state.submittedCost()!=0L||state.submittedCode()!=dev.farfield.lod.selection.ContentLod.EMPTY_CODE){
+            refinementStates.put(key,new RefinementState(null,0L,dev.farfield.lod.selection.ContentLod.EMPTY_CODE));
+            refinementService.update(key,0L,dev.farfield.lod.selection.ContentLod.EMPTY_CODE);
+            refinementDirty=true;
+        }
     }
 
     private void updateRefinementCost(RenderTile tile) {
@@ -3688,7 +3823,9 @@ public final class LodRenderer implements AutoCloseable {
         // still avoids repeated planning while playing or moving.
         long planInterval=hotRestoreUploads?16_000_000L:100_000_000L;
         if(refinementDirty&&now-lastRefinementPlan>=planInterval) {
-            lastRefinementPlan=now;refinementDirty=false;refinementService.request(residencyView,residentBudgetBytes,recentGeometry,uploadReadyKeys,directlyDrawnGeometry);
+            lastRefinementPlan=now;refinementDirty=false;
+            refinementSubmittedReady=combineReadyKeys(uploadReadyKeys,emptyResidents.snapshot());
+            refinementService.request(residencyView,residentBudgetBytes,recentGeometry,refinementSubmittedReady,directlyDrawnGeometry);
         }
         if(refinementService.failure()!=null)throw new IllegalStateException("Refinement planning failed",refinementService.failure());
         var result=refinementService.latest();
@@ -3697,8 +3834,8 @@ public final class LodRenderer implements AutoCloseable {
         long started=System.nanoTime();refinementAppliedRevision=result.revision();var plan=result.plan();
         geometryDemandTargets=plan.targets();geometryTargets=result.residency().targets();
         geometryColdOrder=result.retirementOrder();geometryRetainedActualBytes=result.residency().residentBytes();
-        geometryRetirementNeeded=result.ready()==uploadReadyKeys
-                &&(result.residency().residentNodes()<uploadReadyKeys.size()||residentKeys.size()>uploadReadyKeys.size());
+        geometryRetirementNeeded=result.ready()==refinementSubmittedReady
+                &&(result.residency().residentNodes()<refinementSubmittedReady.size()||residentKeys.size()>uploadReadyKeys.size());
         dev.farfield.diagnostics.TargetTimeline.markAll(geometryDemandTargets,dev.farfield.diagnostics.TargetTimeline.Event.PLANNED);
         geometryCachedNodes=result.residency().cachedNodes();geometryCachedBytes=result.residency().cachedBytes();
         refinementPlannedBytes=plan.bytes();refinementCoverageBytes=plan.coverageBytes();refinementGroups=plan.completeGroups();refinementDeferredGroups=plan.deferredGroups();
@@ -3731,6 +3868,9 @@ public final class LodRenderer implements AutoCloseable {
             if(tile!=null&&(current==null||!current.sameSource(tile.mesh()))){
                 if(tile.mesh().vertexCount()==0)putEmptyResident(tile,current);
                 else pendingSceneUploads.put(key,tile);
+            }else if(tile==null){
+                byte ef=preparedScene.emptyMap().get(key);
+                if(ef!=0&&emptyResidents.get(key)!=ef)putEmptyKey(key,ef);
             }
         }
     }
@@ -3784,9 +3924,14 @@ public final class LodRenderer implements AutoCloseable {
 
     private void adoptCoverage(SceneSet<LodNodeKey> cut) {
         cut.changesFrom(adoptedCut,(key,present)->{
-            setActive(key,present&&residents.containsKey(key));
-            if(!present&&!geometryTargets.contains(key)&&orphanCandidates.remove(key)&&!candidateKeys.contains(key)) {
-                ResidentMesh old=removeResident(key);if(old!=null)retire(old);
+            setActive(key,present&&(residents.containsKey(key)||emptyResidents.contains(key)));
+            if(!present&&!geometryTargets.contains(key)&&!preparedScene.containsNode(key)) {
+                if(orphanCandidates.remove(key)) {
+                    ResidentMesh old=removeResident(key);if(old!=null)retire(old);
+                }
+                if(emptyOrphanCandidates.remove(key)) {
+                    removeEmptyKey(key);
+                }
             }
         });
         adoptedCut=cut;
@@ -3814,8 +3959,16 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private void putResident(LodNodeKey key,ResidentMesh mesh) {
-        ResidentMesh previous = residents.get(key);
         var tile = mesh.tile();
+        if (tile.knownEmpty()) {
+            var stamp = tile.cacheStamp();
+            boolean saved = stamp != null;
+            boolean underlay = RefinementService.underlay(key.level(), saved && stamp.derived() >= 1L << 62);
+            putEmptyKey(key, PersistentEmptyMap.flags(underlay, saved));
+            return;
+        }
+        removeEmptyKey(key);
+        ResidentMesh previous = residents.get(key);
         var stamp = tile.cacheStamp();
         boolean underlay = RefinementService.underlay(key, stamp != null && stamp.derived() >= 1L << 62);
         boolean hasGpuSlot = gpuNodeIndices.containsKey(key);
@@ -3830,7 +3983,6 @@ public final class LodRenderer implements AutoCloseable {
         geometryRetirement.changed();
         if(residents.put(key,mesh)==null)residentRootReferences.merge(rootOf(key),1,Integer::sum);
         residentIndex.put(key,mesh);residentKeys=residentKeys.with(key);
-        gpuTerminalEmptyKeys=tile.terminalEmpty()?gpuTerminalEmptyKeys.with(key):gpuTerminalEmptyKeys.without(key);
         gpuUnderlayKeys=underlay?gpuUnderlayKeys.with(key):gpuUnderlayKeys.without(key);
         // A resource reload can consume a cut before its new GPU residency arrives.
         // Restore that selected key even when the worker coalesces away the empty-ready state.
@@ -3859,9 +4011,9 @@ public final class LodRenderer implements AutoCloseable {
         if(old!=null) {
             geometryRetirement.changed();
             updateUploadReady(key,false);
-            if(!gpuDrivenMode()&&preparedScene.tileMap().get(key)==null)forgetRefinementCost(key);
+            if(!gpuDrivenMode()&&!preparedScene.containsNode(key))forgetRefinementCost(key);
             residentIndex.remove(key);residentKeys=residentKeys.without(key);gpuReadyKeys=gpuReadyKeys.without(key);
-            gpuTerminalEmptyKeys=gpuTerminalEmptyKeys.without(key);gpuUnderlayKeys=gpuUnderlayKeys.without(key);maskedUnderlayKeys=maskedUnderlayKeys.without(key);
+            gpuUnderlayKeys=gpuUnderlayKeys.without(key);maskedUnderlayKeys=maskedUnderlayKeys.without(key);
             var root=rootOf(key);int count=residentRootReferences.get(root)-1;
             if(count==0)residentRootReferences.remove(root);else residentRootReferences.put(root,count);
             tileReadinessMasks.remove(old.tile());rawTileReadinessMasks.remove(old.tile());
@@ -3871,15 +4023,105 @@ public final class LodRenderer implements AutoCloseable {
         return old;
     }
 
+    private void putEmptyKey(LodNodeKey key, byte flags) {
+        long packed = key.packed();
+        if (packed == LodNodeKey.UNPACKED) putEmptyOverflow(key, flags);
+        else putEmptyPacked(packed, flags);
+    }
+
+    private void putEmptyPacked(long packed, byte flags) {
+        byte prev = emptyResidents.putPacked(packed, flags);
+        if (prev == flags) return;
+        if (prev == 0) {
+            LodNodeKey key = LodNodeKey.unpack(packed);
+            emptyRootKeys.computeIfAbsent(rootOf(key), unused -> new it.unimi.dsi.fastutil.longs.LongOpenHashSet(64)).add(packed);
+            if (!residents.isEmpty()) {
+                ResidentMesh stale = removeResident(key);
+                if (stale != null) retire(stale);
+            }
+            if (!pendingSceneUploads.isEmpty()) pendingSceneUploads.remove(key);
+            if (!materialDeferredUploads.isEmpty()) materialDeferredUploads.remove(key);
+            if (!gpuDrivenMode()) refinementDirty = true;
+            if (!adoptedCut.isEmpty() && adoptedCut.contains(key)) setActive(key, true);
+        }
+        residentRevision++;
+        activeFingerprintDirty = true;
+    }
+
+    private void putEmptyOverflow(LodNodeKey key, byte flags) {
+        byte prev = emptyResidents.put(key, flags);
+        if (prev == flags) return;
+        if (prev == 0) {
+            if (emptyOverflowRootKeys == null) emptyOverflowRootKeys = new HashMap<>(4);
+            emptyOverflowRootKeys.computeIfAbsent(rootOf(key), unused -> new HashSet<>(4)).add(key);
+            ResidentMesh stale = removeResident(key);
+            if (stale != null) retire(stale);
+            pendingSceneUploads.remove(key);
+            materialDeferredUploads.remove(key);
+            if (!gpuDrivenMode()) refinementDirty = true;
+            if (!adoptedCut.isEmpty() && adoptedCut.contains(key)) setActive(key, true);
+        }
+        residentRevision++;
+        activeFingerprintDirty = true;
+    }
+
+    private boolean removeEmptyKey(LodNodeKey key) {
+        long packed = key.packed();
+        if (packed == LodNodeKey.UNPACKED) {
+            byte prev = emptyResidents.remove(key);
+            if (prev == 0) return false;
+            if (emptyOverflowRootKeys != null) {
+                LodNodeKey root = rootOf(key);
+                Set<LodNodeKey> set = emptyOverflowRootKeys.get(root);
+                if (set != null) { set.remove(key); if (set.isEmpty()) emptyOverflowRootKeys.remove(root); }
+            }
+            afterEmptyRemoved(key);
+            return true;
+        }
+        return removeEmptyPacked(packed, key);
+    }
+
+    private boolean removeEmptyPacked(long packed, LodNodeKey key) {
+        byte prev = emptyResidents.removePacked(packed);
+        if (prev == 0) return false;
+        LodNodeKey root = rootOf(key);
+        var set = emptyRootKeys.get(root);
+        if (set != null) { set.remove(packed); if (set.isEmpty()) emptyRootKeys.remove(root); }
+        afterEmptyRemoved(key);
+        return true;
+    }
+
+    private void afterEmptyRemoved(LodNodeKey key) {
+        if (!gpuDrivenMode()) {
+            refinementDirty = true;
+            if (!preparedScene.containsNode(key)) forgetRefinementCost(key);
+        }
+        if (!adoptedCut.isEmpty()) setActive(key, false);
+        residentRevision++;
+        activeFingerprintDirty = true;
+    }
+
+    private static Set<LodNodeKey> combineReadyKeys(Set<LodNodeKey> nonEmpty, PersistentEmptyMap empty) {
+        if (empty.isEmpty()) return nonEmpty;
+        var combined = new HashSet<LodNodeKey>(nonEmpty.size() + empty.size());
+        combined.addAll(nonEmpty);
+        empty.forEachKey(combined::add);
+        return Set.copyOf(combined);
+    }
+
     private synchronized void applyInvalidations() {
         long before=residentBytes;
         invalidations.drain((key,inputVersion)->{
             var current=residents.get(key);var source=preparedScene.tileMap().get(key);
-            if(preparedScene.inputVersion()>=inputVersion&&source!=null&&current!=null&&current.sameSource(source.mesh()))return;
+            if(preparedScene.inputVersion()>=inputVersion){
+                if(source!=null&&current!=null&&current.sameSource(source.mesh()))return;
+                if(source==null&&preparedScene.emptyMap().contains(key)&&emptyResidents.contains(key))return;
+            }
             invalidatedSources.merge(key,inputVersion,Math::max);
             pendingSceneUploads.remove(key);
             ResidentMesh stale=removeResident(key);
             if(stale!=null)retire(stale);
+            removeEmptyKey(key);
         });
         if(residentBytes<before)discardEmptyArenas();
     }
@@ -3892,6 +4134,32 @@ public final class LodRenderer implements AutoCloseable {
             if(requeue&&tile!=null){
                 if(tile.mesh().vertexCount()==0&&!debugEvicted.contains(key))putEmptyResident(tile,null);
                 else pendingSceneUploads.put(key,tile);
+            }
+        }
+        var emptyPacked = emptyRootKeys.remove(root);
+        if (emptyPacked != null && !emptyPacked.isEmpty()) {
+            for (var it = emptyPacked.iterator(); it.hasNext(); ) {
+                long pk = it.nextLong();
+                if (emptyResidents.removePacked(pk) == 0) continue;
+                LodNodeKey key = LodNodeKey.unpack(pk);
+                afterEmptyRemoved(key);
+                if (requeue && !debugEvicted.contains(key)) {
+                    byte ef = input.emptyMap().getPacked(pk);
+                    if (ef != 0) putEmptyPacked(pk, ef);
+                }
+            }
+        }
+        if (emptyOverflowRootKeys != null) {
+            var emptyOverflow = emptyOverflowRootKeys.remove(root);
+            if (emptyOverflow != null) {
+                for (var key : emptyOverflow) {
+                    if (emptyResidents.remove(key) == 0) continue;
+                    afterEmptyRemoved(key);
+                    if (requeue && !debugEvicted.contains(key)) {
+                        byte ef = input.emptyMap().get(key);
+                        if (ef != 0) putEmptyOverflow(key, ef);
+                    }
+                }
             }
         }
     }
@@ -3969,6 +4237,18 @@ public final class LodRenderer implements AutoCloseable {
             if(tile.mesh().vertexCount()==0&&!debugEvicted.contains(tile.key()))putEmptyResident(tile,current);
             else pendingSceneUploads.put(tile.key(),tile);
         }
+        if(!input.emptyMap().isEmpty()){
+            boolean gpuDriven=gpuDrivenMode();
+            input.emptyMap().forEachPacked(
+                    (pk,flags)->{
+                        LodNodeKey k=!gpuDriven||!debugEvicted.isEmpty()?LodNodeKey.unpack(pk):null;
+                        if(k!=null&&(debugEvicted.contains(k)||(!gpuDriven&&!geometryDemandTargets.contains(k))))return;
+                        putEmptyPacked(pk,flags);
+                    },
+                    (k,flags)->{
+                        if(!debugEvicted.contains(k)&&(gpuDriven||geometryDemandTargets.contains(k)))putEmptyOverflow(k,flags);
+                    });
+        }
         pendingUploads=!pendingSceneUploads.isEmpty();
     }
 
@@ -4024,8 +4304,9 @@ public final class LodRenderer implements AutoCloseable {
         geometryPageBytes = GEOMETRY_MODE.pageBytes;
         geometryPlans.setPageBytes(geometryPageBytes);
         residents.clear();
-        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuTerminalEmptyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();descendantMaskChanges.clear();cpuReadyCoverage.clear();
-        refinementService.clear();refinementStates.clear();geometryTargets=geometryDemandTargets=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
+        emptyResidents.clear();emptyRootKeys.clear();if(emptyOverflowRootKeys!=null)emptyOverflowRootKeys.clear();emptyOrphanCandidates.clear();
+        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();descendantMaskChanges.clear();cpuReadyCoverage.clear();
+        refinementService.clear();refinementStates.clear();geometryTargets=geometryDemandTargets=Set.of();refinementSubmittedReady=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
         refinementSourceRequests=refinementSourceGaps=Set.of();
         directlyDrawnGeometry=Set.of();
         geometryRetirement.clear();geometryUploadCursor.clear();uploadPlanView=null;
@@ -4126,8 +4407,13 @@ public final class LodRenderer implements AutoCloseable {
 
     private void updateActiveFingerprint() {
         if (!activeFingerprintDirty) return;
-        activeFingerprint = fingerprint(activeCut.stream().map(residents::get).filter(java.util.Objects::nonNull)
-                .map(ResidentMesh::tile).toList());
+        var list = new ArrayList<RenderTile>(activeCut.size());
+        for (var key : activeCut) {
+            var r = residents.get(key);
+            if (r != null) list.add(r.tile());
+            else if (emptyResidents.contains(key)) list.add(RenderTile.empty(key));
+        }
+        activeFingerprint = fingerprint(list);
         activeFingerprintDirty = false;
     }
 

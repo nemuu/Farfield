@@ -65,7 +65,8 @@ final class RefinementService implements AutoCloseable {
     /** Ready descendants may replace part of a retained coarse tile across missing intermediate levels. */
     static final boolean PROGRESSIVE=!"false".equals(System.getProperty("farfield.progressiveRefinement"));
     static final int UNDERLAY_MAX_LEVEL=GpuHierarchy.ROOT_LEVEL;
-    static boolean underlay(LodNodeKey key,boolean estimate){return key.level()>0&&(PROGRESSIVE||ESTIMATE_UNDERLAY&&estimate&&key.level()<=3);}
+    static boolean underlay(LodNodeKey key,boolean estimate){return underlay(key.level(),estimate);}
+    public static boolean underlay(int level,boolean estimate){return level>0&&(PROGRESSIVE||ESTIMATE_UNDERLAY&&estimate&&level<=3);}
     private final Set<LodNodeKey> estimates=java.util.concurrent.ConcurrentHashMap.newKeySet();
     void estimate(LodNodeKey key,boolean estimate){
         boolean changed=estimate?estimates.add(key):estimates.remove(key);if(!changed)return;estimateRevision.incrementAndGet();

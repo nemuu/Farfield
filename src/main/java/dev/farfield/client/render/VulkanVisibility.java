@@ -120,6 +120,7 @@ final class VulkanVisibility implements AutoCloseable {
     private List<Candidate> cachedCandidates=List.of();
     private Set<LodNodeKey> cachedKnown=Set.of();
     private SceneSet<LodNodeKey> cachedTerminalEmpty=SceneSet.empty(),cachedUnderlay=SceneSet.empty();
+    private PersistentEmptyMap cachedEmpty=PersistentEmptyMap.EMPTY;
     private long cachedInputRevision=-1,cachedResidentRevision=-1;
     private GpuHierarchy.Persistent topology;
     private long tableVersion,topologyUploads,tableRebuilds,dispatches,frames,twoStageFrames,indirectCountDraws;
@@ -135,6 +136,7 @@ final class VulkanVisibility implements AutoCloseable {
     private boolean failedNodeStructure;
     private List<Candidate> failedCandidates=List.of();
     private Set<LodNodeKey> failedReady=Set.of(),failedKnown=Set.of();
+    private PersistentEmptyMap failedEmpty=PersistentEmptyMap.EMPTY;
     private boolean closed;
     private float screenPixels=Math.max(8,Math.min(512,Float.parseFloat(System.getProperty("farfield.lodPixels","64"))));
     void setScreenPixels(int pixels) {
@@ -198,20 +200,37 @@ final class VulkanVisibility implements AutoCloseable {
                    long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
                    boolean allowReuse,int visibleDistanceBlocks) {
-        if(!preparationFailure.isEmpty() && failedReady.equals(ready) && failedKnown.equals(known)
+        return prepare(candidates,ready,PersistentEmptyMap.EMPTY,known,terminalEmpty,underlay,batches,owners,inputRevision,residentRevision,
+                cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks);
+    }
+    Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,
+                   SceneSet<LodNodeKey> underlay,int batches,SceneMap<LodNodeKey,List<Integer>> owners,
+                   long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
+                   boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
+                   boolean allowReuse,int visibleDistanceBlocks) {
+        return prepare(candidates,ready,emptyReady,known,SceneSet.empty(),underlay,batches,owners,inputRevision,residentRevision,
+                cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks);
+    }
+    private Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
+                   SceneMap<LodNodeKey,List<Integer>> owners,
+                   long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
+                   boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
+                   boolean allowReuse,int visibleDistanceBlocks) {
+        if(!preparationFailure.isEmpty() && failedReady.equals(ready) && failedEmpty==emptyReady && failedKnown.equals(known)
                 && (failedNodeStructure || failedCandidates.equals(candidates))) return null;
         try {
-            Frame frame=prepareInternal(candidates,ready,known,terminalEmpty,underlay,batches,owners,inputRevision,residentRevision,
+            Frame frame=prepareInternal(candidates,ready,emptyReady,known,terminalEmpty,underlay,batches,owners,inputRevision,residentRevision,
                     cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks);
             if(frame!=null) preparationFailure="";
             return frame;
         } catch(RuntimeException failure) {
             // An unsupported table size/allocation must not crash terrain rendering or
             // rebuild/log the same rejected scene each frame. Retry only a new structure.
-            preparationFailure=failure.toString(); failedReady=Set.copyOf(ready); failedKnown=Set.copyOf(known);
+            preparationFailure=failure.toString(); failedReady=Set.copyOf(ready); failedEmpty=emptyReady; failedKnown=Set.copyOf(known);
             failedNodeStructure=failure instanceof IllegalArgumentException && failure.getMessage()!=null
                     && failure.getMessage().startsWith("GPU node table exceeds");
             failedCandidates=candidates; topology=null; currentFrame=null;resetHistory=true;
+            cachedEmpty=PersistentEmptyMap.EMPTY; cachedTerminalEmpty=SceneSet.empty(); cachedUnderlay=SceneSet.empty(); cachedKnown=Set.of();
             for(Slot slot:slots) if(slot!=null) slot.fullUpload=true;
             image.invalidate();
             for(int i=0;i<slots.length;i++) if(slots[i]!=null && slots[i].fence==null) {
@@ -224,17 +243,22 @@ final class VulkanVisibility implements AutoCloseable {
 
     void primeTopology(HotGpuTopology prepared,Set<LodNodeKey> ready,Set<LodNodeKey> known,
                        long residentRevision) {
+        primeTopology(prepared,ready,PersistentEmptyMap.EMPTY,known,residentRevision);
+    }
+    void primeTopology(HotGpuTopology prepared,Set<LodNodeKey> ready,PersistentEmptyMap empty,Set<LodNodeKey> known,
+                       long residentRevision) {
         if(topology!=null||prepared==null)return;
-        boolean exact=prepared.matches(ready,known);
-        if(!exact&&!prepared.ready().isEmpty())return;
+        boolean exact=prepared.matches(ready,empty,known);
+        if(!exact&&(!prepared.ready().isEmpty()||!prepared.empty().isEmpty()))return;
         topology=prepared.topology();resetHistory=true;image.invalidate();
         knownLagging=!exact;
         cachedKnown=exact?known:prepared.known();
+        cachedEmpty=exact?empty:prepared.empty();
         cachedResidentRevision=exact?residentRevision:Long.MIN_VALUE;
         tableRebuilds++;
         tableVersion++;
     }
-    private Frame prepareInternal(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
+    private Frame prepareInternal(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
                    SceneMap<LodNodeKey,List<Integer>> owners,
                    long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
@@ -252,7 +276,7 @@ final class VulkanVisibility implements AutoCloseable {
         // survives unrelated cut revisions, so those large tables need no scan.
         boolean knownChanged=firstTopology || cachedKnown!=known || knownLagging;
         boolean partsChanged=firstTopology || cachedCandidates!=candidates;
-        boolean emptyChanged=firstTopology || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
+        boolean emptyChanged=firstTopology || cachedEmpty!=emptyReady || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
         if(readyChanged || knownChanged || partsChanged || emptyChanged) {
             if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; image.invalidate(); }
             long topologyStarted=System.nanoTime();
@@ -266,12 +290,13 @@ final class VulkanVisibility implements AutoCloseable {
                     &&Math.abs(knownTarget.size()-applied.size())<=KNOWN_CATCH_UP)
                 knownStep=applied.stepToward(knownTarget,stepLimit);
             knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
-            var changes=topology.update(SceneSet.copyOf(ready),knownStep,owners);
+            var changes=topology.update(SceneSet.copyOf(ready),emptyReady,knownStep,owners);
+            cachedEmpty=emptyReady;
             long topologyNanos=System.nanoTime()-topologyStarted;topologyUpdateMaxNanos=Math.max(topologyUpdateMaxNanos,topologyNanos);
             if(topologyNanos>=5_000_000L){topologySlowUpdates++;topologySlowNodes+=changes.nodes().cardinality();
                 topologySlowMaxNodes=Math.max(topologySlowMaxNodes,changes.nodes().cardinality());}
-            topology.terminalEmpty(terminalEmpty,changes);cachedTerminalEmpty=terminalEmpty;
-            topology.underlay(underlay,changes);cachedUnderlay=underlay;
+            if(cachedTerminalEmpty!=terminalEmpty){topology.terminalEmpty(terminalEmpty,changes);cachedTerminalEmpty=terminalEmpty;}
+            if(cachedUnderlay!=underlay){topology.underlay(underlay,changes);cachedUnderlay=underlay;}
             BitSet changedCandidates=new BitSet();
             if(partsChanged) {
                 if(candidates instanceof SceneList<Candidate> scene)scene.changesFrom(cachedCandidates,changedCandidates::set);

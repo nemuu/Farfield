@@ -81,6 +81,7 @@ final class GpuHierarchy {
         private int[] parts = new int[64];
         private int partSpan;
         private Set<LodNodeKey> ready=Set.of(), known=Set.of();
+        private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
         private final dev.farfield.lod.selection.SubtreeCoverage coverageProof=new dev.farfield.lod.selection.SubtreeCoverage(ROOT_LEVEL,dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES);
         private Set<LodNodeKey> partOwners=Set.of();
         private SceneMap<LodNodeKey,List<Integer>> sceneOwners=SceneMap.empty();
@@ -93,12 +94,31 @@ final class GpuHierarchy {
 
         Changes update(SceneSet<LodNodeKey> resident, SceneSet<LodNodeKey> disk,
                        SceneMap<LodNodeKey,List<Integer>> owners) {
+            return update(resident, emptyReady, disk, owners);
+        }
+
+        Changes update(SceneSet<LodNodeKey> resident, PersistentEmptyMap empty, SceneSet<LodNodeKey> disk,
+                       SceneMap<LodNodeKey,List<Integer>> owners) {
             Set<LodNodeKey> changed=new ObjectOpenHashSet<>();
+            Set<LodNodeKey> flagUpdated=new ObjectOpenHashSet<>();
+            PersistentEmptyMap prevEmpty=emptyReady;
             resident.changesFrom(SceneSet.copyOf(ready),(key,present)->changed.add(key));
+            if(empty!=prevEmpty) {
+                empty.changesFrom(prevEmpty,
+                        (pk,oldF,newF)->{
+                            var key=LodNodeKey.unpack(pk);
+                            if((oldF==0)!=(newF==0))changed.add(key);
+                            else flagUpdated.add(key);
+                        },
+                        (key,oldF,newF)->{
+                            if((oldF==0)!=(newF==0))changed.add(key);
+                            else flagUpdated.add(key);
+                        });
+            }
             disk.changesFrom(SceneSet.copyOf(known),(key,present)->changed.add(key));
             Map<LodNodeKey,List<Integer>> parts=new Object2ObjectOpenHashMap<>();
             owners.changesFrom(sceneOwners,(key,value)->parts.put(key,value==null?List.of():value));
-            var result=apply(resident,disk,changed,parts);
+            var result=apply(resident,empty,disk,changed,flagUpdated,parts);
             sceneOwners=owners;
             return result;
         }
@@ -125,18 +145,25 @@ final class GpuHierarchy {
                 }
                 partOwners=Set.copyOf(partNodes);
             }
-            return apply(resident,disk,changedMembership,grouped);
+            return apply(resident,emptyReady,disk,changedMembership,Set.of(),grouped);
         }
-        private Changes apply(Set<LodNodeKey> resident,Set<LodNodeKey> disk,
-                              Set<LodNodeKey> changedMembership,Map<LodNodeKey,List<Integer>> grouped) {
+        private Changes apply(Set<LodNodeKey> resident,PersistentEmptyMap nextEmpty,Set<LodNodeKey> disk,
+                              Set<LodNodeKey> changedMembership,Set<LodNodeKey> flagUpdated,Map<LodNodeKey,List<Integer>> grouped) {
+            PersistentEmptyMap prevEmpty=emptyReady;
             Object2IntOpenHashMap<LodNodeKey> refs=new Object2IntOpenHashMap<>(), coverage=new Object2IntOpenHashMap<>();
             ArrayList<LodNodeKey> covAdded=null, covRemoved=null;
             for(var key:changedMembership) {
                 Entry existing=entries.get(key);
-                boolean wasReady=existing!=null?existing.isReady:ready.contains(key);
+                boolean wasReady=existing!=null?existing.isReady:(ready.contains(key)||prevEmpty.contains(key));
                 boolean wasOnDisk=existing!=null?existing.onDisk:known.contains(key);
-                boolean isReady=resident.contains(key), isOnDisk=disk.contains(key);
-                if(existing!=null){existing.isReady=isReady;existing.onDisk=isOnDisk;}
+                byte ef=nextEmpty.get(key);
+                boolean isEmpty=ef!=0;
+                boolean isReady=resident.contains(key)||isEmpty, isOnDisk=disk.contains(key);
+                if(existing!=null){
+                    existing.isReady=isReady;existing.onDisk=isOnDisk;
+                    existing.terminalEmpty=isEmpty||terminalEmpty.contains(key);
+                    existing.underlay=PersistentEmptyMap.isUnderlay(ef)||underlayKeys.contains(key);
+                }
                 if (wasReady != isReady) {
                     pathDelta(coverage,key,isReady?1:-1);
                     if (isReady) { if (covAdded==null) covAdded=new ArrayList<>(); covAdded.add(key); }
@@ -145,6 +172,14 @@ final class GpuHierarchy {
                 boolean before=wasReady||wasOnDisk;
                 boolean after=isReady||isOnDisk;
                 if(before!=after) pathDelta(refs,key,after?1:-1);
+            }
+            for(var key:flagUpdated) {
+                Entry existing=entries.get(key);
+                if(existing!=null) {
+                    byte ef=nextEmpty.get(key);
+                    existing.terminalEmpty=(ef!=0)||terminalEmpty.contains(key);
+                    existing.underlay=PersistentEmptyMap.isUnderlay(ef)||underlayKeys.contains(key);
+                }
             }
             int nextSize=entries.size();
             for(var it=refs.object2IntEntrySet().fastIterator();it.hasNext();) {
@@ -158,9 +193,9 @@ final class GpuHierarchy {
             if(covAdded!=null) for(int i=0,n=covAdded.size();i<n;i++) coverageProof.set(covAdded.get(i),true);
             if(covRemoved!=null) for(int i=0,n=covRemoved.size();i<n;i++) coverageProof.set(covRemoved.get(i),false);
             Changes changes=new Changes(new BitSet(),new BitSet(),new BitSet());
-            Set<LodNodeKey> affected=new ObjectOpenHashSet<>(refs.size()+coverage.size()+changedMembership.size());
+            Set<LodNodeKey> affected=new ObjectOpenHashSet<>(refs.size()+coverage.size()+changedMembership.size()+flagUpdated.size());
             affected.addAll(refs.keySet()); affected.addAll(coverage.keySet());
-            affected.addAll(changedMembership);
+            affected.addAll(changedMembership); affected.addAll(flagUpdated);
             // Remove first so an equally sized replacement forest needs no transient growth.
             for(var it=refs.object2IntEntrySet().fastIterator();it.hasNext();) {
                 var delta=it.next();
@@ -189,10 +224,12 @@ final class GpuHierarchy {
                     var key=toCreate.get(i);
                     int id=freeIds.isEmpty()?slots.size():freeIds.pollFirst();
                     Entry entry=new Entry(key,id); entries.put(key,entry);
-                    entry.isReady=resident.contains(key);
+                    byte ef=nextEmpty.get(key);
+                    entry.isReady=resident.contains(key)||ef!=0;
                     entry.onDisk=disk.contains(key);
                     // A slot recreated between two frames must not lose a flag whose set never changed.
-                    entry.underlay=underlayKeys.contains(key);
+                    entry.terminalEmpty=ef!=0||terminalEmpty.contains(key);
+                    entry.underlay=PersistentEmptyMap.isUnderlay(ef)||underlayKeys.contains(key);
                     if(id==slots.size()) slots.add(entry); else slots.set(id,entry);
                     if(key.level()==ROOT_LEVEL) { rootPositions.put(id,roots.size()); changes.roots.set(roots.size()); roots.add(id); }
                     entry.references=refs.getInt(key);
@@ -225,6 +262,7 @@ final class GpuHierarchy {
                 entry.parts=List.copyOf(next);
             }
             ready=resident instanceof SceneSet<?>?resident:Set.copyOf(resident);
+            emptyReady=nextEmpty;
             known=disk instanceof SceneSet<?>?disk:Set.copyOf(disk);
             for(var key:affected) {
                 Entry entry=entries.get(key); if(entry==null) continue;
@@ -263,9 +301,9 @@ final class GpuHierarchy {
         void terminalEmpty(SceneSet<LodNodeKey> next,Changes changes){
             next.changesFrom(terminalEmpty,(key,present)->{
                 Entry e=entries.get(key);if(e==null)return;
-                e.terminalEmpty=present;var n=e.record;
+                e.terminalEmpty=present||emptyReady.contains(key);var n=e.record;
                 e.record=new Node(n.key(),n.children(),n.firstPart(),n.partCount(),
-                        (n.flags()&~TERMINAL_EMPTY)|(present?TERMINAL_EMPTY:0),n.childrenReady(),n.historyVersion());
+                        (n.flags()&~TERMINAL_EMPTY)|(e.terminalEmpty?TERMINAL_EMPTY:0),n.childrenReady(),n.historyVersion());
                 changes.nodes().set(e.id);
             });
             terminalEmpty=next;
@@ -274,9 +312,9 @@ final class GpuHierarchy {
         void underlay(SceneSet<LodNodeKey> next,Changes changes){
             next.changesFrom(underlayKeys,(key,present)->{
                 Entry e=entries.get(key);if(e==null)return;
-                e.underlay=present;var n=e.record;
+                e.underlay=present||PersistentEmptyMap.isUnderlay(emptyReady.get(key));var n=e.record;
                 e.record=new Node(n.key(),n.children(),n.firstPart(),n.partCount(),
-                        (n.flags()&~UNDERLAY)|(present?UNDERLAY:0),n.childrenReady(),n.historyVersion());
+                        (n.flags()&~UNDERLAY)|(e.underlay?UNDERLAY:0),n.childrenReady(),n.historyVersion());
                 changes.nodes().set(e.id);
             });
             underlayKeys=next;

@@ -25,8 +25,10 @@ public final class PackedNodeStateTable {
     public static final int BIT_AWAITING_FEEDBACK = 1 << 7;
     public static final int BIT_MISSING_DERIVED = 1 << 8;
     public static final int BIT_GPU_REQUESTED = 1 << 9;
+    public static final int BIT_EMPTY_RESIDENT = 1 << 10;
 
-    public static final int PRESENT_MASK = BIT_RESIDENT | BIT_GPU_ONLY;
+    public static final int RESIDENT_MASK = BIT_RESIDENT | BIT_EMPTY_RESIDENT;
+    public static final int PRESENT_MASK = BIT_RESIDENT | BIT_EMPTY_RESIDENT | BIT_GPU_ONLY;
     public static final int SAVED_DROP_MASK = BIT_PENDING_JOB | BIT_FAILED;
     public static final int INELIGIBLE_STATE_MASK = BIT_PENDING_JOB | BIT_FAILED | BIT_BUDGET_DEFERRED | BIT_AWAITING_FEEDBACK;
 
@@ -61,6 +63,14 @@ public final class PackedNodeStateTable {
         if ((prev & bit) != 0) return false;
         overflowFlags.put(key, prev | bit);
         return true;
+    }
+
+    public boolean setBitPacked(long packed, int bit) {
+        return setPackedBit(packed, bit);
+    }
+
+    public boolean clearBitPacked(long packed, int bit) {
+        return clearPackedBit(packed, bit);
     }
 
     private boolean setPackedBit(long packed, int bit) {
