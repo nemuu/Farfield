@@ -564,6 +564,7 @@ final class TerrainCache {
             processReadyBakes();step=frameStep(3,step);
             if(enabled&&!CACHE_REPLAY)rebakeSavedTerrain(true);frameStep(4,step);
         }
+        flushPendingCpuReleaseChecks(false);
     }
 
     private void tick(ClientTickEvent.Post event) {
@@ -573,13 +574,29 @@ final class TerrainCache {
             if(TRACE_FRAME_EVENTS){tickTraceCalls++;tickTraceNanos+=elapsed;}}
     }
 
+    private boolean serverOverloaded;
+
+    static int warmupReserve(boolean singleplayer,long age,int sodiumBusy,boolean frameStall,boolean serverOverloaded){
+        int stallReserve=frameStall?3:serverOverloaded?1:0;
+        if(!singleplayer)return stallReserve;
+        int warmup=age<200?4:age<400?(int)(4-(age-200)/50):(sodiumBusy>0?1:0);
+        return Math.max(warmup,stallReserve);
+    }
+
     private int cpuWarmupReserve(boolean singleplayer, int sodiumBusy) {
         if (session == null) return 0;
-        int stallReserve = frameStallBackoff.active() ? 3 : 0;
-        if (!singleplayer) return stallReserve;
-        long age = ticks - sessionStartTick;
-        int warmup = age < 200 ? 4 : age < 400 ? (int) (4 - (age - 200) / 50) : (sodiumBusy > 0 ? 1 : 0);
-        return Math.max(warmup, stallReserve);
+        return warmupReserve(singleplayer, ticks - sessionStartTick, sodiumBusy, frameStallBackoff.active(), serverOverloaded);
+    }
+
+    private void updateServerOverload(Minecraft mc) {
+        var server = mc.getSingleplayerServer();
+        if (server == null) {
+            serverOverloaded = false;
+            return;
+        }
+        long mspt = server.getAverageTickTimeNanos();
+        if (mspt > 45_000_000L) serverOverloaded = true;
+        else if (mspt < 35_000_000L) serverOverloaded = false;
     }
 
     private void tickWork(ClientTickEvent.Post event) {
@@ -591,7 +608,7 @@ final class TerrainCache {
         }
         if (mc.level == null) {
             if (session != null) reset(null);
-            else frameStallBackoff.reset();
+            else { frameStallBackoff.reset(); serverOverloaded = false; }
             remoteSession=null;remoteLevel=null;
             WorldCachePath.forgetLevel();
             nextSessionTick = 0;
@@ -617,6 +634,7 @@ final class TerrainCache {
         }
         var previousMemory=memoryPressure.snapshot();
         boolean singleplayer=mc.getSingleplayerServer()!=null;
+        updateServerOverload(mc);
         memoryPressure.update(System.nanoTime(),config.maxCpuMemoryMiB()*1048576L,singleplayer,residentBytes,checkpointIndex.bytes());
         int sodiumBusy=SodiumBridge.busyBuilderThreads();
         TerrainWorkExecutor.setSodiumBusyThreads(sodiumBusy,cpuWarmupReserve(singleplayer,sodiumBusy));
@@ -637,9 +655,13 @@ final class TerrainCache {
         if(hotLoading&&hotRestoreDeadlineTick==0&&ticks>=hotBackgroundResumeTick
                 &&(renderer.initialUploadComplete()||ticks>=hotLoadingUntilTick))hotLoading=false;
         if(!hotLoading&&!pendingWarmDiskKeys.isEmpty()&&window!=null){
-            var warmBatch=new ArrayList<LodNodeKey>(4096);
-            while(warmBatch.size()<4096&&!pendingWarmDiskKeys.isEmpty())warmBatch.add(pendingWarmDiskKeys.pollFirst());
-            if(!warmBatch.isEmpty())addDiskKeys(warmBatch);
+            long warmDeadline=System.nanoTime()+1_500_000L;
+            var warmBatch=new ArrayList<LodNodeKey>(256);
+            do{
+                warmBatch.clear();
+                while(warmBatch.size()<256&&!pendingWarmDiskKeys.isEmpty())warmBatch.add(pendingWarmDiskKeys.pollFirst());
+                if(!warmBatch.isEmpty())addDiskKeys(warmBatch);
+            }while(!pendingWarmDiskKeys.isEmpty()&&System.nanoTime()<warmDeadline);
         }
         if(!hotLoading&&indexReady&&renderer.initialUploadComplete())pendingHotMaterials.clear();
         if(session.diagnosticPaused)return;
@@ -715,7 +737,7 @@ final class TerrainCache {
             if((ticks-sessionStartTick)<900&&session!=null&&!session.idWarmRestored
                     &&(session.nativeCapture.stats().pending()>0||session.idLanePending.get()>0||!pendingRebakes.isEmpty())){
                 nextCheckpointTick=ticks+100;
-            }else if(frameStallBackoff.active()){
+            }else if(frameStallBackoff.active()||serverOverloaded){
                 nextCheckpointTick=ticks+100;
             }else if(shouldSkipPeriodicCheckpoint(session)){
                 nextCheckpointTick=ticks+600;
@@ -736,16 +758,20 @@ final class TerrainCache {
             submitEssential(()->{if(!current.cancelled)current.geometry.workingSet(recent);});
         }
         if(!gpuDrivenActive())geometryWorkingSet=renderer.geometryWorkingSet();
-        residentBudget.recent(recentlyRendered);
-        if(cameraSectionChanged||admissionViewEpoch!=viewEpoch){
+        var screen=renderer.residencyView();
+        boolean viewChanged=cameraSectionChanged||admissionViewEpoch!=viewEpoch;
+        if(viewChanged){
             admissionCamera=cameraSection;admissionViewEpoch=viewEpoch;budgetDeferred.clear();
-            residentBudget.screen(renderer.residencyView());
-            var screen=renderer.residencyView();
-            if(screen!=null)gpuRequests.removeIf(key->{
-                if(screen.visible(key.level()<MAX_LEVEL?key.parent():key))return false;
-                refreshingResidents.remove(key);return true;
-            });
+            residentBudget.screen(screen);
         }
+        residentBudget.recent(recentlyRendered);
+        if(viewChanged&&screen!=null)gpuRequests.removeIf(key->{
+            boolean vis=key.level()<MAX_LEVEL
+                    ?screen.visible(key.level()+1,key.x()>>1,key.y()>>1,key.z()>>1)
+                    :screen.visible(key);
+            if(vis)return false;
+            refreshingResidents.remove(key);return true;
+        });
         tickStep=tickWorkStep(4,tickStep);
         // Hot restoration delays new capture/rebake work, not demand for saved detail.
         // GPU feedback must overlap the initial uploads; otherwise a partial hot
@@ -827,29 +853,45 @@ final class TerrainCache {
     }
     /** Diagnostics: completion drains stopped by [count, deadline], completions run, drains. */
     private final long[] drainStops=new long[4];
+    private boolean inDrainSweep;
     private void drainCompletions() { drainCompletions(false); }
     private void drainCompletions(boolean inFrame) {
-        long totalBudget=inFrame?2_500_000L:6_000_000L;
-        int priorityLimit=inFrame?128:512;
-        long deadline=System.nanoTime()+totalBudget;
-        Runnable completion;int count=0;
-        while ((completion = priorityCompletions.poll()) != null) {
-            completion.run();if(++count>=priorityLimit){drainStops[0]++;break;}if(System.nanoTime()>=deadline){drainStops[1]++;break;}
-        }
-        if (System.nanoTime() < deadline) {
-            boolean backlog=!savedReads.isEmpty()||completions.size()>256;
-            long normalBudget=inFrame?(backlog?1_500_000L:1_000_000L):(backlog?4_000_000L:2_000_000L);
-            long normalDeadline=Math.min(deadline,System.nanoTime()+normalBudget);
-            int limit=inFrame?(backlog?64:32):(backlog?256:128);int normalCount=0;
-            while ((completion = completions.poll()) != null) {
-                completion.run();count++;if(++normalCount>=limit){drainStops[0]++;break;}if(System.nanoTime()>=normalDeadline){drainStops[1]++;break;}
-            }
+        int count=0;
+        if(!priorityCompletions.isEmpty()||!completions.isEmpty()){
+            var mc=Minecraft.getInstance();
+            if(mc.player!=null)residentBudget.view(mc.player.getX(),mc.player.getY(),mc.player.getZ());
+            long totalBudget=inFrame?2_500_000L:6_000_000L;
+            int priorityLimit=inFrame?128:512;
+            long started=System.nanoTime();
+            long deadline=started+totalBudget;
+            Runnable completion;
+            inDrainSweep=true;
+            try{
+                while ((completion = priorityCompletions.poll()) != null) {
+                    completion.run();
+                    if(++count>=priorityLimit){drainStops[0]++;break;}
+                    if((count&3)==0&&System.nanoTime()>=deadline){drainStops[1]++;break;}
+                }
+                long now=System.nanoTime();
+                if (now < deadline) {
+                    boolean backlog=!savedReads.isEmpty()||completions.size()>256;
+                    long normalBudget=inFrame?(backlog?1_500_000L:1_000_000L):(backlog?4_000_000L:2_000_000L);
+                    long normalDeadline=Math.min(deadline,now+normalBudget);
+                    int limit=inFrame?(backlog?64:32):(backlog?256:128);int normalCount=0;
+                    while ((completion = completions.poll()) != null) {
+                        completion.run();count++;
+                        if(++normalCount>=limit){drainStops[0]++;break;}
+                        if((normalCount&3)==0&&System.nanoTime()>=normalDeadline){drainStops[1]++;break;}
+                    }
+                }
+            }finally{inDrainSweep=false;}
         }
         drainStops[2]+=count;drainStops[3]++;
         flushReadyRebuilds();
+        flushPendingCpuReleaseChecks(false);
         // Several loads may complete in one tick. Rebuild the resident cut and
-        // enforce the memory budget once for the batch, before render selection.
-        if (session != null && !withinCpuBudget()) evict(Minecraft.getInstance());
+        // enforce the memory budget once per tick, without stalling every render frame.
+        if (!inFrame && session != null && !withinCpuBudget()) evict(Minecraft.getInstance());
     }
 
     private boolean currentSession(Minecraft mc) {
@@ -1560,7 +1602,7 @@ final class TerrainCache {
         long refreshStarted=System.nanoTime();
         if(spreadWindowCatchUp()){
             windowCatchUp&=~(CATCH_UP_DISK|CATCH_UP_PRIORITY|CATCH_UP_FACTS);
-            staleDiskKeys=null;factsReordering=false;
+            staleDiskKeys=null;staleDiskCleanupPending=false;factsReordering=false;
         }
         windowCatchUp(false);
         try{refreshWindowTo(mc,next);}
@@ -1608,10 +1650,11 @@ final class TerrainCache {
     /** Out-of-window disk keys still to remove, from one scan of the catalogue; null until scanned. */
     private long[] staleDiskKeys;
     private int staleDiskCursor;
+    private boolean staleDiskCleanupPending;
     private boolean factsReordering;
     /** Advances pending crossing passes: within the tick budget when {@code spread}, otherwise to completion. */
     private void windowCatchUp(boolean spread){
-        if(window==null||diskPriority==null){windowCatchUp=0;staleDiskKeys=null;factsReordering=false;return;}
+        if(window==null||diskPriority==null){windowCatchUp=0;staleDiskKeys=null;staleDiskCleanupPending=false;factsReordering=false;return;}
         if(windowCatchUp==0||spread&&ticks<=windowCatchUpAfter)return;
         long started=System.nanoTime(),deadline=spread?started+CATCH_UP_BUDGET_NANOS:Long.MAX_VALUE;
         while(windowCatchUp!=0){
@@ -1627,22 +1670,29 @@ final class TerrainCache {
     private boolean catchUp(int pass,long deadline){
         long started=System.nanoTime();
         if(pass==CATCH_UP_DISK){
-            if(staleDiskKeys==null){
-                if(diskBounds.allIncluded(window))return true;
-                // Scan packed heap tokens directly in primitive arrays without copying or dereferencing an Object[].
-                diskBounds.clear();
-                staleDiskKeys=diskPriority.splitOutside(window,diskBounds);
-                staleDiskCursor=0;
-                if(System.nanoTime()>=deadline){windowPass(1,started);return false;}
+            if(!staleDiskCleanupPending){
+                if(staleDiskKeys==null){
+                    if(diskBounds.allIncluded(window))return true;
+                    // Scan packed heap tokens directly in primitive arrays without copying or dereferencing an Object[].
+                    diskBounds.clear();
+                    staleDiskKeys=diskPriority.splitOutside(window,diskBounds);
+                    staleDiskCursor=0;
+                    if(System.nanoTime()>=deadline){windowPass(1,started);return false;}
+                }
+                // Keys removed late are only outside the window: selection is view-bounded, and eviction picks by priority.
+                while(staleDiskCursor<staleDiskKeys.length){
+                    for(int end=Math.min(staleDiskKeys.length,staleDiskCursor+256);staleDiskCursor<end;staleDiskCursor++)
+                        removeDiskKey(diskPriority.keyOfToken(staleDiskKeys[staleDiskCursor]));
+                    if(staleDiskCursor<staleDiskKeys.length&&System.nanoTime()>=deadline){windowPass(1,started);return false;}
+                }
+                staleDiskKeys=null;diskRevision++;
+                if(System.nanoTime()>=deadline){staleDiskCleanupPending=true;windowPass(1,started);return false;}
             }
-            // Keys removed late are only outside the window: selection is view-bounded, and eviction picks by priority.
-            while(staleDiskCursor<staleDiskKeys.length){
-                for(int end=Math.min(staleDiskKeys.length,staleDiskCursor+512);staleDiskCursor<end;staleDiskCursor++)
-                    removeDiskKey(diskPriority.keyOfToken(staleDiskKeys[staleDiskCursor]));
-                if(staleDiskCursor<staleDiskKeys.length&&System.nanoTime()>=deadline){windowPass(1,started);return false;}
-            }
-            staleDiskKeys=null;diskRevision++;
-            failedLoads.retainAll(diskKeys);debugAwaitingFeedback.retainAll(diskKeys);gpuRequests.retainAll(diskKeys);refreshingResidents.retainAll(diskKeys);
+            staleDiskCleanupPending=false;
+            if(!failedLoads.isEmpty())failedLoads.retainAll(diskKeys);
+            if(!debugAwaitingFeedback.isEmpty())debugAwaitingFeedback.retainAll(diskKeys);
+            if(!gpuRequests.isEmpty())gpuRequests.retainAll(diskKeys);
+            if(!refreshingResidents.isEmpty())refreshingResidents.retainAll(diskKeys);
             renderer.resetStreamingSources();renderer.streamingSourceAvailable(failedLoads,false);windowPass(1,started);
             return true;
         }
@@ -1896,12 +1946,12 @@ final class TerrainCache {
             retiredSessions.add(previous);
         }
         session = next;recentlyRendered=Set.of();geometryWorkingSet=Set.of();
-        memoryPressure.reset();frameStallBackoff.reset();TerrainWorkExecutor.resetSodiumYield();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
+        memoryPressure.reset();frameStallBackoff.reset();serverOverloaded=false;TerrainWorkExecutor.resetSodiumYield();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
         rebuildSourceChecks.clear();rebuildSourceCheckAfter.clear();rebuildDemandNodes=Set.of();
         sessionStartTick=ticks;nextCheckpointTick=ticks+600;checkpointQueued=false;
         lastCheckpointIndexRevision=-1L;lastCheckpointMembershipRevision=-1L;lastCheckpointIdInserts=-1L;lastCheckpointTick=Long.MIN_VALUE;lastCheckpointWindow=null;
         idL0Dirty.clear();idL0LastRefreshed.clear();
-        window=null;diskPriority=null;diskPriorityDirty=false;nextFastSavedReadNanos=0L;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
+        window=null;diskPriority=null;diskPriorityDirty=false;nextFastSavedReadNanos=0L;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;staleDiskCleanupPending=false;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
         hotSnapshotRoute="pending";hotSnapshotMissing=0;restoredCheckpointNodes=0;restoredCheckpointWindow=null;
         hotLoading=false;hotLoadingUntilTick=hotBackgroundResumeTick=hotRestoreDeadlineTick=0;
         pendingHotMaterials.clear();
@@ -1926,6 +1976,10 @@ final class TerrainCache {
         completedNodeLoads = 0;
         unchangedCaptures=earlyUnchangedCaptures=backgroundBakes=compatibilityBakes=knownAirRebuilds=emptyFastPublications=emptyMeshPublications=0;
         nextIncrementalPublication=incrementalPublications=incrementalPublishedNodes=0;
+        if(!pendingCpuReleaseChecks.isEmpty()){
+            if(pendingCpuReleaseSession!=null)pendingCpuReleaseSession.inFlight.addAndGet(-pendingCpuReleaseChecks.size());
+            pendingCpuReleaseChecks.clear();pendingCpuReleaseSession=null;
+        }
         cpuReleaseChecks.clear();
         gpuOnlyResidentKeys.clear();activeL0WatchedKeys.clear();activeL0WatchColumns.clear();
         resident.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();dirtyRenderNodes.clear(); refreshingResidents.clear(); diskKeys.clear();diskBounds.clear(); failedLoads.clear();
@@ -2041,7 +2095,10 @@ final class TerrainCache {
     // still bounds the copy time.
     private static final int CAPTURE_FIRST_PER_TICK=Math.max(1,Integer.getInteger("farfield.captureFirstPerTick",96));
     private long captureRefreshTick=-1;private final int[] captureLaneLeft=new int[3];private int captureLeft;
-    private void capture(ClientLevel level){capture(level,key->true,Math.min(2_000_000L,clientWorkBudget.remainingNanos()));}
+    private void capture(ClientLevel level){
+        long cap=frameStallBackoff.active()?500_000L:2_000_000L;
+        capture(level,key->true,Math.min(cap,clientWorkBudget.remainingNanos()));
+    }
     /** Called before native storage is replaced/dropped; never drains a whole ring in one frame. */
     void beforeNativeUnload(ClientLevel level,int x,int z){
         if(session==null||session.level!=level||!config.captureEnabled()||CACHE_REPLAY||!clientWorkBudget.canStart())return;
@@ -2068,7 +2125,9 @@ final class TerrainCache {
             // Periodic refreshes of unchanged sections are a safety net. Cheap section copies must not turn the time
             // budget into a flood of redundant refreshes (and the encode/compare/build work behind them).
             if(captureRefreshTick!=ticks){captureRefreshTick=ticks;captureLaneLeft[0]=CAPTURE_FIRST_PER_TICK;captureLaneLeft[1]=CAPTURE_PER_TICK;
-                captureLaneLeft[2]=Math.min(CAPTURE_REFRESH_PER_TICK,CAPTURE_PER_TICK);captureLeft=CAPTURE_FIRST_PER_TICK+CAPTURE_PER_TICK;}
+                boolean frameStall=frameStallBackoff.active();
+                captureLaneLeft[2]=(frameStall||serverOverloaded)?0:Math.min(CAPTURE_REFRESH_PER_TICK,CAPTURE_PER_TICK);
+                captureLeft=CAPTURE_FIRST_PER_TICK+(frameStall?CAPTURE_PER_TICK/2:CAPTURE_PER_TICK);}
             maximum=Math.min(maximum,captureLeft);
             if(direct!=null&&direct.size()>maximum)direct=direct.subList(0,Math.max(0,maximum));
             do{
@@ -2400,7 +2459,7 @@ final class TerrainCache {
     private static final long ID_FILL_BUDGET_NANOS=Long.getLong("farfield.idFillBudgetMicros",4000L)*1000L;
     private static final long ID_PATH_LEVEL_ZERO_BYTES=Long.getLong("farfield.idPathLevelZeroMiB",0L)*1024*1024;
     private static final int ID_HOT_NODES=Math.max(8,Integer.getInteger("farfield.idHotNodes",
-            Boolean.getBoolean("farfield.server.localFastStream")?16384:4096));
+            Boolean.getBoolean("farfield.server.localFastStream")?4096:2048));
     /**
      * ID world inserts run on one lane thread in commit order, so the owner (the intake's serial stage) only queues them
      * (farfield.idInsertLane, default on). Up to ID_LANE_LIMIT sections wait; past that the owner inserts directly, which
@@ -4565,7 +4624,8 @@ final class TerrainCache {
             |dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_BUDGET_DEFERRED
             |dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_AWAITING_FEEDBACK;
     private int inspectGpuRequest(LodNodeKey key,int flags,HierarchySelector.View view,Collection<LodNodeKey> sink,int[] remainingRotate){
-        if((flags&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_REFRESHING)==0&&cpuLoadSatisfied(key,flags))
+        boolean refreshing=(flags&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_REFRESHING)!=0;
+        if(!refreshing&&cpuLoadSatisfied(key,flags))
             return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
         boolean inWindow=session.window!=null&&session.window.includes(key);
         if(inWindow&&loadEligible(key,view,flags)){
@@ -4573,10 +4633,9 @@ final class TerrainCache {
             if(remainingRotate!=null)remainingRotate[0]++;
             return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_ROTATE;
         }
-        gpuRequestsOutsideWindow++;
+        if(!inWindow)gpuRequestsOutsideWindow++;
         if(inWindow&&inViewRoot(key,view)&&(flags&GPU_ROTATE_REJECT_MASK)==0
-                &&!((flags&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_REFRESHING)!=0
-                &&(flags&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_DISK_KNOWN)==0)
+                &&!(refreshing&&(flags&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_DISK_KNOWN)==0)
                 &&(remainingRotate==null||remainingRotate[0]<512)){
             if(remainingRotate!=null)remainingRotate[0]++;
             return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_ROTATE;
@@ -4598,11 +4657,11 @@ final class TerrainCache {
         if(gpuRequests.isEmpty())return 0;
         var coarse=new ArrayList<LodNodeKey>();
         var detail=new ArrayList<LodNodeKey>();
-        int scanned=gpuRequests.rotatePartition(true,Integer.MAX_VALUE,4096,scanDeadline,
+        int scanned=gpuRequests.rotatePartition(true,128,Math.min(2048,Math.max(512,limit*8)),scanDeadline,
                 (key,flags)->inspectGpuRequest(key,flags,view,coarse,null));
-        if(scanned<4096||System.nanoTime()<scanDeadline){
+        if(System.nanoTime()<scanDeadline){
             int[] keptDetail={0};
-            scanned+=gpuRequests.rotatePartition(false,Integer.MAX_VALUE,Math.max(0,4096-scanned),scanDeadline,
+            scanned+=gpuRequests.rotatePartition(false,128,Math.min(2048,Math.max(256,4096-scanned)),scanDeadline,
                     (key,flags)->inspectGpuRequest(key,flags,view,detail,keptDetail));
         }
         candidates.addAll(coarse);
@@ -4620,7 +4679,7 @@ final class TerrainCache {
     private List<LodNodeKey> admitAndQueuePreloadLoads(Session current,HierarchySelector.View view,
             Collection<LodNodeKey> candidates,int limit,java.util.function.ToIntFunction<LodNodeKey> tierFn) {
         if(candidates.isEmpty())return List.of();
-        var loadRanks=new HashMap<LodNodeKey,Double>();
+        var loadRanks=new HashMap<LodNodeKey,Double>(candidates.size()*2);
         var ranked=dev.farfield.lod.selection.LoadCandidates.select(candidates,Math.min(1024,limit*4),MAX_LEVEL,
                 tierFn,key->loadPriority(key,loadRanks));
         var admitted=new ArrayList<LodNodeKey>(limit);long hintDeadline=System.nanoTime()+1_000_000L;
@@ -4939,7 +4998,7 @@ final class TerrainCache {
                         current.versions.put(key,version);
                         completePriority(()->{try{
                             if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
-                                addDiskKeys(List.of(key));
+                                addDiskKey(key);
                                 putResident(key,cached.tile());failedLoads.remove(key);if(current.speculative.containsKey(key))prefetchedResident.add(key);
                             }
                         }finally{current.versions.remove(key,version);cached.close();}});
@@ -5079,7 +5138,7 @@ final class TerrainCache {
                     failedLoads.add(key);loadRetries.failed(key,ticks);refreshingResidents.remove(key);
                     renderer.streamingSourceAvailable(List.of(key),false);
                 }else if(ready!=null&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
-                    addDiskKeys(List.of(key));putResident(key,ready);failedLoads.remove(key);
+                    addDiskKey(key);putResident(key,ready);failedLoads.remove(key);
                     if(speculative)prefetchedResident.add(key);
                 }
             }finally{finishGeometryRead(current,key,version);lease.close();current.inFlight.decrementAndGet();}
@@ -5105,7 +5164,7 @@ final class TerrainCache {
             long version=current.sequence.incrementAndGet();current.versions.put(key,version);
             idCoarseOnDemandEmpty.incrementAndGet();
             complete(()->{try{if(session==current&&!current.cancelled&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
-                addDiskKeys(List.of(key));putResident(key,empty);failedLoads.remove(key);emptyMeshPublications++;
+                addDiskKey(key);putResident(key,empty);failedLoads.remove(key);emptyMeshPublications++;
             }}finally{current.versions.remove(key,version);}});
             return;
         }
@@ -5169,7 +5228,7 @@ final class TerrainCache {
                         current.loadStages.put(key,"PUBLICATION");
                         completePriority(()->{try{
                             if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
-                                addDiskKeys(List.of(key));putResident(key,result.tile());failedLoads.remove(key);
+                                addDiskKey(key);putResident(key,result.tile());failedLoads.remove(key);
                                 if(current.speculative.containsKey(key))prefetchedResident.add(key);
                             }
                         }finally{finishGeometryRead(current,key,version);input.close();current.inFlight.decrementAndGet();}});
@@ -5193,7 +5252,7 @@ final class TerrainCache {
         long version=current.sequence.incrementAndGet();current.versions.put(key,version);
         complete(()->{try{if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
             if(owner)groupTiles.add(empty);
-            addDiskKeys(List.of(key));putResident(key,empty);failedLoads.remove(key);emptyMeshPublications++;
+            addDiskKey(key);putResident(key,empty);failedLoads.remove(key);emptyMeshPublications++;
         }}finally{current.versions.remove(key,version);}});
     }
     private void finishGeometryRead(Session current,LodNodeKey key,long version){
@@ -5320,7 +5379,7 @@ final class TerrainCache {
                         ()->{try{return !current.cancelled&&!diskUsage.overBudget()&&current.facts.nodeStamp(node)==sourceStamp
                                 &&derivedVersion(current,node)==derivedVersion;}catch(IOException error){return false;}},
                         ()->{release.run();recordStorageStats(current);},
-                        ()->completeHot(()->releaseCpuGeometry(current,cpuProof))));
+                        ()->queueSavedCpuRelease(current,cpuProof)));
                 transferred=true;
             }catch(IOException|RuntimeException error){FarField.LOGGER.debug("Geometry cache encoding skipped for {}",tile.key(),error);}
             finally{if(!transferred)release.run();}
@@ -5380,23 +5439,58 @@ final class TerrainCache {
         diskPriority.reorderRanked(window);
         diskPriorityDirty = false;
     }
+    private static boolean mayHaveExteriorChildren(Session current,Collection<LodNodeKey> keys){
+        for(var key:keys){
+            if(key.level()>0
+                    &&!dev.farfield.lod.hierarchy.HierarchyStorage.exterior(key,current.minY,current.height)
+                    &&(key.originBlockY()<current.minY
+                            ||(long)key.originBlockY()+key.spanBlocks()>(long)current.minY+current.height))return true;
+        }
+        return false;
+    }
+    private boolean addDiskKeyInternal(LodNodeKey key){
+        if(!window.includes(key)||!diskKeys.add(key))return false;
+        dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.DISK_KNOWN);
+        diskBounds.add(key);
+        if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.disk(key,true);
+        failedLoads.remove(key);
+        dirtyDiskRemoved.remove(key);dirtyDiskAdded.add(key);
+        diskPriority.add(key);if(diskIndex!=null)diskIndex.add(key);
+        return true;
+    }
+    private boolean enforceDiskKeyLimit(){
+        if(diskKeys.size()<=StreamingWindow.MAX_KNOWN_NODES)return false;
+        reorderDiskPriorityIfNeeded();
+        boolean removed=false;
+        while(diskKeys.size()>StreamingWindow.MAX_KNOWN_NODES){
+            removeDiskKey(diskPriority.last());metadataOmitted++;removed=true;
+        }
+        return removed;
+    }
+    private void addDiskKey(LodNodeKey key){
+        if(window==null)return;
+        if(diskKeys.contains(key)){
+            if(!gpuDrivenActive())renderer.streamingSourceAvailable(List.of(key),true);
+            return;
+        }
+        var current=session;
+        boolean needExteriorCheck=key.level()>0&&current!=null
+                &&!dev.farfield.lod.hierarchy.HierarchyStorage.exterior(key,current.minY,current.height)
+                &&(key.originBlockY()<current.minY||(long)key.originBlockY()+key.spanBlocks()>(long)current.minY+current.height);
+        if(!needExteriorCheck){
+            if(!gpuDrivenActive())renderer.streamingSourceAvailable(List.of(key),true);
+            if(addDiskKeyInternal(key)){enforceDiskKeyLimit();diskRevision++;}
+            return;
+        }
+        addDiskKeys(List.of(key));
+    }
     private void addDiskKeys(Collection<LodNodeKey> keys) {
-        if(window==null)return;boolean changed=false;
-        if(session!=null)keys=session.storage.withExteriorChildren(keys);
-        renderer.streamingSourceAvailable(keys,true);
-        for(var key:keys)if(window.includes(key)&&diskKeys.add(key)){dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.DISK_KNOWN);
-            diskBounds.add(key);
-            if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.disk(key,true);
-            failedLoads.remove(key);
-            dirtyDiskRemoved.remove(key);dirtyDiskAdded.add(key);
-            diskPriority.add(key);if(diskIndex!=null)diskIndex.add(key);changed=true;
-        }
-        if(diskKeys.size()>StreamingWindow.MAX_KNOWN_NODES){
-            reorderDiskPriorityIfNeeded();
-            while(diskKeys.size()>StreamingWindow.MAX_KNOWN_NODES){
-                removeDiskKey(diskPriority.last());metadataOmitted++;changed=true;
-            }
-        }
+        if(window==null||keys.isEmpty())return;boolean changed=false;
+        var current=session;
+        if(current!=null&&mayHaveExteriorChildren(current,keys))keys=current.storage.withExteriorChildren(keys);
+        if(!gpuDrivenActive())renderer.streamingSourceAvailable(keys,true);
+        for(var key:keys)if(addDiskKeyInternal(key))changed=true;
+        if(enforceDiskKeyLimit())changed=true;
         if(changed)diskRevision++;
     }
 
@@ -5441,19 +5535,74 @@ final class TerrainCache {
                 ||tile.mesh().sourceIdentity()!=descriptor.mesh().sourceIdentity())return;
         if(gpuRequests.size()<1024&&gpuRequests.add(tile.key()))cpuGeometryReloadRequests++;
     }
+    private static final int CPU_RELEASE_BATCH=64;
+    private final ArrayList<dev.farfield.client.cache.CpuGeometryResidency.Proof> pendingCpuReleaseChecks=new ArrayList<>(CPU_RELEASE_BATCH);
+    private Session pendingCpuReleaseSession;
+    private final ArrayList<dev.farfield.client.cache.CpuGeometryResidency.Proof> pendingSavedCpuReleases=new ArrayList<>(CPU_RELEASE_BATCH);
+    private Session pendingSavedReleaseSession;
+    private long pendingSavedReleaseSinceNs;
+
+    private void queueSavedCpuRelease(Session current,dev.farfield.client.cache.CpuGeometryResidency.Proof proof){
+        if(pendingSavedReleaseSession!=current&&!pendingSavedCpuReleases.isEmpty())flushPendingSavedCpuReleases(true);
+        if(pendingSavedCpuReleases.isEmpty()){pendingSavedReleaseSession=current;pendingSavedReleaseSinceNs=System.nanoTime();}
+        pendingSavedCpuReleases.add(proof);
+        if(pendingSavedCpuReleases.size()>=CPU_RELEASE_BATCH)flushPendingSavedCpuReleases(true);
+    }
+
+    private void flushPendingSavedCpuReleases(boolean force){
+        if(pendingSavedCpuReleases.isEmpty())return;
+        if(!force&&pendingSavedCpuReleases.size()<CPU_RELEASE_BATCH
+                &&!(worker.getQueue().isEmpty()&&!geometryWriteback.pending())
+                &&System.nanoTime()-pendingSavedReleaseSinceNs<10_000_000L)return;
+        var target=pendingSavedReleaseSession;
+        var batch=List.copyOf(pendingSavedCpuReleases);
+        pendingSavedCpuReleases.clear();pendingSavedReleaseSession=null;
+        complete(()->{if(session==target&&target!=null&&!target.cancelled)for(var proof:batch)releaseCpuGeometry(target,proof);});
+    }
+
     private void checkCpuGeometryRelease(RenderTile tile){
         if(!GPU_ONLY_RESIDENCY||!GeometryPageStore.enabled()||session==null||session.cancelled
                 ||tile.cacheStamp()==null||!tile.mesh().sourceAvailable()||tile.mesh().quadCount()==0
                 ||!renderer.geometryUploaded(tile)||cpuReleaseChecks.containsKey(tile.key()))return;
-        var current=session;var proof=dev.farfield.client.cache.CpuGeometryResidency.Proof.of(tile,current.materialGeneration);
+        var current=session;
+        if(pendingCpuReleaseSession!=null&&pendingCpuReleaseSession!=current)flushPendingCpuReleaseChecks(true);
+        var proof=dev.farfield.client.cache.CpuGeometryResidency.Proof.of(tile,current.materialGeneration);
         cpuReleaseChecks.put(tile.key(),proof.identity());current.inFlight.incrementAndGet();
+        pendingCpuReleaseSession=current;
+        pendingCpuReleaseChecks.add(proof);
+        if(pendingCpuReleaseChecks.size()>=CPU_RELEASE_BATCH)flushPendingCpuReleaseChecks(false);
+    }
+
+    private void flushPendingCpuReleaseChecks(boolean retiring){
+        if(pendingCpuReleaseChecks.isEmpty())return;
+        var current=pendingCpuReleaseSession;
+        var batch=List.copyOf(pendingCpuReleaseChecks);
+        pendingCpuReleaseChecks.clear();pendingCpuReleaseSession=null;
+        if(current==null||current.cancelled||retiring){
+            if(current!=null)current.inFlight.addAndGet(-batch.size());
+            return;
+        }
         submitEssential(()->{
-            boolean durable=false;
-            try{durable=!current.cancelled&&proof.stamp().equals(cacheStamp(current,proof.key()))&&current.geometry.contains(proof.key(),proof.stamp());}
-            catch(IOException|RuntimeException error){FarField.LOGGER.debug("CPU geometry release deferred for {}",proof.key(),error);}
-            finally{
-                current.inFlight.decrementAndGet();boolean ready=durable;
-                complete(()->{if(session!=current)return;cpuReleaseChecks.remove(proof.key(),proof.identity());if(ready)releaseCpuGeometry(current,proof);});
+            boolean[] ready=new boolean[batch.size()];
+            try{
+                if(!current.cancelled){
+                    for(int i=0;i<batch.size();i++){
+                        var proof=batch.get(i);
+                        try{ready[i]=proof.stamp().equals(cacheStamp(current,proof.key()))&&current.geometry.contains(proof.key(),proof.stamp());}
+                        catch(IOException|RuntimeException error){FarField.LOGGER.debug("CPU geometry release deferred for {}",proof.key(),error);}
+                    }
+                }
+            }finally{
+                current.inFlight.addAndGet(-batch.size());
+                complete(()->{
+                    for(int i=0;i<batch.size();i++){
+                        var proof=batch.get(i);
+                        if(session==current){
+                            cpuReleaseChecks.remove(proof.key(),proof.identity());
+                            if(ready[i])releaseCpuGeometry(current,proof);
+                        }
+                    }
+                });
             }
         });
     }
@@ -5538,8 +5687,10 @@ final class TerrainCache {
         long cost=meshBytes(tile);boolean empty=tile.mesh().quadCount()==0;
         residentCostHints.put(key,cost,empty);
         if(cost>cpuBudget()){budgetDeferred.add(key);gpuRequests.remove(key);refreshingResidents.remove(key);budgetDeferrals++;return;}
-        var mc=Minecraft.getInstance();
-        if(mc.player!=null)residentBudget.view(mc.player.getX(),mc.player.getY(),mc.player.getZ());
+        if(!inDrainSweep){
+            var mc=Minecraft.getInstance();
+            if(mc.player!=null)residentBudget.view(mc.player.getX(),mc.player.getY(),mc.player.getZ());
+        }
         var victims=residentBudget.admit(key,cost,empty,
                 cpuBudget(),config.residentNodeLimit(),Integer.MAX_VALUE,gpuOnlyCredit(key));
         if(victims==null){budgetDeferred.add(key);gpuRequests.remove(key);refreshingResidents.remove(key);budgetDeferrals++;return;}
@@ -5550,16 +5701,16 @@ final class TerrainCache {
         boolean gpuBacked=gpuOnlyResidentKeys.remove(key);
         var previous = residentPut(key, tile);syncActiveL0Watch(key);dev.farfield.diagnostics.DisplayTrace.mark(key,dev.farfield.diagnostics.DisplayTrace.Stage.RESIDENT);if(tile.artifact()!=null&&tile.artifact().sourceReceipt()!=null)tile.artifact().sourceReceipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.CPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.CPU_RESIDENT);
         residentPayloads.replace(previous,tile,previous==null?0:meshBytes(previous),cost);
-        if(installingPreview){checkpointIndex.remove(key);previewResident.add(key);previewInstalled.incrementAndGet();}
-        else if(empty&&(dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()||gpuDrivenActive())){checkpointIndex.remove(key);previewResident.remove(key);}
+        if(installingPreview){if(previous!=null)checkpointIndex.remove(key);previewResident.add(key);previewInstalled.incrementAndGet();}
+        else if(empty&&(dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()||gpuDrivenActive())){if(previous!=null)checkpointIndex.remove(key);previewResident.remove(key);}
         else{checkpointIndex.put(tile);previewResident.remove(key);}
         completedNodeLoads++;
         residentBudget.put(key,cost,empty,tile.lodCode(),dev.farfield.client.render.CpuResidentCost.retainedAfterEviction(tile));
         residentBudget.gpuBacked(key,renderer.geometryUploaded(key)&&renderer.geometryUploaded(tile));
         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.resident(key,tile.lodCode(),cost);
         dirtyRenderNodes.add(key);
-        renderRoots.computeIfAbsent(rootOf(key),unused->new HashSet<>()).add(key);
         if (previous == null) {
+            renderRoots.computeIfAbsent(rootOf(key),unused->new HashSet<>()).add(key);
             desiredResidency.changed(key,gpuBacked,true);
             if (residentIndex != null) residentIndex.add(key);
         } else {
@@ -5834,7 +5985,12 @@ final class TerrainCache {
         return shift == 0 ? key : new LodNodeKey(MAX_LEVEL,key.x() >> shift,key.y() >> shift,key.z() >> shift);
     }
     private static boolean inViewRoot(LodNodeKey key, HierarchySelector.View view) {
-        return rootOf(key).distanceSquaredTo(view.x(),view.y(),view.z()) <= Math.pow(view.distanceChunks()*16.0,2);
+        int shift = MAX_LEVEL - key.level();
+        int rx = shift == 0 ? key.x() : key.x() >> shift;
+        int ry = shift == 0 ? key.y() : key.y() >> shift;
+        int rz = shift == 0 ? key.z() : key.z() >> shift;
+        double limit = view.distanceChunks() * 16.0;
+        return LodNodeKey.distanceSquaredTo(MAX_LEVEL, rx, ry, rz, view.x(), view.y(), view.z()) <= limit * limit;
     }
     long monitorEpoch() { return monitorEpoch; }
     dev.farfield.client.monitor.MonitorSnapshot.NativeIntake monitorNative(){
@@ -6204,6 +6360,7 @@ final class TerrainCache {
                 dev.farfield.client.cache.IoTurn.drain(readContinuations,1,4_000_000L,failure->FarField.LOGGER.error("Terrain read continuation failed",failure));
                 geometryWriteback.step();
                 checkpointWrites.step();
+                flushPendingSavedCpuReleases(false);
                 liveTurn();
                 var current=session;if(current!=null){flushSurfaceHints(current);publishStorageChanges(current);pumpIdFill(current);pumpIdCoarse(current);}
                 if(worker.getQueue().isEmpty()&&visibleReads.isEmpty()&&essentialIo.isEmpty()&&derivedCommits.isEmpty()&&readContinuations.isEmpty())closeRetiredSessions();

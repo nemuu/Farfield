@@ -48,8 +48,11 @@ public final class ScreenSpaceView {
         return new Demand(visible,refine,demand,distanceBand(key),outsidePriority(key),sourcePriority(key));
     }
     public boolean visible(LodNodeKey key) {
-        double span=key.spanBlocks(),cx=key.originChunkX()*16.0+span*.5-x;
-        double cy=key.originSectionY()*16.0+span*.5-y,cz=key.originChunkZ()*16.0+span*.5-z,r=span*.5+1;
+        return visible(key.level(),key.x(),key.y(),key.z());
+    }
+    public boolean visible(int level,int kx,int ky,int kz) {
+        double span=16.0*(1L<<level),cx=kx*span+span*.5-x;
+        double cy=ky*span+span*.5-y,cz=kz*span+span*.5-z,r=span*.5+1;
         double w=clip.m03()*cx+clip.m13()*cy+clip.m23()*cz+clip.m33();
         double rw=r*(Math.abs(clip.m03())+Math.abs(clip.m13())+Math.abs(clip.m23()));
         if(w+rw<=0)return false;

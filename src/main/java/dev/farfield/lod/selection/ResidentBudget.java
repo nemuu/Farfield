@@ -7,7 +7,6 @@ import java.util.*;
 
 /** Atomic CPU residency admission. Coverage and ordering do not depend on a partly loaded cut. */
 public final class ResidentBudget {
-    private record Cost(long bytes,boolean empty) {}
     private static final class Group {
         final LodNodeKey key;final Set<Entry> members=new ReferenceArraySet<>();double rank;
         Group(LodNodeKey key,double rank){this.key=key;this.rank=rank;}
@@ -17,13 +16,13 @@ public final class ResidentBudget {
         Entry(LodNodeKey key,Group group){this.key=key;this.group=group;}
     }
     private final LodNodeIndex<Entry> entries;
-    private final Map<LodNodeKey,Group> groups=new Object2ObjectOpenHashMap<>();
+    private final Map<LodNodeKey,Group> groups;
     private final IndexedPriorityHeap<Entry> order;
     // Most sparse-world entries are unique coverage and cannot be retired. Keep
     // the legal subset indexed rather than scanning those entries on every admission.
     private final IndexedPriorityHeap<Entry> coveredOrder;
     private final Object2IntOpenHashMap<LodNodeKey> errors;
-    private final Object2DoubleOpenHashMap<LodNodeKey> incomingPriorities=new Object2DoubleOpenHashMap<>();
+    private final Object2DoubleOpenHashMap<LodNodeKey> incomingPriorities;
     private final int maxLevel;
     private long bytes,externalBytes;
     private int lastPlanExamined;
@@ -36,7 +35,11 @@ public final class ResidentBudget {
     public ResidentBudget(int maxLevel){this(maxLevel,0);}
     /** {@code expectedNodes} sizes the index, heaps and error table once for an owner of that many residents. */
     public ResidentBudget(int maxLevel,int expectedNodes){
-        this.maxLevel=maxLevel;entries=new LodNodeIndex<>(maxLevel,expectedNodes);incomingPriorities.defaultReturnValue(Double.NaN);
+        this.maxLevel=maxLevel;entries=new LodNodeIndex<>(maxLevel,expectedNodes);
+        int groupCap=Math.max(16,expectedNodes>>>2);
+        groups=new Object2ObjectOpenHashMap<>(groupCap);
+        incomingPriorities=new Object2DoubleOpenHashMap<>(groupCap);
+        incomingPriorities.defaultReturnValue(Double.NaN);
         order=new IndexedPriorityHeap<>(ResidentBudget::compare,expectedNodes);
         coveredOrder=new IndexedPriorityHeap<>(ResidentBudget::compare,expectedNodes);
         errors=new Object2IntOpenHashMap<>(Math.max(16,expectedNodes));
@@ -144,24 +147,18 @@ public final class ResidentBudget {
         if(bytes<0||externalCredit<0||externalCredit>externalBytes)throw new IllegalArgumentException("Invalid admission cost");
         var old=entries.get(key);
         if(old==null||this.bytes+externalBytes-externalCredit+bytes-old.bytes>byteLimit)byteLimit=ResidencyAdmission.fillLimit(byteLimit);
-        return plan(key,new Cost(bytes,empty),byteLimit,solidLimit,emptyLimit,false,false,externalCredit);
+        return plan(key,true,bytes,empty,byteLimit,solidLimit,emptyLimit,false,false,externalCredit);
     }
     /** Explicit budget reduction must fit the new cap; discard detail before coarse coverage. */
-    public List<LodNodeKey> trim(long byteLimit,int solidLimit,int emptyLimit){return plan(null,null,byteLimit,solidLimit,emptyLimit,true);}
-    public List<LodNodeKey> trimPreservingCoverage(long byteLimit,int solidLimit,int emptyLimit){return plan(null,null,byteLimit,solidLimit,emptyLimit,true,true);}
-    private List<LodNodeKey> plan(LodNodeKey requested,Cost incoming,long byteLimit,int solidLimit,int emptyLimit,boolean force){
-        return plan(requested,incoming,byteLimit,solidLimit,emptyLimit,force,false);
-    }
-    private List<LodNodeKey> plan(LodNodeKey requested,Cost incoming,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve){
-        return plan(requested,incoming,byteLimit,solidLimit,emptyLimit,force,preserve,0);
-    }
-    private List<LodNodeKey> plan(LodNodeKey requested,Cost incoming,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve,long externalCredit){
+    public List<LodNodeKey> trim(long byteLimit,int solidLimit,int emptyLimit){return plan(null,false,0L,false,byteLimit,solidLimit,emptyLimit,true,false,0L);}
+    public List<LodNodeKey> trimPreservingCoverage(long byteLimit,int solidLimit,int emptyLimit){return plan(null,false,0L,false,byteLimit,solidLimit,emptyLimit,true,true,0L);}
+    private List<LodNodeKey> plan(LodNodeKey requested,boolean hasIncoming,long incomingBytes,boolean incomingEmpty,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve,long externalCredit){
         lastPlanExamined=0;
         long total=bytes+externalBytes-externalCredit;int solids=nonEmpty,empties=empty;
-        if(incoming!=null){
+        if(hasIncoming){
             var old=entries.get(requested);
             if(old!=null){total-=old.bytes;if(old.empty)empties--;else solids--;}
-            total+=incoming.bytes();if(incoming.empty())empties++;else solids++;
+            total+=incomingBytes;if(incomingEmpty)empties++;else solids++;
         }
         if(total<=byteLimit&&solids<=solidLimit&&empties<=emptyLimit)return List.of();
         // Orientation changes affect eviction order, not free capacity. Rebuild

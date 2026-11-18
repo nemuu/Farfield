@@ -270,6 +270,72 @@ public final class IdNode {
         if(skyFlag==0x80){sky=new byte[CELLS/2];in.get(sky);}else constantSky=(byte)skyFlag;
         return new IdNode(palette,packed,bits,block,constantBlock,sky,constantSky);
     }
+    private static final int COLD_HAS_UNKNOWN=1,COLD_ONLY_EMPTY_OR_UNKNOWN=2,COLD_UNIFORM=4,COLD_RAW=8;
+    private static final int MAX_ENCODED_SCRATCH=32_768;
+    private static final ThreadLocal<byte[]> COLD_RAW_SCRATCH=ThreadLocal.withInitial(()->new byte[MAX_ENCODED_SCRATCH]);
+    private static final ThreadLocal<byte[]> COLD_ZSTD_SCRATCH=ThreadLocal.withInitial(()->new byte[(int)com.github.luben.zstd.Zstd.compressBound(MAX_ENCODED_SCRATCH)]);
+
+    /**
+     * Serializes and Zstd-compresses this ancestor node into a single self-describing byte array, storing
+     * completeness/empty flags in {@code blob[0]} so cold queries avoid decompressing.
+     */
+    public byte[] encodeCold(int emptyState){
+        int flags=0;
+        if(hasUnknown())flags|=COLD_HAS_UNKNOWN;
+        if(onlyEmptyOrUnknown(emptyState))flags|=COLD_ONLY_EMPTY_OR_UNKNOWN;
+        if(uniformValue()){
+            flags|=COLD_UNIFORM;
+            int st=palette[0];
+            byte[] out=new byte[7];
+            out[0]=(byte)flags;
+            out[1]=(byte)(st>>>24);
+            out[2]=(byte)(st>>>16);
+            out[3]=(byte)(st>>>8);
+            out[4]=(byte)st;
+            out[5]=constantBlock;
+            out[6]=constantSky;
+            return out;
+        }
+        int rawLen=encodedBytes();
+        byte[] raw=rawLen<=MAX_ENCODED_SCRATCH?COLD_RAW_SCRATCH.get():new byte[rawLen];
+        write(java.nio.ByteBuffer.wrap(raw,0,rawLen));
+        long bound=com.github.luben.zstd.Zstd.compressBound(rawLen);
+        byte[] zOut=bound<=COLD_ZSTD_SCRATCH.get().length?COLD_ZSTD_SCRATCH.get():new byte[(int)bound];
+        long zLen=com.github.luben.zstd.Zstd.compressByteArray(zOut,0,zOut.length,raw,0,rawLen,1);
+        if(!com.github.luben.zstd.Zstd.isError(zLen)&&zLen>0&&5L+zLen<1L+rawLen){
+            byte[] blob=new byte[5+(int)zLen];
+            blob[0]=(byte)flags;
+            blob[1]=(byte)(rawLen>>>24);
+            blob[2]=(byte)(rawLen>>>16);
+            blob[3]=(byte)(rawLen>>>8);
+            blob[4]=(byte)rawLen;
+            System.arraycopy(zOut,0,blob,5,(int)zLen);
+            return blob;
+        }
+        byte[] blob=new byte[1+rawLen];
+        blob[0]=(byte)(flags|COLD_RAW);
+        System.arraycopy(raw,0,blob,1,rawLen);
+        return blob;
+    }
+
+    public static boolean coldHasUnknown(byte[] blob){return (blob[0]&COLD_HAS_UNKNOWN)!=0;}
+    public static boolean coldOnlyEmptyOrUnknown(byte[] blob){return (blob[0]&COLD_ONLY_EMPTY_OR_UNKNOWN)!=0;}
+
+    public static IdNode decodeCold(byte[] blob){
+        int flags=blob[0]&255;
+        if((flags&COLD_UNIFORM)!=0){
+            int st=((blob[1]&255)<<24)|((blob[2]&255)<<16)|((blob[3]&255)<<8)|(blob[4]&255);
+            return new IdNode(new int[]{st},EMPTY_PACKED,0,null,blob[5],null,blob[6]);
+        }
+        if((flags&COLD_RAW)!=0)return read(java.nio.ByteBuffer.wrap(blob,1,blob.length-1));
+        int rawLen=((blob[1]&255)<<24)|((blob[2]&255)<<16)|((blob[3]&255)<<8)|(blob[4]&255);
+        byte[] raw=rawLen<=MAX_ENCODED_SCRATCH?COLD_RAW_SCRATCH.get():new byte[rawLen];
+        long got=com.github.luben.zstd.Zstd.decompressByteArray(raw,0,rawLen,blob,5,blob.length-5);
+        if(com.github.luben.zstd.Zstd.isError(got)||got!=rawLen)
+            throw new IllegalStateException("Corrupt cold IdNode payload: "+com.github.luben.zstd.Zstd.getErrorName(got));
+        return read(java.nio.ByteBuffer.wrap(raw,0,rawLen));
+    }
+
     public boolean sameCells(IdNode other){
         if(other==this)return true;
         for(int i=0;i<CELLS;i++)if(cell(i)!=other.cell(i))return false;

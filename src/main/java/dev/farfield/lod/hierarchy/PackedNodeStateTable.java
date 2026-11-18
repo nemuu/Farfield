@@ -137,12 +137,28 @@ public final class PackedNodeStateTable {
             backing.clear();
         }
 
+        private PackedNodeStateTable table() {
+            return PackedNodeStateTable.this;
+        }
+
         @Override
         public boolean retainAll(Collection<?> c) {
             Objects.requireNonNull(c);
             if (backing.isEmpty()) return false;
             boolean changed = false;
             var it = backing.iterator();
+            if (c instanceof FlaggedKeySet other && other.table() == PackedNodeStateTable.this) {
+                int keepBit = other.bit;
+                while (it.hasNext()) {
+                    var key = it.next();
+                    if (!has(key, keepBit)) {
+                        clearBit(key, bit);
+                        it.remove();
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
             while (it.hasNext()) {
                 var key = it.next();
                 if (!c.contains(key)) {
