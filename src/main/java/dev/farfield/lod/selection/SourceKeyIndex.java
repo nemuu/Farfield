@@ -31,7 +31,17 @@ public final class SourceKeyIndex {
     /** Starts a window change that {@link #continueWindow} completes; false when the window is unchanged. */
     public boolean beginWindow(StreamingWindow next){
         Objects.requireNonNull(next);if(next.equals(window))return false;
-        continueWindow(Long.MAX_VALUE);
+        if(filterRead>=0){
+            // Compact any skipped filter gap in O(N) instead of finishing distance scoring and heapifying an abandoned window.
+            int tail=size-filterRead;
+            if(tail>0&&filterWrite!=filterRead)System.arraycopy(worstFirst,filterRead,worstFirst,filterWrite,tail);
+            int compacted=filterWrite+tail;
+            Arrays.fill(worstFirst,compacted,size,null);
+            size=compacted;
+            filterRead=-1;
+        }
+        heapCursor=-1;
+        if(!deferred.isEmpty())deferred.removeIf(key->{if(next.includes(key))return false;keys.remove(key);return true;});
         window=next;bounds.clear();filterRead=filterWrite=0;return true;
     }
     /** Advances a pending window change until {@code deadline} ({@link System#nanoTime}); true once complete. */

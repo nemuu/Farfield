@@ -235,6 +235,7 @@ final class TerrainCache {
     private volatile Session session;
     private StreamingWindow window;
     private dev.farfield.lod.selection.IndexedPriorityHeap<LodNodeKey> diskPriority;
+    private boolean diskPriorityDirty;
     private final dev.farfield.lod.selection.NodeWindowBounds diskBounds=new dev.farfield.lod.selection.NodeWindowBounds();
     private long windowEpoch,metadataOmitted,indexRegions,indexTotalRegions,indexFailedRegions;
     private long monitorEpoch;
@@ -246,6 +247,7 @@ final class TerrainCache {
     private long ticks;
     private volatile boolean hotLoading;
     private final dev.farfield.client.cache.SavedReadCursor savedReads=new dev.farfield.client.cache.SavedReadCursor(dev.farfield.client.cache.WorkingSetCheckpoint.MAX_NODES);
+    private long nextFastSavedReadNanos;
     private long hotLoadingUntilTick;
     private long hotBackgroundResumeTick;
     private long hotRestoreDeadlineTick;
@@ -492,18 +494,24 @@ final class TerrainCache {
         boolean gpuPublish=!gpuDrivenActive()||gpuPublishDue();
         boolean hotMats=(!pendingHotMaterials.isEmpty()&&(dev.farfield.client.material.MaterialResolver.needsPump()||dev.farfield.client.material.MaterialResolver.pendingCount()<32))||dev.farfield.client.material.MaterialResolver.needsPump();
         boolean fastSavedReads=enabled&&!mc.isPaused()&&gpuDrivenActive()&&!savedReads.isEmpty()
+                &&System.nanoTime()>=nextFastSavedReadNanos
                 &&!renderer.sceneBackpressured()&&pendingJobs.size()<PENDING_LOADS&&memoryPressure.optionalAllowed();
         if(!fastSavedReads&&!hotMats&&completions.isEmpty()&&priorityCompletions.isEmpty()&&activeBake==null&&readyBakes.isEmpty()&&readyRebuilds.isEmpty()
                 &&(!gpuDrivenActive()?dirtyRenderNodes.isEmpty()
                         :(!gpuPublish||dirtyRenderNodes.isEmpty()&&dirtyDiskAdded.isEmpty()&&dirtyDiskRemoved.isEmpty())))return;
         long step=System.nanoTime();
-        drainCompletions();step=frameStep(0,step);
+        drainCompletions(true);step=frameStep(0,step);
         if(hotMats&&!mc.isPaused())pumpHotMaterials();
         if(enabled&&!mc.isPaused()&&(!gpuDrivenActive()||gpuPublishDue())){
             if(gpuDrivenActive()&&(!dirtyRenderNodes.isEmpty()||!dirtyDiskAdded.isEmpty()||!dirtyDiskRemoved.isEmpty()||!renderScenePublished))lastGpuPublishTick=ticks;
             publishReadyGeometry(mc);
         }step=frameStep(1,step);
-        if(fastSavedReads&&!renderer.sceneBackpressured())preload(mc);
+        if(fastSavedReads&&!renderer.sceneBackpressured()){
+            int jobsBefore=pendingJobs.size();
+            preload(mc);
+            // Bound between-tick saved-read polling so deferred or filtered leftovers do not spin every render frame.
+            nextFastSavedReadNanos=System.nanoTime()+(pendingJobs.size()>jobsBefore?8_000_000L:25_000_000L);
+        }
         // A worker can release its bake reservation between ticks. Continue with
         // this tick's unused allowance instead of leaving the pipeline idle for
         // up to 50 ms. Frame callbacks never mint a new allowance or task quota.
@@ -519,6 +527,14 @@ final class TerrainCache {
         try {tickWork(event);}
         finally {long elapsed=System.nanoTime()-started;renderThreadNanos[1]+=elapsed;renderThreadTicks++;
             if(TRACE_FRAME_EVENTS){tickTraceCalls++;tickTraceNanos+=elapsed;}}
+    }
+
+    private int cpuWarmupReserve(boolean singleplayer, int sodiumBusy) {
+        if (!singleplayer || session == null) return 0;
+        long age = ticks - sessionStartTick;
+        if (age < 200) return 4;
+        if (age < 400) return (int) (4 - (age - 200) / 50);
+        return sodiumBusy > 0 ? 1 : 0;
     }
 
     private void tickWork(ClientTickEvent.Post event) {
@@ -553,8 +569,10 @@ final class TerrainCache {
             return;
         }
         var previousMemory=memoryPressure.snapshot();
-        memoryPressure.update(System.nanoTime(),config.maxCpuMemoryMiB()*1048576L,mc.getSingleplayerServer()!=null,residentBytes,checkpointIndex.bytes());
-        TerrainWorkExecutor.setSodiumBusyThreads(SodiumBridge.busyBuilderThreads());
+        boolean singleplayer=mc.getSingleplayerServer()!=null;
+        memoryPressure.update(System.nanoTime(),config.maxCpuMemoryMiB()*1048576L,singleplayer,residentBytes,checkpointIndex.bytes());
+        int sodiumBusy=SodiumBridge.busyBuilderThreads();
+        TerrainWorkExecutor.setSodiumBusyThreads(sodiumBusy,cpuWarmupReserve(singleplayer,sodiumBusy));
         var nextMemory=memoryPressure.snapshot();
         if(previousMemory.effective()!=nextMemory.effective()||!previousMemory.reason().equals(nextMemory.reason()))
             FarField.LOGGER.info("FarField memory admission: reason={}, heapMaxMiB={}, requestedMiB={}, effectiveMiB={}, afterGcMiB={}",
@@ -759,16 +777,20 @@ final class TerrainCache {
     }
     /** Diagnostics: completion drains stopped by [count, deadline], completions run, drains. */
     private final long[] drainStops=new long[4];
-    private void drainCompletions() {
-        long deadline=System.nanoTime()+6_000_000L;
+    private void drainCompletions() { drainCompletions(false); }
+    private void drainCompletions(boolean inFrame) {
+        long totalBudget=inFrame?2_500_000L:6_000_000L;
+        int priorityLimit=inFrame?128:512;
+        long deadline=System.nanoTime()+totalBudget;
         Runnable completion;int count=0;
         while ((completion = priorityCompletions.poll()) != null) {
-            completion.run();if(++count>=512){drainStops[0]++;break;}if(System.nanoTime()>=deadline){drainStops[1]++;break;}
+            completion.run();if(++count>=priorityLimit){drainStops[0]++;break;}if(System.nanoTime()>=deadline){drainStops[1]++;break;}
         }
         if (System.nanoTime() < deadline) {
             boolean backlog=!savedReads.isEmpty()||completions.size()>256;
-            long normalDeadline=Math.min(deadline,System.nanoTime()+(backlog?4_000_000L:2_000_000L));
-            int limit=backlog?256:128;int normalCount=0;
+            long normalBudget=inFrame?(backlog?1_500_000L:1_000_000L):(backlog?4_000_000L:2_000_000L);
+            long normalDeadline=Math.min(deadline,System.nanoTime()+normalBudget);
+            int limit=inFrame?(backlog?64:32):(backlog?256:128);int normalCount=0;
             while ((completion = completions.poll()) != null) {
                 completion.run();count++;if(++normalCount>=limit){drainStops[0]++;break;}if(System.nanoTime()>=normalDeadline){drainStops[1]++;break;}
             }
@@ -1471,7 +1493,7 @@ final class TerrainCache {
                 complete(()->{
                     if(session==current){
                         resident.clear();gpuOnlyResidentKeys.clear();activeL0WatchedKeys.clear();activeL0WatchColumns.clear();presentKeys.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();dirtyRenderNodes.clear();refreshingResidents.clear();residentBytes=0;residentNonEmpty=0;residentIndex=null;
-                        diskKeys.clear();diskBounds.clear();if(diskPriority!=null)diskPriority.clear();diskChanged();preloadService.clear();preloadCursor.clear();preloadAppliedRevision=0;
+                        diskKeys.clear();diskBounds.clear();if(diskPriority!=null)diskPriority.clear();diskPriorityDirty=false;diskChanged();preloadService.clear();preloadCursor.clear();preloadAppliedRevision=0;
                         selectedKeys=desiredKeys=streamingKeys=Set.of();desiredResidency.clear();gpuRequests.clear();renderer.clear();resetRenderPublication();
                     }
                     result.complete(null);
@@ -1485,6 +1507,7 @@ final class TerrainCache {
         var next=StreamingWindow.of(view(mc),session.minY,session.height);
         if(next.equals(window))return;
         long refreshStarted=System.nanoTime();
+        if(spreadWindowCatchUp()){windowCatchUp&=~(CATCH_UP_PRIORITY|CATCH_UP_FACTS);factsReordering=false;}
         windowCatchUp(false);
         try{refreshWindowTo(mc,next);}
         finally{long d=System.nanoTime()-refreshStarted;windowRefreshes++;windowRefreshNanos+=d;windowRefreshMaxNanos=Math.max(windowRefreshMaxNanos,d);}
@@ -1494,12 +1517,13 @@ final class TerrainCache {
     private void refreshWindowTo(Minecraft mc,StreamingWindow next) {
         hotLoading=false;
         savedReads.clear();
+        nextFastSavedReadNanos=0L;
         window=next;windowEpoch++;session.window=next;session.epoch=windowEpoch;budgetDeferred.clear();
         long pass=System.nanoTime();
         // Cost hints are a bounded LRU keyed by node; out-of-window entries are only memory, so a crossing
         // does not walk them (a 30+ ms linked-map removeIf) unless farfield.windowRetainHints=true.
         if(RETAIN_HINTS_ON_CROSSING)residentCostHints.retain(next);pass=windowPass(0,pass);
-        if(diskPriority==null)diskPriority=new dev.farfield.lod.selection.IndexedPriorityHeap<>(next.priority());
+        if(diskPriority==null){diskPriority=new dev.farfield.lod.selection.IndexedPriorityHeap<>(next.priority());diskPriorityDirty=false;}
         captures.setView(next.x(),next.y(),next.z());
         indexReady=false;indexScanComplete=false;nextIndexTick=ticks;indexFailures=0;indexFailedRegions=0;indexLastError="";
         factsIndexReady=false;nextFactsIndexTick=Long.MAX_VALUE;
@@ -1570,9 +1594,9 @@ final class TerrainCache {
             return true;
         }
         if(pass==CATCH_UP_PRIORITY){
-            // Preserve the member index across partition crossings; reprioritization is linear and does not allocate a tree.
-            var current=window;
-            diskPriority.reorderRanked(current.priority(),key->-key.level(),key->key.distanceSquaredTo(current.x(),current.y(),current.z()));
+            // Preserve the member index across partition crossings and defer the O(N) heapify
+            // until disk-key eviction actually needs current-window priority ordering.
+            diskPriorityDirty=true;
             diskChanged();windowPass(2,started);return true;
         }
         if(!factsReordering){knownFactKeys.beginWindow(window);factsReordering=true;}
@@ -1824,7 +1848,7 @@ final class TerrainCache {
         sessionStartTick=ticks;nextCheckpointTick=ticks+600;checkpointQueued=false;
         lastCheckpointIndexRevision=-1L;lastCheckpointMembershipRevision=-1L;lastCheckpointIdInserts=-1L;lastCheckpointTick=Long.MIN_VALUE;lastCheckpointWindow=null;
         idL0Dirty.clear();idL0LastRefreshed.clear();
-        window=null;diskPriority=null;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
+        window=null;diskPriority=null;diskPriorityDirty=false;nextFastSavedReadNanos=0L;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
         hotSnapshotRoute="pending";hotSnapshotMissing=0;restoredCheckpointNodes=0;restoredCheckpointWindow=null;
         hotLoading=false;hotLoadingUntilTick=hotBackgroundResumeTick=hotRestoreDeadlineTick=0;
         pendingHotMaterials.clear();
@@ -5236,6 +5260,13 @@ final class TerrainCache {
         if (diskIndex != null) diskIndex.remove(key);
         return true;
     }
+    private void reorderDiskPriorityIfNeeded() {
+        if (!diskPriorityDirty || diskPriority == null || window == null) return;
+        var current = window;
+        diskPriority.reorderRanked(current.priority(), key -> -key.level(),
+                key -> key.distanceSquaredTo(current.x(), current.y(), current.z()));
+        diskPriorityDirty = false;
+    }
     private void addDiskKeys(Collection<LodNodeKey> keys) {
         if(window==null)return;boolean changed=false;
         if(session!=null)keys=session.storage.withExteriorChildren(keys);
@@ -5247,8 +5278,11 @@ final class TerrainCache {
             dirtyDiskRemoved.remove(key);dirtyDiskAdded.add(key);
             diskPriority.add(key);if(diskIndex!=null)diskIndex.add(key);changed=true;
         }
-        while(diskKeys.size()>StreamingWindow.MAX_KNOWN_NODES){
-            removeDiskKey(diskPriority.last());metadataOmitted++;changed=true;
+        if(diskKeys.size()>StreamingWindow.MAX_KNOWN_NODES){
+            reorderDiskPriorityIfNeeded();
+            while(diskKeys.size()>StreamingWindow.MAX_KNOWN_NODES){
+                removeDiskKey(diskPriority.last());metadataOmitted++;changed=true;
+            }
         }
         if(changed)diskRevision++;
     }

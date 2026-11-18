@@ -47,7 +47,8 @@ public final class WorkingSetCheckpoint {
     }
     public static Data captureMetadata(StreamingWindow window,Map<LodNodeKey,Source> resident,Set<LodNodeKey> recent,Set<LodNodeKey> admitted){
         // Restore admitted geometry first, then coarse backups, recent complete groups and other detail.
-        var ordered=new TreeSet<LodNodeKey>(window.priority());ordered.addAll(resident.keySet());
+        var ordered=new ArrayList<LodNodeKey>(resident.keySet());
+        ordered.sort(window.priority());
         var keys=new LinkedHashSet<LodNodeKey>();
         // Keep the admitted cut before optional cached backups. A late coarse
         // ancestor may be cached even though its sparse children are the bases

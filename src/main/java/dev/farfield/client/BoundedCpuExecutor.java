@@ -21,7 +21,7 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     private static final int WORKER_PRIORITY=Boolean.getBoolean("farfield.lowWorkerPriority")?Thread.MIN_PRIORITY:Thread.NORM_PRIORITY-1;
     private final ReentrantLock lock=new ReentrantLock();
     private final Condition workAvailable=lock.newCondition();
-    private int activeLimit,dedicatedTarget,dedicatedWorkers,sleepingDedicated;
+    private int activeLimit,dedicatedTarget,dedicatedWorkers,activeDedicated,sleepingDedicated;
     private boolean closed,borrowedWakeEnabled;
     private volatile boolean borrowableHint;
     private long sequence,nextWorkerId;
@@ -84,9 +84,14 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     }
     private boolean dispatchOneWaiterLocked(){
         if(!hasEligibleLocked())return false;
+        if(activeDedicated<dedicatedTarget){
+            if(sleepingDedicated>0){workAvailable.signal();return false;}
+            if(dedicatedWorkers<dedicatedTarget){spawnDedicatedWorkerLocked();return false;}
+        }
+        // Once the target dedicated concurrency is occupied, prefer idle Sodium borrowers over waking excess dedicated threads.
+        if(borrowedWakeEnabled&&hasBorrowableLocked())return true;
         if(sleepingDedicated>0){workAvailable.signal();return false;}
-        if(dedicatedWorkers<dedicatedTarget){spawnDedicatedWorkerLocked();return false;}
-        return borrowedWakeEnabled&&hasBorrowableLocked();
+        return false;
     }
     public boolean tryExecute(Kind kind,int priority,Runnable task) {
         Objects.requireNonNull(kind);Objects.requireNonNull(task);
@@ -116,6 +121,7 @@ public final class BoundedCpuExecutor implements AutoCloseable {
                 int selected=selectJobLocked(false);
                 if(selected>=0){
                     Job job=queued.remove(selected);waiting[job.kind.ordinal()]--;active[job.kind.ordinal()]++;
+                    activeDedicated++;
                     refreshBorrowableHintLocked();
                     wakeBorrower=dispatchOneWaiterLocked();
                     return job;
@@ -130,7 +136,7 @@ public final class BoundedCpuExecutor implements AutoCloseable {
                 if(dedicatedWorkers>dedicatedTarget){
                     sleepingDedicated++;
                     long remaining;
-                    try{remaining=workAvailable.awaitNanos(retireIdleNanos);}finally{sleepingDedicated--;}
+                    try{remaining=workAvailable.awaitNanos(Math.min(retireIdleNanos,1_000_000_000L));}finally{sleepingDedicated--;}
                     if(remaining<=0&&dedicatedWorkers>dedicatedTarget&&!hasEligibleLocked()){
                         retireCurrentWorkerLocked();
                         return null;
@@ -156,6 +162,7 @@ public final class BoundedCpuExecutor implements AutoCloseable {
                     boolean wakeBorrower=false;
                     lock.lock();
                     try{
+                        activeDedicated--;
                         active[job.kind.ordinal()]--;
                         refreshBorrowableHintLocked();
                         if(closed&&queued.isEmpty())workAvailable.signalAll();

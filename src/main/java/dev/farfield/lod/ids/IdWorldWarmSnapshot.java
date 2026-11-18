@@ -45,7 +45,7 @@ public final class IdWorldWarmSnapshot {
             biomes = new ArrayList<>(bc);
             for (int i = 0; i < bc; i++) biomes.add(palette.biomeName(i));
         }
-        try (var zstd = new ZstdOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 65536), 3);
+        try (var zstd = new ZstdOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 65536), 1);
              var out = new DataOutputStream(new BufferedOutputStream(zstd, 65536))) {
             out.writeInt(MAGIC);
             out.writeInt(VERSION);
@@ -72,13 +72,15 @@ public final class IdWorldWarmSnapshot {
             }
 
             out.writeInt(worldData.noiseBiomes().size());
+            ByteBuffer nbuf = ByteBuffer.allocate(13 + 64 * 4);
             for (var e : worldData.noiseBiomes()) {
-                out.writeInt(e.key().x());
-                out.writeInt(e.key().y());
-                out.writeInt(e.key().z());
                 int[] n = e.noise();
-                out.writeByte(n.length);
-                for (int v : n) out.writeInt(v);
+                int bytesNeeded = 13 + n.length * 4;
+                if (nbuf.capacity() < bytesNeeded) nbuf = ByteBuffer.allocate(bytesNeeded);
+                nbuf.clear();
+                nbuf.putInt(e.key().x()).putInt(e.key().y()).putInt(e.key().z()).put((byte) n.length);
+                for (int v : n) nbuf.putInt(v);
+                out.write(nbuf.array(), 0, bytesNeeded);
             }
 
             writeNodes(out, worldData.solidNodes());
@@ -183,17 +185,17 @@ public final class IdWorldWarmSnapshot {
         out.writeInt(nodes.size());
         ByteBuffer buf = ByteBuffer.allocate(32768);
         for (var e : nodes) {
-            out.writeByte(e.key().level());
-            out.writeInt(e.key().x());
-            out.writeInt(e.key().y());
-            out.writeInt(e.key().z());
             int need = e.node().encodedBytes();
-            if (buf.capacity() < need) buf = ByteBuffer.allocate(need);
+            int total = 17 + need;
+            if (buf.capacity() < total) buf = ByteBuffer.allocate(total);
             buf.clear();
+            buf.put((byte) e.key().level())
+               .putInt(e.key().x())
+               .putInt(e.key().y())
+               .putInt(e.key().z())
+               .putInt(need);
             e.node().write(buf);
-            buf.flip();
-            out.writeInt(need);
-            out.write(buf.array(), 0, need);
+            out.write(buf.array(), 0, total);
         }
     }
 
@@ -233,7 +235,18 @@ public final class IdWorldWarmSnapshot {
 
     private static void writeLongs(DataOutputStream out, long[] arr) throws IOException {
         out.writeInt(arr.length);
-        for (long v : arr) out.writeLong(v);
+        int len = arr.length;
+        if (len == 0) return;
+        byte[] chunk = new byte[Math.min(len, 8192) * 8];
+        ByteBuffer buf = ByteBuffer.wrap(chunk);
+        int off = 0;
+        while (off < len) {
+            int batch = Math.min(8192, len - off);
+            buf.clear();
+            buf.asLongBuffer().put(arr, off, batch);
+            out.write(chunk, 0, batch * 8);
+            off += batch;
+        }
     }
 
     private static long[] readLongs(DataInputStream in) throws IOException {

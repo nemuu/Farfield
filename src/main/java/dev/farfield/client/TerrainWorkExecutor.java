@@ -27,7 +27,7 @@ public final class TerrainWorkExecutor {
      * The renderer's byte lease still bounds expansion memory.
      */
     public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
-    private static final int DEFAULT_MESH_WORKERS=Boolean.getBoolean("farfield.sodiumBorrow")?Math.clamp(WORKERS*2/3,4,WORKERS):3;
+    private static final int DEFAULT_MESH_WORKERS=Boolean.getBoolean("farfield.sodiumBorrow")?Math.clamp(WORKERS/2,3,5):3;
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
             new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",DEFAULT_MESH_WORKERS),1,WORKERS),2},
             new int[]{64,32,64,Math.max(8,ENCODE_IN_FLIGHT)},250_000_000L);
@@ -57,6 +57,7 @@ public final class TerrainWorkExecutor {
     private static final Object LIMIT_LOCK=new Object();
     private static boolean memoryPressured;
     private static int sodiumBusyThreads;
+    private static int externalReserve;
     private static int currentActiveLimit=WORKERS;
     private static long lastSodiumBusyIncreaseNanos;
 
@@ -69,31 +70,43 @@ public final class TerrainWorkExecutor {
     }
     /** Yields background worker slots while Sodium's chunk builder is actively using CPU cores. */
     public static void setSodiumBusyThreads(int busy){
+        setSodiumBusyThreads(busy,0);
+    }
+    /** Yields background worker slots for busy Sodium threads plus optional warmup/integrated-server headroom. */
+    public static void setSodiumBusyThreads(int busy,int extraReserve){
         int clamped=Math.max(0,busy);
+        int clampedReserve=Math.max(0,extraReserve);
         long now=System.nanoTime();
         synchronized(LIMIT_LOCK){
+            boolean changed=false;
+            if(clampedReserve!=externalReserve){
+                externalReserve=clampedReserve;
+                changed=true;
+            }
             if(clamped>sodiumBusyThreads){
                 sodiumBusyThreads=clamped;
                 lastSodiumBusyIncreaseNanos=now;
-                updateActiveLimitLocked();
+                changed=true;
             }else if(clamped<sodiumBusyThreads&&now-lastSodiumBusyIncreaseNanos>=SODIUM_RESTORE_HOLD_NANOS){
                 sodiumBusyThreads=clamped;
                 lastSodiumBusyIncreaseNanos=clamped>0?now:0L;
-                updateActiveLimitLocked();
+                changed=true;
             }
+            if(changed)updateActiveLimitLocked();
         }
     }
     public static void resetSodiumYield(){
         synchronized(LIMIT_LOCK){
-            if(sodiumBusyThreads==0)return;
+            if(sodiumBusyThreads==0&&externalReserve==0)return;
             sodiumBusyThreads=0;
+            externalReserve=0;
             lastSodiumBusyIncreaseNanos=0L;
             updateActiveLimitLocked();
         }
     }
     private static void updateActiveLimitLocked(){
         int memoryCap=memoryPressured?Math.max(2,WORKERS/2):WORKERS;
-        int cpuBudget=Math.max(2,Runtime.getRuntime().availableProcessors()-2-sodiumBusyThreads);
+        int cpuBudget=Math.max(2,Runtime.getRuntime().availableProcessors()-2-sodiumBusyThreads-externalReserve);
         int target=Math.clamp(Math.min(memoryCap,cpuBudget),2,WORKERS);
         if(target!=currentActiveLimit){
             currentActiveLimit=target;
