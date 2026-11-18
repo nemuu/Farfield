@@ -12,7 +12,8 @@ import java.util.*;
 public final class SourceKeyIndex {
     private static final long TAG_MASK = 31L << 59;
     private static final long OVERFLOW_TAG = 31L << 59;
-    private static final int SLICE = 4096;
+    private static final int SLICE = 1024;
+    private static final int DEFERRED_SLICE = 512;
     // Squared distances inside a window stay far below this, and the sum stays an exact integer double.
     private static final double LEVEL_SCORE = 0x1p40;
 
@@ -71,7 +72,7 @@ public final class SourceKeyIndex {
     }
 
     public boolean reordering() {
-        return filterRead >= 0 || heapCursor >= 0;
+        return filterRead >= 0 || heapCursor >= 0 || !deferred.isEmpty();
     }
 
     /** Starts a window change that {@link #continueWindow} completes; false when the window is unchanged. */
@@ -127,13 +128,14 @@ public final class SourceKeyIndex {
             for (int stop = Math.max(-1, heapCursor - SLICE); heapCursor > stop; heapCursor--) down(heapCursor);
             if (heapCursor >= 0 && System.nanoTime() >= deadline) return false;
         }
-        if (!deferred.isEmpty()) {
-            var pending = List.copyOf(deferred);
-            deferred.clear();
-            for (var key : pending) {
+        while (!deferred.isEmpty()) {
+            int take = Math.min(DEFERRED_SLICE, deferred.size());
+            for (int i = 0; i < take; i++) {
+                LodNodeKey key = deferred.remove(deferred.size() - 1);
                 removeKeyMembership(key);
-                add(key);
+                insertNow(key);
             }
+            if (!deferred.isEmpty() && System.nanoTime() >= deadline) return false;
         }
         return true;
     }
@@ -149,6 +151,10 @@ public final class SourceKeyIndex {
             deferred.add(key);
             return true;
         }
+        return insertNow(key);
+    }
+
+    private boolean insertNow(LodNodeKey key) {
         long token = tokenForAdd(key);
         double dist = distance(token);
         if (size == worstFirst.length) {

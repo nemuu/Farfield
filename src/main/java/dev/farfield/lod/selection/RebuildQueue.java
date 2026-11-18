@@ -81,6 +81,27 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
         entries.put(key,entry);ordered.add(entry);aged.add(entry);readyAged.add(entry);return previous==null;
     }
     @Override public boolean remove(Object key){var entry=entries.remove(key);if(entry==null)return false;ordered.remove(entry);aged.remove(entry);readyAged.remove(entry);delayed.remove(entry);return true;}
+    @Override public boolean removeIf(Predicate<? super LodNodeKey> filter){
+        Objects.requireNonNull(filter);if(entries.isEmpty())return false;
+        var doomed=new ArrayList<Entry>();
+        for(var entry:entries.values())if(filter.test(entry.key))doomed.add(entry);
+        if(doomed.isEmpty())return false;
+        if(doomed.size()<=32){
+            for(var entry:doomed){entries.remove(entry.key);ordered.remove(entry);aged.remove(entry);readyAged.remove(entry);delayed.remove(entry);}
+            return true;
+        }
+        for(var entry:doomed)entries.remove(entry.key);
+        rebuildTree(ordered,RANK);rebuildTree(aged,AGE);rebuildTree(readyAged,AGE);rebuildTree(delayed,delayed.comparator());
+        return true;
+    }
+    @SuppressWarnings("unchecked")
+    private void rebuildTree(NavigableSet<Entry> tree,Comparator<? super Entry> cmp){
+        if(tree.isEmpty())return;
+        var kept=new ArrayList<Entry>(entries.size());
+        for(var entry:tree)if(entries.get(entry.key)==entry)kept.add(entry);
+        tree.clear();
+        if(!kept.isEmpty())tree.addAll(new Sorted(kept,(Comparator<Entry>)cmp));
+    }
     @Override public void clear(){entries.clear();ordered.clear();aged.clear();readyAged.clear();delayed.clear();priority=key->0;sequence=0;
         priorityPass=List.of();priorityCursor=0;passPriority=nextPriority=null;}
     @Override public Iterator<LodNodeKey> iterator(){
@@ -98,7 +119,7 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
         priorityPass=List.of();priorityCursor=0;passPriority=nextPriority=null;
         priority=Objects.requireNonNull(next);ordered.clear();var ranked=new ArrayList<Entry>();
         for(var entry:entries.values()){entry.priority=next.applyAsDouble(entry.key);if(entry.until==0)ranked.add(entry);}
-        ranked.sort(RANK);ordered.addAll(new Sorted(ranked));
+        ranked.sort(RANK);ordered.addAll(new Sorted(ranked,RANK));
     }
     /** Coalesces view changes without restarting an in-progress pass and starving its tail. */
     public void beginPrioritize(ToDoubleFunction<LodNodeKey> next){
@@ -125,8 +146,9 @@ public final class RebuildQueue extends AbstractSet<LodNodeKey> {
     /** TreeSet builds from a SortedSet with its own comparator in linear time; only size and iteration are read. */
     private static final class Sorted extends AbstractSet<Entry> implements SortedSet<Entry> {
         private final List<Entry> entries;
-        Sorted(List<Entry> entries){this.entries=entries;}
-        @Override public Comparator<? super Entry> comparator(){return RANK;}
+        private final Comparator<Entry> comparator;
+        Sorted(List<Entry> entries,Comparator<Entry> comparator){this.entries=entries;this.comparator=comparator;}
+        @Override public Comparator<? super Entry> comparator(){return comparator;}
         @Override public Iterator<Entry> iterator(){return entries.iterator();}
         @Override public int size(){return entries.size();}
         @Override public Entry first(){return entries.getFirst();}

@@ -153,6 +153,38 @@ public final class PackedNodePriorityHeap {
         return WindowScan.splitPacked(tokens, overflowSlots, allocatedIds, target, bounds);
     }
 
+    public int slotLimit() {
+        return allocatedIds;
+    }
+
+    /**
+     * Scans slots in {@code [fromInclusive, min(toExclusive, allocatedIds))} sequentially on the caller thread,
+     * expanding {@code bounds} for included keys and collecting excluded tokens into {@code outsideOut}.
+     * Returns the number of outside tokens written to {@code outsideOut}.
+     */
+    public int collectOutsideRange(StreamingWindow target, NodeWindowBounds bounds,
+                                 int fromInclusive, int toExclusive, long[] outsideOut) {
+        int end = Math.min(allocatedIds, toExclusive);
+        int found = 0;
+        for (int id = Math.max(0, fromInclusive); id < end; id++) {
+            long token = tokens[id];
+            if (token == EMPTY_SLOT) continue;
+            if (isOverflowToken(token)) {
+                LodNodeKey key = overflowSlots.get((int) token);
+                if (target.includes(key)) bounds.add(key);
+                else outsideOut[found++] = token;
+            } else {
+                int level = LodNodeKey.unpackLevel(token);
+                int x = LodNodeKey.unpackX(token);
+                int y = LodNodeKey.unpackY(token);
+                int z = LodNodeKey.unpackZ(token);
+                if (target.includes(level, x, y, z)) bounds.add(level, x, y, z);
+                else outsideOut[found++] = token;
+            }
+        }
+        return found;
+    }
+
     private LodNodeKey keyOfSlot(int id) {
         long token = tokens[id];
         return isOverflowToken(token) ? overflowSlots.get((int) token) : LodNodeKey.unpack(token);

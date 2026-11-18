@@ -1330,7 +1330,14 @@ public final class IdWorld {
     public record NoiseEntry(LodNodeKey key,int[] noise){}
     public record NodeEntry(LodNodeKey key,IdNode node){}
     public record DropEntry(LodNodeKey key,byte[] drops){}
-    public record WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops){}
+    public record ColdEntry(LodNodeKey key,byte[] blob){}
+    public record WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops,List<ColdEntry> coldSolidNodes,List<ColdEntry> coldFluidNodes){
+        public WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops){
+            this(noiseBiomes,solidNodes,fluidNodes,fluidDrops,List.of(),List.of());
+        }
+        public int solidCount(){return solidNodes.size()+coldSolidNodes.size();}
+        public int fluidCount(){return fluidNodes.size()+coldFluidNodes.size();}
+    }
 
     private static void snapshotChannel(Channel ch,List<NodeEntry> nodes,List<Map.Entry<LodNodeKey,byte[]>> coldNodes,List<Map.Entry<LodNodeKey,int[]>> raw){
         for(var it=ch.ancestors.long2ObjectEntrySet().fastIterator();it.hasNext();){var e=it.next();nodes.add(new NodeEntry(unpackKey(e.getLongKey()),e.getValue()));}
@@ -1343,6 +1350,13 @@ public final class IdWorld {
 
     /** Snapshots L0 noise biomes and L1..TOP ancestors/drops cleanly with minimal lock time (hot/cold decoding runs off-lock). */
     public WarmData snapshotWarmData(){
+        return snapshotWarmData(true);
+    }
+    /** Snapshots L0 noise biomes and L1..TOP ancestors/drops while keeping cold blobs compressed for zero-decode serialization. */
+    public WarmData snapshotWarmDataFast(){
+        return snapshotWarmData(false);
+    }
+    private WarmData snapshotWarmData(boolean decodeCold){
         var solidNodes=new ArrayList<NodeEntry>();
         var fluidNodes=new ArrayList<NodeEntry>();
         var fluidDrops=new ArrayList<DropEntry>();
@@ -1357,17 +1371,32 @@ public final class IdWorld {
             for(var it=channels[FLUID].drops.long2ObjectEntrySet().fastIterator();it.hasNext();){var e=it.next();fluidDrops.add(new DropEntry(unpackKey(e.getLongKey()),e.getValue().clone()));}
             if(channels[FLUID].unpackedDrops!=null)for(var e:channels[FLUID].unpackedDrops.entrySet())fluidDrops.add(new DropEntry(e.getKey(),e.getValue().clone()));
         }finally{lock.unlock();}
-        for(var c:solidCold)solidNodes.add(new NodeEntry(c.getKey(),IdNode.decodeCold(c.getValue())));
-        for(var c:fluidCold)fluidNodes.add(new NodeEntry(c.getKey(),IdNode.decodeCold(c.getValue())));
+        var coldSolidNodes=decodeCold?List.<ColdEntry>of():new ArrayList<ColdEntry>(solidCold.size());
+        var coldFluidNodes=decodeCold?List.<ColdEntry>of():new ArrayList<ColdEntry>(fluidCold.size());
+        if(decodeCold){
+            for(var c:solidCold)solidNodes.add(new NodeEntry(c.getKey(),IdNode.decodeCold(c.getValue())));
+            for(var c:fluidCold)fluidNodes.add(new NodeEntry(c.getKey(),IdNode.decodeCold(c.getValue())));
+        }else{
+            for(var c:solidCold)coldSolidNodes.add(new ColdEntry(c.getKey(),c.getValue()));
+            for(var c:fluidCold)coldFluidNodes.add(new ColdEntry(c.getKey(),c.getValue()));
+        }
         for(var r:solidRaw)solidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
         for(var r:fluidRaw)fluidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
         var noiseList=new ArrayList<NoiseEntry>(noiseBiomes.size());
         for(var e:noiseBiomes.entrySet())noiseList.add(new NoiseEntry(e.getKey(),e.getValue()));
-        return new WarmData(noiseList,solidNodes,fluidNodes,fluidDrops);
+        return new WarmData(noiseList,solidNodes,fluidNodes,fluidDrops,coldSolidNodes,coldFluidNodes);
     }
     private static void splitWarmCold(List<NodeEntry> entries,int warmCap,List<NodeEntry> warmOut,List<Map.Entry<LodNodeKey,byte[]>> coldOut){
         int n=entries.size();
         int coldCutoff=Math.max(0,n-warmCap);
+        if(coldCutoff>=256){
+            var parallelCold=java.util.stream.IntStream.range(0,coldCutoff).parallel()
+                    .mapToObj(i->{var e=entries.get(i);return Map.entry(e.key(),e.node().encodeCold(EMPTY_STATE));})
+                    .toList();
+            coldOut.addAll(parallelCold);
+            for(int i=coldCutoff;i<n;i++)warmOut.add(entries.get(i));
+            return;
+        }
         for(int i=0;i<n;i++){
             var e=entries.get(i);
             if(i<coldCutoff)coldOut.add(Map.entry(e.key(),e.node().encodeCold(EMPTY_STATE)));
@@ -1388,8 +1417,10 @@ public final class IdWorld {
         try{
             for(var e:solidWarm)channels[SOLID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
             for(var e:solidCold)channels[SOLID].putColdIfAbsent(e.getKey(),e.getKey().packed(),e.getValue());
+            for(var c:data.coldSolidNodes())channels[SOLID].putColdIfAbsent(c.key(),c.key().packed(),c.blob());
             for(var e:fluidWarm)channels[FLUID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
             for(var e:fluidCold)channels[FLUID].putColdIfAbsent(e.getKey(),e.getKey().packed(),e.getValue());
+            for(var c:data.coldFluidNodes())channels[FLUID].putColdIfAbsent(c.key(),c.key().packed(),c.blob());
             for(var e:data.fluidDrops())channels[FLUID].putDropsIfAbsent(e.key(),e.key().packed(),e.drops());
         }finally{lock.unlock();}
     }

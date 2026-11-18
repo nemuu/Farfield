@@ -55,6 +55,9 @@ public record LodNodeKey(int level, int x, int y, int z) {
      * and |x|, |z| &lt; 2^24 nodes, beyond any vanilla world border; other keys return {@link #UNPACKED}.
      */
     public long packed() {
+        return pack(level, x, y, z);
+    }
+    public static long pack(int level, int x, int y, int z) {
         if (y < -256 || y > 255 || x < -(1 << 24) || x >= 1 << 24 || z < -(1 << 24) || z >= 1 << 24) return UNPACKED;
         return (long) level << 59 | (long) (y & 0x1ff) << 50 | (long) (x & 0x1ffffff) << 25 | (z & 0x1ffffffL);
     }
