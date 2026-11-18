@@ -880,6 +880,14 @@ final class TerrainCache {
     /** Diagnostics: completion drains stopped by [count, deadline], completions run, drains. */
     private final long[] drainStops=new long[4];
     private boolean inDrainSweep;
+    static long frameNormalBudgetNanos(boolean hotLoading,boolean backlog){
+        if(hotLoading)return backlog?1_500_000L:1_000_000L;
+        return backlog?500_000L:250_000L;
+    }
+    static int frameNormalLimit(boolean hotLoading,boolean backlog){
+        if(hotLoading)return backlog?64:32;
+        return backlog?16:8;
+    }
     private void drainCompletions() { drainCompletions(false); }
     private void drainCompletions(boolean inFrame) {
         int count=0;
@@ -902,9 +910,9 @@ final class TerrainCache {
                 long now=System.nanoTime();
                 if (now < deadline) {
                     boolean backlog=!savedReads.isEmpty()||completions.size()>256;
-                    long normalBudget=inFrame?(backlog?1_500_000L:1_000_000L):(backlog?4_000_000L:2_000_000L);
+                    long normalBudget=inFrame?frameNormalBudgetNanos(hotLoading,backlog):(backlog?4_000_000L:2_000_000L);
                     long normalDeadline=Math.min(deadline,now+normalBudget);
-                    int limit=inFrame?(backlog?64:32):(backlog?256:128);
+                    int limit=inFrame?frameNormalLimit(hotLoading,backlog):(backlog?256:128);
                     int normalCount=0;
                     while ((completion = completions.poll()) != null) {
                         completion.run();count++;
@@ -915,7 +923,7 @@ final class TerrainCache {
                         int bgCount=0;
                         while((completion=backgroundCompletions.poll())!=null){
                             completion.run();count++;
-                            if(++bgCount>=128){drainStops[0]++;break;}
+                            if(++bgCount>=512){drainStops[0]++;break;}
                             if((bgCount&3)==0&&System.nanoTime()>=deadline){drainStops[1]++;break;}
                         }
                     }
@@ -924,10 +932,12 @@ final class TerrainCache {
         }
         drainStops[2]+=count;drainStops[3]++;
         flushReadyRebuilds();
-        flushPendingCpuReleaseChecks(false);
-        // Several loads may complete in one tick. Rebuild the resident cut and
-        // enforce the memory budget once per tick, without stalling every render frame.
-        if (!inFrame && session != null && !withinCpuBudget()) evict(Minecraft.getInstance());
+        // Several loads may complete in one tick. Release checks and eviction
+        // run once per tick on the client tick thread, without stalling every render frame.
+        if (!inFrame) {
+            flushPendingCpuReleaseChecks(false);
+            if (session != null && !withinCpuBudget()) evict(Minecraft.getInstance());
+        }
     }
 
     private boolean currentSession(Minecraft mc) {
@@ -1782,7 +1792,7 @@ final class TerrainCache {
         if(current==null||requested==null)return;
         indexQueued=submit(()->{
             try{
-                if(session!=current||current.epoch!=epoch){if(current.cancelled&&current.scan!=null)current.scan.close();complete(()->{if(session==current)indexQueued=false;});return;}
+                if(session!=current||current.epoch!=epoch){if(current.cancelled&&current.scan!=null)current.scan.close();completeBackground(()->{if(session==current)indexQueued=false;});return;}
                 if(current.scanEpoch!=epoch){if(current.scan!=null)current.scan.close();current.scan=current.storage.scanWindow(requested);current.scanEpoch=epoch;}
                 boolean done=current.scan.advance(4096);
                 boolean enumerated=current.scan.enumerationComplete();
@@ -1806,7 +1816,7 @@ final class TerrainCache {
             }catch(IOException|RuntimeException error){
                 FarField.LOGGER.warn("Cannot index FarField window; retrying with backoff",error);
                 current.scanEpoch=-1;
-                complete(()->{if(session==current){indexQueued=false;if(windowEpoch==epoch)nextIndexTick=ticks+Math.min(1200,20L<<Math.min(6,indexFailures++));}});
+                completeBackground(()->{if(session==current){indexQueued=false;if(windowEpoch==epoch)nextIndexTick=ticks+Math.min(1200,20L<<Math.min(6,indexFailures++));}});
             }
         });
     }
@@ -2914,6 +2924,11 @@ final class TerrainCache {
         var store=current.idStore;
         return store!=null&&!current.idStoreFailed&&store.contains(key);
     }
+    private static boolean idStoreContainsAndWarm(Session current,LodNodeKey key)throws IOException{
+        if(current.idStore==null&&!current.idStoreFailed)ensureIdStore(current);
+        var store=current.idStore;
+        return store!=null&&!current.idStoreFailed&&store.containsAndWarm(key);
+    }
     private static boolean idStoreNeighborhoodPending(Session current,LodNodeKey key){
         if(current.idStorePending.isEmpty())return false;
         for(int dy=-1;dy<=1;dy++)for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++)
@@ -3115,7 +3130,7 @@ final class TerrainCache {
                     else current.previewOnly.remove(key);
                     var displaced=current.liveReady.put(key,input,livePriority(key),System.nanoTime());
                     dev.farfield.diagnostics.DisplayTrace.mark(key,dev.farfield.diagnostics.DisplayTrace.Stage.DECIDED,dev.farfield.diagnostics.DisplayTrace.ENABLED&&liveUrgent(key));
-                    if(displaced!=null){fallbacks.add(displaced.key());complete(()->{if(session==current)factsRecheckNeeded=true;});}
+                    if(displaced!=null){fallbacks.add(displaced.key());completeBackground(()->{if(session==current)factsRecheckNeeded=true;});}
                 }
             }
         }
@@ -3336,7 +3351,7 @@ final class TerrainCache {
         try{acceptLive(current,current.liveScheduler.expired(System.nanoTime(),256,storedRevisions(current)),fallbacks);}
         catch(IOException|RuntimeException error){FarField.LOGGER.warn("Cannot decide live rebuilds",error);}
         var stored=storedFallbacks(current,fallbacks);
-        if(!fallbacks.isEmpty())complete(()->{
+        if(!fallbacks.isEmpty())completeBackground(()->{
             if(session!=current)return;
             for(var key:fallbacks)if(knownFactKeys.contains(key)||stored.contains(key)){wakeRebuild(key);if(!offerLiveFallback(key))factsRecheckNeeded=true;}
         });
@@ -3352,7 +3367,7 @@ final class TerrainCache {
             var next=current.liveReady.peek(now,(current.liveDispatchTurns++&15)==0);
             if(liveNativeCoverage.ready(next.key())){
                 current.liveReady.remove(next);liveNativeDeferred.incrementAndGet();
-                complete(()->{if(session==current)retryRebake(current,next.key());});continue;
+                completeBackground(()->{if(session==current)retryRebake(current,next.key());});continue;
             }
             if(TerrainWorkExecutor.remainingCapacity()<1){stop=4;break;}
             long stamp;
@@ -3383,7 +3398,7 @@ final class TerrainCache {
             boolean urgentWork=PREVIEW_EAGER&&(preview||liveUrgent(next.key()));
             if(!(urgentWork?TerrainWorkExecutor.tryExecuteUrgent(()->assembleSavedTerrain(task)):TerrainWorkExecutor.tryExecute(()->assembleSavedTerrain(task)))){
                 task.close();var displaced=current.liveReady.restore(next);
-                if(displaced!=null)complete(()->{if(session==current){retryRebake(current,displaced.key());factsRecheckNeeded=true;}});stop=7;break;
+                if(displaced!=null)completeBackground(()->{if(session==current){retryRebake(current,displaced.key());factsRecheckNeeded=true;}});stop=7;break;
             }
             liveDispatched.incrementAndGet();dispatched++;
         }
@@ -3412,7 +3427,7 @@ final class TerrainCache {
                         FarField.LOGGER.warn("Unreadable native handoff preserved at {}; fresh intake continues",preserved,error);}
                     catch(IOException preserveFailure){FarField.LOGGER.warn("Cannot preserve unreadable native handoff",preserveFailure);}
                 }
-            }finally{current.nativeRestoring=false;current.inFlight.decrementAndGet();complete(()->{if(session==current)current.nativeRestoreAfter=ticks+100;});}
+            }finally{current.nativeRestoring=false;current.inFlight.decrementAndGet();completeBackground(()->{if(session==current)current.nativeRestoreAfter=ticks+100;});}
         });
     }
     private static final class NativeRestoreDeferred extends IOException {NativeRestoreDeferred(){super("Native handoff is waiting for work memory");}}
@@ -3684,7 +3699,7 @@ final class TerrainCache {
     }
     private void discardSupersededRebuild(TerrainTask task){
         task.current.supersededRebuilds.incrementAndGet();task.prepared=null;task.close();
-        complete(()->{if(session==task.current)releaseRebuild(task,true);});
+        completeBackground(()->{if(session==task.current)releaseRebuild(task,true);});
     }
     /**
      * Client thread: release a closed rebuild. Only saved-source tasks hold a pendingRebakes slot; a live task shares
@@ -3714,7 +3729,7 @@ final class TerrainCache {
 
     private void failTask(TerrainTask task,Throwable failure){
         FarField.LOGGER.warn("Terrain rebuild failed for {}",task.key,failure);task.close();
-        complete(()->{if(session==task.current)releaseRebuild(task,true);});
+        completeBackground(()->{if(session==task.current)releaseRebuild(task,true);});
     }
     private void retireTask(TerrainTask task){task.prepared=null;task.close();}
 
@@ -3778,7 +3793,7 @@ final class TerrainCache {
             PerformanceMetrics.end(PerformanceMetrics.Stage.FACTS_INDEX_WAIT,queued);
             long started=PerformanceMetrics.start();
             try{
-                if(current.cancelled||current.epoch!=epoch){complete(()->{if(session==current)factsIndexQueued=false;});return;}
+                if(current.cancelled||current.epoch!=epoch){completeBackground(()->{if(session==current)factsIndexQueued=false;});return;}
                 if(current.factsScanEpoch!=epoch){
                     if(current.factsScan!=null)current.factsScan.close();
                     current.factsScan=current.facts.openWindowScan(requested,false);current.factsScanEpoch=epoch;
@@ -3790,7 +3805,7 @@ final class TerrainCache {
                 if(tryRestoreIdFactsWarm(current)&&!current.idWarmWorldFailed&&dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()&&dev.farfield.lod.ids.IdSource.DIRECT_L0){
                     if(!current.idWarmLoadFuture.isDone()){
                         // Keep the serial I/O owner unblocked while background Zstd warm restore finishes.
-                        complete(()->{if(session==current){factsIndexQueued=false;nextFactsIndexTick=ticks+1;}});
+                        completeBackground(()->{if(session==current){factsIndexQueued=false;nextFactsIndexTick=ticks+1;}});
                         return;
                     }
                     boolean worldReady;synchronized(current.idWarmLock){worldReady=current.idWarmRestored;}
@@ -3858,7 +3873,7 @@ final class TerrainCache {
                 });
             }catch(IOException|RuntimeException error){
                 FarField.LOGGER.warn("Cannot index saved world facts; retrying",error);current.factsScanEpoch=-1;
-                complete(()->{if(session==current){factsIndexQueued=false;nextFactsIndexTick=ticks+100;}});
+                completeBackground(()->{if(session==current){factsIndexQueued=false;nextFactsIndexTick=ticks+100;}});
             }finally{PerformanceMetrics.end(PerformanceMetrics.Stage.FACTS_INDEX,started);}
         });
     }
@@ -3871,7 +3886,7 @@ final class TerrainCache {
     private void flushSurfaceHints(Session current){
         if(current.cancelled||!current.surfaceHintsDirty||liveTick<current.surfaceHintsAfter)return;
         current.surfaceHintsDirty=false;current.surfaceHintsAfter=liveTick+5;
-        var hints=current.surfaceIndex.snapshot();complete(()->{if(session==current){surfaceHints=hints;nextRebuildPriorityTick=0;}});
+        var hints=current.surfaceIndex.snapshot();completeBackground(()->{if(session==current){surfaceHints=hints;nextRebuildPriorityTick=0;}});
     }
     private void addSourceKeys(Collection<LodNodeKey> keys){
         for(var key:keys)rebuildSourceCheckAfter.remove(key);
@@ -3970,7 +3985,7 @@ final class TerrainCache {
                                     if(task==null){
                                         if(current.activeRebuilds.current(key,revision)){
                                             coalescedRebuildAdmissions.incrementAndGet();dispatched=true;
-                                            complete(()->{if(session==current)pendingRebakes.remove(key);});
+                                            completeBackground(()->{if(session==current)pendingRebakes.remove(key);});
                                         }else retry=true;
                                     }else{
                                         inputLease=null;task.request=request;task.stage="ID_BAKE";
@@ -4006,7 +4021,7 @@ final class TerrainCache {
                                     if(task==null){
                                         if(current.activeRebuilds.current(key,revision)){
                                             coalescedRebuildAdmissions.incrementAndGet();dispatched=true;
-                                            complete(()->{if(session==current)pendingRebakes.remove(key);});
+                                            completeBackground(()->{if(session==current)pendingRebakes.remove(key);});
                                         }else retry=true;
                                     }else{
                                         inputLease=null;task.request=request;task.stage="ID_BAKE";
@@ -4029,7 +4044,7 @@ final class TerrainCache {
                                     if(task==null){
                                         if(current.activeRebuilds.current(key,input.revision())){
                                             coalescedRebuildAdmissions.incrementAndGet();dispatched=true;
-                                            complete(()->{if(session==current)pendingRebakes.remove(key);});
+                                            completeBackground(()->{if(session==current)pendingRebakes.remove(key);});
                                         }else retry=true;
                                     }else{
                                         inputLease=null;task.request=request;task.sourceRead=input;task.stage="WAITING_SOURCE_ASSEMBLY";
@@ -4048,7 +4063,7 @@ final class TerrainCache {
                     if(inputLease!=null)inputLease.close();if(task!=null)task.close();
                     PerformanceMetrics.end(PerformanceMetrics.Stage.FACTS_READ,started);
                 }
-                if(!dispatched){boolean again=retry,slowRetry=readFailed;complete(()->{
+                if(!dispatched){boolean again=retry,slowRetry=readFailed;completeBackground(()->{
                     if(session!=current)return;pendingRebakes.remove(key);if(again){retryRebake(current,key,request);if(slowRetry)deferRebuild(key,ticks+100);}
                 });}
             }
@@ -4085,7 +4100,7 @@ final class TerrainCache {
             if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return;}
             if(idBake(task,-1)){idSavedBakes.incrementAndGet();return;}
             idSavedRetries.incrementAndGet();task.close();
-            complete(()->{if(session==task.current)releaseRebuild(task,true);});
+            completeBackground(()->{if(session==task.current)releaseRebuild(task,true);});
         }catch(Throwable failure){failTask(task,failure);}
     }
     private final AtomicLong idSavedBakes=new AtomicLong(),idSavedRetries=new AtomicLong(),idSavedRoutes=new AtomicLong();
@@ -4100,9 +4115,9 @@ final class TerrainCache {
         try{
             if(idStoreNeighborhoodPending(current,task.key)){idLivePending.incrementAndGet();return false;}
             int[] window=ID_PROBE_WINDOW.get();
-            int missing=store.window(task.key,window);var centre=store.get(task.key);
+            var centre=sourceCores<0?store.faceWindow(task.key,window):store.get(task.key);
             if(centre==null){idLiveAbsent.incrementAndGet();return false;}
-            if(sourceCores>=0&&27-missing<sourceCores){idLiveFewer.incrementAndGet();return false;}
+            if(sourceCores>=0&&27-store.window(task.key,window)<sourceCores){idLiveFewer.incrementAndGet();return false;}
             task.stage="ID_BAKE";
             if(dev.farfield.lod.ids.IdSource.DIRECT_L0)return finishIdDirectL0(task,window,centre.noise(),started);
             var tile=current.rebaker.bakeIds(task.key,window,current.idWorld.palette(),centre.noise(),current.nativeSky);
@@ -4119,13 +4134,13 @@ final class TerrainCache {
         if(!task.current.activeRebuilds.current(task.key,task.revision)){discardSupersededRebuild(task);return true;}
         if(!wanted(task.current,task.key)){
             boolean savedTask=!task.live;task.releaseFacts();task.close();
-            if(savedTask)complete(()->{if(session==task.current)pendingRebakes.remove(task.key);});
+            if(savedTask)completeBackground(()->{if(session==task.current)pendingRebakes.remove(task.key);});
             return true;
         }
         var buildLease=SnapshotLease.tryAcquire(meshBytes,4L*1024*1024);
         if(buildLease==null){
             task.current.meshDeferred.incrementAndGet();task.close();
-            complete(()->{if(session==task.current)releaseRebuild(task,true);});return true;
+            completeBackground(()->{if(session==task.current)releaseRebuild(task,true);});return true;
         }
         long buildStarted=System.nanoTime();
         long version=task.current.sequence.incrementAndGet();boolean versionRegistered=false;
@@ -4186,7 +4201,7 @@ final class TerrainCache {
         }catch(CancellationException stale){
             if(versionRegistered)task.current.versions.remove(task.key,version);
             task.current.staleJobs.incrementAndGet();task.close();
-            complete(()->{if(session==task.current)releaseRebuild(task,true);});
+            completeBackground(()->{if(session==task.current)releaseRebuild(task,true);});
             return true;
         }catch(Throwable failure){
             if(versionRegistered)task.current.versions.remove(task.key,version);
@@ -4279,7 +4294,7 @@ final class TerrainCache {
             if(dev.farfield.lod.ids.IdSource.ENABLED&&task.liveDirect&&task.source!=null&&task.source.presence()){
                 // Presence only: nothing to assemble. Back to the queue until the store can serve it.
                 idLiveRequeued.incrementAndGet();task.close();
-                complete(()->{if(session==task.current)releaseRebuild(task,true);});return;
+                completeBackground(()->{if(session==task.current)releaseRebuild(task,true);});return;
             }
             task.stage="ASSEMBLING_SOURCE";
             long expandStarted=PerformanceMetrics.start();
@@ -4417,7 +4432,7 @@ final class TerrainCache {
     private void rebakeJob(Session current,List<BakedRebake> batch){
         if(current.derivedEncoding){
             if(current.derivedWaiting.size()<256){current.derivedWaiting.addLast(batch);return;}
-            derivedDropped.addAndGet(batch.size());if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)batch.forEach(value->dev.farfield.client.facts.BakeRepeatProbe.dropped(value.key(),value.revision()));batch.forEach(value->value.task().close());complete(()->batch.forEach(value->{if(session==current)releaseRebuild(value.task(),true);}));return;
+            derivedDropped.addAndGet(batch.size());if(dev.farfield.client.facts.BakeRepeatProbe.ENABLED)batch.forEach(value->dev.farfield.client.facts.BakeRepeatProbe.dropped(value.key(),value.revision()));batch.forEach(value->value.task().close());completeBackground(()->batch.forEach(value->{if(session==current)releaseRebuild(value.task(),true);}));return;
         }
         rebakeJob(current,batch,0);
         if(!current.derivedEncoding)nextDerivedBatch(current);
@@ -4429,13 +4444,13 @@ final class TerrainCache {
         try{
             for(var value:batch){
                 var key=value.key();
-                if(!wanted(current,key)){value.task().close();complete(()->{if(session==current)releaseRebuild(value.task(),false);});continue;}
+                if(!wanted(current,key)){value.task().close();completeBackground(()->{if(session==current)releaseRebuild(value.task(),false);});continue;}
                 // The same serial owner checks a small revision record immediately before committing.
                 // No second read/decompression of the facts payload is needed.
                 long latest=current.facts.neighborhoodRevisionOf(key);
                 if(latest!=value.revision()||latest==0||diskUsage.overBudget()){
                     value.task().close();
-                    complete(()->{if(session==current)releaseRebuild(value.task(),latest!=0);});continue;
+                    completeBackground(()->{if(session==current)releaseRebuild(value.task(),latest!=0);});continue;
                 }
                 accepted.put(key,value.tile());
             }
@@ -4511,7 +4526,7 @@ final class TerrainCache {
     private void failRebuilt(Session current,List<BakedRebake> batch,Exception failure){
             FarField.LOGGER.warn("Cannot save rebuilt terrain batch",failure);
             batch.forEach(value->value.task().close());
-            complete(()->batch.forEach(value->{if(session==current)releaseRebuild(value.task(),true);}));
+            completeBackground(()->batch.forEach(value->{if(session==current)releaseRebuild(value.task(),true);}));
     }
     private void nextDerivedBatch(Session current){nextDerivedBatch(current,false);}
     /**
@@ -5157,9 +5172,9 @@ final class TerrainCache {
     private Optional<VoxelTile> loadGroupMemberTile(Session current,LodNodeKey member)throws IOException{
         if(!dev.farfield.lod.ids.IdSource.DIRECT_L0||member.level()!=0)return current.storage.load(member);
         if(current.facts.hasKnownAirProof(member))return Optional.of(VoxelTile.emptyBrick(member.x(),member.z(),member.originBlockY(),1));
-        if(idStoreNeighborhoodPending(current,member)||!idStoreContains(current,member))return Optional.empty();
+        if(idStoreNeighborhoodPending(current,member)||!idStoreContainsAndWarm(current,member))return Optional.empty();
         var store=current.idStore;if(store==null||current.idWorld==null)return Optional.empty();
-        int[] window=ID_PROBE_WINDOW.get();store.window(member,window);var centre=store.get(member);
+        int[] window=ID_PROBE_WINDOW.get();var centre=store.faceWindow(member,window);
         if(centre==null)return Optional.empty();
         return Optional.ofNullable(current.rebaker.bakeIds(member,window,current.idWorld.palette(),centre.noise(),current.nativeSky));
     }
@@ -5169,7 +5184,7 @@ final class TerrainCache {
         var store=current.idStore;
         if(store==null||current.idStoreFailed||current.idWorld==null){missing.add(key);return;}
         if(idStoreNeighborhoodPending(current,key)){idDirectL0MissPending.incrementAndGet();return;}
-        if(!store.contains(key)){missing.add(key);return;}
+        if(!store.containsAndWarm(key)){missing.add(key);return;}
         long sourceStamp=current.facts.nodeStamp(key),derivedVer=derivedVersion(current,key);
         boolean speculative=current.speculative.containsKey(key);
         var lease=SnapshotLease.tryAcquire(speculative?prefetchBytes:meshBytes,4L*1024*1024);
@@ -5182,10 +5197,10 @@ final class TerrainCache {
             RenderTile result=null;boolean absent=false,failed=false;
             try{
                 if(!wanted(current,key)||!Objects.equals(current.versions.get(key),version))throw new CancellationException();
-                var centre=store.get(key);
+                int[] window=ID_PROBE_WINDOW.get();
+                var centre=store.faceWindow(key,window);
                 if(centre==null)absent=true;
                 else{
-                    int[] window=ID_PROBE_WINDOW.get();store.window(key,window);
                     java.util.function.BooleanSupplier cancelled=()->!wanted(current,key)||!Objects.equals(current.versions.get(key),version);
                     var built=buildIdSection(current,key,window,centre.noise(),version,submitted,current.sourceTimeline.receipt(key,sourceStamp),lease,cancelled);
                     if(built==null)failed=true;
@@ -6634,7 +6649,7 @@ final class TerrainCache {
         var lease=SnapshotLease.tryAcquire(checkpointBytes,metadata.bytes()*2+(recent.size()+admitted.size())*64L+18L*1024*1024+65536);
         if(lease==null){if(!retiring)nextCheckpointTick=ticks+100;return;}
         current.inFlight.incrementAndGet();checkpointQueued=true;
-        Runnable release=()->{lease.close();current.inFlight.decrementAndGet();complete(()->{if(session==current)checkpointQueued=false;});};
+        Runnable release=()->{lease.close();current.inFlight.decrementAndGet();completeBackground(()->{if(session==current)checkpointQueued=false;});};
         if(!TerrainWorkExecutor.tryExecuteCacheEncoding(()->{
             boolean handedOff=false;
             try{
@@ -6650,7 +6665,7 @@ final class TerrainCache {
                         try{HotTerrainSnapshot.writeRecent(current.directory,Long.parseLong(current.facts.revision()),current.storage.revision(),ready.window());}
                         catch(IOException error){FarField.LOGGER.warn("Cannot save recent working set pointer",error);}
                         saveIdWorldWarm(current,retiring);
-                        complete(()->{
+                        completeBackground(()->{
                             if(session==current){
                                 lastCheckpointIndexRevision=savedIdxRev;
                                 lastCheckpointMembershipRevision=savedMemRev;
@@ -6677,8 +6692,8 @@ final class TerrainCache {
                 var repaired=current.storage.drainRepairedKeys();
                 var invalidated=current.storage.drainInvalidations().withRefreshed(repaired);
                 invalidateVersions(current,invalidated);recordStorageStats(current);
-                complete(()->{if(session==current){invalidateNodes(invalidated);addDiskKeys(repaired);}});
-                complete(()->maintenanceQueued=false);
+                completeBackground(()->{if(session==current){invalidateNodes(invalidated);addDiskKeys(repaired);}});
+                completeBackground(()->maintenanceQueued=false);
             }
         });
     }
@@ -6757,7 +6772,7 @@ final class TerrainCache {
                         for(var facts:captured.facts())if(!current.facts.contains(facts.key())){known=false;break;}
                     }
                     catch(IOException ignored){/* Actual accepted write reports a corrupt source cache explicitly. */}
-                    boolean result=known;complete(()->{if(session==current){pendingColumnChecks.remove(packed);importColumnKnown.put(packed,result);}});
+                    boolean result=known;completeBackground(()->{if(session==current){pendingColumnChecks.remove(packed);importColumnKnown.put(packed,result);}});
                 }))pendingColumnChecks.remove(packed);
             }
             return LocalWorldImporter.SinkResult.RETRY;
@@ -6787,7 +6802,7 @@ final class TerrainCache {
                 current.nativeCapture.invalidate(sourceChanges);
                 var affected=current.facts.affectedSourceKeys(sourceChanges);current.activeRebuilds.invalidate(affected);
                 current.storage.invalidateSourceChanges(affected);
-                complete(()->{if(session==current)for(var key:affected)if(knownFactKeys.contains(key)&&!offerReadyRepair(key,16384))factsRecheckNeeded=true;});
+                completeBackground(()->{if(session==current)for(var key:affected)if(knownFactKeys.contains(key)&&!offerReadyRepair(key,16384))factsRecheckNeeded=true;});
                 var leaves=accepted.stream().map(facts->tile.sliceY(facts.key().y()*16-tile.minY(),16)).toList();
                 changed=current.storage.updateBricks(leaves);
             }
@@ -6807,7 +6822,7 @@ final class TerrainCache {
             FarField.LOGGER.warn("Cannot import FarField column {}", packed, error);
             if(!accepted.isEmpty()){
                 try{current.storage.discardSourceLeaves(accepted.stream().map(WorldSectionFacts::key).toList());}catch(IOException cleanup){error.addSuppressed(cleanup);}
-                complete(()->accepted.forEach(facts->retryRebake(current,facts.key())));
+                completeBackground(()->accepted.forEach(facts->retryRebake(current,facts.key())));
             }
             var invalidated = current.storage.drainInvalidations();
             invalidateVersions(current,invalidated);

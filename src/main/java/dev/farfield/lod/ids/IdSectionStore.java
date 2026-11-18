@@ -1,186 +1,425 @@
 package dev.farfield.lod.ids;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import org.rocksdb.*;
 
 /**
  * Persistent L0 ID sections ({@link IdNode} compact form plus the section's 64 noise biome IDs), in a
  * database of its own beside the world database so that turning it off leaves that database untouched.
  * <p>
- * Records: {@code n}+node key → node and noise; {@code p}+state ID → state name, {@code b}+biome ID → biome name (the
- * session palette, appended as IDs first reach the store). Sections are cached decoded up to a byte budget (second-chance
- * FIFO eviction) and otherwise loaded on demand. One writer; reads come from any number of bake workers and take no
- * store lock: the cache, the negative cache and the counters are concurrent.
+ * Records: {@code n}+node key -> node and noise; {@code p}+state ID -> state name, {@code b}+biome ID -> biome name (the
+ * session palette, appended as IDs first reach the store). Reads and writes share a 64-shard primitive cache split
+ * between an LRU read pool and a bounded write-staging pool so unrequested capture bursts do not evict active bake
+ * neighborhoods.
  */
 public final class IdSectionStore implements AutoCloseable {
-    public static final String DIRECTORY="id-sections-v1";
-    /** A section to store: its cells ({@code state << 8 | light}) and noise biome IDs (64, quart x + z*4 + y*16). */
-    public record Put(LodNodeKey key,int[] cells,int[] noise){}
-    /** A pre-encoded section ready to write to RocksDB and insert into IdWorld without re-converting cells. */
-    public record PreparedPut(LodNodeKey key,IdNode node,int[] cells,int[] noise,byte[] value,long encodeNanos,
-                              int stateMask,boolean lightSame,int firstLight){}
-    /** A stored section. */
-    public record Stored(IdNode node,int[] noise){long bytes(){return node.bytes()+16L+noise.length*4L;}}
+    public static final String DIRECTORY = "id-sections-v1";
+    private static final int SHARDS = 64, SHARD_MASK = SHARDS - 1;
+    private static final int ABSENT_LIMIT = 1 << 20, ABSENT_PER_SHARD = ABSENT_LIMIT / SHARDS;
 
-    private final RocksDB db;private final Options options;private final WriteOptions writes;private final ReadOptions reads;
+    /** A section to store: its cells ({@code state << 8 | light}) and noise biome IDs (64, quart x + z*4 + y*16). */
+    public record Put(LodNodeKey key, int[] cells, int[] noise) {}
+    /** A pre-encoded section ready to write to RocksDB and insert into IdWorld without re-converting cells. */
+    public record PreparedPut(LodNodeKey key, IdNode node, int[] cells, int[] noise, byte[] value, long encodeNanos,
+                              int stateMask, boolean lightSame, int firstLight) {}
+    /** A stored section. */
+    public record Stored(IdNode node, int[] noise) {
+        long bytes() { return node.bytes() + 16L + noise.length * 4L; }
+    }
+
+    private static final class CacheShard {
+        final Long2ObjectLinkedOpenHashMap<Stored> read = new Long2ObjectLinkedOpenHashMap<>(64, 0.75f);
+        final Long2ObjectLinkedOpenHashMap<Stored> write = new Long2ObjectLinkedOpenHashMap<>(32, 0.75f);
+        final LongOpenHashSet absent = new LongOpenHashSet(64);
+        HashMap<LodNodeKey, Stored> unpackedRead, unpackedWrite;
+        HashSet<LodNodeKey> unpackedAbsent;
+        long readBytes, writeBytes;
+    }
+
+    private final RocksDB db;
+    private final Options options;
+    private final WriteOptions writes;
+    private final ReadOptions reads;
     private final LRUCache blockCache;
     private final IdPalette palette;
-    private final long cacheBudget;
-    /** A cached section and its second-chance bit (set by every hit). */
-    private static final class Entry{final Stored stored;volatile boolean referenced;Entry(Stored stored){this.stored=stored;}}
-    private final java.util.concurrent.ConcurrentHashMap<LodNodeKey,Entry> cache=new java.util.concurrent.ConcurrentHashMap<>(1<<16);
-    private final java.util.concurrent.ConcurrentLinkedQueue<LodNodeKey> order=new java.util.concurrent.ConcurrentLinkedQueue<>();
-    private final java.util.concurrent.atomic.AtomicLong cacheBytes=new java.util.concurrent.atomic.AtomicLong();
-    private final java.util.concurrent.locks.ReentrantLock evicting=new java.util.concurrent.locks.ReentrantLock();
-    private int storedStates,storedBiomes;
-    private volatile long generation=1L;
-    private static final byte[] GENERATION_KEY=new byte[]{'g'};
-    private final java.util.concurrent.atomic.LongAdder puts=new java.util.concurrent.atomic.LongAdder(),putBytes=new java.util.concurrent.atomic.LongAdder(),
-            putNanos=new java.util.concurrent.atomic.LongAdder(),encodeNanos=new java.util.concurrent.atomic.LongAdder(),gets=new java.util.concurrent.atomic.LongAdder(),
-            cacheHits=new java.util.concurrent.atomic.LongAdder(),loads=new java.util.concurrent.atomic.LongAdder(),loadNanos=new java.util.concurrent.atomic.LongAdder(),
-            absent=new java.util.concurrent.atomic.LongAdder(),windows=new java.util.concurrent.atomic.LongAdder(),windowNanos=new java.util.concurrent.atomic.LongAdder(),
-            windowMissing=new java.util.concurrent.atomic.LongAdder(),absentHits=new java.util.concurrent.atomic.LongAdder();
+    private final long readBudget, writeBudget;
+    private final CacheShard[] shards = new CacheShard[SHARDS];
+    private final AtomicLong readTotalBytes = new AtomicLong(), writeTotalBytes = new AtomicLong();
+    private final AtomicInteger readEvictCursor = new AtomicInteger(), writeEvictCursor = new AtomicInteger();
+    private int storedStates, storedBiomes;
+    private volatile long generation = 1L;
+    private static final byte[] GENERATION_KEY = new byte[]{'g'};
+    private final LongAdder puts = new LongAdder(), putBytes = new LongAdder(), putNanos = new LongAdder(),
+            encodeNanos = new LongAdder(), gets = new LongAdder(), cacheHits = new LongAdder(),
+            loads = new LongAdder(), loadNanos = new LongAdder(), absent = new LongAdder(),
+            windows = new LongAdder(), windowNanos = new LongAdder(), windowMissing = new LongAdder(),
+            absentHits = new LongAdder();
+    private final Object writer = new Object();
+    /** Native handles live until close: reads and writes outside the store lock hold the read side. */
+    private final java.util.concurrent.locks.ReentrantReadWriteLock life = new java.util.concurrent.locks.ReentrantReadWriteLock();
+    private volatile boolean closed;
+    /** Incremented by every put and cache clear: a read before one never caches stale values or absence. */
+    private final AtomicLong epoch = new AtomicLong();
+    private long resets;
 
-    public IdSectionStore(Path directory,IdPalette palette,long cacheBudget)throws IOException{
-        this.palette=palette;this.cacheBudget=cacheBudget;
-        try{RocksDB.loadLibrary();Files.createDirectories(directory);}catch(LinkageError|RuntimeException failure){throw new IOException("Cannot load RocksDB",failure);}
-        blockCache=new LRUCache(16L<<20);
-        options=new Options().setCreateIfMissing(true).setWriteBufferSize(8L<<20).setMaxWriteBufferNumber(2).setMaxBackgroundJobs(1)
+    public IdSectionStore(Path directory, IdPalette palette, long cacheBudget) throws IOException {
+        this.palette = palette;
+        if (cacheBudget <= 128) {
+            this.readBudget = 0L;
+            this.writeBudget = 0L;
+        } else {
+            this.writeBudget = cacheBudget / 4L;
+            this.readBudget = cacheBudget - this.writeBudget;
+        }
+        for (int i = 0; i < SHARDS; i++) shards[i] = new CacheShard();
+        try {
+            RocksDB.loadLibrary();
+            Files.createDirectories(directory);
+        } catch (LinkageError | RuntimeException failure) {
+            throw new IOException("Cannot load RocksDB", failure);
+        }
+        blockCache = new LRUCache(16L << 20);
+        options = new Options().setCreateIfMissing(true).setWriteBufferSize(8L << 20).setMaxWriteBufferNumber(2).setMaxBackgroundJobs(1)
                 .setCompressionType(CompressionType.NO_COMPRESSION)
                 .setTableFormatConfig(new BlockBasedTableConfig().setBlockCache(blockCache).setCacheIndexAndFilterBlocks(true).setFilterPolicy(new BloomFilter(10)));
-        writes=new WriteOptions();reads=new ReadOptions();
-        RocksDB opened=null;
-        try{opened=RocksDB.open(options,directory.toString());generation=readGeneration(opened);db=opened;}
-        catch(IOException|RocksDBException failure){if(opened!=null)opened.close();writes.close();reads.close();options.close();blockCache.close();throw new IOException("Cannot open ID section store",failure);}
+        writes = new WriteOptions();
+        reads = new ReadOptions();
+        RocksDB opened = null;
+        try {
+            opened = RocksDB.open(options, directory.toString());
+            generation = readGeneration(opened);
+            db = opened;
+        } catch (IOException | RocksDBException failure) {
+            if (opened != null) opened.close();
+            writes.close();
+            reads.close();
+            options.close();
+            blockCache.close();
+            throw new IOException("Cannot open ID section store", failure);
+        }
+    }
+
+    /** Pre-encodes one core section into an immutable payload ready for batched DB writes and ID world insertion. */
+    public static PreparedPut prepare(LodNodeKey key, dev.farfield.lod.facts.CoreSectionSource source, IdPalette palette) {
+        long started = System.nanoTime();
+        var prepared = source.toPreparedNode(palette);
+        int[] noise = source.compactNoiseBiomeIds(palette);
+        byte[] value = encodeValue(prepared.node(), noise);
+        return new PreparedPut(key, prepared.node(), prepared.cells(), noise, value, System.nanoTime() - started,
+                prepared.stateMask(), prepared.lightSame(), prepared.firstLight());
+    }
+
+    private static byte[] encodeValue(IdNode node, int[] noise) {
+        var value = ByteBuffer.allocate(node.encodedBytes() + 1 + noise.length * 4);
+        value.put((byte) noise.length);
+        for (int id : noise) value.putInt(id);
+        node.write(value);
+        return value.array();
+    }
+
+    /** Stores sections whose ID nodes and serialized payloads were prepared ahead of the store writer thread. */
+    public void putPrepared(List<PreparedPut> sections) throws IOException {
+        if (sections.isEmpty()) return;
+        long started = System.nanoTime();
+        var keys = new LodNodeKey[sections.size()];
+        var nodes = new Stored[sections.size()];
+        var values = new byte[sections.size()][];
+        long prepEncode = 0;
+        for (int i = 0; i < nodes.length; i++) {
+            var s = sections.get(i);
+            keys[i] = s.key();
+            nodes[i] = new Stored(s.node(), s.noise());
+            values[i] = s.value();
+            prepEncode += s.encodeNanos();
+        }
+        writePrepared(keys, nodes, values, prepEncode, started);
+    }
+
+    /** Stores multiple changed sections together; each value stores compacted noise IDs followed by its IdNode. */
+    public void put(List<Put> sections) throws IOException {
+        if (sections.isEmpty()) return;
+        long started = System.nanoTime();
+        var keys = new LodNodeKey[sections.size()];
+        var nodes = new Stored[sections.size()];
+        var values = new byte[sections.size()][];
+        for (int i = 0; i < nodes.length; i++) {
+            var section = sections.get(i);
+            var node = IdNode.of(section.cells());
+            int[] noise = compact(section.noise());
+            keys[i] = section.key();
+            nodes[i] = new Stored(node, noise);
+            values[i] = encodeValue(node, noise);
+        }
+        writePrepared(keys, nodes, values, System.nanoTime() - started, started);
+    }
+
+    private void writePrepared(LodNodeKey[] keys, Stored[] nodes, byte[][] values, long encodeElapsed, long started) throws IOException {
+        synchronized (writer) {
+            try (var batch = new WriteBatch()) {
+                int states = palette.states();
+                for (; storedStates < states; storedStates++)
+                    batch.put(nameKey('p', storedStates), palette.stateName(storedStates).getBytes(StandardCharsets.UTF_8));
+                int biomes = palette.biomes();
+                for (; storedBiomes < biomes; storedBiomes++)
+                    batch.put(nameKey('b', storedBiomes), palette.biomeName(storedBiomes).getBytes(StandardCharsets.UTF_8));
+                byte[] keyScratch = NODE_KEY_SCRATCH.get();
+                long bytes = 0;
+                for (int i = 0; i < nodes.length; i++) {
+                    var k = keys[i];
+                    fillNodeKey(k.x(), k.y(), k.z(), keyScratch);
+                    batch.put(keyScratch, values[i]);
+                    bytes += values[i].length;
+                }
+                life.readLock().lock();
+                try {
+                    if (closed) throw new IOException("ID section store closed");
+                    db.write(writes, batch);
+                } finally {
+                    life.readLock().unlock();
+                }
+                epoch.incrementAndGet();
+                for (int i = 0; i < nodes.length; i++) putWrite(keys[i], nodes[i]);
+                puts.add(nodes.length);
+                putBytes.add(bytes);
+                encodeNanos.add(encodeElapsed);
+                putNanos.add(System.nanoTime() - started);
+            } catch (RocksDBException failure) {
+                throw new IOException("Cannot write ID sections", failure);
+            }
+        }
+    }
+
+    /** Whether a section is stored (cache/negative cache, else Bloom + DB check without polluting the read LRU). */
+    public boolean contains(LodNodeKey key) throws IOException {
+        return containsInternal(key.x(), key.y(), key.z(), key, false);
     }
 
     /**
-     * Stores sections (one write batch) and keeps them cached. Encoding runs outside the store lock, so readers never wait
-     * for it; the database write and the cache update happen in that order, under the writer's own lock.
+     * Like {@link #contains(LodNodeKey)}, and when a DB lookup loads an uncached value it promotes that decoded
+     * section straight into the read cache so an imminent mesh/window read avoids a second DB fetch.
      */
-    /** Pre-encodes one core section into an immutable payload ready for batched DB writes and ID world insertion. */
-    public static PreparedPut prepare(LodNodeKey key,dev.farfield.lod.facts.CoreSectionSource source,IdPalette palette){
-        long started=System.nanoTime();
-        var prepared=source.toPreparedNode(palette);
-        int[] noise=source.compactNoiseBiomeIds(palette);
-        byte[] value=encodeValue(prepared.node(),noise);
-        return new PreparedPut(key,prepared.node(),prepared.cells(),noise,value,System.nanoTime()-started,
-                prepared.stateMask(),prepared.lightSame(),prepared.firstLight());
+    public boolean containsAndWarm(LodNodeKey key) throws IOException {
+        return containsInternal(key.x(), key.y(), key.z(), key, true);
     }
-    private static byte[] encodeValue(IdNode node,int[] noise){
-        var value=ByteBuffer.allocate(node.encodedBytes()+1+noise.length*4);
-        value.put((byte)noise.length);for(int id:noise)value.putInt(id);node.write(value);
-        return value.array();
-    }
-    /** Stores sections whose ID nodes and serialized payloads were prepared ahead of the store writer thread. */
-    public void putPrepared(List<PreparedPut> sections)throws IOException{
-        if(sections.isEmpty())return;
-        long started=System.nanoTime();
-        var keys=new LodNodeKey[sections.size()];
-        var nodes=new Stored[sections.size()];
-        var values=new byte[sections.size()][];
-        long prepEncode=0;
-        for(int i=0;i<nodes.length;i++){
-            var s=sections.get(i);
-            keys[i]=s.key();
-            nodes[i]=new Stored(s.node(),s.noise());
-            values[i]=s.value();
-            prepEncode+=s.encodeNanos();
-        }
-        writePrepared(keys,nodes,values,prepEncode,started);
-    }
-    /** Stores multiple changed sections together; each value stores compacted noise IDs followed by its IdNode. */
-    public void put(List<Put> sections)throws IOException{
-        if(sections.isEmpty())return;
-        long started=System.nanoTime();
-        var keys=new LodNodeKey[sections.size()];
-        var nodes=new Stored[sections.size()];var values=new byte[sections.size()][];
-        for(int i=0;i<nodes.length;i++){
-            var section=sections.get(i);var node=IdNode.of(section.cells());int[] noise=compact(section.noise());
-            keys[i]=section.key();
-            nodes[i]=new Stored(node,noise);values[i]=encodeValue(node,noise);
-        }
-        writePrepared(keys,nodes,values,System.nanoTime()-started,started);
-    }
-    private void writePrepared(LodNodeKey[] keys,Stored[] nodes,byte[][] values,long encodeElapsed,long started)throws IOException{
-        synchronized(writer){
-            try(var batch=new WriteBatch()){
-                // Palette entries first: a section never refers to an ID the store cannot name.
-                int states=palette.states();
-                for(;storedStates<states;storedStates++)batch.put(nameKey('p',storedStates),palette.stateName(storedStates).getBytes(StandardCharsets.UTF_8));
-                int biomes=palette.biomes();
-                for(;storedBiomes<biomes;storedBiomes++)batch.put(nameKey('b',storedBiomes),palette.biomeName(storedBiomes).getBytes(StandardCharsets.UTF_8));
-                long bytes=0;for(int i=0;i<nodes.length;i++){batch.put(nodeKey(keys[i]),values[i]);bytes+=values[i].length;}
-                life.readLock().lock();
-                try{if(closed)throw new IOException("ID section store closed");db.write(writes,batch);}finally{life.readLock().unlock();}
-                // Epoch first: a read that started before this write neither caches what it read nor records it absent.
-                epoch.incrementAndGet();
-                for(int i=0;i<nodes.length;i++){absentKeys.remove(keys[i]);remember(keys[i],nodes[i],true);}
-                puts.add(nodes.length);putBytes.add(bytes);encodeNanos.add(encodeElapsed);putNanos.add(System.nanoTime()-started);
-            }catch(RocksDBException failure){throw new IOException("Cannot write ID sections",failure);}
-        }
-    }
-    private final Object writer=new Object();
-    /** Native handles live until close: reads and writes outside the store lock hold the read side. */
-    private final java.util.concurrent.locks.ReentrantReadWriteLock life=new java.util.concurrent.locks.ReentrantReadWriteLock();
-    private volatile boolean closed;
-    /** Incremented by every put: a read that started before one does not cache what it read. */
-    private final java.util.concurrent.atomic.AtomicLong epoch=new java.util.concurrent.atomic.AtomicLong();
 
-    /** Whether a section is stored (cache/negative cache, else a database read without decoding). */
-    public boolean contains(LodNodeKey key)throws IOException{
-        if(cache.containsKey(key))return true;
-        if(absentKeys.contains(key))return false;
+    private boolean containsInternal(int x, int y, int z, LodNodeKey key, boolean warmOnHit) throws IOException {
+        long packed = LodNodeKey.pack(0, x, y, z);
+        CacheShard shard = shardFor(packed);
+        synchronized (shard) {
+            if (packed != LodNodeKey.UNPACKED) {
+                if (shard.read.containsKey(packed) || shard.write.containsKey(packed)) return true;
+                if (shard.absent.contains(packed)) return false;
+            } else {
+                if ((shard.unpackedRead != null && shard.unpackedRead.containsKey(key))
+                        || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(key))) return true;
+                if (shard.unpackedAbsent != null && shard.unpackedAbsent.contains(key)) return false;
+            }
+        }
+        long seen = epoch.get();
+        byte[] keyBuf = fillNodeKey(x, y, z, NODE_KEY_SCRATCH.get());
+        Holder<byte[]> holder = CONTAINS_HOLDER.get();
+        holder.setValue(null);
+        byte[] value = null;
+        boolean exists;
+        boolean loadedFromDb = false;
         life.readLock().lock();
-        try{if(closed)throw new IOException("ID section store closed");return db.get(reads,nodeKey(key))!=null;}
-        catch(RocksDBException failure){throw new IOException("Cannot read ID section",failure);}
-        finally{life.readLock().unlock();}
+        try {
+            if (closed) throw new IOException("ID section store closed");
+            if (!db.keyMayExist(reads, keyBuf, holder)) {
+                exists = false;
+            } else {
+                value = holder.getValue();
+                // rocksdbjni 10.2 returns empty byte[0] (instead of null) in Holder when keyMayExist
+                // matches Bloom/range but the data block is not yet in blockCache (value_found == false).
+                if (value == null || value.length == 0) {
+                    long loadStarted = System.nanoTime();
+                    value = db.get(reads, keyBuf);
+                    loadNanos.add(System.nanoTime() - loadStarted);
+                    loadedFromDb = value != null;
+                }
+                exists = value != null && value.length > 0;
+            }
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot read ID section", failure);
+        } finally {
+            holder.setValue(null);
+            life.readLock().unlock();
+        }
+        if (!exists) {
+            recordAbsent(packed, key, seen);
+            return false;
+        }
+        if (warmOnHit && readBudget > 0) {
+            if (loadedFromDb) loads.increment();
+            Stored decoded = decodeValue(value);
+            putLoaded(packed, key, decoded, seen);
+        }
+        return true;
     }
+
     /** A section, from the cache or the database (read outside the store lock); null when never stored. */
-    public Stored get(LodNodeKey key)throws IOException{
-        gets.increment();var cached=cache.get(key);
-        if(cached!=null){cached.referenced=true;cacheHits.increment();return cached.stored;}
-        if(absentKeys.contains(key)){absentHits.increment();return null;}
-        return load(key);
+    public Stored get(LodNodeKey key) throws IOException {
+        return getSection(key.x(), key.y(), key.z(), key);
     }
+
+    private Stored getSection(int x, int y, int z, LodNodeKey keyOrNull) throws IOException {
+        gets.increment();
+        long packed = LodNodeKey.pack(0, x, y, z);
+        CacheShard shard = shardFor(packed);
+        synchronized (shard) {
+            if (packed != LodNodeKey.UNPACKED) {
+                Stored hit = shard.read.getAndMoveToLast(packed);
+                if (hit != null) {
+                    cacheHits.increment();
+                    return hit;
+                }
+                Stored promoted = shard.write.remove(packed);
+                if (promoted != null) {
+                    long b = promoted.bytes();
+                    shard.writeBytes -= b;
+                    writeTotalBytes.addAndGet(-b);
+                    insertReadInShard(shard, packed, null, promoted);
+                    cacheHits.increment();
+                    return promoted;
+                }
+                if (shard.absent.contains(packed)) {
+                    absentHits.increment();
+                    return null;
+                }
+            } else {
+                LodNodeKey key = keyOrNull != null ? keyOrNull : new LodNodeKey(0, x, y, z);
+                if (shard.unpackedRead != null) {
+                    Stored hit = shard.unpackedRead.get(key);
+                    if (hit != null) {
+                        cacheHits.increment();
+                        return hit;
+                    }
+                }
+                if (shard.unpackedWrite != null) {
+                    Stored promoted = shard.unpackedWrite.remove(key);
+                    if (promoted != null) {
+                        long b = promoted.bytes();
+                        shard.writeBytes -= b;
+                        writeTotalBytes.addAndGet(-b);
+                        insertReadInShard(shard, packed, key, promoted);
+                        cacheHits.increment();
+                        return promoted;
+                    }
+                }
+                if (shard.unpackedAbsent != null && shard.unpackedAbsent.contains(key)) {
+                    absentHits.increment();
+                    return null;
+                }
+                keyOrNull = key;
+            }
+        }
+        return loadSection(x, y, z, packed, keyOrNull);
+    }
+
     /** Reads one section from the database outside the store lock, caching what it found (or its absence) unless a put landed meanwhile. */
-    private Stored load(LodNodeKey key)throws IOException{
-        long seen=epoch.get();
-        long started=System.nanoTime();
+    private Stored loadSection(int x, int y, int z, long packed, LodNodeKey keyOrNull) throws IOException {
+        long seen = epoch.get();
+        long started = System.nanoTime();
+        byte[] keyBuf = fillNodeKey(x, y, z, NODE_KEY_SCRATCH.get());
         byte[] value;
         life.readLock().lock();
-        try{if(closed)throw new IOException("ID section store closed");value=db.get(reads,nodeKey(key));}
-        catch(RocksDBException failure){throw new IOException("Cannot read ID section",failure);}
-        finally{life.readLock().unlock();}
-        Stored stored=null;
-        if(value!=null){var in=ByteBuffer.wrap(value);int[] noise=new int[in.get()&255];for(int i=0;i<noise.length;i++)noise[i]=in.getInt();stored=new Stored(IdNode.read(in),noise);}
-        loadNanos.add(System.nanoTime()-started);
-        var cached=cache.get(key);if(cached!=null)return cached.stored;// a put landed meanwhile: it is newer
-        if(stored==null){
+        try {
+            if (closed) throw new IOException("ID section store closed");
+            value = db.get(reads, keyBuf);
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot read ID section", failure);
+        } finally {
+            life.readLock().unlock();
+        }
+        Stored stored = value == null ? null : decodeValue(value);
+        loadNanos.add(System.nanoTime() - started);
+        if (stored == null) {
             absent.increment();
-            if(epoch.get()==seen){
-                if(absentKeys.size()>=ABSENT_LIMIT)absentKeys.clear();
-                absentKeys.add(key);
-                // A put that raced in after the check may have removed the key before this add: undo.
-                if(epoch.get()!=seen)absentKeys.remove(key);
+            recordAbsent(packed, keyOrNull, seen);
+            // A concurrent put may have landed between db.get and recording absence; check shard if epoch moved.
+            if (epoch.get() != seen) {
+                Stored concurrent = lookupCachedOnly(packed, keyOrNull);
+                if (concurrent != null) return concurrent;
             }
             return null;
         }
         loads.increment();
-        if(epoch.get()==seen){
-            var entry=remember(key,stored,false);
-            // Never over a put's entry (putIfAbsent); a put racing in after the check removes this possibly older one.
-            if(entry!=null&&epoch.get()!=seen&&cache.remove(key,entry))cacheBytes.addAndGet(-stored.bytes());
+        return putLoaded(packed, keyOrNull, stored, seen);
+    }
+
+    private Stored lookupCachedOnly(long packed, LodNodeKey keyOrNull) {
+        CacheShard shard = shardFor(packed);
+        synchronized (shard) {
+            if (packed != LodNodeKey.UNPACKED) {
+                Stored s = shard.read.get(packed);
+                return s != null ? s : shard.write.get(packed);
+            }
+            LodNodeKey key = keyOrNull;
+            if (key == null) return null;
+            if (shard.unpackedRead != null) {
+                Stored s = shard.unpackedRead.get(key);
+                if (s != null) return s;
+            }
+            return shard.unpackedWrite == null ? null : shard.unpackedWrite.get(key);
         }
-        return stored;
+    }
+
+    private static Stored decodeValue(byte[] value) {
+        var in = ByteBuffer.wrap(value);
+        int[] noise = new int[in.get() & 255];
+        for (int i = 0; i < noise.length; i++) noise[i] = in.getInt();
+        return new Stored(IdNode.read(in), noise);
+    }
+
+    /**
+     * Populates the 18³ window for {@link #window(LodNodeKey, int[])}, reading only the center and its six
+     * face-adjacent neighbours (edges and corners remain {@link IdNode#UNKNOWN}). Short-circuits with {@code null}
+     * before reading any neighbour when the center section itself is absent.
+     */
+    public Stored faceWindow(LodNodeKey key, int[] out) throws IOException {
+        long started = System.nanoTime();
+        int kx = key.x(), ky = key.y(), kz = key.z();
+        Stored centre = getSection(kx, ky, kz, key);
+        if (centre == null) {
+            windows.increment();
+            windowMissing.increment();
+            windowNanos.add(System.nanoTime() - started);
+            return null;
+        }
+        Arrays.fill(out, IdNode.UNKNOWN);
+        copyCentre(centre, out);
+        int missing = 0;
+        for (int f = 0; f < 6; f++) {
+            int dx = f == 0 ? -1 : f == 1 ? 1 : 0;
+            int dy = f == 2 ? -1 : f == 3 ? 1 : 0;
+            int dz = f == 4 ? -1 : f == 5 ? 1 : 0;
+            Stored nb = getSection(kx + dx, ky + dy, kz + dz, null);
+            if (nb == null) {
+                missing++;
+            } else {
+                copyNeighbourLayer(nb, dx, dy, dz, out);
+            }
+        }
+        windows.increment();
+        if (missing > 0) windowMissing.add(missing);
+        windowNanos.add(System.nanoTime() - started);
+        return centre;
     }
 
     /**
@@ -188,62 +427,355 @@ public final class IdSectionStore implements AutoCloseable {
      * indexed x + z*18 + y*324 with the core at 1..16; cells of absent neighbours are {@link IdNode#UNKNOWN}. Returns the
      * number of absent sections among the 27.
      */
-    public int window(LodNodeKey key,int[] out)throws IOException{
-        long started=System.nanoTime();int missing=0;
-        var keys=WINDOW_KEYS.get();var found=WINDOW_FOUND.get();
-        for(int i=0,dy=-1;dy<=1;dy++)for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++,i++)keys[i]=new LodNodeKey(0,key.x()+dx,key.y()+dy,key.z()+dz);
-        for(int i=0;i<27;i++)found[i]=get(keys[i]);
-        int[] centre=WINDOW_CENTRE.get();
-        for(int i=0,dy=-1;dy<=1;dy++)for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++,i++){
-            var stored=found[i];found[i]=null;
-            if(stored==null)missing++;
-            if(dx==0&&dy==0&&dz==0&&stored!=null){
-                // The core: one bulk unpack, then 16-cell rows.
-                stored.node().cellsInto(centre);
-                for(int y=0;y<16;y++)for(int z=0;z<16;z++)System.arraycopy(centre,z*16+y*256,out,1+(z+1)*18+(y+1)*324,16);
-                continue;
-            }
-            // The neighbour's cells that fall in the window: all 16 along an axis for the centre, else its one boundary layer.
-            int x0=dx<0?15:0,x1=dx>0?0:15,y0=dy<0?15:0,y1=dy>0?0:15,z0=dz<0?15:0,z1=dz>0?0:15;
-            for(int y=y0;y<=y1;y++)for(int z=z0;z<=z1;z++){
-                int wy=y+1+dy*16,wz=z+1+dz*16,row=wz*18+wy*324;
-                if(stored==null){for(int x=x0;x<=x1;x++)out[row+x+1+dx*16]=IdNode.UNKNOWN;continue;}
-                var node=stored.node();int base=z*16+y*256;
-                for(int x=x0;x<=x1;x++)out[row+x+1+dx*16]=node.cell(base+x);
+    public int window(LodNodeKey key, int[] out) throws IOException {
+        long started = System.nanoTime();
+        int missing = 0;
+        int kx = key.x(), ky = key.y(), kz = key.z();
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    Stored stored = getSection(kx + dx, ky + dy, kz + dz, dx == 0 && dy == 0 && dz == 0 ? key : null);
+                    if (stored == null) missing++;
+                    if (dx == 0 && dy == 0 && dz == 0) {
+                        if (stored == null) {
+                            fillCentreUnknown(out);
+                        } else {
+                            copyCentre(stored, out);
+                        }
+                    } else {
+                        copyNeighbourLayer(stored, dx, dy, dz, out);
+                    }
+                }
             }
         }
-        windows.increment();windowMissing.add(missing);windowNanos.add(System.nanoTime()-started);
+        windows.increment();
+        windowMissing.add(missing);
+        windowNanos.add(System.nanoTime() - started);
         return missing;
     }
-    private static final ThreadLocal<LodNodeKey[]> WINDOW_KEYS=ThreadLocal.withInitial(()->new LodNodeKey[27]);
-    private static final ThreadLocal<Stored[]> WINDOW_FOUND=ThreadLocal.withInitial(()->new Stored[27]);
-    private static final ThreadLocal<int[]> WINDOW_CENTRE=ThreadLocal.withInitial(()->new int[IdNode.CELLS]);
-    /** Keys a read found absent since the last put of each (a negative cache; bounded, cleared when full). */
-    private final java.util.Set<LodNodeKey> absentKeys=java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private static final int ABSENT_LIMIT=1<<20;
+
+    private static void fillCentreUnknown(int[] out) {
+        for (int y = 0; y < 16; y++) {
+            int yBase = 1 + (y + 1) * 324;
+            for (int z = 0; z < 16; z++) {
+                int row = yBase + (z + 1) * 18;
+                Arrays.fill(out, row, row + 16, IdNode.UNKNOWN);
+            }
+        }
+    }
+
+    private static void copyCentre(Stored stored, int[] out) {
+        IdNode node = stored.node();
+        if (node.uniformValue()) {
+            int uniformCell = node.uniformCell();
+            for (int y = 0; y < 16; y++) {
+                int yBase = 1 + (y + 1) * 324;
+                for (int z = 0; z < 16; z++) {
+                    int row = yBase + (z + 1) * 18;
+                    Arrays.fill(out, row, row + 16, uniformCell);
+                }
+            }
+            return;
+        }
+        int[] centre = WINDOW_CENTRE.get();
+        node.cellsInto(centre);
+        for (int y = 0; y < 16; y++) {
+            int yBase = 1 + (y + 1) * 324;
+            int srcY = y * 256;
+            for (int z = 0; z < 16; z++) {
+                System.arraycopy(centre, srcY + z * 16, out, yBase + (z + 1) * 18, 16);
+            }
+        }
+    }
+
+    private static void copyNeighbourLayer(Stored stored, int dx, int dy, int dz, int[] out) {
+        int x0 = dx < 0 ? 15 : 0, x1 = dx > 0 ? 0 : 15;
+        int y0 = dy < 0 ? 15 : 0, y1 = dy > 0 ? 0 : 15;
+        int z0 = dz < 0 ? 15 : 0, z1 = dz > 0 ? 0 : 15;
+        int xStart = x0 + 1 + dx * 16;
+        if (stored == null) {
+            int span = x1 - x0 + 1;
+            for (int y = y0; y <= y1; y++) {
+                int wyBase = (y + 1 + dy * 16) * 324;
+                for (int z = z0; z <= z1; z++) {
+                    int at = wyBase + (z + 1 + dz * 16) * 18 + xStart;
+                    if (span == 1) out[at] = IdNode.UNKNOWN;
+                    else Arrays.fill(out, at, at + span, IdNode.UNKNOWN);
+                }
+            }
+            return;
+        }
+        IdNode node = stored.node();
+        if (node.uniformValue()) {
+            int uniformCell = node.uniformCell();
+            int span = x1 - x0 + 1;
+            for (int y = y0; y <= y1; y++) {
+                int wyBase = (y + 1 + dy * 16) * 324;
+                for (int z = z0; z <= z1; z++) {
+                    int at = wyBase + (z + 1 + dz * 16) * 18 + xStart;
+                    if (span == 1) out[at] = uniformCell;
+                    else Arrays.fill(out, at, at + span, uniformCell);
+                }
+            }
+            return;
+        }
+        for (int y = y0; y <= y1; y++) {
+            int wyBase = (y + 1 + dy * 16) * 324;
+            int srcY = y * 256;
+            for (int z = z0; z <= z1; z++) {
+                int row = wyBase + (z + 1 + dz * 16) * 18 + 1 + dx * 16;
+                int base = z * 16 + srcY;
+                for (int x = x0; x <= x1; x++) out[row + x] = node.cell(base + x);
+            }
+        }
+    }
+
+    private CacheShard shardFor(long packed) {
+        if (packed == LodNodeKey.UNPACKED) return shards[0];
+        long h = packed * 0x9E3779B97F4A7C15L;
+        return shards[(int) ((h ^ (h >>> 32)) & SHARD_MASK)];
+    }
+
+    private void putWrite(LodNodeKey key, Stored stored) {
+        long packed = key.packed();
+        CacheShard shard = shardFor(packed);
+        boolean trimWrite = false;
+        boolean trimRead = false;
+        long bytes = stored.bytes();
+        synchronized (shard) {
+            if (packed != LodNodeKey.UNPACKED) {
+                shard.absent.remove(packed);
+                if (readBudget > 0 && shard.read.containsKey(packed)) {
+                    Stored old = shard.read.putAndMoveToLast(packed, stored);
+                    long delta = bytes - old.bytes();
+                    shard.readBytes += delta;
+                    readTotalBytes.addAndGet(delta);
+                    trimRead = readTotalBytes.get() > readBudget;
+                } else if (writeBudget > 0 && bytes <= writeBudget) {
+                    Stored old = shard.write.putAndMoveToLast(packed, stored);
+                    long delta = bytes - (old == null ? 0L : old.bytes());
+                    shard.writeBytes += delta;
+                    writeTotalBytes.addAndGet(delta);
+                    trimLocalWrite(shard);
+                    trimWrite = writeTotalBytes.get() > writeBudget;
+                }
+            } else {
+                if (shard.unpackedAbsent != null) shard.unpackedAbsent.remove(key);
+                if (readBudget > 0 && shard.unpackedRead != null && shard.unpackedRead.containsKey(key)) {
+                    Stored old = shard.unpackedRead.put(key, stored);
+                    long delta = bytes - old.bytes();
+                    shard.readBytes += delta;
+                    readTotalBytes.addAndGet(delta);
+                    trimRead = readTotalBytes.get() > readBudget;
+                } else if (writeBudget > 0 && bytes <= writeBudget) {
+                    if (shard.unpackedWrite == null) shard.unpackedWrite = new HashMap<>(4);
+                    Stored old = shard.unpackedWrite.put(key, stored);
+                    long delta = bytes - (old == null ? 0L : old.bytes());
+                    shard.writeBytes += delta;
+                    writeTotalBytes.addAndGet(delta);
+                    trimLocalWrite(shard);
+                    trimWrite = writeTotalBytes.get() > writeBudget;
+                }
+            }
+        }
+        if (trimWrite) trimGlobalWrite();
+        if (trimRead) trimGlobalRead();
+    }
+
+    private Stored putLoaded(long packed, LodNodeKey keyOrNull, Stored stored, long seenEpoch) {
+        if (readBudget <= 0 || stored.bytes() > readBudget) {
+            Stored existing = lookupCachedOnly(packed, keyOrNull);
+            return existing != null ? existing : stored;
+        }
+        CacheShard shard = shardFor(packed);
+        boolean trimRead = false;
+        synchronized (shard) {
+            if (packed != LodNodeKey.UNPACKED) {
+                Stored cur = shard.read.getAndMoveToLast(packed);
+                if (cur != null) return cur;
+                cur = shard.write.get(packed);
+                if (cur != null) return cur;
+                if (epoch.get() != seenEpoch) return stored;
+                shard.absent.remove(packed);
+                trimRead = insertReadInShard(shard, packed, null, stored);
+            } else {
+                if (keyOrNull == null) return stored;
+                LodNodeKey key = keyOrNull;
+                if (shard.unpackedRead != null) {
+                    Stored cur = shard.unpackedRead.get(key);
+                    if (cur != null) return cur;
+                }
+                if (shard.unpackedWrite != null) {
+                    Stored cur = shard.unpackedWrite.get(key);
+                    if (cur != null) return cur;
+                }
+                if (epoch.get() != seenEpoch) return stored;
+                if (shard.unpackedAbsent != null) shard.unpackedAbsent.remove(key);
+                trimRead = insertReadInShard(shard, packed, key, stored);
+            }
+        }
+        if (trimRead) trimGlobalRead();
+        return stored;
+    }
+
+    private boolean insertReadInShard(CacheShard shard, long packed, LodNodeKey key, Stored stored) {
+        if (readBudget <= 0 || stored.bytes() > readBudget) return false;
+        long bytes = stored.bytes();
+        if (packed != LodNodeKey.UNPACKED) {
+            Stored old = shard.read.putAndMoveToLast(packed, stored);
+            long delta = bytes - (old == null ? 0L : old.bytes());
+            shard.readBytes += delta;
+            readTotalBytes.addAndGet(delta);
+        } else {
+            if (shard.unpackedRead == null) shard.unpackedRead = new HashMap<>(4);
+            Stored old = shard.unpackedRead.put(key, stored);
+            long delta = bytes - (old == null ? 0L : old.bytes());
+            shard.readBytes += delta;
+            readTotalBytes.addAndGet(delta);
+        }
+        long localCap = Math.max(bytes, (readBudget * 3L) / (SHARDS * 2L));
+        while (!shard.read.isEmpty() && shard.readBytes > localCap && readTotalBytes.get() > readBudget) {
+            Stored evicted = shard.read.removeFirst();
+            long eb = evicted.bytes();
+            shard.readBytes -= eb;
+            readTotalBytes.addAndGet(-eb);
+        }
+        return readTotalBytes.get() > readBudget;
+    }
+
+    private void trimLocalWrite(CacheShard shard) {
+        long localCap = Math.max(4096L, (writeBudget * 3L) / (SHARDS * 2L));
+        while (!shard.write.isEmpty() && shard.writeBytes > localCap && writeTotalBytes.get() > writeBudget) {
+            Stored evicted = shard.write.removeFirst();
+            long eb = evicted.bytes();
+            shard.writeBytes -= eb;
+            writeTotalBytes.addAndGet(-eb);
+        }
+    }
+
+    private void trimGlobalRead() {
+        for (int spins = 0; spins < SHARDS * 2 && readTotalBytes.get() > readBudget; spins++) {
+            CacheShard peer = shards[readEvictCursor.getAndIncrement() & SHARD_MASK];
+            synchronized (peer) {
+                for (int n = 0; n < 4 && !peer.read.isEmpty() && readTotalBytes.get() > readBudget; n++) {
+                    Stored evicted = peer.read.removeFirst();
+                    long eb = evicted.bytes();
+                    peer.readBytes -= eb;
+                    readTotalBytes.addAndGet(-eb);
+                }
+                if (peer.unpackedRead != null && !peer.unpackedRead.isEmpty() && readTotalBytes.get() > readBudget) {
+                    var it = peer.unpackedRead.values().iterator();
+                    while (it.hasNext() && readTotalBytes.get() > readBudget) {
+                        long eb = it.next().bytes();
+                        it.remove();
+                        peer.readBytes -= eb;
+                        readTotalBytes.addAndGet(-eb);
+                    }
+                }
+            }
+        }
+    }
+
+    private void trimGlobalWrite() {
+        for (int spins = 0; spins < SHARDS * 2 && writeTotalBytes.get() > writeBudget; spins++) {
+            CacheShard peer = shards[writeEvictCursor.getAndIncrement() & SHARD_MASK];
+            synchronized (peer) {
+                for (int n = 0; n < 4 && !peer.write.isEmpty() && writeTotalBytes.get() > writeBudget; n++) {
+                    Stored evicted = peer.write.removeFirst();
+                    long eb = evicted.bytes();
+                    peer.writeBytes -= eb;
+                    writeTotalBytes.addAndGet(-eb);
+                }
+                if (peer.unpackedWrite != null && !peer.unpackedWrite.isEmpty() && writeTotalBytes.get() > writeBudget) {
+                    var it = peer.unpackedWrite.values().iterator();
+                    while (it.hasNext() && writeTotalBytes.get() > writeBudget) {
+                        long eb = it.next().bytes();
+                        it.remove();
+                        peer.writeBytes -= eb;
+                        writeTotalBytes.addAndGet(-eb);
+                    }
+                }
+            }
+        }
+    }
+
+    private void recordAbsent(long packed, LodNodeKey keyOrNull, long seenEpoch) {
+        if (epoch.get() != seenEpoch) return;
+        CacheShard shard = shardFor(packed);
+        synchronized (shard) {
+            if (epoch.get() != seenEpoch) return;
+            if (packed != LodNodeKey.UNPACKED) {
+                if (shard.read.containsKey(packed) || shard.write.containsKey(packed)) return;
+                if (shard.absent.size() >= ABSENT_PER_SHARD) shard.absent.clear();
+                shard.absent.add(packed);
+            } else if (keyOrNull != null) {
+                if ((shard.unpackedRead != null && shard.unpackedRead.containsKey(keyOrNull))
+                        || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(keyOrNull))) return;
+                if (shard.unpackedAbsent == null) shard.unpackedAbsent = new HashSet<>(4);
+                if (shard.unpackedAbsent.size() >= ABSENT_PER_SHARD) shard.unpackedAbsent.clear();
+                shard.unpackedAbsent.add(keyOrNull);
+            }
+        }
+    }
+
+    private static final ThreadLocal<int[]> WINDOW_CENTRE = ThreadLocal.withInitial(() -> new int[IdNode.CELLS]);
+    private static final ThreadLocal<byte[]> NODE_KEY_SCRATCH = ThreadLocal.withInitial(() -> new byte[13]);
+    private static final ThreadLocal<Holder<byte[]>> CONTAINS_HOLDER = ThreadLocal.withInitial(Holder::new);
+
+    private static byte[] fillNodeKey(int x, int y, int z, byte[] out) {
+        out[0] = 'n';
+        putIntBE(out, 1, x ^ Integer.MIN_VALUE);
+        putIntBE(out, 5, z ^ Integer.MIN_VALUE);
+        putIntBE(out, 9, y ^ Integer.MIN_VALUE);
+        return out;
+    }
+
+    private static void putIntBE(byte[] out, int off, int value) {
+        out[off] = (byte) (value >>> 24);
+        out[off + 1] = (byte) (value >>> 16);
+        out[off + 2] = (byte) (value >>> 8);
+        out[off + 3] = (byte) value;
+    }
+
+    private static byte[] nameKey(char kind, int id) { return ByteBuffer.allocate(5).put((byte) kind).putInt(id).array(); }
 
     /** Monotonic store generation, below {@code 1L << 62}, incremented when palette mismatch clears the store. */
-    public long generation(){return generation;}
-    private long readGeneration()throws IOException{
+    public long generation() { return generation; }
+
+    private long readGeneration() throws IOException {
         life.readLock().lock();
-        try{if(closed)throw new IOException("ID section store closed");return readGeneration(db);}
-        finally{life.readLock().unlock();}
+        try {
+            if (closed) throw new IOException("ID section store closed");
+            return readGeneration(db);
+        } finally {
+            life.readLock().unlock();
+        }
     }
-    private long readGeneration(RocksDB handle)throws IOException{
+
+    private long readGeneration(RocksDB handle) throws IOException {
         byte[] raw;
-        try{raw=handle.get(reads,GENERATION_KEY);}
-        catch(RocksDBException failure){throw new IOException("Cannot read ID section store generation",failure);}
-        if(raw==null)return 1L;
-        if(raw.length!=8)throw new IOException("Invalid ID section store generation");
-        long value=ByteBuffer.wrap(raw).getLong();
-        return value>0&&value<(1L<<62)?value:1L;
+        try {
+            raw = handle.get(reads, GENERATION_KEY);
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot read ID section store generation", failure);
+        }
+        if (raw == null) return 1L;
+        if (raw.length != 8) throw new IOException("Invalid ID section store generation");
+        long value = ByteBuffer.wrap(raw).getLong();
+        return value > 0 && value < (1L << 62) ? value : 1L;
     }
-    private void writeGeneration(long value)throws IOException{
-        byte[] bytes=ByteBuffer.allocate(8).putLong(value).array();
+
+    private void writeGeneration(long value) throws IOException {
+        byte[] bytes = ByteBuffer.allocate(8).putLong(value).array();
         life.readLock().lock();
-        try{if(closed)throw new IOException("ID section store closed");db.put(writes,GENERATION_KEY,bytes);}
-        catch(RocksDBException failure){throw new IOException("Cannot persist ID section store generation",failure);}
-        finally{life.readLock().unlock();}
+        try {
+            if (closed) throw new IOException("ID section store closed");
+            db.put(writes, GENERATION_KEY, bytes);
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot persist ID section store generation", failure);
+        } finally {
+            life.readLock().unlock();
+        }
     }
 
     /**
@@ -251,104 +783,172 @@ public final class IdSectionStore implements AutoCloseable {
      * Call before the palette assigns anything else. A palette that already names an ID differently (an ID assigned
      * before the store opened) makes the stored sections meaningless: they are deleted and false is returned.
      */
-    public synchronized boolean bindPalette()throws IOException{
-        long current=readGeneration();
-        var states=names('p');var biomes=names('b');boolean consistent=true;
-        for(int id=0;id<states.size()&&consistent;id++)consistent=palette.state(states.get(id))==id;
-        for(int id=0;id<biomes.size()&&consistent;id++)consistent=palette.biome(biomes.get(id))==id;
-        if(consistent){storedStates=states.size();storedBiomes=biomes.size();generation=current;writeGeneration(current);return true;}
-        try{db.deleteRange(new byte[]{0},new byte[]{(byte)0xff});}catch(RocksDBException failure){throw new IOException("Cannot clear ID section store",failure);}
-        long next=current+1L>=(1L<<62)?1L:current+1L;
-        writeGeneration(next);generation=next;
-        clearCache();storedStates=0;storedBiomes=0;resets++;
+    public synchronized boolean bindPalette() throws IOException {
+        long current = readGeneration();
+        var states = names('p');
+        var biomes = names('b');
+        boolean consistent = true;
+        for (int id = 0; id < states.size() && consistent; id++) consistent = palette.state(states.get(id)) == id;
+        for (int id = 0; id < biomes.size() && consistent; id++) consistent = palette.biome(biomes.get(id)) == id;
+        if (consistent) {
+            storedStates = states.size();
+            storedBiomes = biomes.size();
+            generation = current;
+            writeGeneration(current);
+            return true;
+        }
+        try {
+            db.deleteRange(new byte[]{0}, new byte[]{(byte) 0xff});
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot clear ID section store", failure);
+        }
+        long next = current + 1L >= (1L << 62) ? 1L : current + 1L;
+        writeGeneration(next);
+        generation = next;
+        clearCache();
+        storedStates = 0;
+        storedBiomes = 0;
+        resets++;
         return false;
     }
-    private java.util.List<String> names(char kind){
-        var out=new java.util.ArrayList<String>();
-        try(var iterator=db.newIterator(reads)){
-            for(iterator.seek(nameKey(kind,0));iterator.isValid();iterator.next()){
-                byte[] key=iterator.key();if(key.length!=5||key[0]!=kind)break;
-                if(ByteBuffer.wrap(key,1,4).getInt()!=out.size())break;// a gap: names after it are unusable
-                out.add(new String(iterator.value(),StandardCharsets.UTF_8));
+
+    private java.util.List<String> names(char kind) {
+        var out = new java.util.ArrayList<String>();
+        try (var iterator = db.newIterator(reads)) {
+            for (iterator.seek(nameKey(kind, 0)); iterator.isValid(); iterator.next()) {
+                byte[] key = iterator.key();
+                if (key.length != 5 || key[0] != kind) break;
+                if (ByteBuffer.wrap(key, 1, 4).getInt() != out.size()) break;
+                out.add(new String(iterator.value(), StandardCharsets.UTF_8));
             }
         }
         return out;
     }
-    private long resets;
+
     /** Every stored section key (benches and tools). */
-    public synchronized java.util.List<LodNodeKey> keys(){
-        var out=new java.util.ArrayList<LodNodeKey>();
-        try(var iterator=db.newIterator(reads)){
-            for(iterator.seek(new byte[]{'n'});iterator.isValid();iterator.next()){
-                byte[] key=iterator.key();if(key.length!=13||key[0]!='n')break;
-                var in=ByteBuffer.wrap(key,1,12);int x=in.getInt()^Integer.MIN_VALUE,z=in.getInt()^Integer.MIN_VALUE,y=in.getInt()^Integer.MIN_VALUE;
-                out.add(new LodNodeKey(0,x,y,z));
+    public synchronized java.util.List<LodNodeKey> keys() {
+        var out = new java.util.ArrayList<LodNodeKey>();
+        try (var iterator = db.newIterator(reads)) {
+            for (iterator.seek(new byte[]{'n'}); iterator.isValid(); iterator.next()) {
+                byte[] key = iterator.key();
+                if (key.length != 13 || key[0] != 'n') break;
+                var in = ByteBuffer.wrap(key, 1, 12);
+                int x = in.getInt() ^ Integer.MIN_VALUE, z = in.getInt() ^ Integer.MIN_VALUE, y = in.getInt() ^ Integer.MIN_VALUE;
+                out.add(new LodNodeKey(0, x, y, z));
             }
         }
         return out;
     }
+
     /** Visits every persisted L0 section key sequentially without value decoding or building a key list. */
-    public void forEachKey(java.util.function.Consumer<LodNodeKey> consumer)throws IOException{
+    public void forEachKey(java.util.function.Consumer<LodNodeKey> consumer) throws IOException {
         life.readLock().lock();
-        try{
-            if(closed)throw new IOException("ID section store closed");
-            try(var iterator=db.newIterator(reads)){
-                for(iterator.seek(new byte[]{'n'});iterator.isValid();iterator.next()){
-                    byte[] key=iterator.key();if(key.length!=13||key[0]!='n')break;
-                    var in=ByteBuffer.wrap(key,1,12);int x=in.getInt()^Integer.MIN_VALUE,z=in.getInt()^Integer.MIN_VALUE,y=in.getInt()^Integer.MIN_VALUE;
-                    consumer.accept(new LodNodeKey(0,x,y,z));
+        try {
+            if (closed) throw new IOException("ID section store closed");
+            try (var iterator = db.newIterator(reads)) {
+                for (iterator.seek(new byte[]{'n'}); iterator.isValid(); iterator.next()) {
+                    byte[] key = iterator.key();
+                    if (key.length != 13 || key[0] != 'n') break;
+                    var in = ByteBuffer.wrap(key, 1, 12);
+                    int x = in.getInt() ^ Integer.MIN_VALUE, z = in.getInt() ^ Integer.MIN_VALUE, y = in.getInt() ^ Integer.MIN_VALUE;
+                    consumer.accept(new LodNodeKey(0, x, y, z));
                 }
             }
-        }finally{life.readLock().unlock();}
+        } finally {
+            life.readLock().unlock();
+        }
     }
-    /** Drops every cached section (benches: cold reads). */
-    public void clearCache(){evicting.lock();try{cache.clear();order.clear();cacheBytes.set(0);absentKeys.clear();}finally{evicting.unlock();}}
-    /**
-     * Caches a section: replacing ({@code replace}, a put) or only when absent (a load; null when another entry won).
-     * Returns the entry it inserted.
-     */
-    private Entry remember(LodNodeKey key,Stored stored,boolean replace){
-        var entry=new Entry(stored);
-        Entry old;
-        if(replace)old=cache.put(key,entry);
-        else{old=cache.putIfAbsent(key,entry);if(old!=null)return null;}
-        cacheBytes.addAndGet(stored.bytes()-(old==null?0:old.stored.bytes()));
-        if(old==null)order.add(key);
-        if(cacheBytes.get()>cacheBudget)evict();
-        return entry;
-    }
-    /** Second-chance FIFO: one thread at a time; a referenced entry goes to the back once. */
-    private void evict(){
-        if(!evicting.tryLock())return;
-        try{
-            int spins=0;
-            while(cacheBytes.get()>cacheBudget&&spins++<1<<20){
-                var key=order.poll();if(key==null)break;
-                var entry=cache.get(key);if(entry==null)continue;
-                if(entry.referenced){entry.referenced=false;order.add(key);continue;}
-                if(cache.remove(key,entry))cacheBytes.addAndGet(-entry.stored.bytes());
-            }
-        }finally{evicting.unlock();}
-    }
-    private static int[] compact(int[] noise){for(int i=1;i<noise.length;i++)if(noise[i]!=noise[0])return noise;return new int[]{noise[0]};}
-    private static byte[] nodeKey(LodNodeKey key){
-        return ByteBuffer.allocate(13).put((byte)'n').putInt(key.x()^Integer.MIN_VALUE).putInt(key.z()^Integer.MIN_VALUE).putInt(key.y()^Integer.MIN_VALUE).array();
-    }
-    private static byte[] nameKey(char kind,int id){return ByteBuffer.allocate(5).put((byte)kind).putInt(id).array();}
 
-    public synchronized Map<String,Long> stats(){
-        var out=new LinkedHashMap<String,Long>();
-        out.put("idStorePuts",puts.sum());out.put("idStorePutBytes",putBytes.sum());out.put("idStorePutNanos",putNanos.sum());out.put("idStoreEncodeNanos",encodeNanos.sum());
-        out.put("idStoreGets",gets.sum());out.put("idStoreCacheHits",cacheHits.sum());out.put("idStoreLoads",loads.sum());out.put("idStoreLoadNanos",loadNanos.sum());out.put("idStoreAbsent",absent.sum());
-        out.put("idStoreWindows",windows.sum());out.put("idStoreWindowNanos",windowNanos.sum());out.put("idStoreWindowMissing",windowMissing.sum());
-        out.put("idStoreResets",resets);out.put("idStoreAbsentHits",absentHits.sum());out.put("idStoreAbsentKeys",(long)absentKeys.size());out.put("idStoreCacheSections",(long)cache.size());out.put("idStoreCacheBytes",cacheBytes.get());
-        if(!closed)try{out.put("idStoreMemtableBytes",Long.parseLong(db.getProperty("rocksdb.cur-size-all-mem-tables")));
-            out.put("idStoreBlockCacheBytes",blockCache.getUsage());}catch(RocksDBException|NumberFormatException ignored){}
+    /** Drops every cached section (benches: cold reads). */
+    public void clearCache() {
+        epoch.incrementAndGet();
+        for (CacheShard shard : shards) {
+            synchronized (shard) {
+                shard.read.clear();
+                shard.write.clear();
+                shard.absent.clear();
+                if (shard.unpackedRead != null) shard.unpackedRead.clear();
+                if (shard.unpackedWrite != null) shard.unpackedWrite.clear();
+                if (shard.unpackedAbsent != null) shard.unpackedAbsent.clear();
+                shard.readBytes = 0L;
+                shard.writeBytes = 0L;
+            }
+        }
+        readTotalBytes.set(0L);
+        writeTotalBytes.set(0L);
+    }
+
+    private static int[] compact(int[] noise) {
+        for (int i = 1; i < noise.length; i++) if (noise[i] != noise[0]) return noise;
+        return new int[]{noise[0]};
+    }
+
+    void flushForTest() throws IOException {
+        life.readLock().lock();
+        try {
+            if (closed) throw new IOException("ID section store closed");
+            try (var opts = new FlushOptions().setWaitForFlush(true)) {
+                db.flush(opts);
+            }
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot flush ID section store", failure);
+        } finally {
+            life.readLock().unlock();
+        }
+    }
+
+    public synchronized Map<String, Long> stats() {
+        long sections = 0L;
+        long absents = 0L;
+        for (CacheShard shard : shards) {
+            synchronized (shard) {
+                sections += shard.read.size() + shard.write.size()
+                        + (shard.unpackedRead == null ? 0L : shard.unpackedRead.size())
+                        + (shard.unpackedWrite == null ? 0L : shard.unpackedWrite.size());
+                absents += shard.absent.size() + (shard.unpackedAbsent == null ? 0L : shard.unpackedAbsent.size());
+            }
+        }
+        var out = new LinkedHashMap<String, Long>();
+        out.put("idStorePuts", puts.sum());
+        out.put("idStorePutBytes", putBytes.sum());
+        out.put("idStorePutNanos", putNanos.sum());
+        out.put("idStoreEncodeNanos", encodeNanos.sum());
+        out.put("idStoreGets", gets.sum());
+        out.put("idStoreCacheHits", cacheHits.sum());
+        out.put("idStoreLoads", loads.sum());
+        out.put("idStoreLoadNanos", loadNanos.sum());
+        out.put("idStoreAbsent", absent.sum());
+        out.put("idStoreWindows", windows.sum());
+        out.put("idStoreWindowNanos", windowNanos.sum());
+        out.put("idStoreWindowMissing", windowMissing.sum());
+        out.put("idStoreResets", resets);
+        out.put("idStoreAbsentHits", absentHits.sum());
+        out.put("idStoreAbsentKeys", absents);
+        out.put("idStoreCacheSections", sections);
+        out.put("idStoreCacheBytes", readTotalBytes.get() + writeTotalBytes.get());
+        if (!closed) try {
+            out.put("idStoreMemtableBytes", Long.parseLong(db.getProperty("rocksdb.cur-size-all-mem-tables")));
+            out.put("idStoreBlockCacheBytes", blockCache.getUsage());
+        } catch (RocksDBException | NumberFormatException ignored) {
+        }
         return out;
     }
-    @Override public void close(){
+
+    @Override
+    public void close() {
         life.writeLock().lock();
-        try{if(closed)return;closed=true;synchronized(this){db.close();writes.close();reads.close();options.close();blockCache.close();}}
-        finally{life.writeLock().unlock();}
+        try {
+            if (closed) return;
+            closed = true;
+            synchronized (this) {
+                db.close();
+                writes.close();
+                reads.close();
+                options.close();
+                blockCache.close();
+            }
+        } finally {
+            life.writeLock().unlock();
+        }
     }
 }

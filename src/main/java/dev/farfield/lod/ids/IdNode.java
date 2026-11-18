@@ -239,6 +239,8 @@ public final class IdNode {
         return new IdNode(emptyPalette,packed,bits,blockLight,constantBlock,skyLight,constantSky);
     }
     public boolean uniformValue(){return bits==0&&blockLight==null&&skyLight==null;}
+    /** Packed cell value when {@link #uniformValue()} is true. */
+    public int uniformCell(){return palette[0]==UNKNOWN?UNKNOWN:(palette[0]<<8)|firstLight();}
     /** Retained bytes, for budgets. */
     public long bytes(){
         return 64L+palette.length*4L+packed.length*8L+(blockLight==null?0:blockLight.length)+(skyLight==null?0:skyLight.length);
