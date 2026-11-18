@@ -26,9 +26,12 @@ public record StreamingWindow(int centerChunkX, int centerSectionY, int centerCh
         return key.distanceSquaredTo(x(),y(),z())<=radius*radius;
     }
     public boolean includes(LodNodeKey key) {
-        if(key.level()>maxLevel)return false;
-        double radius=(distanceChunks+16)*16.0;
-        return key.distanceSquaredTo(x(),y(),z())<=radius*radius;
+        return includes(key.level(), key.x(), key.y(), key.z());
+    }
+    public boolean includes(int level, int x, int y, int z) {
+        if (level > maxLevel) return false;
+        double radius = (distanceChunks + 16) * 16.0;
+        return LodNodeKey.distanceSquaredTo(level, x, y, z, x(), y(), z()) <= radius * radius;
     }
     public Comparator<LodNodeKey> priority() {
         // Both bounded catalogues compare hundreds of thousands of keys at a window change.

@@ -58,6 +58,13 @@ public record LodNodeKey(int level, int x, int y, int z) {
         if (y < -256 || y > 255 || x < -(1 << 24) || x >= 1 << 24 || z < -(1 << 24) || z >= 1 << 24) return UNPACKED;
         return (long) level << 59 | (long) (y & 0x1ff) << 50 | (long) (x & 0x1ffffff) << 25 | (z & 0x1ffffffL);
     }
+    public static int unpackLevel(long packed) { return (int) (packed >>> 59); }
+    public static int unpackY(long packed) { return (int) (packed << 5 >> 55); }
+    public static int unpackX(long packed) { return (int) (packed << 14 >> 39); }
+    public static int unpackZ(long packed) { return (int) (packed << 39 >> 39); }
+    public static LodNodeKey unpack(long packed) {
+        return new LodNodeKey(unpackLevel(packed), unpackX(packed), unpackY(packed), unpackZ(packed));
+    }
     public LodNodeKey parent() {
         if (level == MAX_LEVEL) throw new IllegalStateException("Maximum level has no parent");
         return new LodNodeKey(level + 1, Math.floorDiv(x, 2), Math.floorDiv(y, 2), Math.floorDiv(z, 2));
@@ -99,7 +106,14 @@ public record LodNodeKey(int level, int x, int y, int z) {
         return axisDistance(bx, originChunkX() * 16.0, spanBlocks()) + axisDistance(bz, originChunkZ() * 16.0, spanBlocks());
     }
     public double distanceSquaredTo(double bx, double by, double bz) {
-        return distanceSquaredTo(bx, bz) + axisDistance(by, originBlockY(), spanBlocks());
+        return distanceSquaredTo(level, x, y, z, bx, by, bz);
+    }
+    public static double distanceSquaredTo(int level, int x, int y, int z, double bx, double by, double bz) {
+        double span = 16L << level;
+        return axisDistance(bx, x * span, span) + axisDistance(bz, z * span, span) + axisDistance(by, y * span, span);
+    }
+    public static double distanceSquaredToPacked(long packed, double bx, double by, double bz) {
+        return distanceSquaredTo(unpackLevel(packed), unpackX(packed), unpackY(packed), unpackZ(packed), bx, by, bz);
     }
     private static double axisDistance(double p, double min, double span) {
         if (!Double.isFinite(p)) throw new IllegalArgumentException("Position must be finite");

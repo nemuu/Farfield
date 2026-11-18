@@ -10,8 +10,11 @@ public final class NodeWindowBounds {
     private int levels;
     public void clear(){levels=0;}
     public void add(LodNodeKey key){
-        double x=key.originChunkX()*16.0,y=key.originBlockY(),z=key.originChunkZ()*16.0;
-        int bit=1<<key.level();var b=bounds[key.level()];
+        add(key.level(),key.x(),key.y(),key.z());
+    }
+    public void add(int level,int nodeX,int nodeY,int nodeZ){
+        double span=16L<<level,x=nodeX*span,y=nodeY*span,z=nodeZ*span;
+        int bit=1<<level;var b=bounds[level];
         if((levels&bit)==0){b[0]=b[3]=x;b[1]=b[4]=y;b[2]=b[5]=z;levels|=bit;}
         else{b[0]=Math.min(b[0],x);b[1]=Math.min(b[1],y);b[2]=Math.min(b[2],z);
             b[3]=Math.max(b[3],x);b[4]=Math.max(b[4],y);b[5]=Math.max(b[5],z);}

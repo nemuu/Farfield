@@ -6,29 +6,70 @@ import dev.farfield.lod.facts.WorldFactsStorage;
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Resource-independent persistent warm snapshot of {@link IdWorld} ancestors, noise biomes, and in-memory
- * {@link WorldFactsStorage} stamps/air-proofs (used when {@code idOnlyStorage} skips per-L0 WorldDatabase writes),
- * allowing restart in milliseconds without re-scanning facts or rebuilding L1..TOP from stored L0 sections.
+ * {@link WorldFactsStorage} stamps/air-proofs (used when {@code idOnlyStorage} skips per-L0 WorldDatabase writes).
+ * <p>
+ * V3 stores a small Zstd-compressed prefix (palette + {@link WorldFactsStorage.WarmState}) before the heavy
+ * {@link IdWorld.WarmData} Zstd stream, so session restore can validate stamps in tens of milliseconds and load
+ * ancestors asynchronously off the serial I/O worker.
  */
 public final class IdWorldWarmSnapshot {
     public static final String FILENAME = "id-world-warm.bin.zst";
+    private static final int FILE_MAGIC_V3 = 0x46465733; // FFW3
     private static final int MAGIC = 0x46464957; // FFIW
-    private static final int VERSION = 2;
+    private static final int VERSION_V2 = 2;
+    private static final int VERSION_V3 = 3;
 
     public record Loaded(long insertCount, IdWorld.WarmData worldData, WorldFactsStorage.WarmState factsState) {}
+
+    public static final class PendingRestore {
+        private final Path path;
+        private final long worldOffset;
+        private final long insertCount;
+        private final WorldFactsStorage.WarmState factsState;
+        private final IdWorld.WarmData preloadedWorld;
+
+        PendingRestore(Path path, long worldOffset, long insertCount, WorldFactsStorage.WarmState factsState,
+                       IdWorld.WarmData preloadedWorld) {
+            this.path = path;
+            this.worldOffset = worldOffset;
+            this.insertCount = insertCount;
+            this.factsState = factsState;
+            this.preloadedWorld = preloadedWorld;
+        }
+
+        public long insertCount() { return insertCount; }
+        public WorldFactsStorage.WarmState factsState() { return factsState; }
+
+        public IdWorld.WarmData loadWorldData() throws IOException {
+            if (preloadedWorld != null) return preloadedWorld;
+            try (var ch = FileChannel.open(path, StandardOpenOption.READ)) {
+                ch.position(worldOffset);
+                try (var zstd = new ZstdInputStream(new BufferedInputStream(Channels.newInputStream(ch), 262144));
+                     var in = new DataInputStream(new BufferedInputStream(zstd, 262144))) {
+                    return readWorldData(in);
+                }
+            }
+        }
+    }
 
     private IdWorldWarmSnapshot() {}
 
@@ -45,10 +86,13 @@ public final class IdWorldWarmSnapshot {
             biomes = new ArrayList<>(bc);
             for (int i = 0; i < bc; i++) biomes.add(palette.biomeName(i));
         }
-        try (var zstd = new ZstdOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 65536), 1);
-             var out = new DataOutputStream(new BufferedOutputStream(zstd, 65536))) {
+
+        byte[] prefixCompressed;
+        var prefixRaw = new ByteArrayOutputStream(65536);
+        try (var zstd = new ZstdOutputStream(prefixRaw, 1);
+             var out = new DataOutputStream(new BufferedOutputStream(zstd, 16384))) {
             out.writeInt(MAGIC);
-            out.writeInt(VERSION);
+            out.writeInt(VERSION_V3);
             out.writeLong(idStoreGeneration);
             out.writeLong(initialDiskEpoch);
             out.writeInt(minY);
@@ -58,7 +102,6 @@ public final class IdWorldWarmSnapshot {
             for (String s : states) writeString(out, s);
             out.writeInt(biomes.size());
             for (String b : biomes) writeString(out, b);
-
             out.writeBoolean(factsState != null);
             if (factsState != null) {
                 out.writeLong(factsState.epoch());
@@ -70,32 +113,20 @@ public final class IdWorldWarmSnapshot {
                 writeLongs(out, factsState.nodeStamps());
                 writeLongs(out, factsState.coreHashes());
             }
-
-            out.writeInt(worldData.noiseBiomes().size());
-            ByteBuffer nbuf = ByteBuffer.allocate(13 + 64 * 4);
-            for (var e : worldData.noiseBiomes()) {
-                int[] n = e.noise();
-                int bytesNeeded = 13 + n.length * 4;
-                if (nbuf.capacity() < bytesNeeded) nbuf = ByteBuffer.allocate(bytesNeeded);
-                nbuf.clear();
-                nbuf.putInt(e.key().x()).putInt(e.key().y()).putInt(e.key().z()).put((byte) n.length);
-                for (int v : n) nbuf.putInt(v);
-                out.write(nbuf.array(), 0, bytesNeeded);
-            }
-
-            writeNodes(out, worldData.solidNodes());
-            writeNodes(out, worldData.fluidNodes());
-
-            out.writeInt(worldData.fluidDrops().size());
-            for (var d : worldData.fluidDrops()) {
-                out.writeByte(d.key().level());
-                out.writeInt(d.key().x());
-                out.writeInt(d.key().y());
-                out.writeInt(d.key().z());
-                out.writeInt(d.drops().length);
-                out.write(d.drops());
-            }
             out.flush();
+        }
+        prefixCompressed = prefixRaw.toByteArray();
+
+        try (var fileOut = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 65536))) {
+            fileOut.writeInt(FILE_MAGIC_V3);
+            fileOut.writeInt(prefixCompressed.length);
+            fileOut.write(prefixCompressed);
+            fileOut.flush();
+            try (var zstd = new ZstdOutputStream(new BufferedOutputStream(fileOut, 65536), 1);
+                 var out = new DataOutputStream(new BufferedOutputStream(zstd, 65536))) {
+                writeWorldData(out, worldData);
+                out.flush();
+            }
         } catch (IOException | RuntimeException err) {
             Files.deleteIfExists(tmp);
             throw err;
@@ -107,78 +138,164 @@ public final class IdWorldWarmSnapshot {
         }
     }
 
-    public static Loaded readIfValid(Path path, int minY, int height, long idStoreGeneration, long currentDiskEpoch,
-            IdPalette palette) throws IOException {
+    /** Quickly validates the V3 header + palette + facts block without decompressing {@link IdWorld.WarmData}. */
+    public static PendingRestore beginRestore(Path path, int minY, int height, long idStoreGeneration, long currentDiskEpoch,
+            IdPalette palette) {
         if (!Files.isRegularFile(path)) return null;
-        try (var zstd = new ZstdInputStream(new BufferedInputStream(Files.newInputStream(path), 262144));
-             var in = new DataInputStream(new BufferedInputStream(zstd, 262144))) {
-            if (in.readInt() != MAGIC || in.readInt() != VERSION) return null;
-            if (in.readLong() != idStoreGeneration) return null;
-            long savedDiskEpoch = in.readLong();
-            if (currentDiskEpoch != savedDiskEpoch) return null;
-            if (in.readInt() != minY || in.readInt() != height) return null;
-            long insertCount = in.readLong();
-
-            int sc = in.readInt();
-            if (sc < 0 || sc > 1_000_000) return null;
-            for (int i = 0; i < sc; i++) if (palette.state(readString(in)) != i) return null;
-            int bc = in.readInt();
-            if (bc < 0 || bc > 100_000) return null;
-            for (int i = 0; i < bc; i++) if (palette.biome(readString(in)) != i) return null;
-
-            WorldFactsStorage.WarmState factsState = null;
-            if (in.readBoolean()) {
-                long ep = in.readLong();
-                long diskEp = in.readLong();
-                long cs = in.readLong();
-                long cc = in.readLong();
-                long[] rev = readLongs(in);
-                long[] air = readLongs(in);
-                long[] stamps = readLongs(in);
-                long[] hashes = readLongs(in);
-                factsState = new WorldFactsStorage.WarmState(ep, diskEp, cs, cc, rev, air, stamps, hashes);
+        try (var raw = Files.newInputStream(path)) {
+            byte[] hdr = raw.readNBytes(8);
+            if (hdr.length < 8) return null;
+            ByteBuffer hb = ByteBuffer.wrap(hdr);
+            int fileMagic = hb.getInt();
+            if (fileMagic != FILE_MAGIC_V3) {
+                raw.close();
+                var legacy = readLegacyV2(path, minY, height, idStoreGeneration, currentDiskEpoch, palette);
+                return legacy == null ? null : new PendingRestore(path, -1L, legacy.insertCount(), legacy.factsState(), legacy.worldData());
             }
-
-            int nc = in.readInt();
-            if (nc < 0) return null;
-            var noise = new ArrayList<IdWorld.NoiseEntry>(nc);
-            byte[] nbuf = new byte[256];
-            ByteBuffer nhdr = ByteBuffer.wrap(nbuf, 0, 13);
-            for (int i = 0; i < nc; i++) {
-                in.readFully(nbuf, 0, 13);
-                nhdr.position(0);
-                int x = nhdr.getInt(), y = nhdr.getInt(), z = nhdr.getInt();
-                int len = nhdr.get() & 255;
-                if (len != 1 && len != 64) return null;
-                in.readFully(nbuf, 0, len * 4);
-                int[] arr = new int[len];
-                if (len == 1) {
-                    arr[0] = ((nbuf[0] & 255) << 24) | ((nbuf[1] & 255) << 16) | ((nbuf[2] & 255) << 8) | (nbuf[3] & 255);
-                } else {
-                    ByteBuffer.wrap(nbuf, 0, 256).asIntBuffer().get(arr);
-                }
-                noise.add(new IdWorld.NoiseEntry(new LodNodeKey(0, x, y, z), arr));
+            int prefixLen = hb.getInt();
+            if (prefixLen <= 0 || prefixLen > 64 * 1024 * 1024) return null;
+            byte[] prefixCompressed = raw.readNBytes(prefixLen);
+            if (prefixCompressed.length != prefixLen) return null;
+            try (var zstd = new ZstdInputStream(new ByteArrayInputStream(prefixCompressed));
+                 var in = new DataInputStream(new BufferedInputStream(zstd, 16384))) {
+                if (in.readInt() != MAGIC || in.readInt() != VERSION_V3) return null;
+                var header = readValidatedHeaderAndFacts(in, minY, height, idStoreGeneration, currentDiskEpoch, palette);
+                if (header == null) return null;
+                return new PendingRestore(path, 8L + prefixLen, header.insertCount(), header.factsState(), null);
             }
-
-            var solid = readNodes(in);
-            var fluid = readNodes(in);
-
-            int dc = in.readInt();
-            if (dc < 0) return null;
-            var drops = new ArrayList<IdWorld.DropEntry>(dc);
-            for (int i = 0; i < dc; i++) {
-                int lvl = in.readUnsignedByte();
-                int x = in.readInt(), y = in.readInt(), z = in.readInt();
-                int len = in.readInt();
-                if (len < 0 || len > 16384) return null;
-                byte[] d = in.readNBytes(len);
-                if (d.length != len) return null;
-                drops.add(new IdWorld.DropEntry(new LodNodeKey(lvl, x, y, z), d));
-            }
-            return new Loaded(insertCount, new IdWorld.WarmData(noise, solid, fluid, drops), factsState);
         } catch (IOException | RuntimeException corrupt) {
             return null;
         }
+    }
+
+    public static Loaded readIfValid(Path path, int minY, int height, long idStoreGeneration, long currentDiskEpoch,
+            IdPalette palette) {
+        var pending = beginRestore(path, minY, height, idStoreGeneration, currentDiskEpoch, palette);
+        if (pending == null) return null;
+        try {
+            return new Loaded(pending.insertCount(), pending.loadWorldData(), pending.factsState());
+        } catch (IOException | RuntimeException corrupt) {
+            return null;
+        }
+    }
+
+    private record HeaderPrefix(long insertCount, WorldFactsStorage.WarmState factsState) {}
+
+    private static HeaderPrefix readValidatedHeaderAndFacts(DataInputStream in, int minY, int height,
+            long idStoreGeneration, long currentDiskEpoch, IdPalette palette) throws IOException {
+        if (in.readLong() != idStoreGeneration) return null;
+        long savedDiskEpoch = in.readLong();
+        if (currentDiskEpoch != savedDiskEpoch) return null;
+        if (in.readInt() != minY || in.readInt() != height) return null;
+        long insertCount = in.readLong();
+
+        int sc = in.readInt();
+        if (sc < 0 || sc > 1_000_000) return null;
+        for (int i = 0; i < sc; i++) if (palette.state(readString(in)) != i) return null;
+        int bc = in.readInt();
+        if (bc < 0 || bc > 100_000) return null;
+        for (int i = 0; i < bc; i++) if (palette.biome(readString(in)) != i) return null;
+
+        WorldFactsStorage.WarmState factsState = null;
+        if (in.readBoolean()) {
+            long ep = in.readLong();
+            long diskEp = in.readLong();
+            long cs = in.readLong();
+            long cc = in.readLong();
+            long[] rev = readLongs(in);
+            long[] air = readLongs(in);
+            long[] stamps = readLongs(in);
+            long[] hashes = readLongs(in);
+            factsState = new WorldFactsStorage.WarmState(ep, diskEp, cs, cc, rev, air, stamps, hashes);
+        }
+        return new HeaderPrefix(insertCount, factsState);
+    }
+
+    private static Loaded readLegacyV2(Path path, int minY, int height, long idStoreGeneration, long currentDiskEpoch,
+            IdPalette palette) {
+        try (var zstd = new ZstdInputStream(new BufferedInputStream(Files.newInputStream(path), 262144));
+             var in = new DataInputStream(new BufferedInputStream(zstd, 262144))) {
+            if (in.readInt() != MAGIC || in.readInt() != VERSION_V2) return null;
+            var header = readValidatedHeaderAndFacts(in, minY, height, idStoreGeneration, currentDiskEpoch, palette);
+            if (header == null) return null;
+            return new Loaded(header.insertCount(), readWorldData(in), header.factsState());
+        } catch (IOException | RuntimeException corrupt) {
+            return null;
+        }
+    }
+
+    private static void writeWorldData(DataOutputStream out, IdWorld.WarmData worldData) throws IOException {
+        out.writeInt(worldData.noiseBiomes().size());
+        ByteBuffer nbuf = ByteBuffer.allocate(13 + 64 * 4);
+        for (var e : worldData.noiseBiomes()) {
+            int[] n = e.noise();
+            int bytesNeeded = 13 + n.length * 4;
+            if (nbuf.capacity() < bytesNeeded) nbuf = ByteBuffer.allocate(bytesNeeded);
+            nbuf.clear();
+            nbuf.putInt(e.key().x()).putInt(e.key().y()).putInt(e.key().z()).put((byte) n.length);
+            for (int v : n) nbuf.putInt(v);
+            out.write(nbuf.array(), 0, bytesNeeded);
+        }
+
+        writeNodes(out, worldData.solidNodes());
+        writeNodes(out, worldData.fluidNodes());
+
+        out.writeInt(worldData.fluidDrops().size());
+        ByteBuffer dropHdr = ByteBuffer.allocate(17);
+        for (var d : worldData.fluidDrops()) {
+            dropHdr.clear();
+            dropHdr.put((byte) d.key().level()).putInt(d.key().x()).putInt(d.key().y()).putInt(d.key().z())
+                   .putInt(d.drops().length);
+            out.write(dropHdr.array(), 0, 17);
+            out.write(d.drops());
+        }
+    }
+
+    private static IdWorld.WarmData readWorldData(DataInputStream in) throws IOException {
+        int nc = in.readInt();
+        if (nc < 0) throw new IOException("Negative warm noise count");
+        var noise = new ArrayList<IdWorld.NoiseEntry>(nc);
+        byte[] nbuf = new byte[256];
+        ByteBuffer nhdr = ByteBuffer.wrap(nbuf, 0, 13);
+        ByteBuffer nints = ByteBuffer.wrap(nbuf, 0, 256);
+        var nintView = nints.asIntBuffer();
+        for (int i = 0; i < nc; i++) {
+            in.readFully(nbuf, 0, 13);
+            nhdr.position(0);
+            int x = nhdr.getInt(), y = nhdr.getInt(), z = nhdr.getInt();
+            int len = nhdr.get() & 255;
+            if (len != 1 && len != 64) throw new IOException("Invalid warm noise length");
+            in.readFully(nbuf, 0, len * 4);
+            int[] arr = new int[len];
+            if (len == 1) {
+                arr[0] = ((nbuf[0] & 255) << 24) | ((nbuf[1] & 255) << 16) | ((nbuf[2] & 255) << 8) | (nbuf[3] & 255);
+            } else {
+                nintView.position(0).limit(len);
+                nintView.get(arr);
+            }
+            noise.add(new IdWorld.NoiseEntry(new LodNodeKey(0, x, y, z), arr));
+        }
+
+        var solid = readNodes(in);
+        var fluid = readNodes(in);
+
+        int dc = in.readInt();
+        if (dc < 0) throw new IOException("Negative warm drop count");
+        var drops = new ArrayList<IdWorld.DropEntry>(dc);
+        byte[] dhdr = new byte[17];
+        ByteBuffer dhb = ByteBuffer.wrap(dhdr);
+        for (int i = 0; i < dc; i++) {
+            in.readFully(dhdr, 0, 17);
+            dhb.position(0);
+            int lvl = dhb.get() & 255;
+            int x = dhb.getInt(), y = dhb.getInt(), z = dhb.getInt();
+            int len = dhb.getInt();
+            if (len < 0 || len > 16384) throw new IOException("Invalid warm drop length");
+            byte[] d = in.readNBytes(len);
+            if (d.length != len) throw new IOException("Truncated warm drop");
+            drops.add(new IdWorld.DropEntry(new LodNodeKey(lvl, x, y, z), d));
+        }
+        return new IdWorld.WarmData(noise, solid, fluid, drops);
     }
 
     private static void writeNodes(DataOutputStream out, List<IdWorld.NodeEntry> nodes) throws IOException {
@@ -206,6 +323,7 @@ public final class IdWorldWarmSnapshot {
         byte[] hdr = new byte[17];
         ByteBuffer hb = ByteBuffer.wrap(hdr);
         byte[] scratch = new byte[16384];
+        ByteBuffer sb = ByteBuffer.wrap(scratch);
         for (int i = 0; i < count; i++) {
             in.readFully(hdr, 0, 17);
             hb.position(0);
@@ -213,9 +331,13 @@ public final class IdWorldWarmSnapshot {
             int x = hb.getInt(), y = hb.getInt(), z = hb.getInt();
             int len = hb.getInt();
             if (len < 8 || len > 1024 * 1024) throw new IOException("Invalid warm node byte length");
-            if (len > scratch.length) scratch = new byte[len];
+            if (len > scratch.length) {
+                scratch = new byte[len];
+                sb = ByteBuffer.wrap(scratch);
+            }
             in.readFully(scratch, 0, len);
-            list.add(new IdWorld.NodeEntry(new LodNodeKey(lvl, x, y, z), IdNode.read(ByteBuffer.wrap(scratch, 0, len))));
+            sb.position(0).limit(len);
+            list.add(new IdWorld.NodeEntry(new LodNodeKey(lvl, x, y, z), IdNode.read(sb)));
         }
         return list;
     }
@@ -254,11 +376,14 @@ public final class IdWorldWarmSnapshot {
         if (len < 0) throw new IOException("Negative warm table");
         long[] arr = new long[len];
         byte[] chunk = new byte[Math.min(len, 8192) * 8];
+        ByteBuffer buf = ByteBuffer.wrap(chunk);
+        var lview = buf.asLongBuffer();
         int off = 0;
         while (off < len) {
             int batch = Math.min(8192, len - off);
             in.readFully(chunk, 0, batch * 8);
-            ByteBuffer.wrap(chunk, 0, batch * 8).asLongBuffer().get(arr, off, batch);
+            lview.position(0).limit(batch);
+            lview.get(arr, off, batch);
             off += batch;
         }
         return arr;

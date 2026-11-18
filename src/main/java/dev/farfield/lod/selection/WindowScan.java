@@ -1,6 +1,7 @@
 package dev.farfield.lod.selection;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import java.util.List;
 import java.util.function.IntConsumer;
 import java.util.stream.IntStream;
 
@@ -34,6 +35,33 @@ public final class WindowScan {
         var bounds=new NodeWindowBounds();int count=0;
         for(int i=chunk*CHUNK,end=Math.min(size,i+CHUNK);i<end;i++){
             var key=(LodNodeKey)keys[i];if(key==null)continue;if(window.includes(key))bounds.add(key);else{outside[i]=true;count++;}
+        }
+        parts[chunk]=bounds;counts[chunk]=count;
+    }
+    /** Scans packed 64-bit tokens without allocating or dereferencing an {@code Object[]}, returning outside tokens. */
+    public static long[] splitPacked(long[] tokens,List<LodNodeKey> overflowSlots,int size,StreamingWindow window,NodeWindowBounds bounds){
+        if(size<=0)return new long[0];
+        int chunks=(size+CHUNK-1)/CHUNK;var parts=new NodeWindowBounds[chunks];var counts=new int[chunks];var outside=new boolean[size];
+        run(chunks,size>=PARALLEL_MIN,c->scanPacked(tokens,overflowSlots,size,window,outside,parts,counts,c));
+        int total=0;for(int c=0;c<chunks;c++){bounds.merge(parts[c]);total+=counts[c];}
+        if(total==0)return new long[0];
+        var stale=new long[total];
+        for(int i=0,o=0;i<size;i++)if(outside[i])stale[o++]=tokens[i];
+        return stale;
+    }
+    private static void scanPacked(long[] tokens,List<LodNodeKey> overflowSlots,int size,StreamingWindow window,
+                                   boolean[] outside,NodeWindowBounds[] parts,int[] counts,int chunk){
+        var bounds=new NodeWindowBounds();int count=0;
+        for(int i=chunk*CHUNK,end=Math.min(size,i+CHUNK);i<end;i++){
+            long token=tokens[i];
+            if(token==PackedNodePriorityHeap.EMPTY_SLOT)continue;
+            if(PackedNodePriorityHeap.isOverflowToken(token)){
+                var key=overflowSlots.get((int)token);
+                if(window.includes(key))bounds.add(key);else{outside[i]=true;count++;}
+            }else{
+                int level=LodNodeKey.unpackLevel(token),x=LodNodeKey.unpackX(token),y=LodNodeKey.unpackY(token),z=LodNodeKey.unpackZ(token);
+                if(window.includes(level,x,y,z))bounds.add(level,x,y,z);else{outside[i]=true;count++;}
+            }
         }
         parts[chunk]=bounds;counts[chunk]=count;
     }

@@ -52,7 +52,7 @@ public final class IdWorld {
     private LinkedHashMap<LodNodeKey,Section> unpackedLevelZero;
     private HashMap<LodNodeKey,Long> unpackedLevelZeroHashes;
     private final Channel[] channels={new Channel(IdPalette.SOLID),new Channel(IdPalette.FLUID)};
-    private final Map<LodNodeKey,int[]> noiseBiomes=new ConcurrentHashMap<>();
+    private final Map<LodNodeKey,int[]> noiseBiomes=new ConcurrentHashMap<>(16384);
     /** Ancestors whose solid or fluid channel changed since the last {@link #drainChanged}, in first-change order. */
     private final java.util.LinkedHashSet<LodNodeKey> changedAncestors=new java.util.LinkedHashSet<>();
     private volatile boolean hasChangedAncestors;
