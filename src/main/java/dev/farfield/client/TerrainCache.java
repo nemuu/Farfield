@@ -2537,8 +2537,7 @@ final class TerrainCache {
     }
     private static final long ID_FILL_BUDGET_NANOS=Long.getLong("farfield.idFillBudgetMicros",4000L)*1000L;
     private static final long ID_PATH_LEVEL_ZERO_BYTES=Long.getLong("farfield.idPathLevelZeroMiB",0L)*1024*1024;
-    private static final int ID_HOT_NODES=Math.max(8,Integer.getInteger("farfield.idHotNodes",
-            Boolean.getBoolean("farfield.server.localFastStream")?4096:2048));
+    private static final int ID_HOT_NODES=Math.max(8,Integer.getInteger("farfield.idHotNodes",2048));
     /**
      * ID world inserts run on one lane thread in commit order, so the owner (the intake's serial stage) only queues them
      * (farfield.idInsertLane, default on). Up to ID_LANE_LIMIT sections wait; past that the owner inserts directly, which
@@ -7214,8 +7213,9 @@ final class TerrainCache {
             this.nativeSky=level.dimensionType().hasSkyLight();this.nativeJournal=new dev.farfield.client.facts.NativeCaptureJournal(facts.directory().getParent());this.lease=lease;this.worldLease=worldLease;this.facts=facts;if(dev.farfield.lod.ids.IdSource.ENABLED)facts.changedCells(this::changedCells);this.geometry=new GeometryPageStore(facts.database(),resourceSignature);this.derived=derived;this.rebaker=new TerrainRebaker(level);
             if(ID_COARSE&&idWorld!=null){
                 idCoarse=key->{
-                    var snap=idWorld.nodesAroundForCoarse(key);
-                    byte[] drops=snap[7]!=null&&!snap[7].onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE)?idWorld.fluidDrops(key):null;
+                    var coarse=idWorld.coarseInputs(key);
+                    var snap=coarse.nodes();
+                    byte[] drops=coarse.fluidDrops();
                     var cache=ID_QUART_CACHE.get();
                     cache.begin(idWorld);
                     try{
