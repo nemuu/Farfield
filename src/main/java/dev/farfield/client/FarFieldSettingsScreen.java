@@ -237,7 +237,10 @@ public final class FarFieldSettingsScreen extends Screen {
 
         @Override protected void init() {
             int panel = Math.min(316, width - 16), gap = 6;
-            int x = (width - panel) / 2, y = Math.max(22, (height - 196) / 2);
+            var groupOptions = PipelineOptions.OPTIONS.stream().filter(o -> o.group().equals(currentGroup)).toList();
+            int rows = Math.max(4, (groupOptions.size() + 1) >> 1);
+            int totalH = 26 + rows * 22 + 8 + 44;
+            int x = (width - panel) / 2, y = Math.max(22, (height - totalH) / 2);
             int tabW = (panel - gap * 2) / 3;
             for (int i = 0; i < GROUPS.size(); i++) {
                 String g = GROUPS.get(i);
@@ -250,7 +253,6 @@ public final class FarFieldSettingsScreen extends Screen {
                 addRenderableWidget(tab);
             }
 
-            var groupOptions = PipelineOptions.OPTIONS.stream().filter(o -> o.group().equals(currentGroup)).toList();
             int half = (panel - gap) / 2;
             int startY = y + 26;
             for (int i = 0; i < groupOptions.size(); i++) {
@@ -269,7 +271,7 @@ public final class FarFieldSettingsScreen extends Screen {
                 addRenderableWidget(btn);
             }
 
-            int bottomY = y + 122;
+            int bottomY = startY + rows * 22 + 8;
             addRenderableWidget(Button.builder(Component.translatable("farfield.pipeline.preset_fast"), b -> {
                 draft.putAll(PipelineOptions.recommendedMap());
                 rebuildWidgets();

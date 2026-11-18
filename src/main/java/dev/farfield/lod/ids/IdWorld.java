@@ -56,6 +56,7 @@ public final class IdWorld {
     /** Ancestors whose solid or fluid channel changed since the last {@link #drainChanged}, in first-change order. */
     private final java.util.LinkedHashSet<LodNodeKey> changedAncestors=new java.util.LinkedHashSet<>();
     private volatile boolean hasChangedAncestors;
+    private volatile boolean reportOnlyChangedAncestors;
     private long levelZeroBytes;
     private final LongAdder inserts=new LongAdder(),unchanged=new LongAdder(),parentUpdates=new LongAdder(),evicted=new LongAdder(),insertNanos=new LongAdder(),
             parentNanos=new LongAdder(),hotNanos=new LongAdder();
@@ -377,8 +378,10 @@ public final class IdWorld {
         for(var entry:batch){
             var key=entry.key();long packed=entry.packed();var node=entry.node();int[] cells=entry.cells();var section=entry.section();
             inserts.increment();
-            noiseBiomes.put(key,entry.noise());
-            if(!entry.knownChanged()){
+            int[] prevNoise=noiseBiomes.put(key,entry.noise());
+            boolean hadSection=prevNoise!=null;
+            boolean noiseChanged=hadSection&&!Arrays.equals(prevNoise,entry.noise());
+            if(!entry.knownChanged()&&!noiseChanged){
                 if(packed!=LodNodeKey.UNPACKED){
                     long previousHash=levelZeroHashes.get(packed);
                     if(previousHash!=0L&&previousHash==entry.hash()){
@@ -405,7 +408,9 @@ public final class IdWorld {
                 }
                 levelZeroBytes+=section.bytes();
             }else evicted.increment();
-            if(!silent){var ancestor=key;for(int level=1;level<=TOP;level++){ancestor=ancestor.parent();changedAncestors.add(ancestor);}hasChangedAncestors=true;}
+            if(!silent&&(!reportOnlyChangedAncestors||!hadSection||noiseChanged)){
+                var ancestor=key;for(int level=1;level<=TOP;level++){ancestor=ancestor.parent();changedAncestors.add(ancestor);}hasChangedAncestors=true;
+            }
             if(packed!=LodNodeKey.UNPACKED)activeL0.put(packed,entry.summary());
             else{if(unpackedActive==null)unpackedActive=new ArrayList<>(2);unpackedActive.add(entry.summary());}
         }
@@ -1261,6 +1266,8 @@ public final class IdWorld {
             if(solid.unpackedHot!=null)for(var key:solid.unpackedHot.keySet())if(key.level()>0&&(solid.unpackedAncestors==null||!solid.unpackedAncestors.containsKey(key))&&filter.test(key)&&completeLocked(key,LodNodeKey.UNPACKED,minY,height))coarseOut.add(key);
         }finally{lock.unlock();}
     }
+    /** When true (idFactsLite + idCoarseOnDemand), updates to existing sections only report ancestors whose voxels/drops or biomes changed. */
+    public void setReportOnlyChangedAncestors(boolean enabled){this.reportOnlyChangedAncestors=enabled;}
     public boolean hasChanged(){return hasChangedAncestors;}
     public long insertCount(){return inserts.sum();}
     /** Ancestors changed since the last call (each once), and forgets them. */

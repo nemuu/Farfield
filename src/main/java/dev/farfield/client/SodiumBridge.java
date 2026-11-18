@@ -105,6 +105,28 @@ public final class SodiumBridge {
         return readinessSnapshot(level).readySectionMasks(chunkX, chunkZ, minSectionY);
     }
 
+    private static final boolean SODIUM_YIELD = !"false".equalsIgnoreCase(System.getProperty("farfield.sodiumYield", "true"));
+
+    /** Best-effort count of Sodium chunk builder threads currently active or needed for queued jobs. */
+    public static int busyBuilderThreads() {
+        if (!SODIUM_YIELD) return 0;
+        try {
+            var renderer = SodiumWorldRenderer.instanceNullable();
+            if (!(renderer instanceof dev.farfield.mixin.SodiumWorldRendererAccessor accessor)) return 0;
+            var manager = accessor.farfield$renderSectionManager();
+            if (manager == null) return 0;
+            var builder = manager.getBuilder();
+            if (builder == null) return 0;
+            int busy = builder.getBusyThreadCount();
+            if (busy == 0 && !builder.isBuildQueueEmpty()) {
+                return Math.max(0, Math.min(builder.getTotalThreadCount(), Math.max(1, builder.getScheduledJobCount())));
+            }
+            return Math.max(0, busy);
+        } catch (RuntimeException | LinkageError ignored) {
+            return 0;
+        }
+    }
+
     /** Capture camera, fog and Sodium state once per render preparation. */
     public static ReadinessSnapshot readinessSnapshot(ClientLevel level) {
         var client = Minecraft.getInstance();

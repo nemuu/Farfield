@@ -367,6 +367,8 @@
   "farfield.pipeline.dbFastMeta.tooltip": "使用内存快速元数据索引加速节点戳与修订查询，减少 RocksDB 点读开销。",
   "farfield.pipeline.idCoarseFast": "快速粗层查表",
   "farfield.pipeline.idCoarseFast.tooltip": "粗层 ID 节点复用按调色板索引的外观与群系染色缓存表，避免逐体素哈希查找。",
+  "farfield.pipeline.sodiumBorrow": "借用 Sodium 线程",
+  "farfield.pipeline.sodiumBorrow.tooltip": "允许空闲的 Sodium 区块构建线程协作执行 FarField 短网格/地形任务并缩减专用工人数；Sodium 自身有原版区块任务时绝对优先退回。",
   "farfield.pipeline.fastAppearance": "四分格快速外观",
   "farfield.pipeline.fastAppearance.tooltip": "按四分格群系计算方块染色，跳过 5×5 原版混合以加速烘焙与网格化。",
   "farfield.pipeline.idFastSingleTint": "单次采样染色",

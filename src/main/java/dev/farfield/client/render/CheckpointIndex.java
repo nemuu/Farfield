@@ -14,7 +14,7 @@ public final class CheckpointIndex {
     private final ObjectOpenHashSet<LodNodeKey> present=new ObjectOpenHashSet<>();
     private static final class Material {final String value;int references;Material(String value){this.value=value;}}
     private final Map<String,Material> materials=new HashMap<>();
-    private long bytes,skipped;
+    private long bytes,skipped,revision,membershipRevision;
     private static long references(Source source){return 160L+source.materials().size()*8L;}
     private static long stringBytes(String value){return 160L+value.length()*2L;}
     public void put(RenderTile tile) {
@@ -25,7 +25,8 @@ public final class CheckpointIndex {
         var unseen=new HashSet<String>();
         for(String value:raw.materials())if(!materials.containsKey(value)&&unseen.add(value))cost+=stringBytes(value);
         if(cost>MAX_BYTES-(bytes-previous)){remove(tile.key());skipped++;return;}
-        remove(tile.key());
+        boolean wasPresent=old!=null;
+        removeInternal(tile.key(),false);
         var canonical=new ArrayList<String>(raw.materials().size());
         for(String value:raw.materials()){
             var material=materials.get(value);
@@ -33,15 +34,22 @@ public final class CheckpointIndex {
             material.references++;canonical.add(material.value);
         }
         var next=new Source(raw.stamp(),canonical);entries=entries.with(tile.key(),next);present.add(tile.key());bytes+=references(next);
+        revision++;
+        if(!wasPresent)membershipRevision++;
     }
-    public void remove(LodNodeKey key){
+    public void remove(LodNodeKey key){removeInternal(key,true);}
+    private void removeInternal(LodNodeKey key,boolean countMembership){
         if(!present.remove(key))return;
         var old=entries.get(key);if(old!=null){
         bytes-=references(old);entries=entries.without(key);
         for(String value:old.materials()){var material=materials.get(value);if(--material.references==0){materials.remove(value);bytes-=stringBytes(value);}}
+        revision++;
+        if(countMembership)membershipRevision++;
     }}
     public Snapshot snapshot(){return new Snapshot(entries,bytes);}
     public long bytes(){return bytes;}
     public long skipped(){return skipped;}
-    public void clear(){entries=SceneMap.empty();present.clear();materials.clear();bytes=skipped=0;}
+    public long revision(){return revision;}
+    public long membershipRevision(){return membershipRevision;}
+    public void clear(){entries=SceneMap.empty();present.clear();materials.clear();bytes=skipped=0;revision++;membershipRevision++;}
 }

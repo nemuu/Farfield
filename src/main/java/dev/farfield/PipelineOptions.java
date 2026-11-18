@@ -35,6 +35,7 @@ public final class PipelineOptions {
             new Option("farfield.idOnlyStorage", false, true, "client"),
             new Option("farfield.dbFastMeta", false, true, "client"),
             new Option("farfield.idCoarseFast", true, true, "client"),
+            new Option("farfield.sodiumBorrow", false, true, "client"),
             // Appearance and meshing.
             new Option("farfield.fastAppearance", true, true, "appearance"),
             new Option("farfield.idFastSingleTint", false, false, "appearance"),

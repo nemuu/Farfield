@@ -172,6 +172,8 @@ final class TerrainCache {
     private final dev.farfield.client.cache.CheckpointWriteback checkpointWrites=new dev.farfield.client.cache.CheckpointWriteback(
             error->FarField.LOGGER.warn("Cannot save FarField working set directory",error));
     private long nextCheckpointTick,sessionStartTick;
+    private long lastCheckpointIndexRevision=-1L,lastCheckpointMembershipRevision=-1L,lastCheckpointIdInserts=-1L,lastCheckpointTick=Long.MIN_VALUE;
+    private StreamingWindow lastCheckpointWindow;
     private boolean checkpointQueued;
     /** Size and window of the working set this session restored; a partial reload must not replace it. */
     private int restoredCheckpointNodes;private StreamingWindow restoredCheckpointWindow;
@@ -552,6 +554,7 @@ final class TerrainCache {
         }
         var previousMemory=memoryPressure.snapshot();
         memoryPressure.update(System.nanoTime(),config.maxCpuMemoryMiB()*1048576L,mc.getSingleplayerServer()!=null,residentBytes,checkpointIndex.bytes());
+        TerrainWorkExecutor.setSodiumBusyThreads(SodiumBridge.busyBuilderThreads());
         var nextMemory=memoryPressure.snapshot();
         if(previousMemory.effective()!=nextMemory.effective()||!previousMemory.reason().equals(nextMemory.reason()))
             FarField.LOGGER.info("FarField memory admission: reason={}, heapMaxMiB={}, requestedMiB={}, effectiveMiB={}, afterGcMiB={}",
@@ -642,10 +645,13 @@ final class TerrainCache {
             renderThreadNanos[2]+=System.nanoTime()-captureStarted;
         }
         if(ticks%20==0&&!maintenanceQueued)queueMaintenance();
+        pumpGpuDrivenL0Refreshes();
         if(ticks>=nextCheckpointTick&&!checkpointQueued&&!CACHE_REPLAY&&GeometryPageStore.enabled()){
             if((ticks-sessionStartTick)<900&&session!=null&&!session.idWarmRestored
                     &&(session.nativeCapture.stats().pending()>0||session.idLanePending.get()>0||!pendingRebakes.isEmpty())){
                 nextCheckpointTick=ticks+100;
+            }else if(shouldSkipPeriodicCheckpoint(session)){
+                nextCheckpointTick=ticks+600;
             }else{
                 nextCheckpointTick=ticks+600;
                 queueWorkingSetCheckpoint(session,false);
@@ -1813,9 +1819,11 @@ final class TerrainCache {
             retiredSessions.add(previous);
         }
         session = next;recentlyRendered=Set.of();geometryWorkingSet=Set.of();
-        memoryPressure.reset();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
+        memoryPressure.reset();TerrainWorkExecutor.resetSodiumYield();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
         rebuildSourceChecks.clear();rebuildSourceCheckAfter.clear();rebuildDemandNodes=Set.of();
         sessionStartTick=ticks;nextCheckpointTick=ticks+600;checkpointQueued=false;
+        lastCheckpointIndexRevision=-1L;lastCheckpointMembershipRevision=-1L;lastCheckpointIdInserts=-1L;lastCheckpointTick=Long.MIN_VALUE;lastCheckpointWindow=null;
+        idL0Dirty.clear();idL0LastRefreshed.clear();
         window=null;diskPriority=null;windowEpoch++;windowCatchUp=0;staleDiskKeys=null;factsReordering=false;metadataOmitted=indexRegions=indexTotalRegions=0;
         hotSnapshotRoute="pending";hotSnapshotMissing=0;restoredCheckpointNodes=0;restoredCheckpointWindow=null;
         hotLoading=false;hotLoadingUntilTick=hotBackgroundResumeTick=hotRestoreDeadlineTick=0;
@@ -2326,16 +2334,23 @@ final class TerrainCache {
     private static final boolean ID_STORE_WINDOW_PROBE=Boolean.getBoolean("farfield.idStoreWindowProbe");
     private static final int ID_PREP_THREADS=Math.clamp(Integer.getInteger("farfield.idPrepThreads",
             Math.max(2,Math.min(4,Runtime.getRuntime().availableProcessors()/2))),1,8);
-    private static final java.util.concurrent.ExecutorService ID_PREP_POOL=java.util.concurrent.Executors.newFixedThreadPool(ID_PREP_THREADS,new ThreadFactory(){
-        private int next;
-        @Override public Thread newThread(Runnable task){var t=new Thread(task,"FarField ID prep-"+(++next));t.setDaemon(true);t.setPriority(Thread.NORM_PRIORITY-1);return t;}
-    });
+    private static final java.util.concurrent.ThreadPoolExecutor ID_PREP_POOL=idPrepExecutor();
+    private static java.util.concurrent.ThreadPoolExecutor idPrepExecutor(){
+        var pool=new java.util.concurrent.ThreadPoolExecutor(ID_PREP_THREADS,ID_PREP_THREADS,15L,TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(),new ThreadFactory(){
+            private int next;
+            @Override public Thread newThread(Runnable task){var t=new Thread(task,"FarField ID prep-"+(++next));t.setDaemon(true);t.setPriority(Thread.NORM_PRIORITY-1);return t;}
+        });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
     private static final java.util.concurrent.ExecutorService ID_LANE=java.util.concurrent.Executors.newSingleThreadExecutor(r->{
         var thread=new Thread(r,"FarField ID world");thread.setDaemon(true);thread.setPriority(Thread.NORM_PRIORITY-1);return thread;});
     private record IdInsertBatch(List<dev.farfield.lod.ids.IdSectionStore.PreparedPut> puts,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> batch){
         int count(){return puts!=null?puts.size():batch.size();}
     }
     private void insertIdSections(Session current,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> cores,Set<LodNodeKey> changed){
+        if(current.idWorld!=null)current.idWorld.setReportOnlyChangedAncestors(idFactsLiteActive(current));
         var batch=new ArrayList<dev.farfield.lod.facts.CoreSourceCodec.Encoded>();
         if(ID_STORE){
             // The ID store must hold every section facts holds (ID-only reads use only the store): unchanged cores the store
@@ -2412,6 +2427,10 @@ final class TerrainCache {
             if(next<=0)activeL0WatchColumns.remove(col);else activeL0WatchColumns.put(col,next);
         }
     }
+    private static final long ID_L0_REFRESH_COOLDOWN_NANOS=Long.getLong("farfield.idL0RefreshCooldownMillis",1500L)*1_000_000L;
+    private final Map<LodNodeKey,Long> idL0Dirty=new LinkedHashMap<>();
+    private final Map<LodNodeKey,Long> idL0LastRefreshed=new HashMap<>();
+
     private void refreshGpuDrivenNeighbors(List<LodNodeKey> stored,List<LodNodeKey> solid){
         if(!gpuDrivenActive())return;
         for(var key:solid){var self=resident.get(key);if(self!=null&&self.mesh().quadCount()==0)removeResident(key);}
@@ -2430,11 +2449,44 @@ final class TerrainCache {
             }
         }
         if(touched==null)return;
+        long now=System.nanoTime();
         int limit=gpuRequestLimit();
         for(var key:touched){
+            Long last=idL0LastRefreshed.get(key);
+            if(ID_L0_REFRESH_COOLDOWN_NANOS>0&&last!=null&&now-last<ID_L0_REFRESH_COOLDOWN_NANOS){
+                idL0Dirty.putIfAbsent(key,now);
+                continue;
+            }
+            idL0Dirty.remove(key);
+            idL0LastRefreshed.put(key,now);
             if(gpuRequests.contains(key)||(gpuRequests.size()<limit&&gpuRequests.add(key))){
                 refreshingResidents.add(key);
             }
+        }
+    }
+
+    private void pumpGpuDrivenL0Refreshes(){
+        if(!gpuDrivenActive())return;
+        long now=System.nanoTime();
+        if(!idL0Dirty.isEmpty()){
+            int limit=gpuRequestLimit();
+            for(var it=idL0Dirty.entrySet().iterator();it.hasNext();){
+                var entry=it.next();
+                if(now-entry.getValue()<ID_L0_REFRESH_COOLDOWN_NANOS)break;
+                var key=entry.getKey();
+                it.remove();
+                var tile=resident.get(key);
+                boolean residentNonEmpty=tile!=null&&tile.mesh().quadCount()>0;
+                if(!residentNonEmpty&&!gpuOnlyResidentKeys.contains(key))continue;
+                idL0LastRefreshed.put(key,now);
+                if(gpuRequests.contains(key)||(gpuRequests.size()<limit&&gpuRequests.add(key))){
+                    refreshingResidents.add(key);
+                }
+            }
+        }
+        if(ticks%200==0&&!idL0LastRefreshed.isEmpty()){
+            long expiry=Math.max(ID_L0_REFRESH_COOLDOWN_NANOS*2,5_000_000_000L);
+            idL0LastRefreshed.values().removeIf(ts->now-ts>=expiry);
         }
     }
     /** farfield.idStore: one thread writing the ID section store, ahead of (and independent of) the ID world insert. */
@@ -6107,11 +6159,23 @@ final class TerrainCache {
     }
     /** farfield.skipWorkingSet (diagnostic, read per use): join without the saved working set and leave it unchanged. */
     private static boolean skipWorkingSet(){return Boolean.getBoolean("farfield.skipWorkingSet");}
+    private boolean shouldSkipPeriodicCheckpoint(Session current){
+        if(lastCheckpointIndexRevision<0||current==null)return false;
+        if(!Objects.equals(window,lastCheckpointWindow))return false;
+        long membershipDelta=Math.abs(checkpointIndex.membershipRevision()-lastCheckpointMembershipRevision);
+        long stampDelta=Math.abs(checkpointIndex.revision()-lastCheckpointIndexRevision);
+        long idDelta=current.idWorld==null?0L:Math.max(0L,current.idWorld.insertCount()-lastCheckpointIdInserts);
+        return (ticks-lastCheckpointTick)<2400L&&membershipDelta<32L&&stampDelta<1024L&&idDelta<2048L;
+    }
     private void queueWorkingSetCheckpoint(Session current,boolean retiring){
         if(skipWorkingSet())return;
         if(current==null||window==null||resident.isEmpty()||diskUsage.overBudget())return;
         var metadata=checkpointIndex.snapshot();var savedWindow=window;var recent=renderer.recentGeometryUse();var admitted=renderer.geometryWorkingSet();
         if(metadata.entries().isEmpty())return;
+        final long savedIdxRev=checkpointIndex.revision();
+        final long savedMemRev=checkpointIndex.membershipRevision();
+        final long savedIdIns=current.idWorld==null?0L:current.idWorld.insertCount();
+        final long savedTick=ticks;
         // Checkpoints are written from 10 s after join and at exit. Until this session has reloaded most of the set it
         // restored, writing would replace a good checkpoint with a partial one and the next join would start nearly cold.
         int keepAbove=checkpointShrinkGuard()&&sameCheckpointArea(savedWindow,restoredCheckpointWindow)?restoredCheckpointNodes:0;
@@ -6140,6 +6204,15 @@ final class TerrainCache {
                         try{HotTerrainSnapshot.writeRecent(current.directory,Long.parseLong(current.facts.revision()),current.storage.revision(),ready.window());}
                         catch(IOException error){FarField.LOGGER.warn("Cannot save recent working set pointer",error);}
                         saveIdWorldWarm(current,retiring);
+                        complete(()->{
+                            if(session==current){
+                                lastCheckpointIndexRevision=savedIdxRev;
+                                lastCheckpointMembershipRevision=savedMemRev;
+                                lastCheckpointIdInserts=savedIdIns;
+                                lastCheckpointTick=savedTick;
+                                lastCheckpointWindow=savedWindow;
+                            }
+                        });
                         FarField.LOGGER.info("FarField working set checkpoint saved: {} durable nodes, metadataBytes={}, retiring={}",ready.entries().size(),ready.retainedBytes(),retiring);
                     },ready->ready.entries().size()*10L>=keepAbove*9L,slice->{if(batchedStampChecks())prefetchStamps(current,slice);}));
                 handedOff=true;
@@ -6598,7 +6671,7 @@ final class TerrainCache {
                 if(noise==null)return -1;
                 return noise.length==1?noise[0]:noise[(qx&3)+(qz&3)*4+(qy&3)*16];
             }
-            void end(){stamp=0;}
+            void end(){stamp=0;boundSession=null;}
         }
         private static final ThreadLocal<QuartBiomeCache> ID_QUART_CACHE=ThreadLocal.withInitial(QuartBiomeCache::new);
         /** Zoomed biomes of the ID world, with the uniform-quart shortcut. */

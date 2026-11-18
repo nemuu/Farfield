@@ -367,6 +367,8 @@
   "farfield.pipeline.dbFastMeta.tooltip": "Use fast in-memory metadata indexing to accelerate node stamp and revision lookups.",
   "farfield.pipeline.idCoarseFast": "Fast Coarse Lookup",
   "farfield.pipeline.idCoarseFast.tooltip": "Use palette-indexed appearance and biome tint caches when building coarse ID bricks.",
+  "farfield.pipeline.sodiumBorrow": "Borrow Sodium Threads",
+  "farfield.pipeline.sodiumBorrow.tooltip": "Let idle Sodium chunk-builder threads cooperatively run short FarField mesh/terrain tasks and shrink dedicated workers while Sodium prioritizes vanilla chunks.",
   "farfield.pipeline.fastAppearance": "Fast Quart Appearance",
   "farfield.pipeline.fastAppearance.tooltip": "Sample biome tints at quart-cell resolution instead of 5×5 vanilla blending.",
   "farfield.pipeline.idFastSingleTint": "Single-Sample Tint",

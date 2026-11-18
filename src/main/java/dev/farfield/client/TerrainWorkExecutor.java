@@ -6,6 +6,7 @@ import static dev.farfield.client.BoundedCpuExecutor.Kind.*;
 
 /** Shared bounded CPU services. No queued work ever executes on the submitting thread. */
 public final class TerrainWorkExecutor {
+    static { dev.farfield.PipelineOptions.apply(); }
     private static final int PROJECTION_WORKERS=Math.clamp(Runtime.getRuntime().availableProcessors()/2,2,8);
     private static final int WORKERS=Math.clamp(Integer.getInteger("farfield.buildWorkers",Runtime.getRuntime().availableProcessors()-2),2,PROJECTION_WORKERS+4);
     /**
@@ -26,9 +27,11 @@ public final class TerrainWorkExecutor {
      * The renderer's byte lease still bounds expansion memory.
      */
     public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
+    private static final int DEFAULT_MESH_WORKERS=Boolean.getBoolean("farfield.sodiumBorrow")?Math.clamp(WORKERS*2/3,4,WORKERS):3;
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
-            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",3),1,WORKERS),2},
+            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",DEFAULT_MESH_WORKERS),1,WORKERS),2},
             new int[]{64,32,64,Math.max(8,ENCODE_IN_FLIGHT)},250_000_000L);
+    static { SodiumBorrowBridge.attachPool(POOL); }
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}
     public static boolean tryExecute(Runnable task){return POOL.tryExecute(TERRAIN,1,task);}
@@ -50,7 +53,53 @@ public final class TerrainWorkExecutor {
     public static int remainingCapacity(){return POOL.remaining(TERRAIN);}
     public static long oldestQueuedNanos(){return POOL.oldestQueuedNanos();}
     public static int workers(){return WORKERS;}
-    public static void setPressure(boolean pressured){POOL.setActiveLimit(pressured?Math.max(2,WORKERS/2):WORKERS);}
+    private static final long SODIUM_RESTORE_HOLD_NANOS=500_000_000L;
+    private static final Object LIMIT_LOCK=new Object();
+    private static boolean memoryPressured;
+    private static int sodiumBusyThreads;
+    private static int currentActiveLimit=WORKERS;
+    private static long lastSodiumBusyIncreaseNanos;
+
+    public static void setPressure(boolean pressured){
+        synchronized(LIMIT_LOCK){
+            if(memoryPressured==pressured)return;
+            memoryPressured=pressured;
+            updateActiveLimitLocked();
+        }
+    }
+    /** Yields background worker slots while Sodium's chunk builder is actively using CPU cores. */
+    public static void setSodiumBusyThreads(int busy){
+        int clamped=Math.max(0,busy);
+        long now=System.nanoTime();
+        synchronized(LIMIT_LOCK){
+            if(clamped>sodiumBusyThreads){
+                sodiumBusyThreads=clamped;
+                lastSodiumBusyIncreaseNanos=now;
+                updateActiveLimitLocked();
+            }else if(clamped<sodiumBusyThreads&&now-lastSodiumBusyIncreaseNanos>=SODIUM_RESTORE_HOLD_NANOS){
+                sodiumBusyThreads=clamped;
+                lastSodiumBusyIncreaseNanos=clamped>0?now:0L;
+                updateActiveLimitLocked();
+            }
+        }
+    }
+    public static void resetSodiumYield(){
+        synchronized(LIMIT_LOCK){
+            if(sodiumBusyThreads==0)return;
+            sodiumBusyThreads=0;
+            lastSodiumBusyIncreaseNanos=0L;
+            updateActiveLimitLocked();
+        }
+    }
+    private static void updateActiveLimitLocked(){
+        int memoryCap=memoryPressured?Math.max(2,WORKERS/2):WORKERS;
+        int cpuBudget=Math.max(2,Runtime.getRuntime().availableProcessors()-2-sodiumBusyThreads);
+        int target=Math.clamp(Math.min(memoryCap,cpuBudget),2,WORKERS);
+        if(target!=currentActiveLimit){
+            currentActiveLimit=target;
+            POOL.setActiveLimit(target);
+        }
+    }
     public static int activeLimit(){return POOL.activeLimit();}
     public static boolean idle(){return POOL.idle();}
     public static void shutdown(){POOL.close();}
