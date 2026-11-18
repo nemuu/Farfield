@@ -3802,21 +3802,53 @@ public final class LodRenderer implements AutoCloseable {
         }
     }
 
+    static boolean sameEmptyResidentFlags(RenderTile previous, RenderTile next, boolean previousUnderlay, boolean nextUnderlay) {
+        return previous.terminalEmpty() == next.terminalEmpty()
+                && previous.lodCode() == next.lodCode()
+                && previousUnderlay == nextUnderlay
+                && (previous.cacheStamp() != null) == (next.cacheStamp() != null);
+    }
+
+    static boolean needsGpuSlotUpdate(long nextBytes, boolean hasGpuSlot) {
+        return nextBytes > 0 || hasGpuSlot;
+    }
+
     private void putResident(LodNodeKey key,ResidentMesh mesh) {
+        ResidentMesh previous = residents.get(key);
+        var tile = mesh.tile();
+        var stamp = tile.cacheStamp();
+        boolean underlay = RefinementService.underlay(key, stamp != null && stamp.derived() >= 1L << 62);
+        boolean hasGpuSlot = gpuNodeIndices.containsKey(key);
+        if (previous != null && previous.bytes() == 0 && mesh.bytes() == 0 && !hasGpuSlot
+                && sameEmptyResidentFlags(previous.tile(), tile, gpuUnderlayKeys.contains(key), underlay)) {
+            residents.put(key, mesh);
+            residentIndex.put(key, mesh);
+            var source = preparedScene.tileMap().get(key);
+            updateUploadReady(key, source != null ? mesh.sameSource(source.mesh()) : uploadReadyKeys.contains(key));
+            return;
+        }
         geometryRetirement.changed();
         if(residents.put(key,mesh)==null)residentRootReferences.merge(rootOf(key),1,Integer::sum);
         residentIndex.put(key,mesh);residentKeys=residentKeys.with(key);
-        gpuTerminalEmptyKeys=mesh.tile().terminalEmpty()?gpuTerminalEmptyKeys.with(key):gpuTerminalEmptyKeys.without(key);
-        var stamp=mesh.tile().cacheStamp();
-        gpuUnderlayKeys=RefinementService.underlay(key,stamp!=null&&stamp.derived()>=1L<<62)?gpuUnderlayKeys.with(key):gpuUnderlayKeys.without(key);
+        gpuTerminalEmptyKeys=tile.terminalEmpty()?gpuTerminalEmptyKeys.with(key):gpuTerminalEmptyKeys.without(key);
+        gpuUnderlayKeys=underlay?gpuUnderlayKeys.with(key):gpuUnderlayKeys.without(key);
         // A resource reload can consume a cut before its new GPU residency arrives.
         // Restore that selected key even when the worker coalesces away the empty-ready state.
         if(adoptedCut.contains(key))setActive(key,true);
-        residentRevision++;geometryChanged(key);activeFingerprintDirty=true;
+        residentRevision++;activeFingerprintDirty=true;
+        if(needsGpuSlotUpdate(mesh.bytes(),hasGpuSlot)) {
+            geometryChanged(key);
+        } else {
+            dirtyGeometry.remove(key);
+            gpuReadyKeys=gpuReadyKeys.with(key);
+            if(mesh.receipt()!=null)mesh.receipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.GPU_READY);
+            dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);
+            dev.farfield.diagnostics.DisplayTrace.gpuReady(key);
+        }
         var source=preparedScene.tileMap().get(key);
         updateUploadReady(key,source!=null?mesh.sameSource(source.mesh()):uploadReadyKeys.contains(key));
         if(source!=null&&!gpuDrivenMode())updateRefinementCost(source);
-        uploadedGeometrySink.accept(mesh.tile());
+        uploadedGeometrySink.accept(tile);
     }
     private void updateUploadReady(LodNodeKey key,boolean ready){
         var next=ready?uploadReadyKeys.with(key):uploadReadyKeys.without(key);
@@ -3941,11 +3973,15 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private void geometryChanged(LodNodeKey key) {
+        ResidentMesh current=residents.get(key);
+        // Empty nodes without an allocated GPU slot only touch gpuReadyKeys/terminalEmpty
+        // and must not churn geometryRevision or dirtyGeometry / updateGpuLayout().
+        if(!needsGpuSlotUpdate(current==null?0L:current.bytes(),gpuNodeIndices.containsKey(key))) {
+            dirtyGeometry.remove(key);
+            return;
+        }
         geometryRevision++;
-        // While CPU fallback is active, retain only live nodes or old GPU owners.
-        // Nodes born and removed entirely during fallback need no future GPU tombstone.
-        if(residents.containsKey(key)||gpuNodeIndices.containsKey(key))dirtyGeometry.add(key);
-        else dirtyGeometry.remove(key);
+        dirtyGeometry.add(key);
     }
 
     private void discardEmptyArenas() {
