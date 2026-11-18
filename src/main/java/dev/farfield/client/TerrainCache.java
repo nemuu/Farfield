@@ -2807,7 +2807,7 @@ final class TerrainCache {
                         current.idWorld.restoreWarmData(worldData);
                         synchronized(current.idWarmLock){current.idWarmRestored=true;}
                         FarField.LOGGER.info("FarField ID warm snapshot restored: L0={}, solidAncestors={}, fluidAncestors={}, elapsedMs={}",
-                                worldData.noiseBiomes().size(),worldData.solidCount(),
+                                worldData.noiseCount(),worldData.solidCount(),
                                 worldData.fluidCount(),(System.nanoTime()-started)/1_000_000);
                     }catch(IOException|RuntimeException failure){
                         current.idWarmWorldFailed=true;
@@ -2875,7 +2875,8 @@ final class TerrainCache {
             var worldData=current.idWorld.snapshotWarmDataFast();
             dev.farfield.lod.facts.WorldFactsStorage.WarmState factsState=null;
             if(dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()){
-                var l0Packed=new it.unimi.dsi.fastutil.longs.LongOpenHashSet(worldData.noiseBiomes().size());
+                var l0Packed=new it.unimi.dsi.fastutil.longs.LongOpenHashSet(worldData.noiseCount());
+                for(long p:worldData.packedNoise().packedKeys())l0Packed.add(p);
                 for(var entry:worldData.noiseBiomes()){long p=entry.key().packed();if(p!=LodNodeKey.UNPACKED)l0Packed.add(p);}
                 factsState=current.facts.exportWarmState(l0Packed::contains);
             }
@@ -2883,7 +2884,7 @@ final class TerrainCache {
                     current.facts.initialDiskEpoch(),current.minY,current.height,inserts,current.idWorld.palette(),worldData,factsState);
             current.idWarmSavedInserts=inserts;
             FarField.LOGGER.info("FarField ID warm snapshot saved: L0={}, solid={}, fluid={}, elapsedMs={}",
-                    worldData.noiseBiomes().size(),worldData.solidCount(),worldData.fluidCount(),
+                    worldData.noiseCount(),worldData.solidCount(),worldData.fluidCount(),
                     (System.nanoTime()-started)/1_000_000);
         }catch(IOException|RuntimeException failure){
             FarField.LOGGER.warn("Cannot save FarField ID warm snapshot",failure);
@@ -3793,7 +3794,9 @@ final class TerrainCache {
                         if(current.idWarmIndexedEpoch!=epoch){
                             current.idWarmIndexedEpoch=epoch;
                             var warmL0=new ArrayList<LodNodeKey>();var warmCoarse=new ArrayList<LodNodeKey>();
-                            current.idWorld.collectWarmKeys(requested::includes,current.minY,current.height,warmL0,warmCoarse);
+                            current.idWorld.collectWarmKeys(
+                                    pk->requested.includes(LodNodeKey.unpackLevel(pk),LodNodeKey.unpackX(pk),LodNodeKey.unpackY(pk),LodNodeKey.unpackZ(pk)),
+                                    requested::includes,current.minY,current.height,warmL0,warmCoarse);
                             boolean surfacesChanged=false;
                             for(var k:warmL0)surfacesChanged|=current.surfaceIndex.update(k,!current.facts.hasInMemoryKnownAirProof(k));
                             warmCoarse.removeIf(k->current.storage.exterior(k));
@@ -7037,8 +7040,9 @@ final class TerrainCache {
             private dev.farfield.lod.ids.IdWorld world;
             private long stamp;
             private final long[] stamps=new long[SIZE];
-            private final int[] sxs=new int[SIZE],sys=new int[SIZE],szs=new int[SIZE];
+            private final int[] sxs=new int[SIZE],sys=new int[SIZE],szs=new int[SIZE],uniforms=new int[SIZE];
             private final int[][] arrays=new int[SIZE][];
+            private final int[][] variedScratch=new int[1][];
             Session boundSession;
             final TerrainRebaker.IdBiomes asBiomes=new TerrainRebaker.IdBiomes(){
                 @Override public String biomeAt(int x,int y,int z){return boundSession.idBiomeAt(x,y,z);}
@@ -7069,18 +7073,23 @@ final class TerrainCache {
             }
             int noiseBiome(dev.farfield.lod.ids.IdWorld w,int qx,int qy,int qz){
                 int sx=qx>>2,sy=qy>>2,sz=qz>>2;
+                int uniform;
                 int[] noise;
                 if(stamp>0&&w==world){
                     int slot=((sx*73856093)^(sy*19349663)^(sz*83492791))&MASK;
                     if(stamps[slot]==stamp&&sxs[slot]==sx&&sys[slot]==sy&&szs[slot]==sz){
+                        uniform=uniforms[slot];
                         noise=arrays[slot];
                     }else{
-                        noise=w.rawNoiseBiomes(new LodNodeKey(0,sx,sy,sz));
-                        stamps[slot]=stamp;sxs[slot]=sx;sys[slot]=sy;szs[slot]=sz;arrays[slot]=noise;
+                        uniform=w.lookupNoiseSection(sx,sy,sz,variedScratch);
+                        noise=variedScratch[0];variedScratch[0]=null;
+                        stamps[slot]=stamp;sxs[slot]=sx;sys[slot]=sy;szs[slot]=sz;uniforms[slot]=uniform;arrays[slot]=noise;
                     }
                 }else{
-                    noise=w.rawNoiseBiomes(new LodNodeKey(0,sx,sy,sz));
+                    uniform=w.lookupNoiseSection(sx,sy,sz,variedScratch);
+                    noise=variedScratch[0];variedScratch[0]=null;
                 }
+                if(uniform>=0)return uniform;
                 if(noise==null)return -1;
                 return noise.length==1?noise[0]:noise[(qx&3)+(qz&3)*4+(qy&3)*16];
             }

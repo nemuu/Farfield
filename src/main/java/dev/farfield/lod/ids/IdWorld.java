@@ -1,6 +1,7 @@
 package dev.farfield.lod.ids;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -12,9 +13,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.StampedLock;
 
 /**
  * Direct ID path: the in-memory ID pyramid (levels 0..{@link #TOP}).
@@ -54,7 +55,7 @@ public final class IdWorld {
     private LinkedHashMap<LodNodeKey,Section> unpackedLevelZero;
     private HashMap<LodNodeKey,Long> unpackedLevelZeroHashes;
     private final Channel[] channels={new Channel(IdPalette.SOLID),new Channel(IdPalette.FLUID)};
-    private final Map<LodNodeKey,int[]> noiseBiomes=new ConcurrentHashMap<>(16384);
+    private final NoiseTable noiseBiomes=new NoiseTable();
     /** Ancestors whose solid or fluid channel changed since the last {@link #drainChanged}, in first-change order. */
     private final java.util.LinkedHashSet<LodNodeKey> changedAncestors=new java.util.LinkedHashSet<>();
     private volatile boolean hasChangedAncestors;
@@ -321,7 +322,7 @@ public final class IdWorld {
         if(cells.length!=IdNode.CELLS)throw new IllegalArgumentException("A section has 4096 cells");
         insertBatch(List.of(new BatchEntry(key,section.node(),cells,noise,section,knownChanged)),silent);
     }
-    private record PreparedEntry(LodNodeKey key,long packed,IdNode node,int[] cells,int[] noise,Section section,boolean knownChanged,boolean uniformValue,long hash,L0Summary summary){}
+    private record PreparedEntry(LodNodeKey key,long packed,IdNode node,int[] cells,int uniformNoise,int[] variedNoise,Section section,boolean knownChanged,boolean uniformValue,long hash,L0Summary summary){}
     private record SyntheticUpper(LodNodeKey grandKey,long grandPacked,int grandOct,long[] bits){}
 
     /** Inserts a batch of L0 sections under one lock, propagating level-by-level across shared ancestors. */
@@ -345,9 +346,15 @@ public final class IdWorld {
                 }
                 hash|=1L;
             }
-            int[] noise=compactNoise(entry.noise());
+            int[] rawNoise=entry.noise();
+            int uniformNoise=-1;
+            int[] variedNoise=null;
+            boolean uniform=true;
+            for(int i=1;i<rawNoise.length;i++)if(rawNoise[i]!=rawNoise[0]){uniform=false;break;}
+            if(uniform&&rawNoise[0]>=0)uniformNoise=rawNoise[0];
+            else variedNoise=rawNoise.clone();
             var summary=summarize(entry,packed,uniformValue);
-            prepared.add(new PreparedEntry(key,packed,node,cells,noise,section,entry.knownChanged(),uniformValue,hash,summary));
+            prepared.add(new PreparedEntry(key,packed,node,cells,uniformNoise,variedNoise,section,entry.knownChanged(),uniformValue,hash,summary));
         }
         byte[] paletteFlags=palette.flagsSnapshot();
         int n=prepared.size();
@@ -358,7 +365,7 @@ public final class IdWorld {
         }
     }
     /** Whether a section was ever inserted (and not evicted). */
-    public boolean hasSection(LodNodeKey key){return noiseBiomes.containsKey(key);}
+    public boolean hasSection(LodNodeKey key){return noiseBiomes.contains(key);}
     private static int retainChannel(Channel ch,java.util.function.Predicate<LodNodeKey> keep){
         int removed=0;
         for(var it=ch.hot.long2ObjectEntrySet().fastIterator();it.hasNext();)if(!keep.test(unpackKey(it.next().getLongKey())))it.remove();
@@ -383,8 +390,7 @@ public final class IdWorld {
     public int retain(java.util.function.Predicate<LodNodeKey> keep){
         lock.lock();
         try{
-            int removed=0;
-            for(var it=noiseBiomes.keySet().iterator();it.hasNext();)if(!keep.test(it.next())){it.remove();removed++;}
+            int removed=noiseBiomes.retain(keep);
             for(var it=levelZeroHashes.long2LongEntrySet().fastIterator();it.hasNext();)if(!keep.test(unpackKey(it.next().getLongKey())))it.remove();
             for(var it=levelZero.long2ObjectEntrySet().fastIterator();it.hasNext();){
                 var e=it.next();if(!keep.test(unpackKey(e.getLongKey()))){levelZeroBytes-=e.getValue().bytes();it.remove();}
@@ -457,9 +463,8 @@ public final class IdWorld {
         for(var entry:batch){
             var key=entry.key();long packed=entry.packed();var node=entry.node();int[] cells=entry.cells();var section=entry.section();
             inserts.increment();
-            int[] prevNoise=noiseBiomes.put(key,entry.noise());
-            boolean hadSection=prevNoise!=null;
-            boolean noiseChanged=hadSection&&!Arrays.equals(prevNoise,entry.noise());
+            int noiseStatus=noiseBiomes.putStatus(key,packed,entry.uniformNoise(),entry.variedNoise());
+            boolean noiseChanged=(noiseStatus&2)!=0;
             if(!entry.knownChanged()&&!noiseChanged){
                 if(packed!=LodNodeKey.UNPACKED){
                     long previousHash=levelZeroHashes.get(packed);
@@ -487,7 +492,7 @@ public final class IdWorld {
                 }
                 levelZeroBytes+=section.bytes();
             }else evicted.increment();
-            if(!silent&&(!reportOnlyChangedAncestors||!hadSection||noiseChanged)){
+            if(!silent&&(!reportOnlyChangedAncestors||noiseStatus!=0)){
                 var ancestor=key;for(int level=1;level<=TOP;level++){ancestor=ancestor.parent();changedAncestors.add(ancestor);}hasChangedAncestors=true;
             }
             if(packed!=LodNodeKey.UNPACKED)activeL0.put(packed,entry.summary());
@@ -1291,50 +1296,58 @@ public final class IdWorld {
         }
         return node(key,SOLID);
     }
+    public int lookupNoiseSection(int sx,int sy,int sz,int[][] variedOut){
+        return noiseBiomes.lookupSection(sx,sy,sz,variedOut);
+    }
     public int[] noiseBiomes(LodNodeKey key){
-        int[] noise=noiseBiomes.get(key);if(noise==null)return null;
-        if(noise.length==64)return noise.clone();
-        int[] out=new int[64];Arrays.fill(out,noise[0]);return out;
+        return noiseBiomes.clone64(key);
     }
     /** Read-only raw noise biome array ({@code int[1]} if uniform, {@code int[64]} otherwise), or null if absent. */
-    public int[] rawNoiseBiomes(LodNodeKey key){return noiseBiomes.get(key);}
+    public int[] rawNoiseBiomes(LodNodeKey key){return noiseBiomes.rawArray(key);}
     /** One noise biome ID of a section (quart index x + z*4 + y*16), or -1 when the section was never inserted. */
     public int noiseBiome(LodNodeKey key,int index){
-        int[] noise=noiseBiomes.get(key);return noise==null?-1:noise[noise.length==1?0:index];
+        return noiseBiomes.biomeAt(key,index);
     }
     /** Noise biome IDs (-1 unknown) of the quarts x in [qx0, qx0+nx), z in [qz0, qz0+nz) at each quart Y of {@code qys}. */
     public void noiseBiomes(int qx0,int qz0,int[] qys,int nx,int nz,int[] out){
-        int sections=0;int[] sx=new int[8],sy=new int[8],sz=new int[8];int[][] found=new int[8][];
-        int[] noise=null;int lastX=Integer.MIN_VALUE,lastY=0,lastZ=0;
+        int sections=0;int[] sx=new int[8],sy=new int[8],sz=new int[8],foundUniform=new int[8];int[][] foundVaried=new int[8][];
+        int[][] variedScratch=new int[1][];
+        int curUniform=-1;int[] curVaried=null;int lastX=Integer.MIN_VALUE,lastY=0,lastZ=0;
         for(int i=0;i<qys.length;i++){int qy=qys[i];
             for(int z=0;z<nz;z++)for(int x=0;x<nx;x++){
                 int qx=qx0+x,qz=qz0+z;
                 if(lastX!=qx>>2||lastY!=qy>>2||lastZ!=qz>>2){
                     lastX=qx>>2;lastY=qy>>2;lastZ=qz>>2;int s=0;
                     while(s<sections&&(sx[s]!=lastX||sy[s]!=lastY||sz[s]!=lastZ))s++;
-                    if(s<sections)noise=found[s];
+                    if(s<sections){curUniform=foundUniform[s];curVaried=foundVaried[s];}
                     else{
-                        noise=noiseBiomes.get(new LodNodeKey(0,lastX,lastY,lastZ));
-                        if(sections==sx.length){sx=Arrays.copyOf(sx,sections*2);sy=Arrays.copyOf(sy,sections*2);sz=Arrays.copyOf(sz,sections*2);found=Arrays.copyOf(found,sections*2);}
-                        sx[sections]=lastX;sy[sections]=lastY;sz[sections]=lastZ;found[sections++]=noise;
+                        curUniform=noiseBiomes.lookupSection(lastX,lastY,lastZ,variedScratch);
+                        curVaried=variedScratch[0];variedScratch[0]=null;
+                        if(sections==sx.length){sx=Arrays.copyOf(sx,sections*2);sy=Arrays.copyOf(sy,sections*2);sz=Arrays.copyOf(sz,sections*2);foundUniform=Arrays.copyOf(foundUniform,sections*2);foundVaried=Arrays.copyOf(foundVaried,sections*2);}
+                        sx[sections]=lastX;sy[sections]=lastY;sz[sections]=lastZ;foundUniform[sections]=curUniform;foundVaried[sections++]=curVaried;
                     }
                 }
-                out[x+z*nx+i*nx*nz]=noise==null?-1:noise[noise.length==1?0:(qx&3)+(qz&3)*4+(qy&3)*16];
+                int id=curUniform>=0?curUniform:(curVaried==null?-1:curVaried[(qx&3)+(qz&3)*4+(qy&3)*16]);
+                out[x+z*nx+i*nx*nz]=id;
             }
         }
-    }
-    private static int[] compactNoise(int[] noise){
-        for(int i=1;i<noise.length;i++)if(noise[i]!=noise[0])return noise.clone();
-        return new int[]{noise[0]};
     }
     public record NoiseEntry(LodNodeKey key,int[] noise){}
     public record NodeEntry(LodNodeKey key,IdNode node){}
     public record DropEntry(LodNodeKey key,byte[] drops){}
     public record ColdEntry(LodNodeKey key,byte[] blob){}
-    public record WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops,List<ColdEntry> coldSolidNodes,List<ColdEntry> coldFluidNodes){
+    public record PackedNoise(long[] packedKeys,int[] inlineOrVaried,List<int[]> variedNodes,List<NoiseEntry> overflow){
+        public static final PackedNoise EMPTY=new PackedNoise(new long[0],new int[0],List.of(),List.of());
+        public int size(){return packedKeys.length+overflow.size();}
+    }
+    public record WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops,List<ColdEntry> coldSolidNodes,List<ColdEntry> coldFluidNodes,PackedNoise packedNoise){
         public WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops){
-            this(noiseBiomes,solidNodes,fluidNodes,fluidDrops,List.of(),List.of());
+            this(noiseBiomes,solidNodes,fluidNodes,fluidDrops,List.of(),List.of(),PackedNoise.EMPTY);
         }
+        public WarmData(List<NoiseEntry> noiseBiomes,List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops,List<ColdEntry> coldSolidNodes,List<ColdEntry> coldFluidNodes){
+            this(noiseBiomes,solidNodes,fluidNodes,fluidDrops,coldSolidNodes,coldFluidNodes,PackedNoise.EMPTY);
+        }
+        public int noiseCount(){return noiseBiomes.size()+packedNoise.size();}
         public int solidCount(){return solidNodes.size()+coldSolidNodes.size();}
         public int fluidCount(){return fluidNodes.size()+coldFluidNodes.size();}
     }
@@ -1382,9 +1395,9 @@ public final class IdWorld {
         }
         for(var r:solidRaw)solidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
         for(var r:fluidRaw)fluidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
-        var noiseList=new ArrayList<NoiseEntry>(noiseBiomes.size());
-        for(var e:noiseBiomes.entrySet())noiseList.add(new NoiseEntry(e.getKey(),e.getValue()));
-        return new WarmData(noiseList,solidNodes,fluidNodes,fluidDrops,coldSolidNodes,coldFluidNodes);
+        var noiseList=decodeCold?noiseBiomes.snapshotLegacyList():List.<NoiseEntry>of();
+        var packedNoise=decodeCold?PackedNoise.EMPTY:noiseBiomes.snapshotPacked();
+        return new WarmData(noiseList,solidNodes,fluidNodes,fluidDrops,coldSolidNodes,coldFluidNodes,packedNoise);
     }
     private static void splitWarmCold(List<NodeEntry> entries,int warmCap,List<NodeEntry> warmOut,List<Map.Entry<LodNodeKey,byte[]>> coldOut){
         int n=entries.size();
@@ -1406,7 +1419,8 @@ public final class IdWorld {
     /** Restores warm-reloaded noise biomes and ancestors using putIfAbsent so newer live writes win. */
     public void restoreWarmData(WarmData data){
         if(data==null)return;
-        for(var e:data.noiseBiomes())noiseBiomes.putIfAbsent(e.key(),e.noise());
+        for(var e:data.noiseBiomes())noiseBiomes.putIfAbsentEntry(e.key(),e.noise());
+        if(data.packedNoise()!=null&&data.packedNoise().size()>0)noiseBiomes.restorePacked(data.packedNoise());
         var solidWarm=new ArrayList<NodeEntry>(Math.min(warmLimit,data.solidNodes().size()));
         var solidCold=new ArrayList<Map.Entry<LodNodeKey,byte[]>>(Math.max(0,data.solidNodes().size()-warmLimit));
         splitWarmCold(data.solidNodes(),warmLimit,solidWarm,solidCold);
@@ -1426,20 +1440,23 @@ public final class IdWorld {
     }
     /** Collects restored L0 and complete L1..TOP keys matching {@code filter} without hitting storage. */
     public void collectWarmKeys(java.util.function.Predicate<LodNodeKey> filter,int minY,int height,List<LodNodeKey> l0Out,List<LodNodeKey> coarseOut){
-        for(var key:noiseBiomes.keySet())if(filter.test(key))l0Out.add(key);
+        collectWarmKeys(pk->filter.test(unpackKey(pk)),filter,minY,height,l0Out,coarseOut);
+    }
+    public void collectWarmKeys(java.util.function.LongPredicate packedFilter,java.util.function.Predicate<LodNodeKey> filter,int minY,int height,List<LodNodeKey> l0Out,List<LodNodeKey> coarseOut){
+        noiseBiomes.collectKeys(packedFilter,filter,l0Out);
         lock.lock();
         try{
             var solid=channels[SOLID];
             for(LongIterator it=solid.ancestors.keySet().iterator();it.hasNext();){
-                long pk=it.nextLong();if(packedLevel(pk)<=0)continue;
+                long pk=it.nextLong();if(packedLevel(pk)<=0||!packedFilter.test(pk))continue;
                 var key=unpackKey(pk);if(filter.test(key)&&completeLocked(key,pk,minY,height))coarseOut.add(key);
             }
             for(LongIterator it=solid.cold.keySet().iterator();it.hasNext();){
-                long pk=it.nextLong();if(packedLevel(pk)<=0)continue;
+                long pk=it.nextLong();if(packedLevel(pk)<=0||!packedFilter.test(pk))continue;
                 var key=unpackKey(pk);if(filter.test(key)&&completeLocked(key,pk,minY,height))coarseOut.add(key);
             }
             for(LongIterator it=solid.hot.keySet().iterator();it.hasNext();){
-                long pk=it.nextLong();if(packedLevel(pk)<=0||solid.ancestors.containsKey(pk)||solid.cold.containsKey(pk))continue;
+                long pk=it.nextLong();if(packedLevel(pk)<=0||solid.ancestors.containsKey(pk)||solid.cold.containsKey(pk)||!packedFilter.test(pk))continue;
                 var key=unpackKey(pk);if(filter.test(key)&&completeLocked(key,pk,minY,height))coarseOut.add(key);
             }
             if(solid.unpackedAncestors!=null)for(var key:solid.unpackedAncestors.keySet())if(key.level()>0&&filter.test(key)&&completeLocked(key,LodNodeKey.UNPACKED,minY,height))coarseOut.add(key);
@@ -1482,5 +1499,255 @@ public final class IdWorld {
             out.put("idAncestorNodes",nodes);out.put("idAncestorBytes",bytes);out.put("idStates",(long)palette.states());
             return out;
         }finally{lock.unlock();}
+    }
+
+    /** Sharded primitive L0 noise-biome map: uniform sections store single biome ID inline without array or key objects. */
+    private static final class NoiseTable {
+        private static final int SHARDS=64,SHARD_MASK=SHARDS-1;
+        private static final class Shard {
+            final StampedLock lock=new StampedLock();
+            final Long2IntOpenHashMap uniform=new Long2IntOpenHashMap(256);
+            final Long2ObjectOpenHashMap<int[]> varied=new Long2ObjectOpenHashMap<>(32);
+            HashMap<LodNodeKey,int[]> unpacked;
+            Shard(){uniform.defaultReturnValue(-1);}
+        }
+        private final Shard[] shards=new Shard[SHARDS];
+        NoiseTable(){for(int i=0;i<SHARDS;i++)shards[i]=new Shard();}
+        private static int shardIdx(long packed){long h=packed*0x9E3779B97F4A7C15L;return (int)((h^(h>>>32))&SHARD_MASK);}
+        private static int[] rawArrayFor(int uniform,int[] varied){return uniform>=0?new int[]{uniform}:varied;}
+
+        boolean contains(LodNodeKey key){
+            long packed=key.packed();
+            if(packed==LodNodeKey.UNPACKED){
+                Shard s=shards[0];long st=s.lock.readLock();
+                try{return s.unpacked!=null&&s.unpacked.containsKey(key);}
+                finally{s.lock.unlockRead(st);}
+            }
+            Shard s=shards[shardIdx(packed)];long st=s.lock.readLock();
+            try{return s.uniform.containsKey(packed)||s.varied.containsKey(packed);}
+            finally{s.lock.unlockRead(st);}
+        }
+
+        /** Returns 0 if existed unchanged, 1 if newly inserted, 2 if existed and noise changed. */
+        int putStatus(LodNodeKey key,long packed,int uniformBiome,int[] varied){
+            if(packed==LodNodeKey.UNPACKED){
+                int[] next=varied!=null?varied:new int[]{uniformBiome};
+                Shard s=shards[0];long st=s.lock.writeLock();
+                try{
+                    if(s.unpacked==null)s.unpacked=new HashMap<>();
+                    int[] prev=s.unpacked.put(key,next);
+                    if(prev==null)return 1;
+                    return Arrays.equals(prev,next)?0:2;
+                }finally{s.lock.unlockWrite(st);}
+            }
+            Shard s=shards[shardIdx(packed)];long st=s.lock.writeLock();
+            try{
+                if(varied==null){
+                    int prevU=s.uniform.put(packed,uniformBiome);
+                    if(prevU>=0)return prevU!=uniformBiome?2:0;
+                    return s.varied.remove(packed)!=null?2:1;
+                }
+                int[] prevV=s.varied.put(packed,varied);
+                if(prevV!=null)return Arrays.equals(prevV,varied)?0:2;
+                return s.uniform.remove(packed)>=0?2:1;
+            }finally{s.lock.unlockWrite(st);}
+        }
+
+        void putIfAbsentEntry(LodNodeKey key,int[] rawNoise){
+            if(rawNoise==null||rawNoise.length==0)return;
+            int uniformBiome=-1;int[] varied=null;
+            boolean uniform=true;
+            for(int i=1;i<rawNoise.length;i++)if(rawNoise[i]!=rawNoise[0]){uniform=false;break;}
+            if(uniform&&rawNoise[0]>=0)uniformBiome=rawNoise[0];
+            else varied=rawNoise;
+            long packed=key.packed();
+            if(packed==LodNodeKey.UNPACKED){
+                int[] stored=varied!=null?varied:new int[]{uniformBiome};
+                Shard s=shards[0];long st=s.lock.writeLock();
+                try{
+                    if(s.unpacked==null)s.unpacked=new HashMap<>();
+                    s.unpacked.putIfAbsent(key,stored);
+                }finally{s.lock.unlockWrite(st);}
+                return;
+            }
+            putPackedIfAbsent(packed,uniformBiome,varied);
+        }
+
+        void putPackedIfAbsent(long packed,int uniformBiome,int[] varied){
+            Shard s=shards[shardIdx(packed)];long st=s.lock.writeLock();
+            try{
+                if(s.uniform.containsKey(packed)||s.varied.containsKey(packed))return;
+                if(varied==null&&uniformBiome>=0)s.uniform.put(packed,uniformBiome);
+                else s.varied.put(packed,varied!=null?varied:new int[]{uniformBiome});
+            }finally{s.lock.unlockWrite(st);}
+        }
+
+        void restorePacked(PackedNoise data){
+            long[] keys=data.packedKeys();int[] vals=data.inlineOrVaried();List<int[]> variedList=data.variedNodes();
+            for(int i=0;i<keys.length;i++){
+                int v=vals[i];
+                if(v>=0)putPackedIfAbsent(keys[i],v,null);
+                else putPackedIfAbsent(keys[i],-1,variedList.get(-1-v));
+            }
+            for(var oe:data.overflow())putIfAbsentEntry(oe.key(),oe.noise());
+        }
+
+        int lookupSection(int sx,int sy,int sz,int[][] variedOut){
+            long packed=LodNodeKey.pack(0,sx,sy,sz);
+            if(packed==LodNodeKey.UNPACKED){
+                var key=new LodNodeKey(0,sx,sy,sz);
+                Shard s=shards[0];long st=s.lock.readLock();
+                try{
+                    int[] arr=s.unpacked==null?null:s.unpacked.get(key);
+                    if(arr==null){variedOut[0]=null;return -1;}
+                    if(arr.length==1&&arr[0]>=0){variedOut[0]=null;return arr[0];}
+                    variedOut[0]=arr;return -2;
+                }finally{s.lock.unlockRead(st);}
+            }
+            Shard s=shards[shardIdx(packed)];long st=s.lock.readLock();
+            try{
+                int u=s.uniform.get(packed);
+                if(u>=0){variedOut[0]=null;return u;}
+                int[] v=s.varied.get(packed);
+                if(v==null){variedOut[0]=null;return -1;}
+                variedOut[0]=v;return -2;
+            }finally{s.lock.unlockRead(st);}
+        }
+
+        int biomeAt(LodNodeKey key,int index){
+            long packed=key.packed();
+            if(packed==LodNodeKey.UNPACKED){
+                Shard s=shards[0];long st=s.lock.readLock();
+                try{
+                    int[] arr=s.unpacked==null?null:s.unpacked.get(key);
+                    return arr==null?-1:arr[arr.length==1?0:index];
+                }finally{s.lock.unlockRead(st);}
+            }
+            Shard s=shards[shardIdx(packed)];long st=s.lock.readLock();
+            try{
+                int u=s.uniform.get(packed);
+                if(u>=0)return u;
+                int[] v=s.varied.get(packed);
+                return v==null?-1:v[v.length==1?0:index];
+            }finally{s.lock.unlockRead(st);}
+        }
+
+        int[] rawArray(LodNodeKey key){
+            long packed=key.packed();
+            if(packed==LodNodeKey.UNPACKED){
+                Shard s=shards[0];long st=s.lock.readLock();
+                try{return s.unpacked==null?null:s.unpacked.get(key);}
+                finally{s.lock.unlockRead(st);}
+            }
+            Shard s=shards[shardIdx(packed)];long st=s.lock.readLock();
+            try{
+                int u=s.uniform.get(packed);
+                return u>=0?new int[]{u}:s.varied.get(packed);
+            }finally{s.lock.unlockRead(st);}
+        }
+
+        int[] clone64(LodNodeKey key){
+            long packed=key.packed();
+            if(packed==LodNodeKey.UNPACKED){
+                Shard s=shards[0];long st=s.lock.readLock();
+                try{
+                    int[] arr=s.unpacked==null?null:s.unpacked.get(key);
+                    if(arr==null)return null;
+                    if(arr.length==64)return arr.clone();
+                    int[] out=new int[64];Arrays.fill(out,arr[0]);return out;
+                }finally{s.lock.unlockRead(st);}
+            }
+            Shard s=shards[shardIdx(packed)];long st=s.lock.readLock();
+            try{
+                int u=s.uniform.get(packed);
+                if(u>=0){int[] out=new int[64];Arrays.fill(out,u);return out;}
+                int[] v=s.varied.get(packed);
+                if(v==null)return null;
+                if(v.length==64)return v.clone();
+                int[] out=new int[64];Arrays.fill(out,v[0]);return out;
+            }finally{s.lock.unlockRead(st);}
+        }
+
+        int retain(java.util.function.Predicate<LodNodeKey> keep){
+            int removed=0;
+            for(Shard s:shards){
+                long st=s.lock.writeLock();
+                try{
+                    for(var it=s.uniform.keySet().iterator();it.hasNext();){
+                        if(!keep.test(unpackKey(it.nextLong()))){it.remove();removed++;}
+                    }
+                    for(var it=s.varied.keySet().iterator();it.hasNext();){
+                        if(!keep.test(unpackKey(it.nextLong()))){it.remove();removed++;}
+                    }
+                    if(s.unpacked!=null){
+                        for(var it=s.unpacked.keySet().iterator();it.hasNext();){
+                            if(!keep.test(it.next())){it.remove();removed++;}
+                        }
+                    }
+                }finally{s.lock.unlockWrite(st);}
+            }
+            return removed;
+        }
+
+        void collectKeys(java.util.function.LongPredicate packedFilter,java.util.function.Predicate<LodNodeKey> filter,List<LodNodeKey> out){
+            for(Shard s:shards){
+                long st=s.lock.readLock();
+                try{
+                    for(var it=s.uniform.keySet().iterator();it.hasNext();){
+                        long pk=it.nextLong();
+                        if(packedFilter.test(pk)){var k=unpackKey(pk);if(filter.test(k))out.add(k);}
+                    }
+                    for(var it=s.varied.keySet().iterator();it.hasNext();){
+                        long pk=it.nextLong();
+                        if(packedFilter.test(pk)){var k=unpackKey(pk);if(filter.test(k))out.add(k);}
+                    }
+                    if(s.unpacked!=null)for(var k:s.unpacked.keySet())if(filter.test(k))out.add(k);
+                }finally{s.lock.unlockRead(st);}
+            }
+        }
+
+        List<NoiseEntry> snapshotLegacyList(){
+            var list=new ArrayList<NoiseEntry>();
+            for(Shard s:shards){
+                long st=s.lock.readLock();
+                try{
+                    for(var it=s.uniform.long2IntEntrySet().fastIterator();it.hasNext();){
+                        var e=it.next();list.add(new NoiseEntry(unpackKey(e.getLongKey()),new int[]{e.getIntValue()}));
+                    }
+                    for(var it=s.varied.long2ObjectEntrySet().fastIterator();it.hasNext();){
+                        var e=it.next();list.add(new NoiseEntry(unpackKey(e.getLongKey()),e.getValue()));
+                    }
+                    if(s.unpacked!=null)for(var e:s.unpacked.entrySet())list.add(new NoiseEntry(e.getKey(),e.getValue()));
+                }finally{s.lock.unlockRead(st);}
+            }
+            return list;
+        }
+
+        PackedNoise snapshotPacked(){
+            int approx=0;
+            for(Shard s:shards){
+                long st=s.lock.readLock();
+                try{approx+=s.uniform.size()+s.varied.size();}
+                finally{s.lock.unlockRead(st);}
+            }
+            var keys=new it.unimi.dsi.fastutil.longs.LongArrayList(approx);
+            var vals=new it.unimi.dsi.fastutil.ints.IntArrayList(approx);
+            var variedList=new ArrayList<int[]>();
+            var overflow=new ArrayList<NoiseEntry>();
+            for(Shard s:shards){
+                long st=s.lock.readLock();
+                try{
+                    for(var it=s.uniform.long2IntEntrySet().fastIterator();it.hasNext();){
+                        var e=it.next();keys.add(e.getLongKey());vals.add(e.getIntValue());
+                    }
+                    for(var it=s.varied.long2ObjectEntrySet().fastIterator();it.hasNext();){
+                        var e=it.next();int idx=variedList.size();variedList.add(e.getValue());
+                        keys.add(e.getLongKey());vals.add(-1-idx);
+                    }
+                    if(s.unpacked!=null)for(var e:s.unpacked.entrySet())overflow.add(new NoiseEntry(e.getKey(),e.getValue()));
+                }finally{s.lock.unlockRead(st);}
+            }
+            return new PackedNoise(keys.toLongArray(),vals.toIntArray(),variedList,overflow);
+        }
     }
 }
