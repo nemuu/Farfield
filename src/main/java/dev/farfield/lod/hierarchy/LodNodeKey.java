@@ -29,6 +29,12 @@ public record LodNodeKey(int level, int x, int y, int z) {
      * Storage keys still encode the four coordinates directly.
      */
     @Override public int hashCode() {
+        return hashOf(level, x, y, z);
+    }
+    public static int hashPacked(long packed) {
+        return hashOf(unpackLevel(packed), unpackX(packed), unpackY(packed), unpackZ(packed));
+    }
+    private static int hashOf(int level, int x, int y, int z) {
         int hash = mixCoordinate(0, level);
         hash = mixCoordinate(hash, x);
         hash = mixCoordinate(hash, y);
@@ -67,6 +73,25 @@ public record LodNodeKey(int level, int x, int y, int z) {
     public static int unpackZ(long packed) { return (int) (packed << 39 >> 39); }
     public static LodNodeKey unpack(long packed) {
         return new LodNodeKey(unpackLevel(packed), unpackX(packed), unpackY(packed), unpackZ(packed));
+    }
+    public static long parentPacked(long packed) {
+        if (packed == UNPACKED) return UNPACKED;
+        int level = unpackLevel(packed);
+        if (level >= MAX_LEVEL) throw new IllegalStateException("Maximum level has no parent");
+        int px = unpackX(packed) >> 1;
+        int py = unpackY(packed) >> 1;
+        int pz = unpackZ(packed) >> 1;
+        return (long) (level + 1) << 59 | (long) (py & 0x1ff) << 50 | (long) (px & 0x1ffffff) << 25 | (pz & 0x1ffffffL);
+    }
+    public static long childPacked(long packed, int octant) {
+        if (packed == UNPACKED) return UNPACKED;
+        int level = unpackLevel(packed);
+        if (level <= 0) throw new IllegalStateException("Leaf has no children");
+        int x = unpackX(packed), y = unpackY(packed), z = unpackZ(packed);
+        return pack(level - 1, (x << 1) + (octant & 1), (y << 1) + (octant >>> 2), (z << 1) + ((octant >>> 1) & 1));
+    }
+    public static int childOctantPacked(long packed) {
+        return (int) (((packed >>> 25) & 1L) | ((packed & 1L) << 1) | (((packed >>> 50) & 1L) << 2));
     }
     public LodNodeKey parent() {
         if (level == MAX_LEVEL) throw new IllegalStateException("Maximum level has no parent");

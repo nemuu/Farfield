@@ -19,6 +19,7 @@ public final class MeshGroups {
     /** Whether this key's geometry belongs to a group (every level-0 key while enabled). */
     public static boolean grouped(LodNodeKey key){return ENABLED&&key.level()==0;}
     public static boolean isOwner(LodNodeKey key){return grouped(key)&&(key.x()&1)==0&&(key.y()&1)==0&&(key.z()&1)==0;}
+    public static boolean isOwnerPacked(long packed){return ENABLED&&packed!=LodNodeKey.UNPACKED&&LodNodeKey.unpackLevel(packed)==0&&(packed&((1L<<50)|(1L<<25)|1L))==0L;}
     public static LodNodeKey owner(LodNodeKey key){return new LodNodeKey(0,key.x()&~1,key.y()&~1,key.z()&~1);}
     public static List<LodNodeKey> members(LodNodeKey owner){return owner.parent().children();}
     /** Octant of a member inside its group: x bit 0, y bit 1, z bit 2. */

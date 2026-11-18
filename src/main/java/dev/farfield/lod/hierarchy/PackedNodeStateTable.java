@@ -6,6 +6,8 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.util.*;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
@@ -132,7 +134,7 @@ public final class PackedNodeStateTable {
         return set.removeIf(overflowFilter);
     }
 
-    private final class FlaggedKeySet extends AbstractSet<LodNodeKey> {
+    public final class FlaggedKeySet extends AbstractSet<LodNodeKey> {
         private final int bit;
         private final LongOpenHashSet packedBacking;
         private ObjectOpenHashSet<LodNodeKey> overflowBacking;
@@ -286,6 +288,18 @@ public final class PackedNodeStateTable {
         public boolean removeIf(Predicate<? super LodNodeKey> filter) {
             Objects.requireNonNull(filter);
             return removeIfPacked(pk -> filter.test(LodNodeKey.unpack(pk)), filter);
+        }
+
+        public void forEachPacked(LongConsumer packedAction, Consumer<LodNodeKey> overflowAction) {
+            Objects.requireNonNull(packedAction);
+            if (!packedBacking.isEmpty()) {
+                for (LongIterator it = packedBacking.iterator(); it.hasNext(); ) {
+                    packedAction.accept(it.nextLong());
+                }
+            }
+            if (overflowBacking != null && !overflowBacking.isEmpty() && overflowAction != null) {
+                overflowBacking.forEach(overflowAction);
+            }
         }
 
         @Override

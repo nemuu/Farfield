@@ -163,7 +163,7 @@ public final class PersistentEmptyMap {
     }
 
     /** Invertible SplitMix64 bijection guaranteeing collision-free 64-bit HAMT routing. */
-    private static long mix64(long z) {
+    static long mix64(long z) {
         z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
         z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
         return z ^ (z >>> 31);

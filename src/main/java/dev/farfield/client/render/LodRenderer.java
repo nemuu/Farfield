@@ -3657,15 +3657,21 @@ public final class LodRenderer implements AutoCloseable {
                     (pk,oldF,newF)->adoptEmptyPacked(pk,newF,scene,changedTiles,gpuDriven),
                     (key,oldF,newF)->adoptEmptyObject(key,newF,scene,changedTiles,gpuDriven));
         }
-        scene.knownDiskKeys().changesFrom(previous.knownDiskKeys(),(key,present)->{
-            if(!present&&!scene.containsNode(key)
-                    &&!VisibleDistance.intersects(key,camera.pos.x,camera.pos.y,camera.pos.z,renderDistanceBlocks)){
-                ResidentMesh old=removeResident(key);if(old!=null)retire(old);
-                removeEmptyKey(key);
-                if(!gpuDriven)forgetRefinementCost(key);
-                orphanCandidates.remove(key);emptyOrphanCandidates.remove(key);
-            }
-        });
+        if (scene.knownDiskKeys() != previous.knownDiskKeys()) {
+            double cx = camera.pos.x, cy = camera.pos.y, cz = camera.pos.z;
+            scene.knownDiskKeys().changesFrom(previous.knownDiskKeys(),
+                    (pk, present) -> {
+                        if (!present && !scene.emptyMap().containsPacked(pk)) {
+                            LodNodeKey key = LodNodeKey.unpack(pk);
+                            cleanupIfEvictedDiskNode(key, scene, cx, cy, cz, gpuDriven);
+                        }
+                    },
+                    (key, present) -> {
+                        if (!present) {
+                            cleanupIfEvictedDiskNode(key, scene, cx, cy, cz, gpuDriven);
+                        }
+                    });
+        }
         for(var iterator=invalidatedSources.entrySet().iterator();iterator.hasNext();) {
             var entry=iterator.next();if(scene.inputVersion()<entry.getValue())continue;
             var key=entry.getKey();
@@ -3705,6 +3711,17 @@ public final class LodRenderer implements AutoCloseable {
             }
         }
         pendingUploads=!pendingSceneUploads.isEmpty()||geometryUploadCursor.pending();
+    }
+
+    private void cleanupIfEvictedDiskNode(LodNodeKey key, SceneInputService.State scene,
+                                          double cameraX, double cameraY, double cameraZ, boolean gpuDriven) {
+        if (!scene.containsNode(key)
+                && !VisibleDistance.intersects(key, cameraX, cameraY, cameraZ, renderDistanceBlocks)) {
+            ResidentMesh old = removeResident(key); if (old != null) retire(old);
+            removeEmptyKey(key);
+            if (!gpuDriven) forgetRefinementCost(key);
+            orphanCandidates.remove(key); emptyOrphanCandidates.remove(key);
+        }
     }
 
     private void adoptEmptyPacked(long pk,byte newF,SceneInputService.State scene,

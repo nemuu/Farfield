@@ -1,6 +1,7 @@
 package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.lod.hierarchy.PackedNodeStateTable;
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.*;
@@ -10,11 +11,11 @@ import java.util.concurrent.Executors;
 /** Background owner of source candidates. Producers merge into one pending transaction. No game/GPU calls. */
 public final class SceneInputService implements AutoCloseable {
     record State(long revision, long membershipRevision, long inputVersion, SceneMap<LodNodeKey,RenderTile> tileMap,
-                 PersistentEmptyMap emptyMap, SceneSet<LodNodeKey> desiredKeys, SceneSet<LodNodeKey> knownDiskKeys,
+                 PersistentEmptyMap emptyMap, SceneSet<LodNodeKey> desiredKeys, PersistentKeySet knownDiskKeys,
                  SceneSet<LodNodeKey> candidateKeys, SceneSet<LodNodeKey> roots,
                  SceneMap<LodNodeKey,Integer> rootReferences, SceneSet<LodNodeKey> ready, SceneSet<LodNodeKey> cut) {
         State(long revision, long membershipRevision, long inputVersion, SceneMap<LodNodeKey,RenderTile> tileMap,
-              SceneSet<LodNodeKey> desiredKeys, SceneSet<LodNodeKey> knownDiskKeys,
+              SceneSet<LodNodeKey> desiredKeys, PersistentKeySet knownDiskKeys,
               SceneSet<LodNodeKey> candidateKeys, SceneSet<LodNodeKey> roots,
               SceneMap<LodNodeKey,Integer> rootReferences, SceneSet<LodNodeKey> ready, SceneSet<LodNodeKey> cut) {
             this(revision, membershipRevision, inputVersion, tileMap, PersistentEmptyMap.EMPTY,
@@ -28,7 +29,7 @@ public final class SceneInputService implements AutoCloseable {
         }
         static State empty(long revision,long inputVersion) {
             return new State(revision,revision,inputVersion,SceneMap.empty(),PersistentEmptyMap.EMPTY,
-                    SceneSet.empty(),SceneSet.empty(),SceneSet.empty(),SceneSet.empty(),SceneMap.empty(),
+                    SceneSet.empty(),PersistentKeySet.EMPTY,SceneSet.empty(),SceneSet.empty(),SceneMap.empty(),
                     SceneSet.empty(),SceneSet.empty());
         }
     }
@@ -37,14 +38,54 @@ public final class SceneInputService implements AutoCloseable {
         boolean clearEmptyOnReplace;
         final Map<LodNodeKey,RenderTile> upserts = new LinkedHashMap<>();
         final Set<LodNodeKey> removals = new HashSet<>(), invalidatedReady = new HashSet<>();
-        final Set<LodNodeKey> knownAdded = new HashSet<>(), knownRemoved = new HashSet<>();
+        PersistentKeySet knownReplacement;
+        LongOpenHashSet knownAddedPacked, knownRemovedPacked;
+        Set<LodNodeKey> knownAddedOverflow, knownRemovedOverflow;
         Long2ByteOpenHashMap emptyUpserts;
         LongOpenHashSet emptyRemovals;
         Map<LodNodeKey, Byte> emptyOverflowUpserts;
         Set<LodNodeKey> emptyOverflowRemovals;
-        Set<LodNodeKey> desired, known;
+        Set<LodNodeKey> desired;
         SceneSet<LodNodeKey> ready;
         long inputVersion, readyVersion;
+
+        void setKnownReplacement(Set<LodNodeKey> known) {
+            knownReplacement = PersistentKeySet.copyOf(known);
+            if (knownAddedPacked != null) knownAddedPacked.clear();
+            if (knownRemovedPacked != null) knownRemovedPacked.clear();
+            if (knownAddedOverflow != null) knownAddedOverflow.clear();
+            if (knownRemovedOverflow != null) knownRemovedOverflow.clear();
+        }
+        void addKnown(LodNodeKey key) {
+            long packed = key.packed();
+            if (packed == LodNodeKey.UNPACKED) {
+                if (knownRemovedOverflow != null) knownRemovedOverflow.remove(key);
+                if (knownAddedOverflow == null) knownAddedOverflow = new HashSet<>(4);
+                knownAddedOverflow.add(key);
+                return;
+            }
+            addKnownPacked(packed);
+        }
+        void addKnownPacked(long packed) {
+            if (knownRemovedPacked != null) knownRemovedPacked.remove(packed);
+            if (knownAddedPacked == null) knownAddedPacked = new LongOpenHashSet(64);
+            knownAddedPacked.add(packed);
+        }
+        void removeKnown(LodNodeKey key) {
+            long packed = key.packed();
+            if (packed == LodNodeKey.UNPACKED) {
+                if (knownAddedOverflow != null) knownAddedOverflow.remove(key);
+                if (knownRemovedOverflow == null) knownRemovedOverflow = new HashSet<>(4);
+                knownRemovedOverflow.add(key);
+                return;
+            }
+            removeKnownPacked(packed);
+        }
+        void removeKnownPacked(long packed) {
+            if (knownAddedPacked != null) knownAddedPacked.remove(packed);
+            if (knownRemovedPacked == null) knownRemovedPacked = new LongOpenHashSet(64);
+            knownRemovedPacked.add(packed);
+        }
 
         void upsertEmpty(LodNodeKey key, byte flags) {
             long packed = key.packed();
@@ -120,7 +161,7 @@ public final class SceneInputService implements AutoCloseable {
         if (closed) return;
         Pending next = new Pending(); next.replacement = List.copyOf(tiles); next.clearEmptyOnReplace = true;
         if (emptyDelta != null && !emptyDelta.isEmpty()) applyEmptyDelta(next, emptyDelta);
-        next.desired = Set.copyOf(desired); next.known = Set.copyOf(known);
+        next.desired = Set.copyOf(desired); next.setKnownReplacement(known);
         if (pending != null) {next.ready = pending.ready;next.readyVersion=pending.readyVersion;}
         if (pending != null) coalesced++;
         next.inputVersion=++inputVersion;pending = next; submissions++; schedule();
@@ -145,7 +186,7 @@ public final class SceneInputService implements AutoCloseable {
         }
         if (desired != null) next.desired = Set.copyOf(desired);
         if (known != null) {
-            next.known = Set.copyOf(known);next.knownAdded.clear();next.knownRemoved.clear();
+            next.setKnownReplacement(known);
         }
         next.inputVersion=++inputVersion;submissions++; schedule();
     }
@@ -162,8 +203,16 @@ public final class SceneInputService implements AutoCloseable {
         update(changed,removed,desired,null);
         Pending next=pending();
         if (emptyDelta != null && !emptyDelta.isEmpty()) applyEmptyDelta(next, emptyDelta);
-        for(var key:knownRemoved){next.knownAdded.remove(key);next.knownRemoved.add(key);}
-        for(var key:knownAdded){next.knownRemoved.remove(key);next.knownAdded.add(key);}
+        if (knownRemoved instanceof PackedNodeStateTable.FlaggedKeySet removedFlags) {
+            removedFlags.forEachPacked(next::removeKnownPacked, next::removeKnown);
+        } else {
+            for(var key:knownRemoved) next.removeKnown(key);
+        }
+        if (knownAdded instanceof PackedNodeStateTable.FlaggedKeySet addedFlags) {
+            addedFlags.forEachPacked(next::addKnownPacked, next::addKnown);
+        } else {
+            for(var key:knownAdded) next.addKnown(key);
+        }
     }
 
     private static void applyEmptyDelta(Pending next, PersistentEmptyMap.EmptyDelta delta) {
@@ -316,9 +365,9 @@ public final class SceneInputService implements AutoCloseable {
         roots = rootsBox[0]; refs = refsBox[0]; empty = nextEmpty;
 
         var desired = reconcile(state.desiredKeys(),batch.desired);
-        var known = reconcile(state.knownDiskKeys(),batch.known);
-        for(var key:batch.knownRemoved)known=known.without(key);
-        for(var key:batch.knownAdded)known=known.with(key);
+        PersistentKeySet known = batch.knownReplacement != null ? batch.knownReplacement : state.knownDiskKeys();
+        known = known.applyBatch(batch.knownAddedPacked, batch.knownRemovedPacked,
+                batch.knownAddedOverflow, batch.knownRemovedOverflow);
         var ready=state.ready();
         if(batch.ready!=null&&batch.readyVersion>=lastReadyVersion) {
             ready=batch.ready;lastReadyVersion=batch.readyVersion;

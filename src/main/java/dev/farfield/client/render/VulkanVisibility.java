@@ -226,7 +226,7 @@ final class VulkanVisibility implements AutoCloseable {
         } catch(RuntimeException failure) {
             // An unsupported table size/allocation must not crash terrain rendering or
             // rebuild/log the same rejected scene each frame. Retry only a new structure.
-            preparationFailure=failure.toString(); failedReady=Set.copyOf(ready); failedEmpty=emptyReady; failedKnown=Set.copyOf(known);
+            preparationFailure=failure.toString(); failedReady=Set.copyOf(ready); failedEmpty=emptyReady; failedKnown=PersistentKeySet.copyOf(known);
             failedNodeStructure=failure instanceof IllegalArgumentException && failure.getMessage()!=null
                     && failure.getMessage().startsWith("GPU node table exceeds");
             failedCandidates=candidates; topology=null; currentFrame=null;resetHistory=true;
@@ -280,15 +280,14 @@ final class VulkanVisibility implements AutoCloseable {
         if(readyChanged || knownChanged || partsChanged || emptyChanged) {
             if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; image.invalidate(); }
             long topologyStarted=System.nanoTime();
-            var knownTarget=SceneSet.copyOf(known);var knownStep=knownTarget;
+            var knownTarget=PersistentKeySet.copyOf(known);var knownStep=knownTarget;
             // An index batch or window crossing changes thousands of disk keys at once, and the table update costs
             // ~10 us per changed node. Disk-only flags may lag a few frames; ready membership never does.
             int stepLimit=knownStep();
             // Spread only the trickle of a moving scene (index batches, window crossings). A join or teleport
             // catches up thousands of keys per tick, and the GPU requests nothing it has not learned yet.
-            if(!firstTopology&&stepLimit>0&&topology.known() instanceof SceneSet<LodNodeKey> applied
-                    &&Math.abs(knownTarget.size()-applied.size())<=KNOWN_CATCH_UP)
-                knownStep=applied.stepToward(knownTarget,stepLimit);
+            if(!firstTopology&&stepLimit>0&&Math.abs(knownTarget.size()-topology.known().size())<=KNOWN_CATCH_UP)
+                knownStep=topology.known().stepToward(knownTarget,stepLimit);
             knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
             var changes=topology.update(SceneSet.copyOf(ready),emptyReady,knownStep,owners);
             cachedEmpty=emptyReady;
@@ -1160,12 +1159,7 @@ final class VulkanVisibility implements AutoCloseable {
             candidateNodes=fit(candidateNodes,candidateCount);parts=fit(parts,partSpan);roots=fit(roots,rootCount);
             submitted.resize(nodeSpan);
             for(int i=dirtyNodes.nextSetBit(0);i>=0&&i<nodeSpan;i=dirtyNodes.nextSetBit(i+1)) {
-                var n=data.node(i);int at=i*NODE_WORDS;submitted.key(i,n==null?null:n.key());
-                if(n==null||n.partCount()==0)submitted.receipt(i,null);
-                if(n==null){Arrays.fill(nodes,at,at+NODE_WORDS,0);continue;}
-                var k=n.key();nodes[at]=k.originChunkX()*16;nodes[at+1]=k.originBlockY();nodes[at+2]=k.originChunkZ()*16;nodes[at+3]=k.level();
-                int c=0;for(int child:n.children())nodes[at+4+c++]=child;
-                nodes[at+12]=n.firstPart();nodes[at+13]=n.partCount();nodes[at+14]=n.gpuFlags();nodes[at+15]=n.gpuCoverage();
+                data.writeTableNode(i, nodes, i * NODE_WORDS, submitted);
             }
             for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
                 Candidate c=draws.get(i);int at=i*CANDIDATE_WORDS;

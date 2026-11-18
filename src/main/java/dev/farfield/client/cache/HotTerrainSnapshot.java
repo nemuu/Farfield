@@ -1,5 +1,6 @@
 package dev.farfield.client.cache;
 
+import dev.farfield.client.render.PersistentKeySet;
 import dev.farfield.client.render.RenderTile;
 import dev.farfield.client.render.PackedGeometry;
 import dev.farfield.lod.QuadMesh;
@@ -54,7 +55,7 @@ public final class HotTerrainSnapshot {
             this(window,known,tiles,packed,true);
         }
         public Data {
-            known = Set.copyOf(known);
+            known = PersistentKeySet.copyOf(known);
             tiles = Map.copyOf(tiles);
             packed = Map.copyOf(packed);
             // In-memory input may exceed the file's bounded working-set capacity.
@@ -436,8 +437,11 @@ public final class HotTerrainSnapshot {
             throw new IOException("Hot terrain identity changed during read");
         boolean completeIndex=checkedCount(buffer.getInt(),1)==1;
         int knownCount = checkedCount(buffer.getInt(), MAX_NODES), tileCount = checkedCount(buffer.getInt(), MAX_NODES);
-        var known = new HashSet<LodNodeKey>(knownCount);
-        for (int i = 0; i < knownCount; i++) known.add(readKey(buffer));
+        var knownMut = new PersistentKeySet.Mutable();
+        for (int i = 0; i < knownCount; i++) {
+            readKeyInto(buffer, knownMut);
+        }
+        PersistentKeySet known = knownMut.snapshot();
         if (known.size() != knownCount) throw new IOException("Duplicate hot terrain metadata key");
         var tiles = new HashMap<LodNodeKey,RenderTile>(tileCount);
         var packedTiles = new HashMap<LodNodeKey,PackedGeometry>(tileCount);
@@ -574,6 +578,22 @@ public final class HotTerrainSnapshot {
             if(remaining!=0||footer.readInt()!=expected||footer.read()!=-1)throw new IOException("Hot terrain checksum mismatch");
         }
         public void close()throws IOException{in.close();}
+    }
+    private static void readKeyInto(SnapshotInput in, PersistentKeySet.Mutable target)throws IOException {
+        int level=in.getInt(),x=in.getInt(),y=in.getInt(),z=in.getInt();
+        long pk=LodNodeKey.pack(level,x,y,z);
+        if(pk!=LodNodeKey.UNPACKED && level>=0 && level<=LodNodeKey.MAX_LEVEL) {
+            long span = 1L << level;
+            long ox = x * span * 16, oy = y * span * 16, oz = z * span * 16;
+            if (ox >= Integer.MIN_VALUE && ox + span * 16 <= (long) Integer.MAX_VALUE + 1
+                    && oy >= Integer.MIN_VALUE && oy + span * 16 <= (long) Integer.MAX_VALUE + 1
+                    && oz >= Integer.MIN_VALUE && oz + span * 16 <= (long) Integer.MAX_VALUE + 1) {
+                target.addPacked(pk);
+                return;
+            }
+        }
+        try{target.add(new LodNodeKey(level,x,y,z));}
+        catch(IllegalArgumentException invalid){throw new IOException("Invalid hot terrain node",invalid);}
     }
     private static LodNodeKey readKey(SnapshotInput in)throws IOException {
         try{return new LodNodeKey(in.getInt(),in.getInt(),in.getInt(),in.getInt());}
