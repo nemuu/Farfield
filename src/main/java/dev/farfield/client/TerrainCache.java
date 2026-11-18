@@ -283,8 +283,8 @@ final class TerrainCache {
     private long residentContentRevision, lastSelectedContentRevision = -1;
     private final Set<LodNodeKey> dirtyRenderNodes = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
     private long nextIncrementalPublication,incrementalPublications,incrementalPublishedNodes;
-    private final Map<LodNodeKey,Set<LodNodeKey>> renderRoots = new HashMap<>();
-    private final Map<LodNodeKey,Set<LodNodeKey>> publishedRenderRoots = new HashMap<>();
+    private final Map<LodNodeKey,Set<LodNodeKey>> renderRoots = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>();
+    private final Map<LodNodeKey,Set<LodNodeKey>> publishedRenderRoots = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>();
     private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<LodNodeKey> canonicalRoots = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(256);
     private boolean renderScenePublished;
     private HierarchySelector.Index lastResidentCutIndex;
@@ -419,9 +419,9 @@ final class TerrainCache {
     private static final long BAKE_WORK_BYTES=16L*1024*1024;
     private long unchangedCaptures,backgroundBakes,compatibilityBakes,earlyUnchangedCaptures,knownAirRebuilds,emptyFastPublications,emptyMeshPublications;
     private final dev.farfield.lod.selection.SourceKeyIndex knownFactKeys=new dev.farfield.lod.selection.SourceKeyIndex(StreamingWindow.MAX_KNOWN_NODES);
-    private final Map<LodNodeKey,Long> rebakeAfter=new HashMap<>();
+    private final it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<LodNodeKey> rebakeAfter=new it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<>();
     private final dev.farfield.lod.selection.RefreshWindow<LodNodeKey> refreshRebuilds=new dev.farfield.lod.selection.RefreshWindow<>(16384,2,10);
-    private final Map<LodNodeKey,Long> captureAfter=new HashMap<>();
+    private final it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<LodNodeKey> captureAfter=new it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<>();
     private boolean factsIndexReady,factsIndexQueued,factsRecheckNeeded,factsPriorityRescan;
     private int rebuildNativeDistance=-1;
     private long rebakedSections,nextFactsIndexTick;
@@ -430,6 +430,8 @@ final class TerrainCache {
     TerrainCache(FarFieldConfig config, LodRenderer renderer) {
         this.config = config;
         this.renderer = renderer;
+        this.rebakeAfter.defaultReturnValue(-1L);
+        this.captureAfter.defaultReturnValue(0L);
         memoryPressure=new JvmMemoryPressure(config.maxCpuMemoryMiB()*1048576L);
         renderer.setResolvedGeometrySink(this::retainResolvedGeometry);
         renderer.setCpuGeometrySinks(this::uploadedCpuGeometry,this::requestCpuGeometry,this::gpuGeometryEvicted);
@@ -1713,7 +1715,9 @@ final class TerrainCache {
             while(pendingCleanupStep<4){
                 switch(pendingCleanupStep){
                     case 0 -> { rebakeKeys.removeIf(key->!window.includes(key)); pendingCleanupStep=1; }
-                    case 1 -> { missingDerived.removeIf(key->!window.includes(key)); pendingCleanupStep=2; }
+                    case 1 -> { dev.farfield.lod.hierarchy.PackedNodeStateTable.removePackedIf(missingDerived,
+                            pk -> !window.includes(LodNodeKey.unpackLevel(pk),LodNodeKey.unpackX(pk),LodNodeKey.unpackY(pk),LodNodeKey.unpackZ(pk)),
+                            key -> !window.includes(key)); pendingCleanupStep=2; }
                     case 2 -> { if(!rebakeAfter.isEmpty())rebakeAfter.keySet().removeIf(key->!window.includes(key)); pendingCleanupStep=3; }
                     case 3 -> { refreshRebuilds.removeIf(key->!window.includes(key)); pendingCleanupStep=4; }
                 }
@@ -1929,7 +1933,7 @@ final class TerrainCache {
         resident.putAll(restored.tiles());residentIndex=null;for(var key:restored.tiles().keySet()){nodeStates.setBit(key,dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_RESIDENT);syncActiveL0Watch(key);}
         completedNodeLoads+=restored.tiles().size();
         for(var key:restored.tiles().keySet()) {
-            dirtyRenderNodes.add(key);renderRoots.computeIfAbsent(rootOf(key),unused->new HashSet<>()).add(key);
+            dirtyRenderNodes.add(key);renderRoots.computeIfAbsent(rootOf(key),unused->new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>()).add(key);
         }
         residentBytes=0;residentNonEmpty=0;residentPayloads.clear();
         for(var tile:restored.tiles().values()){
@@ -2081,7 +2085,7 @@ final class TerrainCache {
     }
 
     private void pruneUnloaded(ClientLevel level) {
-        captureAfter.entrySet().removeIf(entry -> entry.getValue() <= ticks
+        captureAfter.object2LongEntrySet().removeIf(entry -> entry.getLongValue() <= ticks
                 || !loaded.contains(ChunkPos.pack(entry.getKey().x(), entry.getKey().z())));
         // A view-distance shrink can replace ClientChunkCache storage without Unload events.
         var iterator = loaded.iterator();
@@ -2194,7 +2198,7 @@ final class TerrainCache {
             do{
                 var candidates=direct!=null?direct:captures.select(player.getX(),player.getY(),player.getZ(),Math.min(64,maximum-considered),ticks,
                         key->wanted.test(key)&&loaded.contains(ChunkPos.pack(key.x(),key.z()))
-                                &&ticks>=captureAfter.getOrDefault(key,0L)&&snapshots.loadedChunk(key.x(),key.z())!=null,
+                                &&ticks>=captureAfter.getLong(key)&&snapshots.loadedChunk(key.x(),key.z())!=null,
                         ()->System.nanoTime()<deadline,captureLaneLeft);
                 if(candidates.isEmpty())break;considered+=candidates.size();captureLeft-=candidates.size();
                 for(var key:candidates){
@@ -3908,7 +3912,7 @@ final class TerrainCache {
         var selected=rebakeKeys.takeRequests(available,key->{
                     if(!window.includes(key)){rebakeGate[8]++;outside.add(key);return false;}
                     if(dev.farfield.lod.ids.IdSource.DIRECT_L0&&key.level()==0&&(diskKeys.contains(key)||dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)&&!refreshingResidents.contains(key)&&!detailForced.contains(key)){alreadyReady.add(key);return false;}
-                    if(ticks<rebakeAfter.getOrDefault(key,0L)){rebakeGate[9]++;return false;}
+                    if(ticks<rebakeAfter.getLong(key)){rebakeGate[9]++;return false;}
                     if(pendingRebakes.contains(key)){rebakeGate[10]++;return false;}
                     if(hasNativePending(key)){rebakeGate[11]++;return false;}
                     if(pendingColumns.contains(ChunkPos.pack(key.x(),key.z()))){rebakeGate[12]++;return false;}
@@ -4378,7 +4382,7 @@ final class TerrainCache {
         if(screen==null)return window==null?0:group.distanceSquaredTo(window.x(),window.y(),window.z());
         long bytes=0;
         for(var child:group.children())for(var leaf:child.children()){
-            var hint=residentCostHints.get(leaf);bytes+=hint==null?65536:hint.bytes();
+            long hint=residentCostHints.getEncoded(leaf);bytes+=hint<0L?65536L:dev.farfield.lod.selection.ResidentCostHints.bytesOf(hint);
         }
         var coarse=resident.get(group);
         double score=screen.streamingPriority(group,coarse==null?0:coarse.lodCode(),bytes);
@@ -4589,15 +4593,15 @@ final class TerrainCache {
     private long skippedLeaves;
     private boolean offerLiveFallback(LodNodeKey key){
         if(leafSkipped(window,key)){skippedLeaves++;return true;}
-        boolean accepted=rebakeKeys.offerRankedRepair(key,16384);Long until=rebakeAfter.get(key);
-        if(rebakeKeys.contains(key)&&until!=null)rebakeKeys.defer(key,until);return accepted;
+        boolean accepted=rebakeKeys.offerRankedRepair(key,16384);long until=rebakeAfter.getLong(key);
+        if(rebakeKeys.contains(key)&&until>=0L)rebakeKeys.defer(key,until);return accepted;
     }
     // Keys outside the window are never admitted and a window change drops them, so they are not queued: in the
     // corners of a square server radius they otherwise filled the queue head and starved the per-frame scan.
-    private boolean offerReadyRepair(LodNodeKey key,int limit){if(window!=null&&!window.includes(key)){rebakeOutsideDropped++;return true;}if(leafSkipped(window,key)){skippedLeaves++;return true;}boolean accepted=rebakeKeys.offerRepair(key,limit);Long until=rebakeAfter.get(key);if(accepted&&until!=null)rebakeKeys.defer(key,until);return accepted;}
-    private boolean offerRankedRepair(LodNodeKey key,int limit){if(window!=null&&!window.includes(key)){rebakeOutsideDropped++;return true;}if(leafSkipped(window,key)){skippedLeaves++;return true;}boolean accepted=rebakeKeys.offerRankedRepair(key,limit);Long until=rebakeAfter.get(key);if(accepted&&until!=null)rebakeKeys.defer(key,until);return accepted;}
+    private boolean offerReadyRepair(LodNodeKey key,int limit){if(window!=null&&!window.includes(key)){rebakeOutsideDropped++;return true;}if(leafSkipped(window,key)){skippedLeaves++;return true;}boolean accepted=rebakeKeys.offerRepair(key,limit);long until=rebakeAfter.getLong(key);if(accepted&&until>=0L)rebakeKeys.defer(key,until);return accepted;}
+    private boolean offerRankedRepair(LodNodeKey key,int limit){if(window!=null&&!window.includes(key)){rebakeOutsideDropped++;return true;}if(leafSkipped(window,key)){skippedLeaves++;return true;}boolean accepted=rebakeKeys.offerRankedRepair(key,limit);long until=rebakeAfter.getLong(key);if(accepted&&until>=0L)rebakeKeys.defer(key,until);return accepted;}
     private void deferRebuild(LodNodeKey key,long until){rebakeAfter.put(key,until);rebakeKeys.defer(key,until);}
-    private void wakeRebuild(LodNodeKey key){rebakeAfter.remove(key);rebakeKeys.wake(key);}
+    private void wakeRebuild(LodNodeKey key){rebakeAfter.removeLong(key);rebakeKeys.wake(key);}
     private void enqueueRebake(Session current,LodNodeKey key,RebuildQueue.Request request){
         if(session!=current)return;
         // A discovery/invalidation hint does not own an admitted task's slot.
@@ -4752,12 +4756,14 @@ final class TerrainCache {
                 tierFn,key->loadPriority(key,loadRanks));
         var admitted=new ArrayList<LodNodeKey>(limit);long hintDeadline=System.nanoTime()+1_000_000L;
         for(var key:ranked){
-            var cost=residentCostHints.get(key);
-            if(cost!=null){
+            long costHint=residentCostHints.getEncoded(key);
+            if(costHint>=0L){
                 admissionHintChecks++;
                 // Read-only trial: the real completion must recheck the then-current budget.
                 // Source invalidation removes the hint before a smaller/new version is requested.
-                if(residentBudget.admit(key,cost.bytes(),cost.empty(),cpuBudget(),config.residentNodeLimit(),Integer.MAX_VALUE,gpuOnlyCredit(key))==null){
+                if(residentBudget.admit(key,dev.farfield.lod.selection.ResidentCostHints.bytesOf(costHint),
+                        dev.farfield.lod.selection.ResidentCostHints.emptyOf(costHint),
+                        cpuBudget(),config.residentNodeLimit(),Integer.MAX_VALUE,gpuOnlyCredit(key))==null){
                     budgetDeferred.add(key);gpuRequests.remove(key);refreshingResidents.remove(key);admissionHintDeferrals++;
                     if(System.nanoTime()>=hintDeadline)break;continue;
                 }
@@ -4930,7 +4936,7 @@ final class TerrainCache {
         return ranks.computeIfAbsent(group,parent->{
             long bytes=0;
             for(var child:parent.children()){
-                var hint=residentCostHints.get(child);bytes+=hint!=null?hint.bytes():(residentContains(child)?0L:65536L);
+                long hint=residentCostHints.getEncoded(child);bytes+=hint>=0L?dev.farfield.lod.selection.ResidentCostHints.bytesOf(hint):(residentContains(child)?0L:65536L);
             }
             var camera=renderer.residencyView();var coarse=resident.get(parent);
             return camera==null?residentBudget.workPriority(parent,bytes):camera.streamingPriority(parent,coarse==null?0:coarse.lodCode(),bytes);
@@ -5785,7 +5791,7 @@ final class TerrainCache {
         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.resident(key,tile.lodCode(),cost);
         dirtyRenderNodes.add(key);
         if (previous == null) {
-            renderRoots.computeIfAbsent(rootOf(key),unused->new HashSet<>()).add(key);
+            renderRoots.computeIfAbsent(rootOf(key),unused->new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>()).add(key);
             desiredResidency.changed(key,gpuBacked,true);
             if (residentIndex != null) residentIndex.add(key);
         } else {
@@ -5950,8 +5956,8 @@ final class TerrainCache {
         long now=System.nanoTime();if(now<nextIncrementalPublication)return;
         nextIncrementalPublication=now+50_000_000L;
         long started=PerformanceMetrics.start(),deadline=now+1_000_000L;
-        var view=view(mc);var changed=new ArrayList<RenderTile>();var removed=new HashSet<LodNodeKey>();
-        var addedDisk=new HashSet<LodNodeKey>();var removedDisk=new HashSet<LodNodeKey>();int count=0;
+        var view=view(mc);var changed=new ArrayList<RenderTile>();var removed=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>();
+        var addedDisk=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>();var removedDisk=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>();int count=0;
         for(var it=dirtyRenderNodes.iterator();it.hasNext()&&count<256;){
             if(count>0&&System.nanoTime()>=deadline)break;
             var key=it.next();count++;var root=rootOf(key);var tile=resident.get(key);
@@ -5960,7 +5966,7 @@ final class TerrainCache {
             if(tile!=null&&inViewRoot(root,view)&&!publishedRenderRoots.containsKey(root))continue;
             it.remove();
             if(tile!=null&&inViewRoot(root,view)){
-                changed.add(tile);publishedRenderRoots.computeIfAbsent(root,unused->new HashSet<>()).add(key);
+                changed.add(tile);publishedRenderRoots.computeIfAbsent(root,unused->new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>()).add(key);
             }else{
                 var published=publishedRenderRoots.get(root);
                 if(published!=null&&published.remove(key)){removed.add(key);if(published.isEmpty())publishedRenderRoots.remove(root);}
@@ -6002,7 +6008,7 @@ final class TerrainCache {
             lastSelectedView=view;
             return;
         }
-        var visibleRoots=new HashSet<LodNodeKey>(Math.max(16,renderRoots.size()*2));
+        var visibleRoots=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>(Math.max(16,renderRoots.size()*2));
         for(var root:renderRoots.keySet())if(inViewRoot(root,view))visibleRoots.add(root);
         publishRootSceneDelta(view,visibleRoots,!renderScenePublished?Set.of():null);
     }
@@ -6027,7 +6033,7 @@ final class TerrainCache {
         }
         if (!sameCut) selectedKeys = cut.keys();
         submittedNodes = selectedKeys.size();
-        var visibleRoots=new HashSet<LodNodeKey>();
+        var visibleRoots=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>(Math.max(16,renderRoots.size()*2));
         for(var root:renderRoots.keySet())if(inViewRoot(root,view))visibleRoots.add(root);
         publishRootSceneDelta(view,visibleRoots,!renderScenePublished||!sameCut?selectedKeys:null);
         lastSelectedIndex=index;
@@ -6035,14 +6041,14 @@ final class TerrainCache {
     }
 
     private void publishRootSceneDelta(HierarchySelector.View view,Set<LodNodeKey> visibleRoots,Set<LodNodeKey> desiredCut) {
-        var changedKeys=new HashSet<>(dirtyRenderNodes);
+        var changedKeys=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>(dirtyRenderNodes);
         for(var root:visibleRoots)if(!publishedRenderRoots.containsKey(root))changedKeys.addAll(renderRoots.get(root));
         for(var entry:publishedRenderRoots.entrySet())if(!visibleRoots.contains(entry.getKey()))changedKeys.addAll(entry.getValue());
-        var changed=new ArrayList<RenderTile>();var removed=new HashSet<LodNodeKey>();
+        var changed=new ArrayList<RenderTile>();var removed=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>();
         for(var key:changedKeys) {
             var root=rootOf(key);RenderTile tile=resident.get(key);
             if(tile!=null&&visibleRoots.contains(root)) {
-                changed.add(tile);publishedRenderRoots.computeIfAbsent(root,unused->new HashSet<>()).add(key);
+                changed.add(tile);publishedRenderRoots.computeIfAbsent(root,unused->new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>()).add(key);
             } else {
                 var published=publishedRenderRoots.get(root);
                 if(published!=null&&published.remove(key)) {

@@ -1,9 +1,12 @@
 package dev.farfield.lod.hierarchy;
 
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.util.*;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
 /**
@@ -48,11 +51,19 @@ public final class PackedNodeStateTable {
     public boolean setBit(LodNodeKey key, int bit) {
         long packed = key.packed();
         if (packed == LodNodeKey.UNPACKED) {
-            int prev = overflowFlags.getInt(key);
-            if ((prev & bit) != 0) return false;
-            overflowFlags.put(key, prev | bit);
-            return true;
+            return setOverflowBit(key, bit);
         }
+        return setPackedBit(packed, bit);
+    }
+
+    private boolean setOverflowBit(LodNodeKey key, int bit) {
+        int prev = overflowFlags.getInt(key);
+        if ((prev & bit) != 0) return false;
+        overflowFlags.put(key, prev | bit);
+        return true;
+    }
+
+    private boolean setPackedBit(long packed, int bit) {
         int prev = packedFlags.get(packed);
         if ((prev & bit) != 0) return false;
         packedFlags.put(packed, prev | bit);
@@ -62,19 +73,31 @@ public final class PackedNodeStateTable {
     public boolean clearBit(LodNodeKey key, int bit) {
         long packed = key.packed();
         if (packed == LodNodeKey.UNPACKED) {
-            int prev = overflowFlags.getInt(key);
-            if ((prev & bit) == 0) return false;
-            int next = prev & ~bit;
-            if (next == 0) overflowFlags.removeInt(key);
-            else overflowFlags.put(key, next);
-            return true;
+            return clearOverflowBit(key, bit);
         }
+        return clearPackedBit(packed, bit);
+    }
+
+    private boolean clearOverflowBit(LodNodeKey key, int bit) {
+        int prev = overflowFlags.getInt(key);
+        if ((prev & bit) == 0) return false;
+        int next = prev & ~bit;
+        if (next == 0) overflowFlags.removeInt(key);
+        else overflowFlags.put(key, next);
+        return true;
+    }
+
+    private boolean clearPackedBit(long packed, int bit) {
         int prev = packedFlags.get(packed);
         if ((prev & bit) == 0) return false;
         int next = prev & ~bit;
         if (next == 0) packedFlags.remove(packed);
         else packedFlags.put(packed, next);
         return true;
+    }
+
+    private boolean hasPacked(long packed, int mask) {
+        return (packedFlags.get(packed) & mask) != 0;
     }
 
     public void set(LodNodeKey key, int bit, boolean present) {
@@ -91,23 +114,32 @@ public final class PackedNodeStateTable {
         return new FlaggedKeySet(bit, expectedSize);
     }
 
+    /** Allocation-free packed removal on a set created via {@link #flaggedSet(int, int)}. */
+    public static boolean removePackedIf(Set<LodNodeKey> set, LongPredicate packedFilter, Predicate<LodNodeKey> overflowFilter) {
+        if (set instanceof FlaggedKeySet flagged) {
+            return flagged.removeIfPacked(packedFilter, overflowFilter);
+        }
+        return set.removeIf(overflowFilter);
+    }
+
     private final class FlaggedKeySet extends AbstractSet<LodNodeKey> {
         private final int bit;
-        private final ObjectOpenHashSet<LodNodeKey> backing;
+        private final LongOpenHashSet packedBacking;
+        private ObjectOpenHashSet<LodNodeKey> overflowBacking;
 
         FlaggedKeySet(int bit, int expectedSize) {
             this.bit = bit;
-            this.backing = new ObjectOpenHashSet<>(Math.max(16, expectedSize));
+            this.packedBacking = new LongOpenHashSet(Math.max(16, expectedSize));
         }
 
         @Override
         public int size() {
-            return backing.size();
+            return packedBacking.size() + (overflowBacking == null ? 0 : overflowBacking.size());
         }
 
         @Override
         public boolean isEmpty() {
-            return backing.isEmpty();
+            return packedBacking.isEmpty() && (overflowBacking == null || overflowBacking.isEmpty());
         }
 
         @Override
@@ -118,23 +150,42 @@ public final class PackedNodeStateTable {
         @Override
         public boolean add(LodNodeKey key) {
             Objects.requireNonNull(key);
-            if (!setBit(key, bit)) return false;
-            backing.add(key);
+            long packed = key.packed();
+            if (packed == LodNodeKey.UNPACKED) {
+                if (!setOverflowBit(key, bit)) return false;
+                if (overflowBacking == null) overflowBacking = new ObjectOpenHashSet<>(4);
+                overflowBacking.add(key);
+                return true;
+            }
+            if (!setPackedBit(packed, bit)) return false;
+            packedBacking.add(packed);
             return true;
         }
 
         @Override
         public boolean remove(Object o) {
-            if (!(o instanceof LodNodeKey key) || !clearBit(key, bit)) return false;
-            backing.remove(key);
+            if (!(o instanceof LodNodeKey key)) return false;
+            long packed = key.packed();
+            if (packed == LodNodeKey.UNPACKED) {
+                if (!clearOverflowBit(key, bit)) return false;
+                if (overflowBacking != null) overflowBacking.remove(key);
+                return true;
+            }
+            if (!clearPackedBit(packed, bit)) return false;
+            packedBacking.remove(packed);
             return true;
         }
 
         @Override
         public void clear() {
-            if (backing.isEmpty()) return;
-            for (var key : backing) clearBit(key, bit);
-            backing.clear();
+            if (!packedBacking.isEmpty()) {
+                for (LongIterator it = packedBacking.iterator(); it.hasNext(); ) clearPackedBit(it.nextLong(), bit);
+                packedBacking.clear();
+            }
+            if (overflowBacking != null && !overflowBacking.isEmpty()) {
+                for (var key : overflowBacking) clearOverflowBit(key, bit);
+                overflowBacking.clear();
+            }
         }
 
         private PackedNodeStateTable table() {
@@ -144,27 +195,78 @@ public final class PackedNodeStateTable {
         @Override
         public boolean retainAll(Collection<?> c) {
             Objects.requireNonNull(c);
-            if (backing.isEmpty()) return false;
+            if (isEmpty()) return false;
             boolean changed = false;
-            var it = backing.iterator();
             if (c instanceof FlaggedKeySet other && other.table() == PackedNodeStateTable.this) {
                 int keepBit = other.bit;
-                while (it.hasNext()) {
-                    var key = it.next();
-                    if (!has(key, keepBit)) {
-                        clearBit(key, bit);
-                        it.remove();
-                        changed = true;
+                if (!packedBacking.isEmpty()) {
+                    for (LongIterator it = packedBacking.iterator(); it.hasNext(); ) {
+                        long pk = it.nextLong();
+                        if (!hasPacked(pk, keepBit)) {
+                            clearPackedBit(pk, bit);
+                            it.remove();
+                            changed = true;
+                        }
+                    }
+                }
+                if (overflowBacking != null && !overflowBacking.isEmpty()) {
+                    for (var it = overflowBacking.iterator(); it.hasNext(); ) {
+                        var key = it.next();
+                        if (!has(key, keepBit)) {
+                            clearOverflowBit(key, bit);
+                            it.remove();
+                            changed = true;
+                        }
                     }
                 }
                 return changed;
             }
-            while (it.hasNext()) {
-                var key = it.next();
-                if (!c.contains(key)) {
-                    clearBit(key, bit);
-                    it.remove();
-                    changed = true;
+            if (!packedBacking.isEmpty()) {
+                for (LongIterator it = packedBacking.iterator(); it.hasNext(); ) {
+                    long pk = it.nextLong();
+                    if (!c.contains(LodNodeKey.unpack(pk))) {
+                        clearPackedBit(pk, bit);
+                        it.remove();
+                        changed = true;
+                    }
+                }
+            }
+            if (overflowBacking != null && !overflowBacking.isEmpty()) {
+                for (var it = overflowBacking.iterator(); it.hasNext(); ) {
+                    var key = it.next();
+                    if (!c.contains(key)) {
+                        clearOverflowBit(key, bit);
+                        it.remove();
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        }
+
+        boolean removeIfPacked(LongPredicate packedFilter, Predicate<? super LodNodeKey> overflowFilter) {
+            Objects.requireNonNull(packedFilter);
+            Objects.requireNonNull(overflowFilter);
+            if (isEmpty()) return false;
+            boolean changed = false;
+            if (!packedBacking.isEmpty()) {
+                for (LongIterator it = packedBacking.iterator(); it.hasNext(); ) {
+                    long pk = it.nextLong();
+                    if (packedFilter.test(pk)) {
+                        clearPackedBit(pk, bit);
+                        it.remove();
+                        changed = true;
+                    }
+                }
+            }
+            if (overflowBacking != null && !overflowBacking.isEmpty()) {
+                for (var it = overflowBacking.iterator(); it.hasNext(); ) {
+                    var key = it.next();
+                    if (overflowFilter.test(key)) {
+                        clearOverflowBit(key, bit);
+                        it.remove();
+                        changed = true;
+                    }
                 }
             }
             return changed;
@@ -173,43 +275,53 @@ public final class PackedNodeStateTable {
         @Override
         public boolean removeIf(Predicate<? super LodNodeKey> filter) {
             Objects.requireNonNull(filter);
-            if (backing.isEmpty()) return false;
-            boolean changed = false;
-            var it = backing.iterator();
-            while (it.hasNext()) {
-                var key = it.next();
-                if (filter.test(key)) {
-                    clearBit(key, bit);
-                    it.remove();
-                    changed = true;
-                }
-            }
-            return changed;
+            return removeIfPacked(pk -> filter.test(LodNodeKey.unpack(pk)), filter);
         }
 
         @Override
         public Iterator<LodNodeKey> iterator() {
-            var it = backing.iterator();
+            LongIterator packedIt = packedBacking.iterator();
+            Iterator<LodNodeKey> overflowIt =
+                    overflowBacking == null || overflowBacking.isEmpty() ? null : overflowBacking.iterator();
             return new Iterator<>() {
-                private LodNodeKey last;
+                private boolean hasLast;
+                private boolean lastWasPacked;
+                private long lastPacked;
+                private LodNodeKey lastOverflow;
 
                 @Override
                 public boolean hasNext() {
-                    return it.hasNext();
+                    return packedIt.hasNext() || (overflowIt != null && overflowIt.hasNext());
                 }
 
                 @Override
                 public LodNodeKey next() {
-                    last = it.next();
-                    return last;
+                    if (packedIt.hasNext()) {
+                        lastPacked = packedIt.nextLong();
+                        lastOverflow = null;
+                        lastWasPacked = true;
+                        hasLast = true;
+                        return LodNodeKey.unpack(lastPacked);
+                    }
+                    if (overflowIt != null && overflowIt.hasNext()) {
+                        lastOverflow = overflowIt.next();
+                        lastWasPacked = false;
+                        hasLast = true;
+                        return lastOverflow;
+                    }
+                    throw new NoSuchElementException();
                 }
 
                 @Override
                 public void remove() {
-                    it.remove();
-                    if (last != null) {
-                        clearBit(last, bit);
-                        last = null;
+                    if (!hasLast) throw new IllegalStateException();
+                    hasLast = false;
+                    if (lastWasPacked) {
+                        packedIt.remove();
+                        clearPackedBit(lastPacked, bit);
+                    } else {
+                        overflowIt.remove();
+                        clearOverflowBit(lastOverflow, bit);
                     }
                 }
             };
