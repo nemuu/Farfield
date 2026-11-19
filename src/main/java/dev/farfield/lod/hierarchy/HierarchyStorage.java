@@ -183,6 +183,11 @@ public final class HierarchyStorage implements AutoCloseable {
         // Ordinary geometry stamps keep the direct path while the optional overlay is absent.
         return previews!=null&&knownPreview(key)&&!isKnown(key)?previews.version(key):records.contentVersion(key);
     }
+    /** Read-only content version (-1 when neither a stored derived record nor a preview exists). */
+    public long existingContentVersion(LodNodeKey key)throws IOException{
+        if(exterior(key))return 0;
+        return previews!=null&&knownPreview(key)&&!isKnown(key)?previews.version(key):records.existingVersion(key);
+    }
     public long revision()throws IOException{return records.revision();}
     /** One batched read for the metadata that contains() and contentVersion() of these nodes will probe. */
     public void prefetchStamps(java.util.Collection<LodNodeKey> nodes)throws IOException{records.prefetchStamps(nodes,maxLevel);}

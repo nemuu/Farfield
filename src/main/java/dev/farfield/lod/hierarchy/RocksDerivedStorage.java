@@ -104,7 +104,9 @@ public final class RocksDerivedStorage implements AutoCloseable {
         long version=revision();try(var batch=db().newBatch()){batch.put(WorldDatabase.Family.META,contentKey(key),ByteBuffer.allocate(8).putLong(version).array());batch.commit(false);}return version;
     }
     /** Conflict proof for actual records. An unknown node neither pins a global revision nor writes metadata. */
-    long existingVersion(LodNodeKey key)throws IOException{
+    public long existingVersion(LodNodeKey key)throws IOException{
+        byte[] value=db().get(WorldDatabase.Family.META,contentKey(key));
+        if(value!=null)return WorldDatabase.decodeCounter(value,"derived node version");
         return db().get(WorldDatabase.Family.META,stampKey(key))==null?-1:contentVersion(key);
     }
     private byte[] revisionKey() { return ByteBuffer.allocate(prefix.length+1).put((byte)'r').put(prefix).array(); }

@@ -91,6 +91,22 @@ public final class HotTerrainSnapshot {
         return new ReadResult(new Data(expected,known,tiles,packed,complete),reason,data.tiles().size(),stale,outside);
     }
 
+    /** Filters an already-verified snapshot to a moved window with compatible vertical bounds. */
+    public static Data filterWindow(Data data, StreamingWindow target) {
+        if (data == null || target == null) return null;
+        if (data.window().minY() != target.minY()
+                || data.window().height() != target.height()
+                || data.window().maxLevel() != target.maxLevel()) return null;
+        if (data.window().equals(target)) return data;
+        var known = new HashSet<LodNodeKey>(Math.max(16, data.known().size()));
+        for (var key : data.known()) if (target.includes(key)) known.add(key);
+        var tiles = new HashMap<LodNodeKey, RenderTile>(Math.max(16, data.tiles().size()));
+        for (var entry : data.tiles().entrySet()) if (target.includes(entry.getKey())) tiles.put(entry.getKey(), entry.getValue());
+        var packed = new HashMap<LodNodeKey, PackedGeometry>(Math.max(16, data.packed().size()));
+        for (var entry : data.packed().entrySet()) if (tiles.containsKey(entry.getKey())) packed.put(entry.getKey(), entry.getValue());
+        return new Data(target, known, tiles, packed, false);
+    }
+
     private HotTerrainSnapshot() {}
 
     /** Retain a bounded startup working set; the full key index still resumes disk streaming. */

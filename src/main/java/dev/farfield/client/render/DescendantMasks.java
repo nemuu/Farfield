@@ -1,7 +1,7 @@
 package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
-import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ShortOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.*;
 
@@ -96,11 +96,12 @@ final class DescendantMasks {
     private Set<LodNodeKey> ready=Set.of();
     private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
     private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
-    private final Long2ByteOpenHashMap emptyChildMasks=new Long2ByteOpenHashMap(4096);
+    // Low byte: any empty node at/below child octant; high byte: child octant directly in emptyReady.
+    private final Long2ShortOpenHashMap emptyChildMasks=new Long2ShortOpenHashMap(4096);
     private Set<LodNodeKey> emptyOverflow;
 
     DescendantMasks(){
-        emptyChildMasks.defaultReturnValue((byte)0);
+        emptyChildMasks.defaultReturnValue((short)0);
     }
 
     void replace(Set<LodNodeKey> next){
@@ -137,7 +138,8 @@ final class DescendantMasks {
 
     private void setEmptyPacked(long packed,boolean present){
         long cur=packed;
-        boolean curAfter=present||(emptyChildMasks.get(cur)!=0);
+        boolean updateDirect=true;
+        boolean curAfter=present||((emptyChildMasks.get(cur)&0xff)!=0);
         int level=LodNodeKey.unpackLevel(cur);
         while(level<GpuHierarchy.ROOT_LEVEL){
             int x=LodNodeKey.unpackX(cur),y=LodNodeKey.unpackY(cur),z=LodNodeKey.unpackZ(cur);
@@ -145,15 +147,20 @@ final class DescendantMasks {
             int pLevel=level+1,px=x>>1,py=y>>1,pz=z>>1;
             long parent=LodNodeKey.pack(pLevel,px,py,pz);
             if(parent==LodNodeKey.UNPACKED)break;
-            int prevMask=emptyChildMasks.get(parent)&255;
-            int nextMask=curAfter?(prevMask|bit):(prevMask&~bit);
-            if(nextMask==prevMask)break;
-            if(nextMask==0)emptyChildMasks.remove(parent);else emptyChildMasks.put(parent,(byte)nextMask);
+            int prevFull=emptyChildMasks.get(parent)&0xffff;
+            int prevLow=prevFull&0xff;
+            int prevHigh=prevFull&0xff00;
+            int nextLow=curAfter?(prevLow|bit):(prevLow&~bit);
+            int nextHigh=updateDirect?(present?(prevHigh|(bit<<8)):(prevHigh&~(bit<<8))):prevHigh;
+            int nextFull=nextHigh|nextLow;
+            if(nextFull==prevFull)break;
+            if(nextFull==0)emptyChildMasks.remove(parent);else emptyChildMasks.put(parent,(short)nextFull);
+            if(nextLow==prevLow)break;
             boolean parentWasEmpty=emptyReady.containsPacked(parent);
-            boolean beforeParent=parentWasEmpty||(prevMask!=0);
-            boolean afterParent=parentWasEmpty||(nextMask!=0);
+            boolean beforeParent=parentWasEmpty||(prevLow!=0);
+            boolean afterParent=parentWasEmpty||(nextLow!=0);
             if(beforeParent==afterParent)break;
-            cur=parent;level=pLevel;curAfter=afterParent;
+            cur=parent;level=pLevel;curAfter=afterParent;updateDirect=false;
         }
     }
 
@@ -191,18 +198,20 @@ final class DescendantMasks {
 
     private void composeEmptyPacked(long packed,int level,int kx,int ky,int kz,
                                     int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,int[][] result){
-        int mask=emptyChildMasks.get(packed)&255;
-        if(mask==0||level==0)return;
+        int packedMask=emptyChildMasks.get(packed)&0xffff;
+        int anyMask=packedMask&0xff;
+        if(anyMask==0||level==0)return;
+        int directMask=packedMask>>>8;
         int cLevel=level-1;
         for(int octant=0;octant<8;octant++){
-            if((mask&(1<<octant))==0)continue;
+            int bit=1<<octant;
+            if((anyMask&bit)==0)continue;
             int cx=kx*2+(octant&1),cy=ky*2+(octant>>>2),cz=kz*2+((octant>>>1)&1);
-            long child=LodNodeKey.pack(cLevel,cx,cy,cz);
-            if(child==LodNodeKey.UNPACKED)continue;
-            if(emptyReady.containsPacked(child)){
+            if(cLevel==0||(directMask&bit)!=0){
                 fillPackedBits(rootChunkX,rootSecY,rootChunkZ,span,area,cLevel,cx,cy,cz,result);
-            }else if(cLevel>0){
-                composeEmptyPacked(child,cLevel,cx,cy,cz,rootChunkX,rootSecY,rootChunkZ,span,area,result);
+            }else{
+                long child=LodNodeKey.pack(cLevel,cx,cy,cz);
+                if(child!=LodNodeKey.UNPACKED)composeEmptyPacked(child,cLevel,cx,cy,cz,rootChunkX,rootSecY,rootChunkZ,span,area,result);
             }
         }
     }

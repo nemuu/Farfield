@@ -46,6 +46,7 @@ public final class GeometryWriteback {
         }catch(IOException|RuntimeException error){errors++;failure.accept(error);}
         finally{if(done){pending.removeFirst();count=pending.size();write.release.run();}}
     }
+    public boolean hasCapacity(){return count<MAX_PENDING;}
     public boolean pending(){return count!=0;}
     public Map<String,Long> stats(){return Map.of("geometryWritebackPending",(long)count,"geometryWritebackCompleted",completed,
             "geometryWritebackContinuations",deferred,"geometryWritebackDiscarded",discarded,"geometryWritebackErrors",errors);}

@@ -70,6 +70,16 @@ public final class WorkingSetCheckpoint {
         }
         return new Data(window,entries,materials);
     }
+    /** Filters an already-validated checkpoint to a moved window with compatible vertical bounds. */
+    public static Data filterWindow(Data data,StreamingWindow target){
+        if(data==null||target==null)return null;
+        if(data.window().minY()!=target.minY()||data.window().height()!=target.height()||data.window().maxLevel()!=target.maxLevel())
+            return null;
+        if(data.window().equals(target))return data;
+        var filtered=new ArrayList<Entry>(data.entries().size());
+        for(var entry:data.entries())if(target.includes(entry.key()))filtered.add(entry);
+        return new Data(target,filtered,data.materials());
+    }
     @FunctionalInterface public interface ValidAdmission {boolean test(Entry entry)throws IOException;}
     /** Owner-thread validation; this is an admission hint, never a GPU readiness or air proof. */
     public static Set<LodNodeKey> validatedAdmission(Data data,ValidAdmission valid)throws IOException{

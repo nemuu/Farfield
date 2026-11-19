@@ -55,7 +55,8 @@ public final class CheckpointIndex {
     }
 
     private static int shardIndex(LodNodeKey key) {
-        return HashCommon.mix(key.hashCode()) & SHARD_MASK;
+        // Mix into high bits so shard partitioning stays orthogonal to fastutil's low-bit table mask.
+        return (HashCommon.mix(key.hashCode()) >>> 24) & SHARD_MASK;
     }
 
     private static long references(int materialCount) {

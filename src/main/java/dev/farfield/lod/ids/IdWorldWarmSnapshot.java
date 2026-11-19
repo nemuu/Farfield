@@ -72,18 +72,20 @@ public final class IdWorldWarmSnapshot {
             try (var ch = FileChannel.open(path, StandardOpenOption.READ)) {
                 ch.position(worldOffset);
                 if (version == VERSION_V4 || version == VERSION_V5) {
-                    var in = new DataInputStream(new BufferedInputStream(Channels.newInputStream(ch), 262144));
-                    int warmLen = in.readInt();
+                    byte[] lenBuf = new byte[4];
+                    readChannelFully(ch, lenBuf);
+                    int warmLen = ByteBuffer.wrap(lenBuf).getInt();
                     if (warmLen <= 0 || warmLen > 512 * 1024 * 1024) {
                         throw new IOException("Invalid FFW4/V5 warm payload length: " + warmLen);
                     }
-                    byte[] warmBytes = in.readNBytes(warmLen);
-                    if (warmBytes.length != warmLen) throw new IOException("Truncated FFW4/V5 warm payload");
+                    byte[] warmBytes = new byte[warmLen];
+                    readChannelFully(ch, warmBytes);
                     IdWorld.WarmData warm;
                     try (var zstd = new ZstdInputStream(new ByteArrayInputStream(warmBytes));
-                         var warmIn = new DataInputStream(new BufferedInputStream(zstd, 65536))) {
+                         var warmIn = new DataInputStream(new BufferedInputStream(zstd, 131072))) {
                         warm = version == VERSION_V5 ? readWorldDataV5(warmIn) : readWorldData(warmIn);
                     }
+                    var in = new DataInputStream(new BufferedInputStream(Channels.newInputStream(ch), 524288));
                     var coldSolid = readColdNodes(in);
                     var coldFluid = readColdNodes(in);
                     return new IdWorld.WarmData(warm.noiseBiomes(), warm.solidNodes(), warm.fluidNodes(),
@@ -94,6 +96,13 @@ public final class IdWorldWarmSnapshot {
                     return readWorldData(in);
                 }
             }
+        }
+    }
+
+    private static void readChannelFully(FileChannel ch, byte[] dst) throws IOException {
+        ByteBuffer buf = ByteBuffer.wrap(dst);
+        while (buf.hasRemaining()) {
+            if (ch.read(buf) < 0) throw new IOException("Truncated FFW warm payload");
         }
     }
 
@@ -364,8 +373,8 @@ public final class IdWorldWarmSnapshot {
             int x = dhb.getInt(), y = dhb.getInt(), z = dhb.getInt();
             int len = dhb.getInt();
             if (len < 0 || len > 16384) throw new IOException("Invalid warm drop length");
-            byte[] d = in.readNBytes(len);
-            if (d.length != len) throw new IOException("Truncated warm drop");
+            byte[] d = new byte[len];
+            in.readFully(d);
             drops.add(new IdWorld.DropEntry(new LodNodeKey(lvl, x, y, z), d));
         }
         return drops;
@@ -497,8 +506,8 @@ public final class IdWorldWarmSnapshot {
             int x = hb.getInt(), y = hb.getInt(), z = hb.getInt();
             int len = hb.getInt();
             if (len < 1 || len > 1024 * 1024) throw new IOException("Invalid warm cold-node byte length: " + len);
-            byte[] blob = in.readNBytes(len);
-            if (blob.length != len) throw new IOException("Truncated warm cold-node payload");
+            byte[] blob = new byte[len];
+            in.readFully(blob);
             list.add(new IdWorld.ColdEntry(new LodNodeKey(lvl, x, y, z), blob));
         }
         return list;

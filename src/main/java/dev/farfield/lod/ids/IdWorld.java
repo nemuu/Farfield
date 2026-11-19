@@ -37,7 +37,7 @@ public final class IdWorld {
     public static final int TOP=7,SOLID=0,FLUID=1;
     /** State field of an ancestor cell with known children but no candidate for the channel. */
     public static final int EMPTY_STATE=0xFFFFFE;
-    private static final int WARM_ANCESTOR_LIMIT=Math.clamp(Integer.getInteger("farfield.idWarmAncestors",4096),64,1_048_576);
+    private static final int WARM_ANCESTOR_LIMIT=Math.clamp(Integer.getInteger("farfield.idWarmAncestors",16384),64,1_048_576);
     private final IdPalette palette;
     private final long levelZeroBudget;
     private final int hotLimit;
@@ -119,6 +119,7 @@ public final class IdWorld {
         private static final class HotSlot {
             final int[] cells;
             volatile IdNode compact;
+            int unknownHint;
             HotSlot(int[] cells){this.cells=cells;}
             IdNode compact(){
                 IdNode c=compact;
@@ -232,6 +233,7 @@ public final class IdWorld {
                 reuse=ev;
             }
             HotSlot slot=reuse!=null?reuse:new HotSlot(new int[IdNode.CELLS]);
+            slot.unknownHint=0;
             var compact=lookupAncestor(key,packed);
             if(compact!=null){
                 compact.cellsInto(slot.cells);
@@ -258,6 +260,7 @@ public final class IdWorld {
                 reuse=ev;
             }
             HotSlot slot=reuse!=null?reuse:new HotSlot(new int[IdNode.CELLS]);
+            slot.unknownHint=0;
             var compact=lookupAncestor(key,LodNodeKey.UNPACKED);
             if(compact!=null){
                 compact.cellsInto(slot.cells);
@@ -1269,12 +1272,17 @@ public final class IdWorld {
         try{for(var key:keys)if(key.level()>0&&completeLocked(key,key.packed(),minY,height))out.add(key);return out;}
         finally{readLock.unlock();}
     }
+    private static boolean yInBounds(int ySlice,long originY,int cellSize,int minY,int height){
+        long bottom=originY+(long)ySlice*cellSize,top=bottom+cellSize;
+        return top>minY&&bottom<(long)minY+height;
+    }
     /** True when both channels have no unknown cell inside [minY, minY+height) and every cell inside is {@link #EMPTY_STATE}. */
     public boolean isEmptyComplete(LodNodeKey key,int minY,int height){
         if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
         long packed=key.packed();readLock.lock();
         try{
             int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
+            boolean fullHeight=originY>=minY&&originY+16L*cellSize<=(long)minY+height;
             for(int ch=0;ch<=1;ch++){
                 Channel channel=channels[ch];
                 Channel.HotSlot slot=channel.lookupHotSlot(key,packed);
@@ -1285,15 +1293,20 @@ public final class IdWorld {
                     if(blob==null){if(ch==FLUID&&VIRTUAL_EMPTY_FLUID)continue;return false;}
                     if(!IdNode.coldOnlyEmptyOrUnknown(blob))return false;
                     if(!IdNode.coldHasUnknown(blob))continue;
-                    if(originY>=minY&&originY+16L*cellSize<=(long)minY+height)return false;
+                    if(fullHeight)return false;
                     node=IdNode.decodeCold(blob);
                 }
-                if(node!=null&&node.uniformState(EMPTY_STATE))continue;
-                if(node!=null&&!node.onlyEmptyOrUnknown(EMPTY_STATE))return false;
+                if(node!=null){
+                    if(!node.onlyEmptyOrUnknown(EMPTY_STATE))return false;
+                    if(!node.hasUnknown())continue;
+                    if(fullHeight)return false;
+                }else if(hotCells!=null){
+                    int hint=slot.unknownHint;
+                    if(hint>=0&&hint<IdNode.CELLS&&hotCells[hint]==IdNode.UNKNOWN&&yInBounds(hint>>>8,originY,cellSize,minY,height))return false;
+                }
                 for(int y=0;y<16;y++){
-                    long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
-                    if(top<=minY||bottom>=(long)minY+height)continue;
-                    if(hotCells!=null){for(int i=y*256;i<y*256+256;i++){int v=hotCells[i];if(v==IdNode.UNKNOWN||(v>>>8)!=EMPTY_STATE)return false;}}
+                    if(!yInBounds(y,originY,cellSize,minY,height))continue;
+                    if(hotCells!=null){for(int i=y*256;i<y*256+256;i++){int v=hotCells[i];if(v==IdNode.UNKNOWN){slot.unknownHint=i;return false;}if((v>>>8)!=EMPTY_STATE)return false;}}
                     else{for(int i=y*256;i<y*256+256;i++)if(node.state(i)!=EMPTY_STATE)return false;}
                 }
             }
@@ -1303,6 +1316,7 @@ public final class IdWorld {
     private boolean completeLocked(LodNodeKey key,long packed,int minY,int height){
         int level=key!=null?key.level():packedLevel(packed),ky=key!=null?key.y():packedY(packed);
         int cellSize=1<<level;long originY=(long)ky*16*cellSize;
+        boolean fullHeight=originY>=minY&&originY+16L*cellSize<=(long)minY+height;
         for(int ch=0;ch<=1;ch++){
             Channel channel=channels[ch];
             Channel.HotSlot slot=channel.lookupHotSlot(key,packed);
@@ -1312,14 +1326,19 @@ public final class IdWorld {
                 byte[] blob=channel.peekCold(key,packed);
                 if(blob==null){if(ch==FLUID&&VIRTUAL_EMPTY_FLUID)continue;return false;}
                 if(!IdNode.coldHasUnknown(blob))continue;
-                if(originY>=minY&&originY+16L*cellSize<=(long)minY+height)return false;
+                if(fullHeight)return false;
                 node=IdNode.decodeCold(blob);
             }
-            if(node!=null&&!node.hasUnknown())continue;
+            if(node!=null){
+                if(!node.hasUnknown())continue;
+                if(fullHeight)return false;
+            }else if(hotCells!=null){
+                int hint=slot.unknownHint;
+                if(hint>=0&&hint<IdNode.CELLS&&hotCells[hint]==IdNode.UNKNOWN&&yInBounds(hint>>>8,originY,cellSize,minY,height))return false;
+            }
             for(int y=0;y<16;y++){
-                long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
-                if(top<=minY||bottom>=(long)minY+height)continue;
-                if(hotCells!=null){for(int i=y*256;i<y*256+256;i++)if(hotCells[i]==IdNode.UNKNOWN)return false;}
+                if(!yInBounds(y,originY,cellSize,minY,height))continue;
+                if(hotCells!=null){for(int i=y*256;i<y*256+256;i++)if(hotCells[i]==IdNode.UNKNOWN){slot.unknownHint=i;return false;}}
                 else{for(int i=y*256;i<y*256+256;i++)if(node.state(i)==IdNode.UNKNOWN)return false;}
             }
         }
@@ -1650,10 +1669,30 @@ public final class IdWorld {
 
         void restorePacked(PackedNoise data){
             long[] keys=data.packedKeys();int[] vals=data.inlineOrVaried();List<int[]> variedList=data.variedNodes();
-            for(int i=0;i<keys.length;i++){
-                int v=vals[i];
-                if(v>=0)putPackedIfAbsent(keys[i],v,null);
-                else putPackedIfAbsent(keys[i],-1,variedList.get(-1-v));
+            if(keys.length>0){
+                int[] counts=new int[SHARDS];
+                for(long pk:keys)counts[shardIdx(pk)]++;
+                int[][] buckets=new int[SHARDS][];
+                for(int b=0;b<SHARDS;b++)if(counts[b]>0)buckets[b]=new int[counts[b]];
+                Arrays.fill(counts,0);
+                for(int i=0;i<keys.length;i++){
+                    int b=shardIdx(keys[i]);
+                    buckets[b][counts[b]++]=i;
+                }
+                for(int b=0;b<SHARDS;b++){
+                    int[] idx=buckets[b];
+                    if(idx==null)continue;
+                    Shard s=shards[b];long st=s.lock.writeLock();
+                    try{
+                        for(int i:idx){
+                            long pk=keys[i];
+                            if(s.uniform.containsKey(pk)||s.varied.containsKey(pk))continue;
+                            int v=vals[i];
+                            if(v>=0)s.uniform.put(pk,v);
+                            else s.varied.put(pk,variedList.get(-1-v));
+                        }
+                    }finally{s.lock.unlockWrite(st);}
+                }
             }
             for(var oe:data.overflow())putIfAbsentEntry(oe.key(),oe.noise());
         }

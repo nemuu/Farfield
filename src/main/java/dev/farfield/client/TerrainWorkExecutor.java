@@ -28,9 +28,12 @@ public final class TerrainWorkExecutor {
      */
     public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
     private static final int DEFAULT_MESH_WORKERS=Boolean.getBoolean("farfield.sodiumBorrow")?Math.clamp(WORKERS/2,3,5):3;
+    private static final int ENCODE_WORKERS=Math.clamp(Integer.getInteger("farfield.encodeWorkers",Math.clamp(WORKERS/3,2,4)),1,WORKERS);
+    private static final int ENCODE_CAPACITY=Math.max(32,ENCODE_IN_FLIGHT*4);
+    private static final int ENCODE_URGENT_RESERVE=Math.min(32,Math.max(8,ENCODE_CAPACITY/8));
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
-            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",DEFAULT_MESH_WORKERS),1,WORKERS),2},
-            new int[]{64,32,64,Math.max(8,ENCODE_IN_FLIGHT)},250_000_000L);
+            new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",DEFAULT_MESH_WORKERS),1,WORKERS),ENCODE_WORKERS},
+            new int[]{64,32,64,ENCODE_CAPACITY},250_000_000L);
     static { SodiumBorrowBridge.attachPool(POOL); }
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}
@@ -41,7 +44,7 @@ public final class TerrainWorkExecutor {
     public static boolean tryExecuteProjection(Runnable task){return POOL.tryExecute(PROJECTION,0,task);}
     public static boolean tryExecuteMesh(int priority,Runnable task){return POOL.tryExecute(MESH,priority,task);}
     public static boolean tryExecuteEncoding(Runnable task){return POOL.tryExecute(ENCODE,0,task);}
-    public static boolean tryExecuteCacheEncoding(Runnable task){return POOL.tryExecute(ENCODE,3,task);}
+    public static boolean tryExecuteCacheEncoding(Runnable task){return POOL.tryExecuteWithHeadroom(ENCODE,3,ENCODE_URGENT_RESERVE,task);}
     public static int projectionActive(){return POOL.active(PROJECTION);}
     public static int projectionQueued(){return POOL.queued(PROJECTION);}
     public static int meshActive(){return POOL.active(MESH);}

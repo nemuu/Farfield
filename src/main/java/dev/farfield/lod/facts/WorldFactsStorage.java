@@ -107,6 +107,29 @@ public final class WorldFactsStorage implements AutoCloseable {
         if(packed!=LodNodeKey.UNPACKED)remember(knownRevisions,packed,revision);
         return revision;
     }
+    /** Batched META prefetch for revision, nodeStamp and L0 airProof keys missing from in-memory warm maps. */
+    public void prefetchMetadataFor(Collection<LodNodeKey> keys)throws IOException{
+        ensureOpen();
+        if(!WorldDatabase.METADATA_PREFETCH||coldAbsentKnown||keys.isEmpty())return;
+        var metaKeys=new ArrayList<byte[]>(keys.size()*3);
+        for(var key:keys){
+            long packed=key.packed();
+            if(packed==LodNodeKey.UNPACKED){
+                metaKeys.add(revisionKey(key));
+                metaKeys.add(WorldDatabase.nodeStampKey(key));
+                if(key.level()==0)metaKeys.add(airProofKey(key));
+                continue;
+            }
+            long rev,stamp,air=0;
+            synchronized(knownRevisions){rev=knownRevisions.get(packed);}
+            synchronized(knownNodeStamps){stamp=knownNodeStamps.get(packed);}
+            if(key.level()==0)synchronized(knownAirProofs){air=knownAirProofs.get(packed);}
+            if(rev<0)metaKeys.add(revisionKey(key));
+            if(stamp<0)metaKeys.add(WorldDatabase.nodeStampKey(key));
+            if(key.level()==0&&air<0)metaKeys.add(airProofKey(key));
+        }
+        if(!metaKeys.isEmpty())database.prefetchMetadata(metaKeys);
+    }
     /** Returns the per-node stamp (0 when absent), using the in-memory stamp table before hitting RocksDB. */
     public long nodeStamp(LodNodeKey key)throws IOException{
         ensureOpen();

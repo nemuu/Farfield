@@ -94,13 +94,18 @@ public final class BoundedCpuExecutor implements AutoCloseable {
         return false;
     }
     public boolean tryExecute(Kind kind,int priority,Runnable task) {
+        return tryExecuteWithHeadroom(kind,priority,0,task);
+    }
+    /** Enqueues only when at least {@code minRemainingCapacity} queue slots remain free after admission. */
+    public boolean tryExecuteWithHeadroom(Kind kind,int priority,int minRemainingCapacity,Runnable task) {
         Objects.requireNonNull(kind);Objects.requireNonNull(task);
         if(priority<0||priority>3)throw new IllegalArgumentException("Invalid build priority");
+        if(minRemainingCapacity<0)throw new IllegalArgumentException("Invalid headroom");
         int k=kind.ordinal();
         boolean wakeBorrower=false;
         lock.lock();
         try {
-            if(closed||waiting[k]>=capacities[k])return false;
+            if(closed||capacities[k]-waiting[k]<=minRemainingCapacity)return false;
             queued.add(new Job(kind,priority,System.nanoTime(),sequence++,task));waiting[k]++;
             refreshBorrowableHintLocked();
             if(active[k]<limits[k]&&totalActiveLocked()<activeLimit&&!Boolean.getBoolean("farfield.holdBuilds")){

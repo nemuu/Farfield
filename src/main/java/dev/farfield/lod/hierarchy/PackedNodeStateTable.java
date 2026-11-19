@@ -134,6 +134,30 @@ public final class PackedNodeStateTable {
         return set.removeIf(overflowFilter);
     }
 
+    /** Snapshot of packed keys held in a {@link #flaggedSet(int, int)}, or empty if none. */
+    public static long[] snapshotPacked(Set<LodNodeKey> set) {
+        if (set instanceof FlaggedKeySet flagged) {
+            return flagged.packedBacking.isEmpty() ? new long[0] : flagged.packedBacking.toLongArray();
+        }
+        return new long[0];
+    }
+
+    /** Removes one packed key from a {@link #flaggedSet(int, int)} if present. */
+    public static boolean removePacked(Set<LodNodeKey> set, long packed) {
+        if (set instanceof FlaggedKeySet flagged) {
+            return flagged.removePackedKey(packed);
+        }
+        return set.remove(LodNodeKey.unpack(packed));
+    }
+
+    /** Removes only unpacked/overflow entries matching {@code filter}. */
+    public static boolean removeOverflowIf(Set<LodNodeKey> set, Predicate<LodNodeKey> filter) {
+        if (set instanceof FlaggedKeySet flagged) {
+            return flagged.removeOverflowIf(filter);
+        }
+        return set.removeIf(filter);
+    }
+
     public final class FlaggedKeySet extends AbstractSet<LodNodeKey> {
         private final int bit;
         private final LongOpenHashSet packedBacking;
@@ -279,6 +303,26 @@ public final class PackedNodeStateTable {
                         it.remove();
                         changed = true;
                     }
+                }
+            }
+            return changed;
+        }
+
+        boolean removePackedKey(long pk) {
+            if (!clearPackedBit(pk, bit)) return false;
+            packedBacking.remove(pk);
+            return true;
+        }
+
+        boolean removeOverflowIf(Predicate<? super LodNodeKey> filter) {
+            if (overflowBacking == null || overflowBacking.isEmpty()) return false;
+            boolean changed = false;
+            for (var it = overflowBacking.iterator(); it.hasNext(); ) {
+                var key = it.next();
+                if (filter.test(key)) {
+                    clearOverflowBit(key, bit);
+                    it.remove();
+                    changed = true;
                 }
             }
             return changed;

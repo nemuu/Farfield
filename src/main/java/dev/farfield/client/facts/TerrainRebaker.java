@@ -711,6 +711,12 @@ public final class TerrainRebaker {
         MaterialResolver.CaptureTemplate[] template=new MaterialResolver.CaptureTemplate[0],fTemplate=new MaterialResolver.CaptureTemplate[0];
         final IdentityHashMap<Fluid,Integer> fluids=new IdentityHashMap<>();
         final java.util.concurrent.ConcurrentHashMap<Long,MaterialResolver.CaptureMaterial> tinted=new java.util.concurrent.ConcurrentHashMap<>();
+        /** Lock-free primitive per-thread tint lookup cache; avoids Long boxing and ConcurrentHashMap probes. */
+        static final class LocalTintCache {
+            IdBakeTable owner;Resources seen;
+            final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<MaterialResolver.CaptureMaterial> map=new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(256);
+        }
+        static final ThreadLocal<LocalTintCache> LOCAL_TINT=ThreadLocal.withInitial(LocalTintCache::new);
         IdBakeTable(long generation,dev.farfield.lod.ids.IdPalette palette){this.generation=generation;this.palette=palette;publishView();}
         /** The arrays as one immutable reference: a bake reads them without the table lock (see {@link #ready}). */
         record View(int[] flags,int[] color,int[] tint,int[] layerOcc,int[] light,int[] cover,int[] fColor,int[] fTint,int[] fLayerOcc,int[] fLight,int[] fluidType,String[] key,String[] fKey){}
@@ -929,7 +935,13 @@ public final class TerrainRebaker {
     /** Tinted material of a state in one quart biome, at the section centre; cached per (state, biome, channel) for the generation. */
     private MaterialResolver.CaptureMaterial idTinted(IdBakeTable t,Resources r,dev.farfield.lod.ids.IdPalette palette,int id,int biome,boolean fluid,dev.farfield.lod.hierarchy.LodNodeKey key){
         long cacheKey=(long)id<<33|(biome&0xffffffffL)<<1|(fluid?1:0);
-        var cached=t.tinted.get(cacheKey);if(cached!=null)return cached;
+        var local=IdBakeTable.LOCAL_TINT.get();
+        if(local.owner!=t||local.seen!=r){local.owner=t;local.seen=r;local.map.clear();}
+        else if(local.map.size()>16384)local.map.clear();
+        var fast=local.map.get(cacheKey);
+        if(fast!=null)return fast;
+        var cached=t.tinted.get(cacheKey);
+        if(cached!=null){local.map.put(cacheKey,cached);return cached;}
         ID_BAKE_TINT_MISSES.increment();
         IdBiomes biomes=new IdBiomes(){
             public String biomeAt(int x,int y,int z){return biome<0?null:palette.biomeName(biome);}
@@ -940,7 +952,9 @@ public final class TerrainRebaker {
         var pos=new BlockPos(key.x()*16+8,key.y()*16+8,key.z()*16+8);
         MaterialResolver.CaptureMaterial captured;
         synchronized(t){captured=fluid?t.fTemplate[id].capture(t.legacy[id],world,pos):t.template[id].capture(t.state[id],world,pos);}
-        t.tinted.put(cacheKey,captured);return captured;
+        t.tinted.put(cacheKey,captured);
+        local.map.put(cacheKey,captured);
+        return captured;
     }
     /** Only biome tint is answered: vanilla's blended average over the blend radius at the asked block position. */
     private static final class IdTintWorld implements BlockAndTintGetter {
@@ -1081,6 +1095,7 @@ public final class TerrainRebaker {
      */
     public java.util.Set<String> warmKeys(java.util.Collection<String> stateKeys,java.util.Collection<String> biomeKeys){
         requireClientThread();MaterialResolver.pump();
+        if(stateKeys.isEmpty()&&biomeKeys.isEmpty())return java.util.Set.of();
         long generation=MaterialResolver.generation();
         var resolutions=new HashMap<String,KeyResolution>();var resolvedBiomes=new HashMap<String,Biome>();
         var templates=new IdentityHashMap<BlockState,MaterialResolver.CaptureTemplate>();var tints=new IdentityHashMap<BlockState,List<BlockTintSource>>();
@@ -1112,7 +1127,8 @@ public final class TerrainRebaker {
             if(ready)resolutions.put(key,new KeyResolution(state,List.copyOf(added),List.copyOf(addedKeys)));else waiting.add(key);
         }
         for(String key:biomeKeys)resolvedBiomes.computeIfAbsent(key,this::biome);
-        publish(generation,resolutions,resolvedBiomes,templates,tints,fluidModels,unsafe);
+        if(!resolutions.isEmpty()||!resolvedBiomes.isEmpty())
+            publish(generation,resolutions,resolvedBiomes,templates,tints,fluidModels,unsafe);
         return waiting;
     }
     /**

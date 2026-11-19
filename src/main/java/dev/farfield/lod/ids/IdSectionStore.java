@@ -8,7 +8,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -47,8 +50,9 @@ public final class IdSectionStore implements AutoCloseable {
         final Long2ObjectLinkedOpenHashMap<Stored> read = new Long2ObjectLinkedOpenHashMap<>(64, 0.75f);
         final Long2ObjectLinkedOpenHashMap<Stored> write = new Long2ObjectLinkedOpenHashMap<>(32, 0.75f);
         final LongOpenHashSet absent = new LongOpenHashSet(64);
+        final LongOpenHashSet present = new LongOpenHashSet(64);
         HashMap<LodNodeKey, Stored> unpackedRead, unpackedWrite;
-        HashSet<LodNodeKey> unpackedAbsent;
+        HashSet<LodNodeKey> unpackedAbsent, unpackedPresent;
         long readBytes, writeBytes;
     }
 
@@ -94,8 +98,12 @@ public final class IdSectionStore implements AutoCloseable {
         } catch (LinkageError | RuntimeException failure) {
             throw new IOException("Cannot load RocksDB", failure);
         }
-        blockCache = new LRUCache(16L << 20);
+        long dbBlockCacheBytes = cacheBudget > (16L << 20)
+                ? Math.max(16L, Integer.getInteger("farfield.idStoreBlockCacheMiB", 64)) << 20
+                : Math.max(1L << 20, Math.min(16L << 20, cacheBudget <= 128 ? 1L << 20 : cacheBudget * 4L));
+        blockCache = new LRUCache(dbBlockCacheBytes);
         options = new Options().setCreateIfMissing(true).setWriteBufferSize(8L << 20).setMaxWriteBufferNumber(2).setMaxBackgroundJobs(1)
+                .setMaxOpenFiles(Integer.getInteger("farfield.idStoreMaxOpenFiles", -1)).setTableCacheNumshardbits(0)
                 .setCompressionType(CompressionType.NO_COMPRESSION)
                 .setTableFormatConfig(new BlockBasedTableConfig().setBlockCache(blockCache).setCacheIndexAndFilterBlocks(true).setFilterPolicy(new BloomFilter(10)));
         writes = new WriteOptions();
@@ -223,11 +231,12 @@ public final class IdSectionStore implements AutoCloseable {
         CacheShard shard = shardFor(packed);
         synchronized (shard) {
             if (packed != LodNodeKey.UNPACKED) {
-                if (shard.read.containsKey(packed) || shard.write.containsKey(packed)) return true;
+                if (shard.read.containsKey(packed) || shard.write.containsKey(packed) || shard.present.contains(packed)) return true;
                 if (shard.absent.contains(packed)) return false;
             } else {
                 if ((shard.unpackedRead != null && shard.unpackedRead.containsKey(key))
-                        || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(key))) return true;
+                        || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(key))
+                        || (shard.unpackedPresent != null && shard.unpackedPresent.contains(key))) return true;
                 if (shard.unpackedAbsent != null && shard.unpackedAbsent.contains(key)) return false;
             }
         }
@@ -262,15 +271,74 @@ public final class IdSectionStore implements AutoCloseable {
             life.readLock().unlock();
         }
         if (!exists) {
-            recordAbsent(packed, key, seen);
+            recordExistence(packed, key, false, seen);
             return false;
         }
         if (warmOnHit && readBudget > 0) {
             if (loadedFromDb) loads.increment();
             Stored decoded = decodeValue(value);
             putLoaded(packed, key, decoded, seen);
+        } else {
+            recordExistence(packed, key, true, seen);
         }
         return true;
+    }
+
+    /** Warms existence caches (present and absent) for a batch of L0 keys using one native RocksDB MultiGet. */
+    public void prefetchContains(Collection<LodNodeKey> keys) throws IOException {
+        if (keys.isEmpty()) return;
+        var missKeys = new ArrayList<LodNodeKey>(keys.size());
+        var dbKeys = new ArrayList<byte[]>(keys.size());
+        LongOpenHashSet seenPacked = null;
+        HashSet<LodNodeKey> seenUnpacked = null;
+        for (var key : keys) {
+            if (key.level() != 0) continue;
+            long packed = key.packed();
+            if (packed != LodNodeKey.UNPACKED) {
+                if (seenPacked == null) seenPacked = new LongOpenHashSet(keys.size());
+                if (!seenPacked.add(packed)) continue;
+            } else {
+                if (seenUnpacked == null) seenUnpacked = new HashSet<>(4);
+                if (!seenUnpacked.add(key)) continue;
+            }
+            CacheShard shard = shardFor(packed);
+            boolean known;
+            synchronized (shard) {
+                if (packed != LodNodeKey.UNPACKED) {
+                    known = shard.read.containsKey(packed) || shard.write.containsKey(packed)
+                            || shard.present.contains(packed) || shard.absent.contains(packed);
+                } else {
+                    known = (shard.unpackedRead != null && shard.unpackedRead.containsKey(key))
+                            || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(key))
+                            || (shard.unpackedPresent != null && shard.unpackedPresent.contains(key))
+                            || (shard.unpackedAbsent != null && shard.unpackedAbsent.contains(key));
+                }
+            }
+            if (!known) {
+                missKeys.add(key);
+                dbKeys.add(fillNodeKey(key.x(), key.y(), key.z(), new byte[13]));
+            }
+        }
+        if (dbKeys.isEmpty()) return;
+        long seen;
+        List<byte[]> values;
+        long started = System.nanoTime();
+        life.readLock().lock();
+        try {
+            if (closed) throw new IOException("ID section store closed");
+            seen = epoch.get();
+            values = db.multiGetAsList(reads, dbKeys);
+            loadNanos.add(System.nanoTime() - started);
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot prefetch ID sections", failure);
+        } finally {
+            life.readLock().unlock();
+        }
+        for (int i = 0; i < missKeys.size(); i++) {
+            LodNodeKey key = missKeys.get(i);
+            byte[] value = values.get(i);
+            recordExistence(key.packed(), key, value != null && value.length > 0, seen);
+        }
     }
 
     /** A section, from the cache or the database (read outside the store lock); null when never stored. */
@@ -700,20 +768,39 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private void recordAbsent(long packed, LodNodeKey keyOrNull, long seenEpoch) {
+        recordExistence(packed, keyOrNull, false, seenEpoch);
+    }
+
+    private void recordExistence(long packed, LodNodeKey keyOrNull, boolean exists, long seenEpoch) {
         if (epoch.get() != seenEpoch) return;
         CacheShard shard = shardFor(packed);
         synchronized (shard) {
             if (epoch.get() != seenEpoch) return;
             if (packed != LodNodeKey.UNPACKED) {
                 if (shard.read.containsKey(packed) || shard.write.containsKey(packed)) return;
-                if (shard.absent.size() >= ABSENT_PER_SHARD) shard.absent.clear();
-                shard.absent.add(packed);
+                if (exists) {
+                    shard.absent.remove(packed);
+                    if (shard.present.size() >= ABSENT_PER_SHARD) shard.present.clear();
+                    shard.present.add(packed);
+                } else {
+                    shard.present.remove(packed);
+                    if (shard.absent.size() >= ABSENT_PER_SHARD) shard.absent.clear();
+                    shard.absent.add(packed);
+                }
             } else if (keyOrNull != null) {
                 if ((shard.unpackedRead != null && shard.unpackedRead.containsKey(keyOrNull))
                         || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(keyOrNull))) return;
-                if (shard.unpackedAbsent == null) shard.unpackedAbsent = new HashSet<>(4);
-                if (shard.unpackedAbsent.size() >= ABSENT_PER_SHARD) shard.unpackedAbsent.clear();
-                shard.unpackedAbsent.add(keyOrNull);
+                if (exists) {
+                    if (shard.unpackedAbsent != null) shard.unpackedAbsent.remove(keyOrNull);
+                    if (shard.unpackedPresent == null) shard.unpackedPresent = new HashSet<>(4);
+                    if (shard.unpackedPresent.size() >= ABSENT_PER_SHARD) shard.unpackedPresent.clear();
+                    shard.unpackedPresent.add(keyOrNull);
+                } else {
+                    if (shard.unpackedPresent != null) shard.unpackedPresent.remove(keyOrNull);
+                    if (shard.unpackedAbsent == null) shard.unpackedAbsent = new HashSet<>(4);
+                    if (shard.unpackedAbsent.size() >= ABSENT_PER_SHARD) shard.unpackedAbsent.clear();
+                    shard.unpackedAbsent.add(keyOrNull);
+                }
             }
         }
     }
@@ -867,9 +954,11 @@ public final class IdSectionStore implements AutoCloseable {
                 shard.read.clear();
                 shard.write.clear();
                 shard.absent.clear();
+                shard.present.clear();
                 if (shard.unpackedRead != null) shard.unpackedRead.clear();
                 if (shard.unpackedWrite != null) shard.unpackedWrite.clear();
                 if (shard.unpackedAbsent != null) shard.unpackedAbsent.clear();
+                if (shard.unpackedPresent != null) shard.unpackedPresent.clear();
                 shard.readBytes = 0L;
                 shard.writeBytes = 0L;
             }

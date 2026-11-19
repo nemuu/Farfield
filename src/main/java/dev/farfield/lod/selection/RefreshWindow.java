@@ -25,6 +25,7 @@ public final class RefreshWindow<K> {
     public boolean ready(K key,long tick){var entry=pending.get(key);return entry==null||tick>=entry.due;}
     public void remove(K key){pending.remove(key);}
     public void removeIf(Predicate<K> filter){pending.keySet().removeIf(filter);}
+    public Object[] keysArray(){return pending.keySet().toArray();}
     public void clear(){pending.clear();requests=merged=0;}
     public int size(){return pending.size();}public long requests(){return requests;}public long merged(){return merged;}
 }
