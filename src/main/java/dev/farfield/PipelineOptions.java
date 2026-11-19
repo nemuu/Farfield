@@ -29,6 +29,7 @@ public final class PipelineOptions {
             // Client data pipeline.
             new Option("farfield.idDirectL0", false, true, "client"),
             new Option("farfield.idDirectMesh", true, true, "client"),
+            new Option("farfield.meshGroups", false, true, "client"),
             new Option("farfield.gpuDriven", false, true, "client"),
             new Option("farfield.idCoarseOnDemand", false, true, "client"),
             new Option("farfield.idFactsLite", false, true, "client"),

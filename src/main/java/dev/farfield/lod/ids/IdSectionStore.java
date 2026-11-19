@@ -495,6 +495,241 @@ public final class IdSectionStore implements AutoCloseable {
         return new Stored(IdNode.read(in), noise);
     }
 
+    public static final int GROUP_WINDOW_SIDE = 34, GROUP_WINDOW_CELLS = GROUP_WINDOW_SIDE * GROUP_WINDOW_SIDE * GROUP_WINDOW_SIDE;
+
+    /**
+     * Populates a 34³ window for a 32³ L0 group ({@code owner} = octant 0), reading only the 8 group octants and the
+     * 24 outer face-adjacent neighbours adjacent to present octants. Returns the 8-bit octant presence mask ({@code 0}
+     * before reading any neighbour if all 8 octants are absent).
+     */
+    public int groupFaceWindow(LodNodeKey owner, int[] out, int[][] octantNoiseOut) throws IOException {
+        return groupFaceWindow(owner, 0, out, octantNoiseOut);
+    }
+
+    /**
+     * Same as {@link #groupFaceWindow(LodNodeKey, int[], int[][])}, skipping cache/DB probes for any octant bit set in
+     * {@code skipOctantsMask} (known-air or exterior octants that are never stored in {@code IdSectionStore}).
+     */
+    public int groupFaceWindow(LodNodeKey owner, int skipOctantsMask, int[] out, int[][] octantNoiseOut) throws IOException {
+        long started = System.nanoTime();
+        int ox = owner.x(), oy = owner.y(), oz = owner.z();
+        Arrays.fill(octantNoiseOut, 0, 8, null);
+        int[] coords = new int[24 * 3];
+        long[] packed = new long[24];
+        LodNodeKey[] keys = new LodNodeKey[24];
+        Stored[] octants = new Stored[8];
+        int[] octantSlots = new int[8];
+        int queryCount = 0;
+        for (int o = 0; o < 8; o++) {
+            if ((skipOctantsMask & (1 << o)) != 0) continue;
+            int cx = ox + (o & 1), cy = oy + ((o >>> 1) & 1), cz = oz + ((o >>> 2) & 1);
+            int base = queryCount * 3;
+            coords[base] = cx; coords[base + 1] = cy; coords[base + 2] = cz;
+            long pk = LodNodeKey.pack(0, cx, cy, cz);
+            packed[queryCount] = pk;
+            keys[queryCount] = pk == LodNodeKey.UNPACKED ? new LodNodeKey(0, cx, cy, cz) : null;
+            octantSlots[queryCount] = o;
+            queryCount++;
+        }
+        Stored[] resolvedOctants = new Stored[queryCount];
+        resolveSections(coords, packed, keys, queryCount, resolvedOctants);
+        int presentMask = 0;
+        for (int i = 0; i < queryCount; i++) {
+            Stored s = resolvedOctants[i];
+            if (s != null) {
+                int o = octantSlots[i];
+                octants[o] = s;
+                presentMask |= 1 << o;
+                octantNoiseOut[o] = s.noise();
+            }
+        }
+        if (presentMask == 0) {
+            windows.increment();
+            windowMissing.increment();
+            windowNanos.add(System.nanoTime() - started);
+            return 0;
+        }
+        Arrays.fill(out, 0, GROUP_WINDOW_CELLS, IdNode.UNKNOWN);
+        int[] centre = WINDOW_CENTRE.get();
+        for (int o = 0; o < 8; o++) {
+            if (octants[o] != null) {
+                copyGroupOctant(octants[o], o & 1, (o >>> 1) & 1, (o >>> 2) & 1, out, centre);
+            }
+        }
+        Stored[] faceNeighbours = new Stored[24];
+        byte[] nbFaces = new byte[24];
+        byte[] nbA = new byte[24];
+        byte[] nbB = new byte[24];
+        int nbCount = 0;
+        for (int f = 0; f < 6; f++) {
+            for (int b = 0; b < 2; b++) {
+                for (int a = 0; a < 2; a++) {
+                    int oct = switch (f) {
+                        case 0 -> ((b & 1) << 2) | ((a & 1) << 1);
+                        case 1 -> 1 | ((b & 1) << 2) | ((a & 1) << 1);
+                        case 2 -> (a & 1) | ((b & 1) << 2);
+                        case 3 -> (a & 1) | 2 | ((b & 1) << 2);
+                        case 4 -> (a & 1) | ((b & 1) << 1);
+                        default -> (a & 1) | ((b & 1) << 1) | 4;
+                    };
+                    if ((presentMask & (1 << oct)) == 0) continue;
+                    int nx = f == 0 ? ox - 1 : f == 1 ? ox + 2 : ox + a;
+                    int ny = f == 2 ? oy - 1 : f == 3 ? oy + 2 : oy + (f < 2 ? a : b);
+                    int nz = f == 4 ? oz - 1 : f == 5 ? oz + 2 : oz + b;
+                    int base = nbCount * 3;
+                    coords[base] = nx; coords[base + 1] = ny; coords[base + 2] = nz;
+                    long pk = LodNodeKey.pack(0, nx, ny, nz);
+                    packed[nbCount] = pk;
+                    keys[nbCount] = pk == LodNodeKey.UNPACKED ? new LodNodeKey(0, nx, ny, nz) : null;
+                    nbFaces[nbCount] = (byte) f;
+                    nbA[nbCount] = (byte) a;
+                    nbB[nbCount] = (byte) b;
+                    nbCount++;
+                }
+            }
+        }
+        int missing = resolveSections(coords, packed, keys, nbCount, faceNeighbours);
+        for (int i = 0; i < nbCount; i++) {
+            Stored nb = faceNeighbours[i];
+            if (nb != null) {
+                copyGroupBoundaryLayer(nb, nbFaces[i], nbA[i], nbB[i], out);
+            }
+        }
+        windows.increment();
+        if (missing > 0) windowMissing.add(missing);
+        windowNanos.add(System.nanoTime() - started);
+        return presentMask;
+    }
+
+    private int resolveSections(int[] coords, long[] packed, LodNodeKey[] keys, int count, Stored[] out) throws IOException {
+        if (count == 0) return 0;
+        int missing = 0;
+        int missCount = 0;
+        int[] missIdx = new int[count];
+        int[] missCoords = new int[count * 3];
+        boolean[] absentHit = ABSENT_FLAG.get();
+        gets.add(count);
+        for (int i = 0; i < count; i++) {
+            int base = i * 3;
+            int nx = coords[base], ny = coords[base + 1], nz = coords[base + 2];
+            Stored cached = checkCacheOrAbsent(nx, ny, nz, packed[i], keys[i], true, absentHit);
+            if (cached != null) {
+                cacheHits.increment();
+                out[i] = cached;
+            } else if (absentHit[0]) {
+                absentHits.increment();
+                out[i] = null;
+                missing++;
+            } else {
+                out[i] = null;
+                missIdx[missCount] = i;
+                int mBase = missCount * 3;
+                missCoords[mBase] = nx; missCoords[mBase + 1] = ny; missCoords[mBase + 2] = nz;
+                missCount++;
+            }
+        }
+        if (missCount == 1) {
+            int idx = missIdx[0];
+            Stored loaded = loadSection(missCoords[0], missCoords[1], missCoords[2], packed[idx], keys[idx]);
+            out[idx] = loaded;
+            if (loaded == null) missing++;
+        } else if (missCount > 1) {
+            var dbKeys = new ArrayList<byte[]>(missCount);
+            for (int i = 0; i < missCount; i++) {
+                int mBase = i * 3;
+                dbKeys.add(fillNodeKey(missCoords[mBase], missCoords[mBase + 1], missCoords[mBase + 2], new byte[13]));
+            }
+            long[] seenOut = new long[1];
+            long loadStarted = System.nanoTime();
+            List<byte[]> values = multiGetRaw(dbKeys, seenOut);
+            long seen = seenOut[0];
+            long absentCount = 0, loadedCount = 0;
+            for (int i = 0; i < missCount; i++) {
+                byte[] value = values.get(i);
+                int idx = missIdx[i];
+                long np = packed[idx];
+                LodNodeKey nKey = keys[idx];
+                Stored nb;
+                if (value == null) {
+                    absentCount++;
+                    recordAbsent(np, nKey, seen);
+                    nb = epoch.get() != seen ? lookupCachedOnly(np, nKey) : null;
+                } else {
+                    loadedCount++;
+                    nb = putLoaded(np, nKey, decodeValue(value), seen);
+                }
+                out[idx] = nb;
+                if (nb == null) missing++;
+            }
+            if (absentCount > 0) absent.add(absentCount);
+            if (loadedCount > 0) loads.add(loadedCount);
+            loadNanos.add(System.nanoTime() - loadStarted);
+        }
+        return missing;
+    }
+
+    private static void copyGroupOctant(Stored stored, int dx, int dy, int dz, int[] out, int[] centreScratch) {
+        final int W = GROUP_WINDOW_SIDE, P = W * W;
+        int xOff = 1 + dx * 16, yOff = 1 + dy * 16, zOff = 1 + dz * 16;
+        IdNode node = stored.node();
+        if (node.uniformValue()) {
+            int uniformCell = node.uniformCell();
+            for (int y = 0; y < 16; y++) {
+                int yBase = (yOff + y) * P + xOff;
+                for (int z = 0; z < 16; z++) {
+                    int row = yBase + (zOff + z) * W;
+                    Arrays.fill(out, row, row + 16, uniformCell);
+                }
+            }
+            return;
+        }
+        node.cellsInto(centreScratch);
+        for (int y = 0; y < 16; y++) {
+            int yBase = (yOff + y) * P + xOff;
+            int srcY = y * 256;
+            for (int z = 0; z < 16; z++) {
+                System.arraycopy(centreScratch, srcY + z * 16, out, yBase + (zOff + z) * W, 16);
+            }
+        }
+    }
+
+    private static void copyGroupBoundaryLayer(Stored stored, int face, int a, int b, int[] out) {
+        final int W = GROUP_WINDOW_SIDE, P = W * W;
+        IdNode node = stored.node();
+        boolean uniform = node.uniformValue();
+        int uniformCell = uniform ? node.uniformCell() : 0;
+        switch (face) {
+            case 0, 1 -> {
+                int outX = face == 0 ? 0 : 33, srcX = face == 0 ? 15 : 0;
+                int yOff = 1 + a * 16, zOff = 1 + b * 16;
+                for (int y = 0; y < 16; y++) {
+                    int wy = (yOff + y) * P + outX, sy = y * 256 + srcX;
+                    for (int z = 0; z < 16; z++) {
+                        out[wy + (zOff + z) * W] = uniform ? uniformCell : node.cell(sy + z * 16);
+                    }
+                }
+            }
+            case 2, 3 -> {
+                int wy = (face == 2 ? 0 : 33) * P, sy = (face == 2 ? 15 : 0) * 256;
+                int xOff = 1 + a * 16, zOff = 1 + b * 16;
+                for (int z = 0; z < 16; z++) {
+                    int dst = wy + (zOff + z) * W + xOff, src = sy + z * 16;
+                    if (uniform) Arrays.fill(out, dst, dst + 16, uniformCell);
+                    else for (int x = 0; x < 16; x++) out[dst + x] = node.cell(src + x);
+                }
+            }
+            default -> {
+                int zOut = (face == 4 ? 0 : 33) * W, zSrc = (face == 4 ? 15 : 0) * 16;
+                int xOff = 1 + a * 16, yOff = 1 + b * 16;
+                for (int y = 0; y < 16; y++) {
+                    int dst = (yOff + y) * P + zOut + xOff, src = y * 256 + zSrc;
+                    if (uniform) Arrays.fill(out, dst, dst + 16, uniformCell);
+                    else for (int x = 0; x < 16; x++) out[dst + x] = node.cell(src + x);
+                }
+            }
+        }
+    }
+
     /**
      * Populates the 18³ window for {@link #window(LodNodeKey, int[])}, reading only the center and its six
      * face-adjacent neighbours (edges and corners remain {@link IdNode#UNKNOWN}). Short-circuits with {@code null}

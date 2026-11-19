@@ -375,6 +375,8 @@
   "farfield.pipeline.idFastSingleTint.tooltip": "每个区段仅在中心采样一次群系染色（极致速度，群系交界处可能有轻微色阶，默认关闭）。",
   "farfield.pipeline.fluidSeams": "消除水体接缝",
   "farfield.pipeline.fluidSeams.tooltip": "剔除瓦片侧面与底面交界处的内部透明水墙，消除斜视海面时的深色网格线。",
+  "farfield.pipeline.meshGroups": "32³ L0 合并渲染单元",
+  "farfield.pipeline.meshGroups.tooltip": "将 2×2×2 个 L0 区段合并为单个 32³ 单元直接从 ID 窗口进行二进制贪心网格化，减少 8× GPU 节点并跨 16 格边界合并。",
   "farfield.pipeline.emptyFaceCulling": "空投影面剔除",
   "farfield.pipeline.emptyFaceCulling.tooltip": "跳过在对应方向上无可见像素的投影材质面，减少无效四边形数量。",
   "farfield.pipeline.server_localDirect": "单机内存直通",

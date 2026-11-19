@@ -7,7 +7,7 @@ import java.util.List;
 
 /** Byte-exact word streams, with shape and corner attributes independent. */
 final class PagedGeometryCodec {
-    static final int ABI = 4, FULL = 0, RECT = 1, GRID = 2, LEGACY_DETAIL = 3;
+    static final int ABI = 5, FULL = 0, RECT = 1, GRID = 2, LEGACY_DETAIL = 3;
     static final int COLORS = 4, LIGHTS = 8, COLORS_RGB = 32;
     static final boolean COLOR_PACKING = !Boolean.getBoolean("farfield.disableColorPacking");
     static final int DICTIONARY = 18, INLINE_TINT = 66;
@@ -37,11 +37,14 @@ final class PagedGeometryCodec {
         int exponent=(int)(rectangle>>>50);
         int x=(int)rectangle&1023,y=(int)(rectangle>>>10)&1023,z=(int)(rectangle>>>20)&1023;
         int u=(int)(rectangle>>>30)&1023,v=(int)(rectangle>>>40)&1023;
-        int max=Math.max(Math.max(Math.max(x,y),z),Math.max(u,v));
+        if(u<1||v<1)return -1;
+        int maxPos=Math.max(Math.max(x,y),z);
+        int maxSpan=Math.max(u,v)-1;
+        int max=Math.max(maxPos,maxSpan);
         int shift=max<32?0:32-Integer.numberOfLeadingZeros(max)-5;
-        if(max>>>shift>31)shift++;
+        if((maxPos>>>shift)>31||((Math.max(u,v)>>>shift)-1)>31)shift++;
         if(((x|y|z|u|v)&((1<<shift)-1))!=0||exponent+shift>15)return -1;
-        return (x>>>shift)|((y>>>shift)<<5)|((z>>>shift)<<10)|((u>>>shift)<<15)|((v>>>shift)<<20)|((exponent+shift)<<25);
+        return (x>>>shift)|((y>>>shift)<<5)|((z>>>shift)<<10)|(((u>>>shift)-1)<<15)|(((v>>>shift)-1)<<20)|((exponent+shift)<<25);
     }
     static int format(QuadMesh mesh,int[] words,int quad) {return format(new QuadView(mesh,words,null),quad);}
     static int format(QuadView view,int quad) {
@@ -197,7 +200,7 @@ final class PagedGeometryCodec {
             if(kind==GRID) {
                 int bits=data.getInt(offset);
                 r=(long)(bits&31)|((long)((bits>>>5)&31)<<10)|((long)((bits>>>10)&31)<<20)
-                        |((long)((bits>>>15)&31)<<30)|((long)((bits>>>20)&31)<<40)|((long)((bits>>>25)&15)<<50);
+                        |((long)(((bits>>>15)&31)+1)<<30)|((long)(((bits>>>20)&31)+1)<<40)|((long)((bits>>>25)&15)<<50);
             } else r=Integer.toUnsignedLong(data.getInt(offset))|((long)data.getInt(offset+4)<<32);
             return GeometryEncoder.rectanglePosition(r,face,corner,axis);
         }

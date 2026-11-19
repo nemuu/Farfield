@@ -13,6 +13,7 @@ import java.util.TreeSet;
  * quads) and seven of every eight leaves submit nothing.
  */
 public final class MeshGroups {
+    static { dev.farfield.PipelineOptions.apply(); }
     public static final boolean ENABLED=Boolean.getBoolean("farfield.meshGroups");
     private MeshGroups(){}
 

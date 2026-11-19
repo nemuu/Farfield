@@ -291,7 +291,7 @@ public final class TerrainRebaker {
     }
     private static final java.util.concurrent.atomic.LongAdder ID_COARSE_FALLBACKS=new java.util.concurrent.atomic.LongAdder();
     static final java.util.concurrent.atomic.LongAdder BOUNDARY_COVERS=new java.util.concurrent.atomic.LongAdder();
-    private static final java.util.concurrent.atomic.LongAdder ID_COARSE_TILES=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_MISSING=new java.util.concurrent.atomic.LongAdder(),
+    static final java.util.concurrent.atomic.LongAdder ID_COARSE_TILES=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_MISSING=new java.util.concurrent.atomic.LongAdder(),
             ID_COARSE_TINTED=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_NANOS=new java.util.concurrent.atomic.LongAdder();
     public static Map<String,Long> idCoarseStats(){
         return Map.of("boundaryCovers",BOUNDARY_COVERS.sum(),"idCoarseFallbacks",ID_COARSE_FALLBACKS.sum(),"idCoarseTiles",ID_COARSE_TILES.sum(),"idCoarseMissing",ID_COARSE_MISSING.sum(),"idCoarseTinted",ID_COARSE_TINTED.sum(),"idCoarseNanos",ID_COARSE_NANOS.sum());
@@ -321,6 +321,7 @@ public final class TerrainRebaker {
     public record CoarseMeshResult(dev.farfield.lod.QuadMesh mesh,float lodError,boolean knownEmpty){}
     /** farfield.idCoarseDirectMesh (default on): mesh coarse bricks directly on Grid16 without building an intermediate VoxelTile. */
     public static final boolean ID_COARSE_DIRECT_MESH=!"false".equalsIgnoreCase(System.getProperty("farfield.idCoarseDirectMesh"));
+    public static final boolean BINARY_MESHER=!"false".equalsIgnoreCase(System.getProperty("farfield.binaryMesher"));
 
     /**
      * Meshes a coarse ID brick directly via {@link dev.farfield.lod.TileMesher.Grid16} without constructing a
@@ -345,15 +346,24 @@ public final class TerrainRebaker {
         if((solidCells!=null&&!coarseReady(t,r,solidCells))||(fluidCells!=null&&!coarseReady(t,r,fluidCells))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
         if(biomes!=null)biomes=biomes.bindThread();
         int originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
+        var v=t.view;
+        byte[] fluidDrops=fluidCells==null||neighbours==null?null:neighbours.fluidDrops(key);
+        if(BINARY_MESHER){
+            var result=BinaryIdMesher.meshCoarse(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),
+                    fluidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,
+                    v,biomes,cellSize,originX,originY,originZ,(id,biome,fl)->idTinted(t,r,palette,id,biome,fl,key),cancelled);
+            if(result==null)return null;
+            ID_COARSE_TILES.increment();ID_COARSE_FAST_TILES.increment();ID_COARSE_NANOS.add(System.nanoTime()-started);
+            return result;
+        }
         var grid=ID_GRID.get();grid.reset(cellSize);
-        var v=t.view;boolean exposed=false;
+        boolean exposed=false;
         if(solidCells!=null){
             int status=fillCoarseGridChannel(grid,key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,t,v,r,palette,biomes,false,cellSize,originX,originY,originZ,cancelled);
             if(status<0)return null;
             exposed|=(status&1)!=0;
         }
         if(fluidCells!=null){
-            byte[] fluidDrops=neighbours==null?null:neighbours.fluidDrops(key);
             grid.setFluidDrops(fluidDrops);
             int status=fillCoarseGridChannel(grid,key,fluidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,t,v,r,palette,biomes,true,cellSize,originX,originY,originZ,cancelled);
             if(status<0)return null;
@@ -566,7 +576,7 @@ public final class TerrainRebaker {
     }
     private static final ThreadLocal<FastChannelScratch> ID_FAST_SCRATCH=ThreadLocal.withInitial(FastChannelScratch::new);
     private static final ThreadLocal<int[]> ID_SOLID_CELLS=ThreadLocal.withInitial(()->new int[4096]);
-    private static int faceLightByte(int own,int value){
+    static int faceLightByte(int own,int value){
         return value==dev.farfield.lod.ids.IdNode.UNKNOWN?own:Math.max(own&15,value&15)|Math.max(own>>>4,(value>>>4)&15)<<4;
     }
     /** One channel of a coarse ID brick from the table: the same cells as idChannel, appearance per state (tint per quart biome). */
@@ -856,7 +866,7 @@ public final class TerrainRebaker {
      * {@link #bakeIds}: what the bake's state table and kernel entries hold, looked up by ID instead of per bake.
      * Filled lazily under its own lock; a bake reads the arrays it got back from {@link #ensure}.
      */
-    private static final class IdBakeTable {
+    static final class IdBakeTable {
         static final int FILLED=1,SKIP=2,SOLID=4,PROXY=8,FLUID=16,MISSING=32,SOLID_TINTED=64,FLUID_TINTED=128;
         final long generation;final dev.farfield.lod.ids.IdPalette palette;
         int[] flags=new int[0],color=new int[0],tint=new int[0],layerOcc=new int[0],light=new int[0],cover=new int[0],
@@ -883,35 +893,70 @@ public final class TerrainRebaker {
          * Lock-free: whether every state in the window has an entry in {@code v} and no core cell's is MISSING (then the
          * bake needs no lock; otherwise {@link #ensure} fills or retries under it).
          */
-        static boolean ready(View v,int[] window){
+        static boolean ready(View v,int[] window){return ready(v,window,16);}
+        static boolean ready(View v,int[] window,int side){
             int[] flags=v.flags();
-            for(int i=0;i<window.length;i++){
+            int lastId=-1;
+            int w=side+2,p=w*w,end=(side+1)*p;
+            for(int i=0,len=w*w*w;i<len;i++){
                 int cell=window[i];if(cell==dev.farfield.lod.ids.IdNode.UNKNOWN)continue;
-                int id=cell>>>8;if(id>=flags.length)return false;
+                int id=cell>>>8;if(id==lastId)continue;
+                if(id>=flags.length)return false;
                 int f=(int)FLAG.getAcquire(flags,id);
-                if(f==0||(f&MISSING)!=0&&core(i))return false;
+                if(f==0)return false;
+                if((f&MISSING)!=0){if(core(i,side,w,p))return false;}
+                else lastId=id;
             }
             return true;
         }
         /** Fills every ID in the window; returns false when a core cell's state is not resolved yet. */
         /** The snapshot MISSING entries were filled from: a newer one (more keys published) retries them. */
         private volatile Resources seen;
-        synchronized void refreshMissing(Resources r){
-            if(r!=seen){seen=r;for(int id=0;id<flags.length;id++)if((flags[id]&MISSING)!=0)publish(id,0);}
+        private volatile int filledUpTo,cleanUpTo;
+        boolean fastReady(Resources r){
+            int n=palette.flagsSnapshot().length;
+            return n>0&&seen==r&&cleanUpTo>=n&&view.flags().length>=n;
         }
-        synchronized boolean ensure(int[] window,Resources r){
-            refreshMissing(r);
+        boolean needsPaletteFill(Resources r){
+            return seen!=r||filledUpTo<palette.flagsSnapshot().length;
+        }
+        synchronized View ensurePalette(Resources r){
+            if(r!=seen){
+                seen=r;filledUpTo=0;cleanUpTo=0;
+                for(int id=0;id<flags.length;id++)if((flags[id]&MISSING)!=0)publish(id,0);
+            }
+            int n=palette.flagsSnapshot().length;
+            if(n>flags.length)grow(Math.max(n,Math.max(64,flags.length*2)));
+            int clean=cleanUpTo;
+            for(int id=clean;id<n;id++){
+                if(flags[id]==0)fill(id,r);
+                if((flags[id]&MISSING)==0&&clean==id)clean=id+1;
+            }
+            filledUpTo=n;
+            cleanUpTo=clean;
+            return view;
+        }
+        synchronized void refreshMissing(Resources r){
+            if(r!=seen){seen=r;filledUpTo=0;cleanUpTo=0;for(int id=0;id<flags.length;id++)if((flags[id]&MISSING)!=0)publish(id,0);}
+        }
+        synchronized boolean ensure(int[] window,Resources r){return ensure(window,r,16);}
+        synchronized boolean ensure(int[] window,Resources r,int side){
+            ensurePalette(r);
+            int w=side+2,p=w*w,len=w*w*w;
             boolean ready=true;
-            for(int i=0;i<window.length;i++){
+            for(int i=0;i<len;i++){
                 int cell=window[i];if(cell==dev.farfield.lod.ids.IdNode.UNKNOWN)continue;
                 int id=cell>>>8;
                 if(id>=flags.length)grow(Math.max(id+1,flags.length*2));
                 if(flags[id]==0)fill(id,r);
-                if((flags[id]&MISSING)!=0&&core(i))ready=false;
+                if((flags[id]&MISSING)!=0&&core(i,side,w,p))ready=false;
             }
             return ready;
         }
-        private static boolean core(int i){int x=i%18,z=(i/18)%18,y=i/324;return x>=1&&x<=16&&y>=1&&y<=16&&z>=1&&z<=16;}
+        private static boolean core(int i,int side,int w,int p){
+            int x=i%w,z=(i/w)%w,y=i/p;
+            return x>=1&&x<=side&&y>=1&&y<=side&&z>=1&&z<=side;
+        }
         private void grow(int n){
             flags=java.util.Arrays.copyOf(flags,n);color=java.util.Arrays.copyOf(color,n);tint=java.util.Arrays.copyOf(tint,n);layerOcc=java.util.Arrays.copyOf(layerOcc,n);
             light=java.util.Arrays.copyOf(light,n);cover=java.util.Arrays.copyOf(cover,n);fColor=java.util.Arrays.copyOf(fColor,n);fTint=java.util.Arrays.copyOf(fTint,n);
@@ -974,10 +1019,43 @@ public final class TerrainRebaker {
      */
     public QuadMesh meshIds(dev.farfield.lod.hierarchy.LodNodeKey key,int[] window,dev.farfield.lod.ids.IdPalette palette,
             int[] noise,boolean sky,java.util.function.BooleanSupplier cancelled){
+        if(!BINARY_MESHER){
+            long started=System.nanoTime();
+            var grid=ID_GRID.get();
+            if(!populateIdGrid(grid,key,window,palette,noise,sky,true))return null;
+            var mesh=dev.farfield.lod.TileMesher.quadsFromGrid(grid,cancelled);
+            ID_BAKES.increment();ID_BAKE_NANOS.add(System.nanoTime()-started);
+            return mesh;
+        }
+        var r=resources;if(r==null||r.generation!=MaterialResolver.generation()||key.level()!=0){ID_BAKE_NULLS.increment();return null;}
         long started=System.nanoTime();
-        var grid=ID_GRID.get();
-        if(!populateIdGrid(grid,key,window,palette,noise,sky,true))return null;
-        var mesh=dev.farfield.lod.TileMesher.quadsFromGrid(grid,cancelled);
+        var t=idBakeTable(r,palette);
+        if(t.needsPaletteFill(r)){t.ensurePalette(r);ID_BAKE_SLOW.increment();}
+        var v=t.view;
+        if(!t.fastReady(r)&&!IdBakeTable.ready(v,window,16)){
+            if(!t.ensure(window,r,16)){ID_BAKE_NULLS.increment();return null;}
+            v=t.view;ID_BAKE_SLOW.increment();
+        }
+        var mesh=BinaryIdMesher.meshWindow(16,key,window,v,noise,null,sky,true,
+                (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,key),cancelled);
+        ID_BAKES.increment();ID_BAKE_NANOS.add(System.nanoTime()-started);
+        return mesh;
+    }
+
+    /** Meshes a 32³ L0 group (owner = octant 0) straight from a 34³ ID window via binary greedy meshing. */
+    public QuadMesh meshGroup32Ids(dev.farfield.lod.hierarchy.LodNodeKey owner,int[] window34,dev.farfield.lod.ids.IdPalette palette,
+            int[][] octantNoise,boolean sky,java.util.function.BooleanSupplier cancelled){
+        var r=resources;if(r==null||r.generation!=MaterialResolver.generation()||owner.level()!=0){ID_BAKE_NULLS.increment();return null;}
+        long started=System.nanoTime();
+        var t=idBakeTable(r,palette);
+        if(t.needsPaletteFill(r)){t.ensurePalette(r);ID_BAKE_SLOW.increment();}
+        var v=t.view;
+        if(!t.fastReady(r)&&!IdBakeTable.ready(v,window34,32)){
+            if(!t.ensure(window34,r,32)){ID_BAKE_NULLS.increment();return null;}
+            v=t.view;ID_BAKE_SLOW.increment();
+        }
+        var mesh=BinaryIdMesher.meshWindow(32,owner,window34,v,null,octantNoise,sky,true,
+                (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,owner),cancelled);
         ID_BAKES.increment();ID_BAKE_NANOS.add(System.nanoTime()-started);
         return mesh;
     }

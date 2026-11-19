@@ -24,15 +24,16 @@ final class CompactQuadSource {
     }
     static long fromGrid(int bits){
         return (long)(bits&31)|((long)((bits>>>5)&31)<<10)|((long)((bits>>>10)&31)<<20)
-                |((long)((bits>>>15)&31)<<30)|((long)((bits>>>20)&31)<<40)|((long)((bits>>>25)&15)<<50);
+                |((long)(((bits>>>15)&31)+1)<<30)|((long)(((bits>>>20)&31)+1)<<40)|((long)((bits>>>25)&15)<<50);
     }
     static int grid(long r){
         int x=(int)r&1023,y=(int)(r>>>10)&1023,z=(int)(r>>>20)&1023,u=(int)(r>>>30)&1023,v=(int)(r>>>40)&1023;
-        int max=Math.max(Math.max(Math.max(x,y),z),Math.max(u,v)),shift=max<32?0:32-Integer.numberOfLeadingZeros(max)-5;
-        if(max>>>shift>31)shift++;
+        if(u<1||v<1)return -1;
+        int maxPos=Math.max(Math.max(x,y),z),max=Math.max(maxPos,Math.max(u,v)-1),shift=max<32?0:32-Integer.numberOfLeadingZeros(max)-5;
+        if((maxPos>>>shift)>31||((Math.max(u,v)>>>shift)-1)>31)shift++;
         int exponent=(int)(r>>>50);
         if(((x|y|z|u|v)&((1<<shift)-1))!=0||exponent+shift>15)return -1;
-        return (x>>>shift)|((y>>>shift)<<5)|((z>>>shift)<<10)|((u>>>shift)<<15)|((v>>>shift)<<20)|((exponent+shift)<<25);
+        return (x>>>shift)|((y>>>shift)<<5)|((z>>>shift)<<10)|(((u>>>shift)-1)<<15)|(((v>>>shift)-1)<<20)|((exponent+shift)<<25);
     }
     static long rectangle(int x,int y,int z,int u,int v){
         if(x<0||y<0||z<0||u<=0||v<=0||x>65535||y>65535||z>65535||u>65535||v>65535)return -1;
@@ -155,9 +156,13 @@ final class CompactQuadSource {
         String[] palette;boolean[] used=new boolean[0];final int[] temporary=new int[8],temporaryCorners=new int[5];
         Builder(String[] palette){reset(palette);}
         void reset(String[] palette){
-            this.palette=palette;count=attributeCount=rectangleCount=genericCount=0;hasCorners=fillNormals=false;
-            Arrays.fill(slots,0);if(used.length<palette.length)used=new boolean[palette.length];else Arrays.fill(used,0,palette.length,false);used[0]=true;
+            reset(palette,palette.length);
         }
+        void reset(String[] palette,int paletteCount){
+            this.palette=palette;this.paletteCount=paletteCount;count=attributeCount=rectangleCount=genericCount=0;hasCorners=fillNormals=false;
+            Arrays.fill(slots,0);if(used.length<paletteCount)used=new boolean[paletteCount];else Arrays.fill(used,0,paletteCount,false);used[0]=true;
+        }
+        int paletteCount;
         void clearAndTrim(){
             palette=null;
             if(records.length>131072)records=new int[64];
@@ -194,13 +199,15 @@ final class CompactQuadSource {
         void rectangleFixed(int face,long x,long y,long z,long su,long sv,int meta,int color,int light){
             if(x<0||y<0||z<0||x>65535||y>65535||z>65535||su<=0||sv<=0||su>65535||sv>65535)
                 throw new IllegalArgumentException("Rectangle outside coordinate range");
+            int axis=face>>>1,ua=(axis+1)%3,va=(axis+2)%3;
+            long uOrigin=ua==0?x:ua==1?y:z,vOrigin=va==0?x:va==1?y:z;
+            if(uOrigin+su>65535||vOrigin+sv>65535)throw new IllegalArgumentException("Rectangle outside coordinate range");
             long r=CompactQuadSource.rectangle((int)x,(int)y,(int)z,(int)su,(int)sv);
             if((meta&QuadMesh.COARSE_LIGHT_FLAG)!=0)hasCorners=true;
             if(r<0){
                 TileMesher.writeRectangleFixed(temporary,0,face,x,y,z,su,sv,meta&65535,(meta>>>16)&255,(meta>>>27)&3,color);
                 temporary[6]=meta;Arrays.fill(temporaryCorners,0,4,color);temporaryCorners[4]=light;generic(temporary,temporaryCorners);records[(count-1)*2+1]=-1;return;
             }
-            for(int c=0;c<4;c++)for(int a=0;a<3;a++)if(fixed(r,face,c,a)>65535)throw new IllegalArgumentException("Rectangle outside coordinate range");
             int grid=grid(r),token=grid;
             if(grid<0){if(rectangleCount==rectangles.length)rectangles=Arrays.copyOf(rectangles,Math.max(16,rectangles.length*2));rectangles[rectangleCount]=r;token=RECT|rectangleCount++;}
             record(token,attribute(meta,color,light),meta);
@@ -218,9 +225,22 @@ final class CompactQuadSource {
                 mesh.copyCornerAttributes(q,temporaryCorners,0);generic(temporary,temporaryCorners);
             }
         }
-        QuadMesh finish(){
-            int[] remap=new int[palette.length];int usedCount=0;for(int i=0;i<palette.length;i++)if(used[i])usedCount++;
-            String[] keys=new String[usedCount];int k=0;for(int i=0;i<palette.length;i++)if(used[i]){remap[i]=k;keys[k++]=palette[i];}
+        void syncPalette(String[] palette,int paletteCount){
+            this.palette=palette;this.paletteCount=paletteCount;
+            if(used.length<paletteCount){int prev=used.length;used=Arrays.copyOf(used,paletteCount);Arrays.fill(used,prev,paletteCount,false);}
+        }
+        QuadMesh finish(){return finish(false);}
+        QuadMesh finish(boolean sortKeys){
+            if(count==0)return QuadMesh.empty();
+            int len=paletteCount;
+            int[] remap=new int[len];int usedCount=0;for(int i=0;i<len;i++)if(used[i])usedCount++;
+            String[] keys=new String[usedCount];int k=0;for(int i=0;i<len;i++)if(used[i])keys[k++]=palette[i];
+            if(sortKeys&&usedCount>2){
+                Arrays.sort(keys,1,usedCount);
+                for(int i=1;i<len;i++)if(used[i])remap[i]=Arrays.binarySearch(keys,1,usedCount,palette[i]);
+            }else{
+                for(int i=0,idx=0;i<len;i++)if(used[i])remap[i]=idx++;
+            }
             long[] attrs=Arrays.copyOf(attributes,attributeCount);boolean gradient=false;
             for(int i=0;i<attrs.length;i++){int meta=(int)attrs[i];attrs[i]=(attrs[i]&0xffffffff00000000L)|Integer.toUnsignedLong((meta&0xffff0000)|remap[meta&65535]);gradient|=(meta&QuadMesh.COARSE_LIGHT_FLAG)!=0;}
             int[] full=Arrays.copyOf(generic,genericCount*8);

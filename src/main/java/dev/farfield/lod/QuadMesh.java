@@ -31,7 +31,8 @@ public final class QuadMesh {
     public static final java.util.concurrent.atomic.LongAdder SOURCE_EXPANSIONS=new java.util.concurrent.atomic.LongAdder();
     private final int quadCount;
     private final Bounds bounds;
-    private final long contentHash;
+    private volatile boolean contentHashComputed;
+    private volatile long contentHash;
     private final String[] materialKeys;
     /** Four ARGB colors and four packed light bytes, per quad when present. */
     public static final int CORNER_WORDS = 5;
@@ -93,7 +94,7 @@ public final class QuadMesh {
         for(int word:sourceWords())bytes.putInt(word);for(int word:sourceCorners())bytes.putInt(word);
         byte[] encoded=com.github.luben.zstd.Zstd.compress(bytes.array(),1);
         if(encoded.length>=byteSize()*4L/5)return this;
-        return fromVerifiedCompactSnapshot(quadCount,materialKeys,cornerWordCount,bounds,contentHash,encoded);
+        return fromVerifiedCompactSnapshot(quadCount,materialKeys,cornerWordCount,bounds,contentHash(),encoded);
     }
 
     /** Fresh arrays transferred by a verified cache; the supplier performs no database I/O. */
@@ -107,7 +108,7 @@ public final class QuadMesh {
         this.quadCount=count;this.materialKeys=VoxelTile.checkedMaterialKeys(keys);this.cornerWordCount=cornerWords;
         this.words=null;this.cornerAttributes=null;
         this.retainedEncodingBytes=retainedEncodingBytes;
-        this.bounds=Objects.requireNonNull(bounds);this.contentHash=hash;this.sourceLoader=Objects.requireNonNull(loader);
+        this.bounds=Objects.requireNonNull(bounds);this.contentHash=hash;this.contentHashComputed=true;this.sourceLoader=Objects.requireNonNull(loader);
     }
 
     public static QuadMesh fromVerifiedDeferredSnapshot(int count,String[] keys,int cornerWords,Bounds bounds,long hash,int retainedEncodingBytes,
@@ -121,7 +122,7 @@ public final class QuadMesh {
     public QuadMesh withoutCpuPayload(){return metadataOnly?this:new QuadMesh(this);}
     private QuadMesh(QuadMesh source){
         sourceIdentity=source.sourceIdentity;metadataOnly=true;words=null;cornerAttributes=null;
-        quadCount=source.quadCount;bounds=source.bounds;contentHash=source.contentHash;
+        quadCount=source.quadCount;bounds=source.bounds;contentHash=source.contentHash;contentHashComputed=source.contentHashComputed;
         materialKeys=source.materialKeys;cornerWordCount=source.cornerWordCount;retainedEncodingBytes=0;
     }
     private void requireSource(){if(metadataOnly)throw new IllegalStateException("CPU geometry payload is not resident; reload it on the I/O worker before encoding");}
@@ -156,7 +157,7 @@ public final class QuadMesh {
         this.sourceIdentity=new Object();this.metadataOnly=false;
         records=source;words=null;cornerAttributes=null;quadCount=source.count();materialKeys=VoxelTile.checkedMaterialKeys(keys);
         cornerWordCount=source.hasCorners?quadCount*CORNER_WORDS:0;retainedEncodingBytes=0;
-        bounds=measureRecords(source);contentHash=hashRecords(source,materialKeys);RECORD_MESHES.increment();
+        bounds=measureRecords(source);contentHashComputed=false;RECORD_MESHES.increment();
     }
     static QuadMesh fromCompactSource(CompactQuadSource source,String[] keys){return new QuadMesh(source,keys);}
     public boolean hasCompactRecords(){return records!=null;}
@@ -219,6 +220,7 @@ public final class QuadMesh {
         this.retainedEncodingBytes=0;
         this.bounds = cachedBounds == null ? validateAndMeasure(this.words, this.materialKeys.length,this.cornerAttributes.length!=0) : cachedBounds;
         this.contentHash = cachedBounds == null ? hashWords(this.words, this.materialKeys, this.cornerAttributes) : cachedHash;
+        this.contentHashComputed = true;
     }
 
     /** The snapshot checksum covers these arrays and the saved validation result. */
@@ -303,7 +305,14 @@ public final class QuadMesh {
         target[to+6]=(metadata&0xffff0000)|material;target[to+7]=source[at+7];
     }
     public Bounds bounds() { return bounds; }
-    public long contentHash() { return contentHash; }
+    public long contentHash() {
+        if (!contentHashComputed) {
+            contentHash = records != null ? hashRecords(records, materialKeys)
+                    : hashWords(sourceWords(), materialKeys, sourceCorners());
+            contentHashComputed = true;
+        }
+        return contentHash;
+    }
     public int materialId(int quad) { return metadata(quad) & 65535; }
     public int light(int quad) { return (metadata(quad) >>> 16) & 255; }
     public int face(int quad) { return (metadata(quad) >>> 24) & 7; }
@@ -319,6 +328,7 @@ public final class QuadMesh {
      * format boundaries can still affect the exact number of draw parts.
      */
     public QuadMesh spatiallyOrderTranslucent() {
+        if (quadCount <= TRANSLUCENT_SORT_THRESHOLD) return this;
         int translucent = 0;
         for (int quad = 0; quad < quadCount; quad++) if (layer(quad) == 2) translucent++;
         if (translucent <= TRANSLUCENT_SORT_THRESHOLD) return this;

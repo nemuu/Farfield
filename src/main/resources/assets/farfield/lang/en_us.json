@@ -375,6 +375,8 @@
   "farfield.pipeline.idFastSingleTint.tooltip": "Sample biome tint once per section center for maximum speed (may show subtle stepping at biome borders; off by default).",
   "farfield.pipeline.fluidSeams": "Cull Fluid Seams",
   "farfield.pipeline.fluidSeams.tooltip": "Suppress internal translucent water walls on tile sides and floors to eliminate dark grid lines at grazing angles.",
+  "farfield.pipeline.meshGroups": "32³ L0 Mesh Groups",
+  "farfield.pipeline.meshGroups.tooltip": "Mesh and render 2×2×2 L0 sections as unified 32³ units to cut GPU node count 8× and merge quads across 16-block boundaries.",
   "farfield.pipeline.emptyFaceCulling": "Empty Face Culling",
   "farfield.pipeline.emptyFaceCulling.tooltip": "Skip projected material faces that produce no visible pixels on that direction.",
   "farfield.pipeline.server_localDirect": "Local Direct Bridge",

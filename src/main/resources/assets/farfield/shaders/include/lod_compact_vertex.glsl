@@ -128,7 +128,7 @@ vec3 rectanglePosition(uvec4 record, uint face, int corner) {
 }
 vec3 gridPosition(uint packed, uint face, int corner) {
     return rectangleVertex(vec3(packed&31u,(packed>>5u)&31u,(packed>>10u)&31u),
-        float((packed>>15u)&31u),float((packed>>20u)&31u),float(1u<<((packed>>25u)&15u))/16.0,face,corner);
+        float(((packed>>15u)&31u)+1u),float(((packed>>20u)&31u)+1u),float(1u<<((packed>>25u)&15u))/16.0,face,corner);
 }
 
 #if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW)

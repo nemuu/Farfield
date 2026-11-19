@@ -2007,8 +2007,16 @@ final class TerrainCache {
         if(store==null||current.idStoreFailed)return;
         var needIdStore=new ArrayList<LodNodeKey>(keys.size());
         for(var key:keys){
+            if(key.level()!=0)continue;
+            if(dev.farfield.lod.MeshGroups.ENABLED&&dev.farfield.lod.MeshGroups.isOwner(key)){
+                for(var member:dev.farfield.lod.MeshGroups.members(key)){
+                    boolean airKnown=includeFactsMeta?current.facts.hasKnownAirProof(member):current.facts.hasInMemoryKnownAirProof(member);
+                    if(!airKnown&&(current.idWorld==null||!current.idWorld.hasSection(member)))needIdStore.add(member);
+                }
+                continue;
+            }
             boolean airKnown=includeFactsMeta?current.facts.hasKnownAirProof(key):current.facts.hasInMemoryKnownAirProof(key);
-            if(key.level()==0&&!airKnown&&(current.idWorld==null||!current.idWorld.hasSection(key)))
+            if(!airKnown&&(current.idWorld==null||!current.idWorld.hasSection(key)))
                 needIdStore.add(key);
         }
         if(!needIdStore.isEmpty())store.prefetchContains(needIdStore);
@@ -3015,7 +3023,8 @@ final class TerrainCache {
         if(shouldWatch==activeL0WatchedKeys.contains(key))return;
         if(shouldWatch)activeL0WatchedKeys.add(key);else activeL0WatchedKeys.remove(key);
         int delta=shouldWatch?1:-1;
-        for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++){
+        int min=-1,max=dev.farfield.lod.MeshGroups.isOwner(key)?2:1;
+        for(int dz=min;dz<=max;dz++)for(int dx=min;dx<=max;dx++){
             long col=ChunkPos.pack(key.x()+dx,key.z()+dz);
             int next=activeL0WatchColumns.get(col)+delta;
             if(next<=0)activeL0WatchColumns.remove(col);else activeL0WatchColumns.put(col,next);
@@ -3037,16 +3046,37 @@ final class TerrainCache {
 
     private void refreshGpuDrivenNeighbors(List<LodNodeKey> stored,List<LodNodeKey> solid){
         if(!gpuDrivenActive())return;
+        boolean groupedDirect=dev.farfield.lod.MeshGroups.ENABLED&&dev.farfield.lod.ids.IdSource.DIRECT_L0;
         for(var key:solid){
-            if(emptyResidentContains(key))removeEmptyResident(key);
-            else{var self=resident.get(key);if(self!=null&&self.mesh().quadCount()==0)removeResident(key);}
+            if(groupedDirect){
+                var owner=dev.farfield.lod.MeshGroups.owner(key);
+                if(emptyResidentContains(owner)){
+                    removeEmptyResident(owner);
+                    if(!owner.equals(key)&&emptyResidentContains(key))removeEmptyResident(key);
+                }else{
+                    var self=resident.get(owner);
+                    if(self!=null&&self.mesh().quadCount()==0)removeResident(owner);
+                    if(!owner.equals(key)&&emptyResidentContains(key)&&!residentContains(owner)&&!gpuOnlyResidentKeys.contains(owner))
+                        removeEmptyResident(key);
+                }
+            }else{
+                if(emptyResidentContains(key))removeEmptyResident(key);
+                else{var self=resident.get(key);if(self!=null&&self.mesh().quadCount()==0)removeResident(key);}
+            }
         }
         if(activeL0WatchColumns.isEmpty())return;
         Set<LodNodeKey> touched=null;
         boolean sixFaceOnly=dev.farfield.lod.ids.IdSource.DIRECT_L0;
         for(var key:stored){
             if(!activeL0WatchColumns.containsKey(ChunkPos.pack(key.x(),key.z())))continue;
-            if(sixFaceOnly){
+            if(groupedDirect){
+                touched=collectWatchedNeighbor(dev.farfield.lod.MeshGroups.owner(key),touched);
+                for(int d=0;d<6;d++){
+                    int axis=d>>>1,step=(d&1)==0?-1:1;
+                    var nbOwner=dev.farfield.lod.MeshGroups.owner(new LodNodeKey(0,key.x()+(axis==0?step:0),key.y()+(axis==1?step:0),key.z()+(axis==2?step:0)));
+                    touched=collectWatchedNeighbor(nbOwner,touched);
+                }
+            }else if(sixFaceOnly){
                 for(int d=-1;d<6;d++){
                     int axis=d<0?0:d>>>1,step=d<0?0:((d&1)==0?-1:1);
                     var nb=d<0?key:new LodNodeKey(0,key.x()+(axis==0?step:0),key.y()+(axis==1?step:0),key.z()+(axis==2?step:0));
@@ -3363,6 +3393,26 @@ final class TerrainCache {
         }
         for(int dy=-1;dy<=1;dy++)for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++)
             if(current.idStorePending.containsKey(new LodNodeKey(0,key.x()+dx,key.y()+dy,key.z()+dz)))return true;
+        return false;
+    }
+    private static boolean idStoreGroupNeighborhoodPending(Session current,LodNodeKey owner){
+        if(current.idStorePending.isEmpty())return false;
+        int ox=owner.x(),oy=owner.y(),oz=owner.z();
+        for(var p:current.idStorePending.keySet()){
+            if(p.level()!=0)continue;
+            int outX=p.x()<ox?-1:p.x()>ox+1?1:0;
+            int outY=p.y()<oy?-1:p.y()>oy+1?1:0;
+            int outZ=p.z()<oz?-1:p.z()>oz+1?1:0;
+            if(p.x()>=ox-1&&p.x()<=ox+2&&p.y()>=oy-1&&p.y()<=oy+2&&p.z()>=oz-1&&p.z()<=oz+2
+                    &&Math.abs(outX)+Math.abs(outY)+Math.abs(outZ)<=1)return true;
+        }
+        return false;
+    }
+    private boolean groupNativePending(Session current,LodNodeKey owner){
+        int ox=owner.x(),oy=owner.y(),oz=owner.z();
+        for(int dy=0;dy<=1;dy++)for(int dz=0;dz<=1;dz++)for(int dx=0;dx<=1;dx++){
+            if(current.nativeCapture.pending(new LodNodeKey(0,ox+dx,oy+dy,oz+dz)))return true;
+        }
         return false;
     }
     private void insertIdNow(Session current,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> batch){
@@ -3962,6 +4012,8 @@ final class TerrainCache {
     private static final java.util.concurrent.atomic.LongAdder[] ID_PROBE=java.util.stream.Stream.generate(java.util.concurrent.atomic.LongAdder::new).limit(16).toArray(java.util.concurrent.atomic.LongAdder[]::new);
     private static final String[] ID_PROBE_NAMES={"samples","skippedDetail","nulls","sameHash","sameQuads","refQuads","idQuads","bakeNanos","idWindowNanos","idBakeNanos","missingNeighbours","absentCentre","completeSamples","completeSameHash","completeSameQuads","completeQuadDelta"};
     private static final ThreadLocal<int[]> ID_PROBE_WINDOW=ThreadLocal.withInitial(()->new int[18*18*18]);
+    private static final ThreadLocal<int[]> ID_GROUP_WINDOW=ThreadLocal.withInitial(()->new int[dev.farfield.lod.ids.IdSectionStore.GROUP_WINDOW_CELLS]);
+    private static final ThreadLocal<int[][]> ID_GROUP_NOISE=ThreadLocal.withInitial(()->new int[8][]);
     private static void idBakeProbe(Session current,LodNodeKey key,dev.farfield.lod.VoxelTile tile,long bakeNanos){
         try{
             if(tile.hasDetails()||tile.height()!=16||tile.cellSize()!=1){ID_PROBE[1].increment();return;}
@@ -5172,6 +5224,21 @@ final class TerrainCache {
         if(!refreshing&&cpuLoadSatisfied(key,flags))
             return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
         boolean inWindow=session.window!=null&&session.window.includes(key);
+        if(inWindow&&dev.farfield.lod.MeshGroups.ENABLED&&dev.farfield.lod.ids.IdSource.DIRECT_L0
+                &&key.level()==0&&!dev.farfield.lod.MeshGroups.isOwner(key)){
+            var owner=dev.farfield.lod.MeshGroups.owner(key);
+            boolean ownerSettled=(residentContains(owner)||emptyResidentContains(owner)||gpuOnlyResidentKeys.contains(owner))
+                    &&!refreshingResidents.contains(owner);
+            if(!ownerSettled){
+                int ownerFlags=nodeStates.flags(owner);
+                if(loadEligible(owner,view,ownerFlags)&&!sink.contains(owner)){
+                    sink.add(owner);
+                    if(remainingRotate!=null)remainingRotate[0]++;
+                }
+                refreshingResidents.remove(key);
+                return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
+            }
+        }
         if(inWindow&&loadEligible(key,view,flags)){
             sink.add(key);
             if(remainingRotate!=null)remainingRotate[0]++;
@@ -5493,12 +5560,9 @@ final class TerrainCache {
             if(!wanted(current,key)){current.staleJobs.incrementAndGet();continue;}
             current.loadStages.put(key,"GEOMETRY_READ");
             try {
-                if(dev.farfield.lod.MeshGroups.grouped(key)&&!current.storage.exterior(key)){
-                    // Mesh groups: the owner loads all eight members and meshes them as one 32³ tile; a member draws
-                    // nothing and is ready once its source is stored. Neither uses per-leaf cached geometry.
-                    boolean hasMember=dev.farfield.lod.ids.IdSource.DIRECT_L0
-                            ?(current.facts.hasKnownAirProof(key)||idStoreContains(current,key))
-                            :current.storage.contains(key);
+                if(!dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.grouped(key)&&!current.storage.exterior(key)){
+                    // Legacy VoxelTile mesh groups: the owner loads all eight members and meshes them as one 32³ tile.
+                    boolean hasMember=current.storage.contains(key);
                     if(!hasMember){missing.add(key);continue;}
                     if(!dev.farfield.lod.MeshGroups.isOwner(key)){publishGroupEmpty(current,key,false);continue;}
                     if(loaded.size()>=decodeLimit)continue;
@@ -5514,6 +5578,7 @@ final class TerrainCache {
                     loaded.put(key,dev.farfield.lod.MeshGroups.combine(key,members));
                     continue;
                 }
+                boolean groupedDirect=dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.grouped(key);
                 if(current.storage.exterior(key)) {
                     long srcStamp=sourceStampForCache(current,key),drvVer=derivedVersion(current,key);
                     completeHot(()->{if(session==current&&wanted(current,key)) {
@@ -5521,7 +5586,7 @@ final class TerrainCache {
                     }});
                     continue;
                 }
-                if(derivedEmpty(current,key)){
+                if(!groupedDirect&&derivedEmpty(current,key)){
                     long srcStamp=sourceStampForCache(current,key),drvVer=derivedVersion(current,key);
                     long version=current.sequence.incrementAndGet();current.versions.put(key,version);
                     completeHot(()->{try{if(session==current&&wanted(current,key)&&Objects.equals(current.versions.get(key),version)){
@@ -5554,7 +5619,10 @@ final class TerrainCache {
                     }
                 }
                 if(dev.farfield.lod.ids.IdSource.DIRECT_L0&&key.level()==0){
-                    if(loaded.size()+decoding.size()<decodeLimit)loadIdDirectL0(current,key,missing,decoding);
+                    if(loaded.size()+decoding.size()<decodeLimit){
+                        if(dev.farfield.lod.MeshGroups.ENABLED)loadIdDirectGroupL0(current,key,missing,decoding);
+                        else loadIdDirectL0(current,key,missing,decoding);
+                    }
                     continue;
                 }
                 if(idCoarseOnDemandActive(current)&&key.level()>0&&(current.idAdvertised.contains(key)||current.idWorld.complete(key,current.minY,current.height))){
@@ -5670,6 +5738,179 @@ final class TerrainCache {
         });
         if(accepted)decoding.add(key);
         else{current.versions.remove(key,version);lease.close();current.inFlight.decrementAndGet();current.meshDeferred.incrementAndGet();}
+    }
+    /** Loads and binary-meshes a 32³ L0 group straight from IdSectionStore on MESH workers, publishing all present octants atomically. */
+    private void loadIdDirectGroupL0(Session current,LodNodeKey key,Set<LodNodeKey> missing,Set<LodNodeKey> decoding)throws IOException{
+        ensureIdStore(current);
+        var store=current.idStore;
+        if(store==null||current.idStoreFailed||current.idWorld==null){missing.add(key);return;}
+        var owner=dev.farfield.lod.MeshGroups.owner(key);
+        if(decoding.contains(owner)||current.versions.containsKey(owner))return;
+        if(!key.equals(owner)){
+            boolean airProof=current.facts.hasInMemoryKnownAirProof(key);
+            boolean stored=!airProof&&store.containsAndWarm(key);
+            if(!stored&&!airProof)airProof=current.facts.hasKnownAirProof(key);
+            if(!stored&&!airProof){missing.add(key);return;}
+            boolean knownAir=airProof;
+            long drvVer=current.idStoreGeneration;
+            completePriority(()->{
+                if(session!=current||current.cancelled||!wanted(current,key))return;
+                if(knownAir){
+                    addDiskKey(key);
+                    publishDirectGroupEmpty(current,key,0L,drvVer);
+                    emptyMeshPublications++;
+                    failedLoads.remove(key);
+                    return;
+                }
+                boolean ownerSettled=(residentContains(owner)||emptyResidentContains(owner)||gpuOnlyResidentKeys.contains(owner))
+                        &&!refreshingResidents.contains(owner);
+                if(ownerSettled){
+                    if(emptyResidentContains(owner)){
+                        removeEmptyResident(owner);
+                        if(gpuDrivenActive()&&gpuRequests.size()<gpuRequestLimit())gpuRequests.add(owner);
+                    }else{
+                        long now=System.nanoTime();
+                        Long last=idL0LastRefreshed.get(owner);
+                        if(ID_L0_REFRESH_COOLDOWN_NANOS>0&&last!=null&&now-last<ID_L0_REFRESH_COOLDOWN_NANOS){
+                            idL0Dirty.putIfAbsent(owner,now);
+                        }else{
+                            idL0Dirty.remove(owner);
+                            idL0LastRefreshed.put(owner,now);
+                            requestGroupRefresh(owner);
+                        }
+                    }
+                }else if(gpuDrivenActive()&&gpuRequests.size()<gpuRequestLimit()){
+                    gpuRequests.add(owner);
+                }
+            });
+            return;
+        }
+        if(idStoreGroupNeighborhoodPending(current,owner)||groupNativePending(current,owner)){
+            idDirectL0MissPending.incrementAndGet();
+            return;
+        }
+        boolean anyStored=false,allAirOrExt=true;
+        int ox=owner.x(),oy=owner.y(),oz=owner.z(),airMask=0,extMask=0;
+        for(int o=0;o<8;o++){
+            var member=new LodNodeKey(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+            if(current.storage.exterior(member)){extMask|=1<<o;continue;}
+            if(current.facts.hasInMemoryKnownAirProof(member)){airMask|=1<<o;continue;}
+            if(store.containsAndWarm(member)){anyStored=true;allAirOrExt=false;}
+            else if(current.facts.hasKnownAirProof(member)){airMask|=1<<o;}
+            else{allAirOrExt=false;}
+        }
+        if(!anyStored){
+            if(allAirOrExt){
+                long drvVer=current.idStoreGeneration;
+                completePriority(()->{
+                    if(session!=current||current.cancelled)return;
+                    for(int o=0;o<8;o++){
+                        var member=new LodNodeKey(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+                        if(wanted(current,member)){
+                            if(!current.storage.exterior(member))addDiskKey(member);
+                            if(!emptyResidentContains(member)){
+                                putEmptyResidentNow(member,0L,drvVer);
+                                emptyMeshPublications++;
+                            }
+                            failedLoads.remove(member);
+                        }
+                    }
+                    refreshingResidents.remove(owner);
+                });
+                return;
+            }
+            missing.add(owner);
+            return;
+        }
+        final int knownAirMask=airMask,knownExtMask=extMask,skipOctantsMask=airMask|extMask;
+        long derivedVer=derivedVersion(current,owner);
+        boolean speculative=current.speculative.containsKey(owner);
+        var lease=SnapshotLease.tryAcquire(speculative?prefetchBytes:meshBytes,4L*1024*1024);
+        if(lease==null){current.meshDeferred.incrementAndGet();return;}
+        long version=current.sequence.incrementAndGet();long submitted=System.nanoTime();
+        current.inFlight.incrementAndGet();current.versions.put(owner,version);current.loadStages.put(owner,"GROUP_MESH_QUEUED");
+        int priority=gpuDrivenActive()||current.buildDesired.contains(owner)?0:current.window!=null&&current.window.detailIncludes(owner)?1:2;
+        boolean accepted=TerrainWorkExecutor.tryExecuteMesh(priority,()->{
+            current.loadStages.computeIfPresent(owner,(ignored,state)->"GROUP_MESH_RUNNING");
+            RenderTile result=null;boolean emptyBuilt=false,absent=false,failed=false;
+            int presentMask=0,readyMask=0,diskMask=0;long ownerStamp=0L;
+            try{
+                if(!wanted(current,owner)||!Objects.equals(current.versions.get(owner),version))throw new CancellationException();
+                ownerStamp=sourceStampForCache(current,owner);
+                int[] window34=ID_GROUP_WINDOW.get();int[][] octantNoise=ID_GROUP_NOISE.get();
+                presentMask=store.groupFaceWindow(owner,skipOctantsMask,window34,octantNoise);
+                if(presentMask==0){absent=true;}
+                else{
+                    diskMask=presentMask|knownAirMask;
+                    readyMask=presentMask|knownAirMask|knownExtMask;
+                    for(int o=1;o<8;o++){
+                        if((readyMask&(1<<o))!=0)continue;
+                        var m=new LodNodeKey(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+                        if(current.facts.hasKnownAirProof(m)){diskMask|=1<<o;readyMask|=1<<o;}
+                        else if(current.storage.exterior(m)){readyMask|=1<<o;}
+                    }
+                    java.util.function.BooleanSupplier cancelled=()->!wanted(current,owner)||!Objects.equals(current.versions.get(owner),version);
+                    long start=PerformanceMetrics.start();
+                    dev.farfield.lod.QuadMesh mesh;
+                    try{mesh=current.rebaker.meshGroup32Ids(owner,window34,current.idWorld.palette(),octantNoise,current.nativeSky,cancelled);}
+                    finally{PerformanceMetrics.end(PerformanceMetrics.Stage.MESH,start);}
+                    if(mesh==null)failed=true;
+                    else if(mesh.quadCount()==0){
+                        emptyBuilt=true;
+                        current.meshJobs.incrementAndGet();
+                        idDirectL0MissLoads.incrementAndGet();
+                    }else{
+                        if(!lease.resize(Math.max(4L*1024*1024,mesh.byteSize()*3L+64L*1024))){current.meshDeferred.incrementAndGet();throw new CancellationException();}
+                        result=packRenderTile(current,owner,owner.originBlockY(),mesh,0f,version,submitted,
+                                current.sourceTimeline.receipt(owner,ownerStamp),cancelled).withCacheStamp(ownerStamp,derivedVer);
+                        current.meshJobs.incrementAndGet();
+                        lease.resize(Math.max(1024L,meshBytes(result)+64L*1024));
+                        idDirectL0MissLoads.incrementAndGet();
+                    }
+                }
+            }catch(CancellationException stale){current.staleJobs.incrementAndGet();}
+            catch(IOException|RuntimeException error){failed=true;FarField.LOGGER.debug("Direct group L0 load failed for {}",owner,error);}
+            finishDirectGroup32Load(current,owner,diskMask,readyMask,version,speculative,lease,result,emptyBuilt,ownerStamp,derivedVer,absent,failed);
+        });
+        if(accepted)decoding.add(owner);
+        else{current.versions.remove(owner,version);lease.close();current.inFlight.decrementAndGet();current.meshDeferred.incrementAndGet();}
+    }
+    private void finishDirectGroup32Load(Session current,LodNodeKey owner,int diskMask,int readyMask,long version,boolean speculative,
+            SnapshotLease lease,RenderTile ready,boolean emptyBuilt,long sourceStamp,long derivedVer,boolean missingSection,boolean loadFailed){
+        completePriority(()->{
+            try{
+                if(session!=current||current.cancelled)return;
+                if(missingSection){
+                    missingDerived.add(owner);failedLoads.add(owner);refreshingResidents.remove(owner);
+                    if(!gpuDrivenActive())renderer.streamingSourceAvailable(List.of(owner),false);
+                    if(removeDiskKey(owner))diskRevision++;
+                    if(!CACHE_REPLAY&&knownFactKeys.contains(owner))retryRebake(current,owner);
+                }else if(loadFailed){
+                    failedLoads.add(owner);loadRetries.failed(owner,ticks);refreshingResidents.remove(owner);
+                    if(!gpuDrivenActive())renderer.streamingSourceAvailable(List.of(owner),false);
+                }else if((ready!=null||emptyBuilt)&&wanted(current,owner)&&Objects.equals(current.versions.get(owner),version)){
+                    addDiskKey(owner);
+                    idL0LastRefreshed.put(owner,System.nanoTime());
+                    if(emptyBuilt){putEmptyResidentNow(owner,sourceStamp,derivedVer);emptyMeshPublications++;}
+                    else putResidentNow(owner,ready);
+                    failedLoads.remove(owner);
+                    if(speculative)prefetchedResident.add(owner);
+                    int ox=owner.x(),oy=owner.y(),oz=owner.z();
+                    for(int o=1;o<8;o++){
+                        if((readyMask&(1<<o))==0)continue;
+                        var member=new LodNodeKey(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+                        if((diskMask&(1<<o))!=0)addDiskKey(member);
+                        if(wanted(current,member)){
+                            if(!emptyResidentContains(member)){
+                                putEmptyResidentNow(member,sourceStamp,derivedVer);
+                                emptyMeshPublications++;
+                            }
+                            failedLoads.remove(member);
+                        }
+                    }
+                }
+            }finally{finishGeometryRead(current,owner,version);lease.close();current.inFlight.decrementAndGet();}
+        });
     }
     private void finishDirectMeshLoad(Session current,LodNodeKey key,long version,boolean speculative,SnapshotLease lease,
             RenderTile ready,boolean emptyReady,long emptySourceStamp,long emptyDerivedVer,
@@ -6256,10 +6497,13 @@ final class TerrainCache {
     private long groupRejected,groupMembersHeld,groupLeafSkips;
     /** Rebuild a resident group owner from its members, keeping its current mesh until the new one is published. */
     private void requestGroupRefresh(LodNodeKey owner){
-        if(!residentContains(owner))return;
+        if(!residentContains(owner)&&!gpuOnlyResidentKeys.contains(owner))return;
         // A resident owner is stored; its own invalidation may have dropped it from the disk index, which a refresh needs.
         if(!diskKeys.contains(owner))addDiskKeys(List.of(owner));
-        refreshingResidents.add(owner);if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.refresh(owner);budgetDeferred.remove(owner);
+        refreshingResidents.add(owner);
+        if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.refresh(owner);
+        else if(gpuRequests.size()<gpuRequestLimit())gpuRequests.add(owner);
+        budgetDeferred.remove(owner);
     }
     private void putResident(LodNodeKey key, RenderTile tile) {
         if(tile.knownEmpty()){
@@ -6267,7 +6511,7 @@ final class TerrainCache {
             putEmptyResident(key,stamp==null?-1L:stamp.source(),stamp==null?-1L:stamp.derived());
             return;
         }
-        if(dev.farfield.lod.MeshGroups.grouped(key)){
+        if(!dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.grouped(key)){
             var owner=dev.farfield.lod.MeshGroups.owner(key);
             if(!key.equals(owner)){
                 // Any member publication (live rebuild, cached geometry, empty proof) draws nothing; its cells reach the
@@ -6281,12 +6525,48 @@ final class TerrainCache {
             }else if(!groupTiles.remove(tile)){groupRejected++;requestGroupRefresh(owner);return;}
         }
         putResidentNow(key,tile);
-        if(dev.farfield.lod.MeshGroups.isOwner(key)&&!heldMembers.isEmpty())for(var member:dev.farfield.lod.MeshGroups.members(key)){
+        if(!dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.isOwner(key)&&!heldMembers.isEmpty())for(var member:dev.farfield.lod.MeshGroups.members(key)){
             var held=heldMembers.remove(member);if(held!=null)putResidentNow(member,held);
         }
     }
+    private void publishDirectGroupEmpty(Session current, LodNodeKey key, long sourceStamp, long derivedVersion) {
+        if(current==null||session!=current||!wanted(current,key))return;
+        var owner=dev.farfield.lod.MeshGroups.owner(key);
+        if(refreshingResidents.contains(owner))return;
+        boolean ownerHasMesh=residentContains(owner)||gpuOnlyResidentKeys.contains(owner);
+        boolean ownerEmpty=emptyResidentContains(owner);
+        if(!key.equals(owner)){
+            putEmptyResidentNow(key,sourceStamp,derivedVersion);
+            if(ownerHasMesh||ownerEmpty)return;
+            if(!allNonOwnerMembersEmptyOrExterior(current,owner))return;
+            if(!current.facts.hasInMemoryKnownAirProof(owner)&&!current.storage.exterior(owner))return;
+            if(hasNativePending(owner)||current.idStorePending.containsKey(owner))return;
+            if(wanted(current,owner)){
+                if(!current.storage.exterior(owner))addDiskKey(owner);
+                putEmptyResidentNow(owner,sourceStamp,derivedVersion);
+                failedLoads.remove(owner);
+            }
+            return;
+        }
+        if(ownerHasMesh)return;
+        if(ownerEmpty||allNonOwnerMembersEmptyOrExterior(current,owner)){
+            putEmptyResidentNow(owner,sourceStamp,derivedVersion);
+        }
+    }
+    private boolean allNonOwnerMembersEmptyOrExterior(Session current, LodNodeKey owner) {
+        int ox=owner.x(),oy=owner.y(),oz=owner.z();
+        for(int o=1;o<8;o++){
+            var member=new LodNodeKey(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+            if(!emptyResidentContains(member)&&!current.storage.exterior(member))return false;
+        }
+        return true;
+    }
     private void putEmptyResident(LodNodeKey key, long sourceStamp, long derivedVersion) {
         if(dev.farfield.lod.MeshGroups.grouped(key)){
+            if(dev.farfield.lod.ids.IdSource.DIRECT_L0){
+                publishDirectGroupEmpty(session,key,sourceStamp,derivedVersion);
+                return;
+            }
             var owner=dev.farfield.lod.MeshGroups.owner(key);
             if(!key.equals(owner)){
                 if(refreshingResidents.contains(owner)){
@@ -6297,7 +6577,7 @@ final class TerrainCache {
             }else if(!groupEmptyOwners.remove(key)){groupRejected++;requestGroupRefresh(owner);return;}
         }
         putEmptyResidentNow(key,sourceStamp,derivedVersion);
-        if(dev.farfield.lod.MeshGroups.isOwner(key)&&!heldMembers.isEmpty())for(var member:dev.farfield.lod.MeshGroups.members(key)){
+        if(!dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.isOwner(key)&&!heldMembers.isEmpty())for(var member:dev.farfield.lod.MeshGroups.members(key)){
             var held=heldMembers.remove(member);
             if(held!=null){
                 if(held.knownEmpty()){
@@ -6556,7 +6836,7 @@ final class TerrainCache {
                 retryRebake(session,key);
         }
         // Mesh groups: a member's change reaches the screen through its owner.
-        if(dev.farfield.lod.MeshGroups.ENABLED)for(var key:changes.keys())if(dev.farfield.lod.MeshGroups.grouped(key))requestGroupRefresh(dev.farfield.lod.MeshGroups.owner(key));
+        if(!dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.ENABLED)for(var key:changes.keys())if(dev.farfield.lod.MeshGroups.grouped(key))requestGroupRefresh(dev.farfield.lod.MeshGroups.owner(key));
         // A changed source retries that source, not every unrelated budget-refused mesh.
         budgetDeferred.removeAll(relevant);
         if (diskMembershipChanged) diskRevision++;
