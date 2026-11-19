@@ -61,17 +61,22 @@ public final class TileMesher {
         final long[] fluidApp=new long[4096],fluidFaces=new long[4096];
         final int[] fluidMeta=new int[4096];
         final long[] cover=new long[VoxelTile.BOUNDARY_COVER_WORDS];
+        byte[] fluidDrops;
         boolean hasCover,hasFluid;
+        int scale=1;
         String[] keys=new String[64];
         int keyCount=1;
         final it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<String> keyIds=new it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<>();
         int[] emptyMasks=new int[64];
 
         public Grid16(){keys[0]="";keyIds.defaultReturnValue(-1);keyIds.put("",0);}
-        public void reset(){
+        public void reset(){reset(1);}
+        public void reset(int scale){
+            this.scale=scale;
             Arrays.fill(solidApp,0L);Arrays.fill(cover,0L);
-            hasCover=false;hasFluid=false;keyCount=1;keys[0]="";keyIds.clear();keyIds.put("",0);
+            fluidDrops=null;hasCover=false;hasFluid=false;keyCount=1;keys[0]="";keyIds.clear();keyIds.put("",0);
         }
+        public void setFluidDrops(byte[] drops){this.fluidDrops=drops;}
         public int bindMaterial(String key){
             if(key==null||key.isEmpty())return 0;
             int limit=Math.min(keyCount,8);
@@ -111,7 +116,7 @@ public final class TileMesher {
                 if(local<0){sIds[rawMat]=local=sKeys.size();sKeys.add(keys[rawMat]);}
                 solidBuilder.setPacked(i,solidApp[i],(m&~65535)|local,solidFaces[i]);
             }
-            var tile=solidBuilder.build(chunkX,chunkZ,minY,16,16,16,1,sKeys.toArray(String[]::new),new int[0],QuadMesh.empty());
+            var tile=solidBuilder.build(chunkX,chunkZ,minY,16,16,16,scale,sKeys.toArray(String[]::new),new int[0],QuadMesh.empty());
             if(hasFluid){
                 var fluidBuilder=new VoxelTile.Builder(4096);
                 var fKeys=new java.util.ArrayList<String>(keyCount);var fIds=new int[keyCount];Arrays.fill(fIds,-1);
@@ -123,9 +128,13 @@ public final class TileMesher {
                     if(local<0){fIds[rawMat]=local=fKeys.size();fKeys.add(keys[rawMat]);}
                     fluidBuilder.setPacked(i,fluidApp[i],(m&~65535)|local,fluidFaces[i]);
                 }
-                if(anyFluid)tile=tile.withFluid(fluidBuilder.build(chunkX,chunkZ,minY,16,16,16,1,fKeys.toArray(String[]::new),new int[0],QuadMesh.empty()));
+                if(anyFluid){
+                    var fluidTile=fluidBuilder.build(chunkX,chunkZ,minY,16,16,16,scale,fKeys.toArray(String[]::new),new int[0],QuadMesh.empty());
+                    if(fluidDrops!=null)fluidTile=fluidTile.withTopDrops(fluidDrops);
+                    tile=tile.withFluid(fluidTile);
+                }
             }
-            return tile.withBoundaryCover(cover);
+            return hasCover?tile.withBoundaryCover(cover):tile;
         }
     }
 
@@ -149,18 +158,24 @@ public final class TileMesher {
             if(scratch.reusable==null)scratch.reusable=new CompactQuadSource.Builder(sorted);else scratch.reusable.reset(sorted);
             scratch.direct=scratch.reusable;
             scratch.buildGrid16SolidMasks(grid,source,cancelled);
-            mergeGrid16Channel(grid.solidApp,grid.solidMeta,grid.solidFaces,remap,scratch,cancelled);
+            mergeGrid16Channel(grid.solidApp,grid.solidMeta,grid.solidFaces,null,remap,scratch,grid.scale,cancelled);
             int solid=scratch.direct.count;
             if(grid.hasFluid){
                 scratch.buildGrid16FluidMasks(grid,source,cancelled);
-                mergeGrid16Channel(grid.fluidApp,grid.fluidMeta,grid.fluidFaces,remap,scratch,cancelled);
+                mergeGrid16Channel(grid.fluidApp,grid.fluidMeta,grid.fluidFaces,grid.fluidDrops,remap,scratch,grid.scale,cancelled);
                 scratch.direct.fillNormals=solid>0&&scratch.direct.count>solid;
             }
             checkCancelled(cancelled);
             return scratch.direct.finish().spatiallyOrderTranslucent();
         }finally{scratch.direct=null;if(scratch.reusable!=null)scratch.reusable.clearAndTrim();scratch.trim();}
     }
-    private static void mergeGrid16Channel(long[] app,int[] meta,long[] facesLight,int[] remap,Scratch out,java.util.function.BooleanSupplier cancelled){
+    private static boolean sameGridDrop(byte[] drops,int face,int cell,int other){
+        if(drops==null||face==2)return true;
+        int d0=Byte.toUnsignedInt(drops[cell]),d1=Byte.toUnsignedInt(drops[other]);
+        if(face==3)return d0==d1;
+        return (d0==0&&d1==0)||(d0==d1&&(cell>>>8)==(other>>>8));
+    }
+    private static void mergeGrid16Channel(long[] app,int[] meta,long[] facesLight,byte[] drops,int[] remap,Scratch out,int scale,java.util.function.BooleanSupplier cancelled){
         for(int face=0;face<6;face++){
             int axis=face/2,uAxis=(axis+1)%3,vAxis=(axis+2)%3;
             int du=uAxis==0?1:uAxis==1?256:16,dv=vAxis==0?1:vAxis==1?256:16,ds=axis==0?1:axis==1?256:16;
@@ -174,18 +189,36 @@ public final class TileMesher {
                         int u=Long.numberOfTrailingZeros(active),cell=slice*ds+u*du+v*dv;
                         long surface=gridSurfaceKey(app,meta,facesLight,cell,face);
                         int spanU=1;
-                        while(u+spanU<16&&(rows[row]&(1L<<(u+spanU)))!=0&&surface==gridSurfaceKey(app,meta,facesLight,cell+spanU*du,face))spanU++;
+                        while(u+spanU<16&&(rows[row]&(1L<<(u+spanU)))!=0&&surface==gridSurfaceKey(app,meta,facesLight,cell+spanU*du,face)
+                                &&sameGridDrop(drops,face,cell,cell+spanU*du))spanU++;
                         long range=((1L<<spanU)-1)<<u;
                         int spanV=1;
                         rowsLoop:while(v+spanV<16){
                             if((rows[row+spanV]&range)!=range)break;
-                            for(int offset=0;offset<spanU;offset++)if(surface!=gridSurfaceKey(app,meta,facesLight,cell+offset*du+spanV*dv,face))break rowsLoop;
+                            int baseCell=cell+spanV*dv;
+                            for(int offset=0;offset<spanU;offset++){
+                                int next=baseCell+offset*du;
+                                if(surface!=gridSurfaceKey(app,meta,facesLight,next,face)||!sameGridDrop(drops,face,cell,next))break rowsLoop;
+                            }
                             spanV++;
                         }
                         int m=meta[cell],mat=remap[m&65535],fl=(int)(facesLight[cell]>>>(face*8))&255;
                         int packedMeta=mat|(fl<<16)|(face<<24)|(((m>>>24)&3)<<27);
                         int color=mat==0?shade((int)app[cell],FACE_BRIGHTNESS[face]):(int)(app[cell]>>>32);
-                        out.direct.rectangle(face,slice,u,v,spanU,spanV,1,packedMeta,color,0);
+                        int drop=drops==null||face==2?0:Byte.toUnsignedInt(drops[cell]);
+                        if(drop>0){
+                            long x16=(long)(axis==0?slice+(face&1):uAxis==0?u:v)*scale*16;
+                            long y16=(long)(axis==1?slice+(face&1):uAxis==1?u:v)*scale*16;
+                            long z16=(long)(axis==2?slice+(face&1):uAxis==2?u:v)*scale*16;
+                            long su16=(long)spanU*scale*16,sv16=(long)spanV*scale*16;
+                            boolean emit=true;
+                            if(face==3)y16-=(long)drop*16;
+                            else if(axis==0){su16-=(long)drop*16;emit=su16>0;}
+                            else if(axis==2){sv16-=(long)drop*16;emit=sv16>0;}
+                            if(emit)out.direct.rectangleFixed(face,x16,y16,z16,su16,sv16,packedMeta,color,0);
+                        }else{
+                            out.direct.rectangle(face,slice,u,v,spanU,spanV,scale,packedMeta,color,0);
+                        }
                         for(int y=0;y<spanV;y++)rows[row+y]&=~range;
                     }
                 }

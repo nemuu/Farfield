@@ -317,6 +317,152 @@ public final class TerrainRebaker {
         dev.farfield.lod.ids.IdNode node(dev.farfield.lod.hierarchy.LodNodeKey key,int channel);
         default byte[] fluidDrops(dev.farfield.lod.hierarchy.LodNodeKey key){return null;}
     }
+    /** Direct ID-to-QuadMesh result for coarse bricks when skipping VoxelTile assembly. */
+    public record CoarseMeshResult(dev.farfield.lod.QuadMesh mesh,float lodError,boolean knownEmpty){}
+    /** farfield.idCoarseDirectMesh (default on): mesh coarse bricks directly on Grid16 without building an intermediate VoxelTile. */
+    public static final boolean ID_COARSE_DIRECT_MESH=!"false".equalsIgnoreCase(System.getProperty("farfield.idCoarseDirectMesh"));
+
+    /**
+     * Meshes a coarse ID brick directly via {@link dev.farfield.lod.TileMesher.Grid16} without constructing a
+     * {@link VoxelTile}. Skips coarse corner light probing while preserving fluid top-surface drops;
+     * returns null when inputs are incomplete or require fallback to {@link #coarseFromIds}.
+     */
+    public CoarseMeshResult meshCoarseIds(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
+                                          dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours,int minY,int height,
+                                          java.util.function.BooleanSupplier cancelled){
+        var r=resources;if(r==null||key.level()<=0||!ID_COARSE_DIRECT_MESH||!ID_COARSE_FAST||!dev.farfield.lod.facts.FastAppearance.ENABLED)return null;
+        int cellSize=1<<key.level();if(cellSize>128)return null;
+        if(solid==null||fluid==null||unknownInside(key,solid,minY,height)||unknownInside(key,fluid,minY,height)){ID_COARSE_FALLBACKS.increment();return null;}
+        long started=System.nanoTime();
+        boolean noSolid=solid.onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE);
+        boolean noFluid=fluid==null||fluid.onlyEmptyOrUnknown(dev.farfield.lod.ids.IdWorld.EMPTY_STATE);
+        if(noSolid&&noFluid){
+            ID_COARSE_TILES.increment();ID_COARSE_FAST_TILES.increment();ID_COARSE_NANOS.add(System.nanoTime()-started);
+            return new CoarseMeshResult(dev.farfield.lod.QuadMesh.empty(),0f,true);
+        }
+        var t=idBakeTable(r,palette);
+        int[] solidCells=noSolid?null:solid.cellsInto(ID_SOLID_CELLS.get()),fluidCells=noFluid?null:fluid.cellsInto(ID_CHANNEL_CELLS.get());
+        if((solidCells!=null&&!coarseReady(t,r,solidCells))||(fluidCells!=null&&!coarseReady(t,r,fluidCells))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
+        if(biomes!=null)biomes=biomes.bindThread();
+        int originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
+        var grid=ID_GRID.get();grid.reset(cellSize);
+        var v=t.view;boolean exposed=false;
+        if(solidCells!=null){
+            int status=fillCoarseGridChannel(grid,key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,t,v,r,palette,biomes,false,cellSize,originX,originY,originZ,cancelled);
+            if(status<0)return null;
+            exposed|=(status&1)!=0;
+        }
+        if(fluidCells!=null){
+            byte[] fluidDrops=neighbours==null?null:neighbours.fluidDrops(key);
+            grid.setFluidDrops(fluidDrops);
+            int status=fillCoarseGridChannel(grid,key,fluidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,t,v,r,palette,biomes,true,cellSize,originX,originY,originZ,cancelled);
+            if(status<0)return null;
+            exposed|=(status&1)!=0;
+        }
+        if(cancelled!=null&&cancelled.getAsBoolean())return null;
+        var mesh=cancelled==null?dev.farfield.lod.TileMesher.quadsFromGrid(grid):dev.farfield.lod.TileMesher.quadsFromGrid(grid,cancelled);
+        ID_COARSE_TILES.increment();ID_COARSE_FAST_TILES.increment();ID_COARSE_NANOS.add(System.nanoTime()-started);
+        float lodError=exposed?1.733f*(cellSize-1):0f;
+        return new CoarseMeshResult(mesh,lodError,false);
+    }
+
+    private int fillCoarseGridChannel(dev.farfield.lod.TileMesher.Grid16 grid,dev.farfield.lod.hierarchy.LodNodeKey key,int[] cells,
+                                      dev.farfield.lod.ids.IdNode[] around,byte[] fluidDrops,IdBakeTable t,IdBakeTable.View v,Resources r,
+                                      dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,boolean fluid,int cellSize,
+                                      int originX,int originY,int originZ,java.util.function.BooleanSupplier cancelled){
+        int[] flags=v.flags(),color=fluid?v.fColor():v.color(),tint=fluid?v.fTint():v.tint(),layerOcc=fluid?v.fLayerOcc():v.layerOcc();
+        String[] keys=fluid?v.fKey():v.key();
+        int need=fluid?IdBakeTable.FLUID:IdBakeTable.SOLID,tinted=fluid?IdBakeTable.FLUID_TINTED:IdBakeTable.SOLID_TINTED;
+        var scratch=ID_FAST_SCRATCH.get();
+        int n=flags.length;int[] state=scratch.state;
+        if(state.length<n*7){state=new int[n*7];scratch.state=state;}
+        java.util.Arrays.fill(state,0,n,-1);
+        java.util.Arrays.fill(state,n,2*n,Integer.MIN_VALUE);
+        java.util.Arrays.fill(state,4*n,5*n,Integer.MIN_VALUE);
+        int singleBiome=ID_FAST_SINGLE_TINT&&biomes!=null?biomes.quartBiomeId(originX+cellSize*8,originY+cellSize*8,originZ+cellSize*8):Integer.MIN_VALUE;
+        int lastQx=Integer.MIN_VALUE,lastQy=Integer.MIN_VALUE,lastQz=Integer.MIN_VALUE,lastBiome=Integer.MIN_VALUE;
+        boolean exposed=false;int tintedCount=0,missingCount=0,halfCell=cellSize>>1;
+        final int empty=dev.farfield.lod.ids.IdWorld.EMPTY_STATE;
+        for(int i=0;i<4096;i++){
+            if((i&255)==0&&cancelled!=null&&cancelled.getAsBoolean())return -2;
+            int value=cells[i];
+            if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==empty)continue;
+            int id=value>>>8,f=flags[id];
+            int x=i&15,z=(i>>>4)&15,y=i>>>8;
+            boolean interior=x>0&&x<15&&y>0&&y<15&&z>0&&z<15;
+            int wc=0,ec=0,dc=0,uc=0,nc=0,sc=0;
+            if(interior){
+                wc=cells[i-1];ec=cells[i+1];dc=cells[i-256];uc=cells[i+256];nc=cells[i-16];sc=cells[i+16];
+                if(!fluid&&(f&need)!=0&&(f&IdBakeTable.PROXY)==0){
+                    int lo=layerOcc[id];
+                    if((lo&3)!=2&&(wc|ec|dc|uc|nc|sc)>=0){
+                        int wf=layerOcc[wc>>>8]>>>8,ef=layerOcc[ec>>>8]>>>8,
+                            df=layerOcc[dc>>>8]>>>8,uf=layerOcc[uc>>>8]>>>8,
+                            nf=layerOcc[nc>>>8]>>>8,sf=layerOcc[sc>>>8]>>>8;
+                        if((wf&2)!=0&&(ef&1)!=0&&(df&8)!=0&&(uf&4)!=0&&(nf&32)!=0&&(sf&16)!=0){
+                            grid.setSolidOccluded(i,lo&255,(lo>>>8)&63);
+                            continue;
+                        }
+                    }
+                }
+            }
+            int c,mat,tn,lo;
+            if(!fluid&&(f&IdBakeTable.PROXY)!=0){c=color[id];mat=0;tn=-1;lo=0;}
+            else if((f&need)!=0){
+                c=color[id];lo=layerOcc[id];
+                if((f&tinted)!=0){
+                    int biome;
+                    if(ID_FAST_SINGLE_TINT&&singleBiome!=Integer.MIN_VALUE)biome=singleBiome;
+                    else{
+                        int bx=originX+x*cellSize+halfCell,by=originY+y*cellSize+halfCell,bz=originZ+z*cellSize+halfCell;
+                        int qx=bx>>2,qy=by>>2,qz=bz>>2;
+                        if(qx==lastQx&&qy==lastQy&&qz==lastQz)biome=lastBiome;
+                        else{
+                            biome=biomes==null?Integer.MIN_VALUE:biomes.quartBiomeId(bx,by,bz);
+                            if(biome==Integer.MIN_VALUE){
+                                if(tintedCount>0)ID_COARSE_TINTED.add(tintedCount);
+                                if(missingCount>0)ID_COARSE_MISSING.add(missingCount);
+                                return -1;
+                            }
+                            lastQx=qx;lastQy=qy;lastQz=qz;lastBiome=biome;
+                        }
+                    }
+                    if(state[n+id]==biome){
+                        mat=state[2*n+id];tn=state[3*n+id];
+                    }else if(state[4*n+id]==biome){
+                        mat=state[5*n+id];tn=state[6*n+id];
+                    }else{
+                        var captured=idTinted(t,r,palette,id,biome,fluid,key);
+                        mat=grid.bindMaterial(captured.key());tn=captured.tint();
+                        state[4*n+id]=state[n+id];state[5*n+id]=state[2*n+id];state[6*n+id]=state[3*n+id];
+                        state[n+id]=biome;state[2*n+id]=mat;state[3*n+id]=tn;
+                    }
+                    tintedCount++;
+                }else{mat=state[id];if(mat<0)state[id]=mat=grid.bindMaterial(keys[id]);tn=tint[id];}
+            }else{missingCount++;continue;}
+            int occ=(lo>>>8)&63;
+            if(FLUID_SEAMS&&fluid&&i>=3840&&around!=null&&around[3]!=null&&(fluidDrops==null||fluidDrops[i]==0)&&(around[3].cell(i&255)>>>8)==id)occ|=8;
+            int own=value&255;
+            if(!interior){
+                int zy=(z<<4)|(y<<8),unk=dev.farfield.lod.ids.IdNode.UNKNOWN;
+                wc=x>0?cells[i-1]:around!=null&&around[0]!=null?around[0].cell(15|zy):unk;
+                ec=x<15?cells[i+1]:around!=null&&around[1]!=null?around[1].cell(zy):unk;
+                dc=y>0?cells[i-256]:around!=null&&around[2]!=null?around[2].cell(x|(z<<4)|(15<<8)):unk;
+                uc=y<15?cells[i+256]:around!=null&&around[3]!=null?around[3].cell(x|(z<<4)):unk;
+                nc=z>0?cells[i-16]:around!=null&&around[4]!=null?around[4].cell(x|(15<<4)|(y<<8)):unk;
+                sc=z<15?cells[i+16]:around!=null&&around[5]!=null?around[5].cell(x|(y<<8)):unk;
+            }
+            long facesLight=Integer.toUnsignedLong(faceLightByte(own,wc)|(faceLightByte(own,ec)<<8)|(faceLightByte(own,dc)<<16)|(faceLightByte(own,uc)<<24))
+                    |((long)(faceLightByte(own,nc)|(faceLightByte(own,sc)<<8))<<32);
+            if(!exposed)exposed=(wc>>>8)==empty||(ec>>>8)==empty||(dc>>>8)==empty||(uc>>>8)==empty||(nc>>>8)==empty||(sc>>>8)==empty;
+            if(fluid)grid.setFluid(i,c,mat,tn,lo&255,occ,own,facesLight);
+            else grid.setSolid(i,c,mat,tn,lo&255,occ,own,facesLight);
+        }
+        if(tintedCount>0)ID_COARSE_TINTED.add(tintedCount);
+        if(missingCount>0)ID_COARSE_MISSING.add(missingCount);
+        return exposed?1:0;
+    }
+
     /** As above; {@code neighbours} (nullable) supplies the six adjacent nodes so border faces take the adjacent cell's light. */
     public VoxelTile coarseFromIds(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
                                    dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours,int minY,int height){
@@ -607,7 +753,7 @@ public final class TerrainRebaker {
         return packed;
     }
     /** Whether a node has an unknown cell inside the dimension; cells wholly above or below it are empty, as exterior children are. */
-    private static boolean unknownInside(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,int minY,int height){
+    public static boolean unknownInside(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,int minY,int height){
         if(!node.hasUnknown())return false;
         int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
         for(int y=0;y<16;y++){

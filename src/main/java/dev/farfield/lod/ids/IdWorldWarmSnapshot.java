@@ -38,11 +38,13 @@ public final class IdWorldWarmSnapshot {
     private static final int FILE_MAGIC_V3 = 0x46465733; // FFW3
     private static final int FILE_MAGIC_V4 = 0x46465734; // FFW4
     private static final int FILE_MAGIC_V5 = 0x46465735; // FFW5
+    private static final int FILE_MAGIC_V6 = 0x46465736; // FFW6
     private static final int MAGIC = 0x46464957; // FFIW
     private static final int VERSION_V2 = 2;
     private static final int VERSION_V3 = 3;
     private static final int VERSION_V4 = 4;
     private static final int VERSION_V5 = 5;
+    private static final int VERSION_V6 = 6;
 
     public record Loaded(long insertCount, IdWorld.WarmData worldData, WorldFactsStorage.WarmState factsState) {}
 
@@ -71,25 +73,26 @@ public final class IdWorldWarmSnapshot {
             if (preloadedWorld != null) return preloadedWorld;
             try (var ch = FileChannel.open(path, StandardOpenOption.READ)) {
                 ch.position(worldOffset);
-                if (version == VERSION_V4 || version == VERSION_V5) {
+                if (version == VERSION_V4 || version == VERSION_V5 || version == VERSION_V6) {
                     byte[] lenBuf = new byte[4];
                     readChannelFully(ch, lenBuf);
                     int warmLen = ByteBuffer.wrap(lenBuf).getInt();
                     if (warmLen <= 0 || warmLen > 512 * 1024 * 1024) {
-                        throw new IOException("Invalid FFW4/V5 warm payload length: " + warmLen);
+                        throw new IOException("Invalid FFW4/V5/V6 warm payload length: " + warmLen);
                     }
                     byte[] warmBytes = new byte[warmLen];
                     readChannelFully(ch, warmBytes);
                     IdWorld.WarmData warm;
                     try (var zstd = new ZstdInputStream(new ByteArrayInputStream(warmBytes));
                          var warmIn = new DataInputStream(new BufferedInputStream(zstd, 131072))) {
-                        warm = version == VERSION_V5 ? readWorldDataV5(warmIn) : readWorldData(warmIn);
+                        warm = version == VERSION_V6 ? readWorldDataV6(warmIn)
+                                : (version == VERSION_V5 ? readWorldDataV5(warmIn) : readWorldData(warmIn));
                     }
                     var in = new DataInputStream(new BufferedInputStream(Channels.newInputStream(ch), 524288));
                     var coldSolid = readColdNodes(in);
                     var coldFluid = readColdNodes(in);
                     return new IdWorld.WarmData(warm.noiseBiomes(), warm.solidNodes(), warm.fluidNodes(),
-                            warm.fluidDrops(), coldSolid, coldFluid, warm.packedNoise());
+                            warm.fluidDrops(), coldSolid, coldFluid, warm.packedNoise(), warm.l0HashKeys(), warm.l0Hashes());
                 }
                 try (var zstd = new ZstdInputStream(new BufferedInputStream(Channels.newInputStream(ch), 262144));
                      var in = new DataInputStream(new BufferedInputStream(zstd, 262144))) {
@@ -127,7 +130,7 @@ public final class IdWorldWarmSnapshot {
         try (var zstd = new ZstdOutputStream(prefixRaw, 1);
              var out = new DataOutputStream(new BufferedOutputStream(zstd, 16384))) {
             out.writeInt(MAGIC);
-            out.writeInt(VERSION_V5);
+            out.writeInt(VERSION_V6);
             out.writeLong(idStoreGeneration);
             out.writeLong(initialDiskEpoch);
             out.writeInt(minY);
@@ -155,13 +158,13 @@ public final class IdWorldWarmSnapshot {
         var warmRaw = new ByteArrayOutputStream(65536);
         try (var zstd = new ZstdOutputStream(warmRaw, 1);
              var out = new DataOutputStream(new BufferedOutputStream(zstd, 65536))) {
-            writeWorldDataV5(out, worldData);
+            writeWorldDataV6(out, worldData);
             out.flush();
         }
         byte[] warmCompressed = warmRaw.toByteArray();
 
         try (var fileOut = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 262144))) {
-            fileOut.writeInt(FILE_MAGIC_V5);
+            fileOut.writeInt(FILE_MAGIC_V6);
             fileOut.writeInt(prefixCompressed.length);
             fileOut.write(prefixCompressed);
             fileOut.writeInt(warmCompressed.length);
@@ -189,7 +192,7 @@ public final class IdWorldWarmSnapshot {
             if (hdr.length < 8) return null;
             ByteBuffer hb = ByteBuffer.wrap(hdr);
             int fileMagic = hb.getInt();
-            if (fileMagic != FILE_MAGIC_V3 && fileMagic != FILE_MAGIC_V4 && fileMagic != FILE_MAGIC_V5) {
+            if (fileMagic != FILE_MAGIC_V3 && fileMagic != FILE_MAGIC_V4 && fileMagic != FILE_MAGIC_V5 && fileMagic != FILE_MAGIC_V6) {
                 raw.close();
                 var legacy = readLegacyV2(path, minY, height, idStoreGeneration, currentDiskEpoch, palette);
                 return legacy == null ? null : new PendingRestore(path, -1L, VERSION_V2, legacy.insertCount(), legacy.factsState(), legacy.worldData());
@@ -202,7 +205,12 @@ public final class IdWorldWarmSnapshot {
                  var in = new DataInputStream(new BufferedInputStream(zstd, 16384))) {
                 if (in.readInt() != MAGIC) return null;
                 int ver = in.readInt();
-                int expectedVer = fileMagic == FILE_MAGIC_V3 ? VERSION_V3 : (fileMagic == FILE_MAGIC_V4 ? VERSION_V4 : VERSION_V5);
+                int expectedVer = switch (fileMagic) {
+                    case FILE_MAGIC_V3 -> VERSION_V3;
+                    case FILE_MAGIC_V4 -> VERSION_V4;
+                    case FILE_MAGIC_V5 -> VERSION_V5;
+                    default -> VERSION_V6;
+                };
                 if (ver != expectedVer) return null;
                 var header = readValidatedHeaderAndFacts(in, minY, height, idStoreGeneration, currentDiskEpoch, palette);
                 if (header == null) return null;
@@ -323,6 +331,22 @@ public final class IdWorldWarmSnapshot {
         writeDrops(out, worldData.fluidDrops());
     }
 
+    private static void writeWorldDataV6(DataOutputStream out, IdWorld.WarmData worldData) throws IOException {
+        writeWorldDataV5(out, worldData);
+        long[] hashKeys = worldData.l0HashKeys();
+        long[] hashes = worldData.l0Hashes();
+        int hlen = hashKeys != null && hashes != null ? Math.min(hashKeys.length, hashes.length) : 0;
+        if (hlen == 0) {
+            out.writeInt(0);
+            out.writeInt(0);
+        } else {
+            long[] kOut = hashKeys.length == hlen ? hashKeys : java.util.Arrays.copyOf(hashKeys, hlen);
+            long[] vOut = hashes.length == hlen ? hashes : java.util.Arrays.copyOf(hashes, hlen);
+            writeLongs(out, kOut);
+            writeLongs(out, vOut);
+        }
+    }
+
     private static void writeNoiseEntry(DataOutputStream out, IdWorld.NoiseEntry e, ByteBuffer nbuf) throws IOException {
         int[] n = e.noise();
         nbuf.clear();
@@ -416,6 +440,15 @@ public final class IdWorldWarmSnapshot {
         var drops = readDrops(in);
         return new IdWorld.WarmData(List.of(), solid, fluid, drops, List.of(), List.of(),
                 new IdWorld.PackedNoise(packedKeys, inlineOrVaried, varied, overflow));
+    }
+
+    private static IdWorld.WarmData readWorldDataV6(DataInputStream in) throws IOException {
+        IdWorld.WarmData base = readWorldDataV5(in);
+        long[] hashKeys = readLongs(in);
+        long[] hashes = readLongs(in);
+        if (hashKeys.length != hashes.length) throw new IOException("Mismatched FFW6 L0 hash lengths");
+        return new IdWorld.WarmData(base.noiseBiomes(), base.solidNodes(), base.fluidNodes(), base.fluidDrops(),
+                base.coldSolidNodes(), base.coldFluidNodes(), base.packedNoise(), hashKeys, hashes);
     }
 
     private static IdWorld.WarmData readWorldData(DataInputStream in) throws IOException {
