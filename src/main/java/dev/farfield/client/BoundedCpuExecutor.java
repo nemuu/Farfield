@@ -11,8 +11,9 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     public enum Kind { TERRAIN, PROJECTION, MESH, ENCODE }
     private record Job(Kind kind,int priority,long enqueued,long order,Runnable task) {}
     private static final long DEFAULT_RETIRE_IDLE_NANOS=10_000_000_000L;
-    private final ArrayList<Job> queued=new ArrayList<>();
-    private final int[] active=new int[Kind.values().length],waiting=new int[Kind.values().length];
+    private static final Kind[] KINDS=Kind.values();
+    private final ArrayDeque<Job>[][] buckets=createBuckets();
+    private final int[] active=new int[KINDS.length],waiting=new int[KINDS.length];
     private final int[] limits,capacities;
     private final int maxWorkers,minDedicated;
     private final long retireIdleNanos;
@@ -21,11 +22,18 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     private static final int WORKER_PRIORITY=Boolean.getBoolean("farfield.lowWorkerPriority")?Thread.MIN_PRIORITY:Thread.NORM_PRIORITY-1;
     private final ReentrantLock lock=new ReentrantLock();
     private final Condition workAvailable=lock.newCondition();
-    private int activeLimit,dedicatedTarget,dedicatedWorkers,activeDedicated,sleepingDedicated;
+    private int activeLimit,dedicatedTarget,dedicatedWorkers,activeDedicated,sleepingDedicated,totalQueued;
     private boolean closed,borrowedWakeEnabled;
     private volatile boolean borrowableHint;
     private long sequence,nextWorkerId;
     private final long agingNanos;
+
+    @SuppressWarnings("unchecked")
+    private static ArrayDeque<Job>[][] createBuckets(){
+        var out=new ArrayDeque[KINDS.length][4];
+        for(int k=0;k<KINDS.length;k++)for(int p=0;p<4;p++)out[k][p]=new ArrayDeque<>(16);
+        return out;
+    }
 
     public BoundedCpuExecutor(int threads,int[] limits,int[] capacities,long agingNanos) {
         this(threads,limits,capacities,agingNanos,DEFAULT_RETIRE_IDLE_NANOS);
@@ -55,41 +63,45 @@ public final class BoundedCpuExecutor implements AutoCloseable {
         return true;
     }
     private static boolean isBorrowable(Kind kind){return kind!=Kind.ENCODE;}
+    private static boolean holdBuilds(){return Boolean.getBoolean("farfield.holdBuilds");}
     private int totalActiveLocked(){int total=0;for(int count:active)total+=count;return total;}
-    private boolean hasEligibleLocked(){
-        if(queued.isEmpty()||Boolean.getBoolean("farfield.holdBuilds")||totalActiveLocked()>=activeLimit)return false;
-        for(int i=0;i<queued.size();i++)if(active[queued.get(i).kind.ordinal()]<limits[queued.get(i).kind.ordinal()])return true;
+    private boolean hasEligibleLocked(boolean hold){
+        if(totalQueued==0||hold||totalActiveLocked()>=activeLimit)return false;
+        for(int k=0;k<KINDS.length;k++)if(waiting[k]>0&&active[k]<limits[k])return true;
         return false;
     }
-    private boolean hasBorrowableLocked(){
-        if(closed||queued.isEmpty()||Boolean.getBoolean("farfield.holdBuilds")||totalActiveLocked()>=activeLimit)return false;
-        for(int i=0;i<queued.size();i++){
-            var job=queued.get(i);
-            if(isBorrowable(job.kind)&&active[job.kind.ordinal()]<limits[job.kind.ordinal()])return true;
-        }
+    private boolean hasBorrowableLocked(boolean hold){
+        if(closed||totalQueued==0||hold||totalActiveLocked()>=activeLimit)return false;
+        for(int k=0;k<KINDS.length;k++)if(waiting[k]>0&&active[k]<limits[k]&&isBorrowable(KINDS[k]))return true;
         return false;
     }
-    private void refreshBorrowableHintLocked(){borrowableHint=hasBorrowableLocked();}
-    private int selectJobLocked(boolean borrowedOnly){
-        int selected=-1;long best=Long.MAX_VALUE,oldest=Long.MAX_VALUE,now=System.nanoTime();
-        if(totalActiveLocked()>=activeLimit||Boolean.getBoolean("farfield.holdBuilds"))return -1;
-        for(int i=0;i<queued.size();i++){
-            Job job=queued.get(i);
-            if(borrowedOnly&&!isBorrowable(job.kind))continue;
-            if(active[job.kind.ordinal()]>=limits[job.kind.ordinal()])continue;
-            long rank=job.priority-(now-job.enqueued)/agingNanos;
-            if(rank<best||rank==best&&job.order<oldest){best=rank;oldest=job.order;selected=i;}
+    private void refreshBorrowableHintLocked(boolean hold){borrowableHint=hasBorrowableLocked(hold);}
+    private Job pollJobLocked(boolean borrowedOnly,boolean hold){
+        if(totalQueued==0||totalActiveLocked()>=activeLimit||hold)return null;
+        ArrayDeque<Job> bestBucket=null;long best=Long.MAX_VALUE,oldest=Long.MAX_VALUE,now=System.nanoTime();
+        for(int k=0;k<KINDS.length;k++){
+            if(waiting[k]==0||active[k]>=limits[k])continue;
+            if(borrowedOnly&&!isBorrowable(KINDS[k]))continue;
+            ArrayDeque<Job>[] pBuckets=buckets[k];
+            for(int p=0;p<4;p++){
+                Job job=pBuckets[p].peekFirst();
+                if(job==null)continue;
+                long rank=job.priority-(now-job.enqueued)/agingNanos;
+                if(rank<best||rank==best&&job.order<oldest){best=rank;oldest=job.order;bestBucket=pBuckets[p];}
+            }
         }
-        return selected;
+        if(bestBucket==null)return null;
+        totalQueued--;
+        return bestBucket.pollFirst();
     }
-    private boolean dispatchOneWaiterLocked(){
-        if(!hasEligibleLocked())return false;
+    private boolean dispatchOneWaiterLocked(boolean hold){
+        if(!hasEligibleLocked(hold))return false;
         if(activeDedicated<dedicatedTarget){
             if(sleepingDedicated>0){workAvailable.signal();return false;}
             if(dedicatedWorkers<dedicatedTarget){spawnDedicatedWorkerLocked();return false;}
         }
         // Once the target dedicated concurrency is occupied, prefer idle Sodium borrowers over waking excess dedicated threads.
-        if(borrowedWakeEnabled&&hasBorrowableLocked())return true;
+        if(borrowedWakeEnabled&&hasBorrowableLocked(hold))return true;
         if(sleepingDedicated>0){workAvailable.signal();return false;}
         return false;
     }
@@ -102,15 +114,16 @@ public final class BoundedCpuExecutor implements AutoCloseable {
         if(priority<0||priority>3)throw new IllegalArgumentException("Invalid build priority");
         if(minRemainingCapacity<0)throw new IllegalArgumentException("Invalid headroom");
         int k=kind.ordinal();
-        boolean wakeBorrower=false;
+        boolean wakeBorrower=false,hold=holdBuilds();
         lock.lock();
         try {
             if(closed||capacities[k]-waiting[k]<=minRemainingCapacity)return false;
-            queued.add(new Job(kind,priority,System.nanoTime(),sequence++,task));waiting[k]++;
-            refreshBorrowableHintLocked();
-            if(active[k]<limits[k]&&totalActiveLocked()<activeLimit&&!Boolean.getBoolean("farfield.holdBuilds")){
-                wakeBorrower=dispatchOneWaiterLocked();
-            }else if(queued.size()==1&&Boolean.getBoolean("farfield.holdBuilds")){
+            buckets[k][priority].addLast(new Job(kind,priority,System.nanoTime(),sequence++,task));
+            waiting[k]++;totalQueued++;
+            refreshBorrowableHintLocked(hold);
+            if(active[k]<limits[k]&&totalActiveLocked()<activeLimit&&!hold){
+                wakeBorrower=dispatchOneWaiterLocked(hold);
+            }else if(totalQueued==1&&hold){
                 if(sleepingDedicated>0)workAvailable.signal();
                 else if(dedicatedWorkers<dedicatedTarget)spawnDedicatedWorkerLocked();
             }
@@ -123,17 +136,17 @@ public final class BoundedCpuExecutor implements AutoCloseable {
         lock.lock();
         try {
             for(;;) {
-                int selected=selectJobLocked(false);
-                if(selected>=0){
-                    Job job=queued.remove(selected);waiting[job.kind.ordinal()]--;active[job.kind.ordinal()]++;
+                boolean hold=holdBuilds();
+                Job job=pollJobLocked(false,hold);
+                if(job!=null){
+                    waiting[job.kind.ordinal()]--;active[job.kind.ordinal()]++;
                     activeDedicated++;
-                    refreshBorrowableHintLocked();
-                    wakeBorrower=dispatchOneWaiterLocked();
+                    refreshBorrowableHintLocked(hold);
+                    wakeBorrower=dispatchOneWaiterLocked(hold);
                     return job;
                 }
-                if(closed&&queued.isEmpty()){retireCurrentWorkerLocked();refreshBorrowableHintLocked();return null;}
-                boolean hold=Boolean.getBoolean("farfield.holdBuilds");
-                if(!queued.isEmpty()&&hold){
+                if(closed&&totalQueued==0){retireCurrentWorkerLocked();refreshBorrowableHintLocked(hold);return null;}
+                if(totalQueued>0&&hold){
                     sleepingDedicated++;
                     try{workAvailable.awaitNanos(50_000_000L);}finally{sleepingDedicated--;}
                     continue;
@@ -142,7 +155,7 @@ public final class BoundedCpuExecutor implements AutoCloseable {
                     sleepingDedicated++;
                     long remaining;
                     try{remaining=workAvailable.awaitNanos(Math.min(retireIdleNanos,1_000_000_000L));}finally{sleepingDedicated--;}
-                    if(remaining<=0&&dedicatedWorkers>dedicatedTarget&&!hasEligibleLocked()){
+                    if(remaining<=0&&dedicatedWorkers>dedicatedTarget&&!hasEligibleLocked(hold)){
                         retireCurrentWorkerLocked();
                         return null;
                     }
@@ -164,14 +177,14 @@ public final class BoundedCpuExecutor implements AutoCloseable {
                 try{job.task.run();}
                 catch(Throwable error){Thread.currentThread().getUncaughtExceptionHandler().uncaughtException(Thread.currentThread(),error);}
                 finally{
-                    boolean wakeBorrower=false;
+                    boolean wakeBorrower=false,hold=holdBuilds();
                     lock.lock();
                     try{
                         activeDedicated--;
                         active[job.kind.ordinal()]--;
-                        refreshBorrowableHintLocked();
-                        if(closed&&queued.isEmpty())workAvailable.signalAll();
-                        else wakeBorrower=dispatchOneWaiterLocked();
+                        refreshBorrowableHintLocked(hold);
+                        if(closed&&totalQueued==0)workAvailable.signalAll();
+                        else wakeBorrower=dispatchOneWaiterLocked(hold);
                     }finally{lock.unlock();}
                     if(wakeBorrower)SodiumBorrowBridge.wakeAnyBorrower();
                 }
@@ -186,28 +199,28 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     /** Runs at most one borrowable short task on a calling Sodium worker thread. */
     public boolean tryRunOneBorrowedJob() {
         Job job=null;
-        boolean wakeMoreBorrowers=false;
+        boolean wakeMoreBorrowers=false,hold=holdBuilds();
         lock.lock();
         try{
             if(closed)return false;
-            int selected=selectJobLocked(true);
-            if(selected<0)return false;
-            job=queued.remove(selected);waiting[job.kind.ordinal()]--;active[job.kind.ordinal()]++;
-            refreshBorrowableHintLocked();
-            wakeMoreBorrowers=dispatchOneWaiterLocked();
+            job=pollJobLocked(true,hold);
+            if(job==null)return false;
+            waiting[job.kind.ordinal()]--;active[job.kind.ordinal()]++;
+            refreshBorrowableHintLocked(hold);
+            wakeMoreBorrowers=dispatchOneWaiterLocked(hold);
         }finally{lock.unlock();}
         if(wakeMoreBorrowers)SodiumBorrowBridge.wakeAnyBorrower();
         PerformanceMetrics.end(PerformanceMetrics.Stage.CPU_QUEUE_WAIT,job.enqueued);
         try{job.task.run();}
         catch(Throwable error){Thread.currentThread().getUncaughtExceptionHandler().uncaughtException(Thread.currentThread(),error);}
         finally{
-            boolean wakeNext=false;
+            boolean wakeNext=false,holdAfter=holdBuilds();
             lock.lock();
             try{
                 active[job.kind.ordinal()]--;
-                refreshBorrowableHintLocked();
-                if(closed&&queued.isEmpty())workAvailable.signalAll();
-                else wakeNext=dispatchOneWaiterLocked();
+                refreshBorrowableHintLocked(holdAfter);
+                if(closed&&totalQueued==0)workAvailable.signalAll();
+                else wakeNext=dispatchOneWaiterLocked(holdAfter);
             }finally{lock.unlock();}
             if(wakeNext)SodiumBorrowBridge.wakeAnyBorrower();
         }
@@ -216,16 +229,16 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     /** Lock-free check safe after pushing a waiter node (must never block or touch AQS). */
     public boolean hasBorrowableWork(){return borrowableHint;}
     public void setBorrowedCapacity(int borrowed){
-        boolean wakeBorrower=false;
+        boolean wakeBorrower=false,hold=holdBuilds();
         lock.lock();
         try{
             borrowedWakeEnabled=borrowed>0;
-            refreshBorrowableHintLocked();
+            refreshBorrowableHintLocked(hold);
             int nextTarget=Math.clamp(maxWorkers-Math.max(0,borrowed),minDedicated,maxWorkers);
             if(nextTarget==dedicatedTarget)return;
             dedicatedTarget=nextTarget;
-            if(nextTarget>dedicatedWorkers&&hasEligibleLocked()){
-                wakeBorrower=dispatchOneWaiterLocked();
+            if(nextTarget>dedicatedWorkers&&hasEligibleLocked(hold)){
+                wakeBorrower=dispatchOneWaiterLocked(hold);
             }else if(nextTarget<dedicatedWorkers){
                 workAvailable.signalAll();
             }
@@ -237,20 +250,20 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     public int active(Kind kind){lock.lock();try{return active[kind.ordinal()];}finally{lock.unlock();}}
     /** Existing tasks finish; age-based selection still gives every admitted class progress. */
     public void setActiveLimit(int limit){
-        boolean wakeBorrower=false;
+        boolean wakeBorrower=false,hold=holdBuilds();
         lock.lock();
         try{
             int previous=activeLimit;
             activeLimit=Math.clamp(limit,1,maxWorkers);
-            refreshBorrowableHintLocked();
-            if(activeLimit>previous&&hasEligibleLocked()){
-                if(activeLimit-previous==1)wakeBorrower=dispatchOneWaiterLocked();
+            refreshBorrowableHintLocked(hold);
+            if(activeLimit>previous&&hasEligibleLocked(hold)){
+                if(activeLimit-previous==1)wakeBorrower=dispatchOneWaiterLocked(hold);
                 else{
                     if(sleepingDedicated>0)workAvailable.signalAll();
-                    while(dedicatedWorkers<dedicatedTarget&&totalActiveLocked()+sleepingDedicated<activeLimit&&hasEligibleLocked()){
+                    while(dedicatedWorkers<dedicatedTarget&&totalActiveLocked()+sleepingDedicated<activeLimit&&hasEligibleLocked(hold)){
                         spawnDedicatedWorkerLocked();
                     }
-                    wakeBorrower=borrowedWakeEnabled&&hasBorrowableLocked()&&dedicatedWorkers>=dedicatedTarget;
+                    wakeBorrower=borrowedWakeEnabled&&hasBorrowableLocked(hold)&&dedicatedWorkers>=dedicatedTarget;
                 }
             }
         }finally{lock.unlock();}
@@ -261,8 +274,19 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     public int activeTasks(){lock.lock();try{return totalActiveLocked();}finally{lock.unlock();}}
     public int queued(Kind kind){lock.lock();try{return waiting[kind.ordinal()];}finally{lock.unlock();}}
     public int remaining(Kind kind){lock.lock();try{return closed?0:capacities[kind.ordinal()]-waiting[kind.ordinal()];}finally{lock.unlock();}}
-    public boolean idle(){lock.lock();try{return queued.isEmpty()&&totalActiveLocked()==0;}finally{lock.unlock();}}
-    public long oldestQueuedNanos(){lock.lock();try{long oldest=0,now=System.nanoTime();for(var job:queued)oldest=Math.max(oldest,now-job.enqueued);return oldest;}finally{lock.unlock();}}
+    public boolean idle(){lock.lock();try{return totalQueued==0&&totalActiveLocked()==0;}finally{lock.unlock();}}
+    public long oldestQueuedNanos(){
+        lock.lock();
+        try{
+            if(totalQueued==0)return 0L;
+            long oldest=0L,now=System.nanoTime();
+            for(int k=0;k<KINDS.length;k++){
+                if(waiting[k]==0)continue;
+                for(int p=0;p<4;p++){Job head=buckets[k][p].peekFirst();if(head!=null)oldest=Math.max(oldest,now-head.enqueued);}
+            }
+            return oldest;
+        }finally{lock.unlock();}
+    }
     @Override public void close(){lock.lock();try{closed=true;borrowableHint=false;workAvailable.signalAll();}finally{lock.unlock();}}
     public boolean awaitTermination(long timeout,TimeUnit unit)throws InterruptedException {
         long deadline=System.nanoTime()+unit.toNanos(timeout);

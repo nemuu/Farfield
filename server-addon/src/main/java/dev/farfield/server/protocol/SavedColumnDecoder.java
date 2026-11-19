@@ -42,7 +42,20 @@ public final class SavedColumnDecoder {
     private static String state(CompoundTag tag)throws IOException{
         String name=tag.getString("id").or(()->tag.getString("Name")).or(()->tag.getString("")).orElseThrow(()->new IOException("Missing block name"));
         var properties=tag.getCompound("properties").or(()->tag.getCompound("Properties")).orElse(null);if(properties==null||properties.isEmpty())return name;
-        var sorted=new TreeMap<String,String>();for(String key:properties.keySet())sorted.put(key,properties.getString(key).orElseThrow(()->new IOException("Invalid state property")));
-        var result=new StringJoiner(",",name+"[","]");sorted.forEach((k,v)->result.add(k+"="+v));return result.toString();
+        int size=properties.size();
+        if(size==1){
+            String k=properties.keySet().iterator().next();
+            String v=properties.getString(k).orElseThrow(()->new IOException("Invalid state property"));
+            return name+"["+k+"="+v+"]";
+        }
+        String[] keys=properties.keySet().toArray(String[]::new);
+        Arrays.sort(keys);
+        var sb=new StringBuilder(name.length()+size*16).append(name).append('[');
+        for(int i=0;i<keys.length;i++){
+            if(i>0)sb.append(',');
+            String k=keys[i];
+            sb.append(k).append('=').append(properties.getString(k).orElseThrow(()->new IOException("Invalid state property")));
+        }
+        return sb.append(']').toString();
     }
 }

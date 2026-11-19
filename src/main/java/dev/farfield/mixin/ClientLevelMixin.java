@@ -21,7 +21,8 @@ abstract class ClientLevelMixin {
     }
     @Inject(method = "setSectionDirtyWithNeighbors", at = @At("TAIL"))
     private void farfield$section(int x, int y, int z, CallbackInfo ci) {
-        FarFieldClient.sectionRangeChanged((ClientLevel) (Object) this, x - 1, y - 1, z - 1, x + 1, y + 1, z + 1);
+        if (dev.farfield.lod.ids.IdSource.DIRECT_L0) FarFieldClient.sectionChanged((ClientLevel) (Object) this, x, y, z);
+        else FarFieldClient.sectionRangeChanged((ClientLevel) (Object) this, x - 1, y - 1, z - 1, x + 1, y + 1, z + 1);
     }
     @Inject(method = "setSectionRangeDirty", at = @At("TAIL"))
     private void farfield$range(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, CallbackInfo ci) {

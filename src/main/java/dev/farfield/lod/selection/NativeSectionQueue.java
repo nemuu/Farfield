@@ -45,6 +45,7 @@ public final class NativeSectionQueue {
     }
     public long revision(LodNodeKey key){var c=columns.get(pack(key.x(),key.z()));int i=index(key);return c!=null&&c.pending.get(i)?c.revisions[i]:0;}
     public long capturedAt(LodNodeKey key){var c=columns.get(pack(key.x(),key.z()));return c==null?NEVER:c.captured[index(key)];}
+    public boolean wasCaptured(LodNodeKey key){return capturedAt(key)!=NEVER;}
     public int size(){return size;}
     public int dirtyCount(){return dirtyCount;}
     public int historySize(){return columns.size()*height;}

@@ -498,7 +498,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             if(bits==null){
                 bits=coreColumnBits.get(column);
                 if(bits==null){
-                    byte[] old=database.get(Family.META,coreColumnKey(column));
+                    byte[] old=(coldAbsentKnown||(batch==null&&!database.coreRecordsEnabled()))?null:database.get(Family.META,coreColumnKey(column));
                     if(old!=null&&old.length>(sectionCount+7)/8)throw new IOException("Invalid core column bitmap");
                     bits=old==null?new BitSet(sectionCount):BitSet.valueOf(old);
                     if(bits.length()>sectionCount)throw new IOException("Core bitmap outside dimension");

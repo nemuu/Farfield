@@ -120,6 +120,9 @@ public final class GenerationService implements AutoCloseable {
         int workers=Math.clamp(Integer.getInteger("farfield.server.fastTerrainWorkers",Math.max(2,Runtime.getRuntime().availableProcessors()/3)),1,32);
         return new ThreadPoolExecutor(workers,workers,30,TimeUnit.SECONDS,new PriorityBlockingQueue<>(),r->{var t=new Thread(r,"FarField-fast-terrain");t.setDaemon(true);return t;});
     }
+    private static final boolean DIRECT_SNAPSHOT=dev.farfield.server.FastDefaults.enabled("farfield.server.directSnapshot");
+    private final dev.farfield.server.protocol.DirectColumnCapture directCapture=new dev.farfield.server.protocol.DirectColumnCapture();
+    private long directSnapshots;
     private final MinecraftServer server;
     private final java.nio.file.Path worldRoot;
     private final ServerSourceStore store;
@@ -430,6 +433,20 @@ public final class GenerationService implements AutoCloseable {
         job.changed=false;
         String dimension=key.level.dimension().identifier().toString();
         int minY=key.level.getMinY(),height=key.level.getHeight();boolean sky=key.level.dimensionType().hasSkyLight();
+        if(DIRECT_SNAPSHOT&&LocalColumnBridge.canBypassEncode()&&!Boolean.getBoolean("farfield.server.snapshotProbe")){
+            try{
+                var column=directCapture.capture(key.level,chunk);
+                job.persistedAt=System.nanoTime();
+                var data=LocalColumnBridge.park(column);
+                var result=new VersionedColumn(clock.next(),data);
+                lingerThenRelease(job);
+                if(!job.drained&&queue.drain(key)){job.drained=true;drained++;if(ahead.contains(key))aheadDraining++;}
+                directSnapshots++;
+                job.result=result;
+                finish(job,null);
+                return;
+            }catch(Throwable failure){finish(job,failure);return;}
+        }
         try {
             var save=((TrackedChunkSave) key.level.getChunkSource().chunkMap).farfield$saveSnapshot(chunk);
             save.tag().whenComplete((ignored,error)->job.persistedAt=System.nanoTime());
@@ -655,7 +672,7 @@ public final class GenerationService implements AutoCloseable {
         result.put("manualRecoveryBlocked",manualRecoveryBlocked);result.put("manualRecentFailures",manual.snapshot().queue().failures().size());
         result.put("manualTask",taskDescription());
         result.put("verifiedSourceReceipts",verifiedSources.size());result.put("verifiedDiskHits",verifiedDiskHits);result.put("verifiedDiskMisses",verifiedDiskMisses);
-        result.put("savedReadHits",savedReadHits);result.put("savedReadFallbacks",savedReadFallbacks);
+        result.put("savedReadHits",savedReadHits);result.put("savedReadFallbacks",savedReadFallbacks);result.put("directSnapshots",directSnapshots);
         result.put("ahead",ahead.size());result.put("aheadQueued",aheadQueued);result.put("aheadGenerated",aheadGenerated);
         result.put("draining",queue.draining());result.put("drained",drained);result.put("writeFailures",writeFailures);
         result.put("changedWhileRunning",changedWhileRunning);result.put("requeued",requeued);result.put("staleUnverified",staleUnverified);
@@ -676,7 +693,7 @@ public final class GenerationService implements AutoCloseable {
     @Override public void close() {
         requireOwner(); if (closed) return;
         if(!manualRecoveryBlocked)try{checkpointManual(true);}catch(IllegalArgumentException failure){FarFieldServer.LOGGER.error("Preserving previous manual checkpoint on shutdown",failure);}
-        closed = true; for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();cancelLive(); io.shutdown();encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
+        closed = true; directCapture.clear(); for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();cancelLive(); io.shutdown();encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
         FarFieldServer.LOGGER.info("FarField server stopped: {}", status());
     }
     private void requireOwner() { if (!server.isSameThread()) throw new IllegalStateException("Server thread required"); }

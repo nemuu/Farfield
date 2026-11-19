@@ -124,6 +124,17 @@ public final class NativeColumn {
             blockBits=bits(this.states.length,4);blockPer=blockBits==0?0:64/blockBits;
             biomeBits=bits(this.biomes.length,1);biomePer=biomeBits==0?0:64/biomeBits;
         }
+        private Section(String[] states,long[] blocks,String[] biomes,long[] noise,byte[] light,byte[] sun,boolean trusted){
+            this.states=states;this.blocks=blocks;this.biomes=biomes;this.noise=noise;this.light=light;this.sun=sun;
+            blockBits=bits(this.states.length,4);blockPer=blockBits==0?0:64/blockBits;
+            biomeBits=bits(this.biomes.length,1);biomePer=biomeBits==0?0:64/biomeBits;
+        }
+        /** Internal factory when the caller just allocated every array and validated layout. */
+        static Section trusted(String[] states,long[] blocks,String[] biomes,long[] noise,byte[] light,byte[] sun){
+            if(states.length>4096||biomes.length>64)throw new IllegalArgumentException("Palette too large");
+            if(light!=null&&light.length!=2048||sun!=null&&sun.length!=2048)throw new IllegalArgumentException("Invalid light layer");
+            return new Section(states,blocks,biomes,noise,light,sun,true);
+        }
         private static void validate(String[] palette,long[] data,int count,int minimum){
             if(palette.length>count)throw new IllegalArgumentException("Palette too large");
             for(String key:palette)if(key==null||key.isEmpty()||key.length()>4096)throw new IllegalArgumentException("Invalid palette key");

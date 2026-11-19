@@ -383,80 +383,85 @@ public final class TerrainRebaker {
         int lastQx=Integer.MIN_VALUE,lastQy=Integer.MIN_VALUE,lastQz=Integer.MIN_VALUE,lastBiome=Integer.MIN_VALUE;
         boolean exposed=false;int tintedCount=0,missingCount=0,halfCell=cellSize>>1;
         final int empty=dev.farfield.lod.ids.IdWorld.EMPTY_STATE;
-        for(int i=0;i<4096;i++){
-            if((i&255)==0&&cancelled!=null&&cancelled.getAsBoolean())return -2;
-            int value=cells[i];
-            if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==empty)continue;
-            int id=value>>>8,f=flags[id];
-            int x=i&15,z=(i>>>4)&15,y=i>>>8;
-            boolean interior=x>0&&x<15&&y>0&&y<15&&z>0&&z<15;
-            int wc=0,ec=0,dc=0,uc=0,nc=0,sc=0;
-            if(interior){
-                wc=cells[i-1];ec=cells[i+1];dc=cells[i-256];uc=cells[i+256];nc=cells[i-16];sc=cells[i+16];
-                if(!fluid&&(f&need)!=0&&(f&IdBakeTable.PROXY)==0){
-                    int lo=layerOcc[id];
-                    if((lo&3)!=2&&(wc|ec|dc|uc|nc|sc)>=0){
-                        int wf=layerOcc[wc>>>8]>>>8,ef=layerOcc[ec>>>8]>>>8,
-                            df=layerOcc[dc>>>8]>>>8,uf=layerOcc[uc>>>8]>>>8,
-                            nf=layerOcc[nc>>>8]>>>8,sf=layerOcc[sc>>>8]>>>8;
-                        if((wf&2)!=0&&(ef&1)!=0&&(df&8)!=0&&(uf&4)!=0&&(nf&32)!=0&&(sf&16)!=0){
-                            grid.setSolidOccluded(i,lo&255,(lo>>>8)&63);
-                            continue;
+        for(int y=0;y<16;y++){
+            if(cancelled!=null&&cancelled.getAsBoolean())return -2;
+            int yGrid=y<<8;boolean interiorY=y>0&&y<15;
+            for(int z=0;z<16;z++){
+                int zGrid=yGrid|(z<<4);boolean interiorYZ=interiorY&&z>0&&z<15;
+                for(int x=0;x<16;x++){
+                    int i=zGrid|x,value=cells[i];
+                    if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==empty)continue;
+                    int id=value>>>8,f=flags[id];
+                    boolean interior=interiorYZ&&x>0&&x<15;
+                    int wc=0,ec=0,dc=0,uc=0,nc=0,sc=0;
+                    if(interior){
+                        wc=cells[i-1];ec=cells[i+1];dc=cells[i-256];uc=cells[i+256];nc=cells[i-16];sc=cells[i+16];
+                        if(!fluid&&(f&need)!=0&&(f&IdBakeTable.PROXY)==0){
+                            int lo=layerOcc[id];
+                            if((lo&3)!=2&&(wc|ec|dc|uc|nc|sc)>=0){
+                                int wf=layerOcc[wc>>>8]>>>8,ef=layerOcc[ec>>>8]>>>8,
+                                    df=layerOcc[dc>>>8]>>>8,uf=layerOcc[uc>>>8]>>>8,
+                                    nf=layerOcc[nc>>>8]>>>8,sf=layerOcc[sc>>>8]>>>8;
+                                if((wf&2)!=0&&(ef&1)!=0&&(df&8)!=0&&(uf&4)!=0&&(nf&32)!=0&&(sf&16)!=0){
+                                    grid.setSolidOccluded(i,lo&255,(lo>>>8)&63);
+                                    continue;
+                                }
+                            }
                         }
                     }
+                    int c,mat,tn,lo;
+                    if(!fluid&&(f&IdBakeTable.PROXY)!=0){c=color[id];mat=0;tn=-1;lo=0;}
+                    else if((f&need)!=0){
+                        c=color[id];lo=layerOcc[id];
+                        if((f&tinted)!=0){
+                            int biome;
+                            if(ID_FAST_SINGLE_TINT&&singleBiome!=Integer.MIN_VALUE)biome=singleBiome;
+                            else{
+                                int bx=originX+x*cellSize+halfCell,by=originY+y*cellSize+halfCell,bz=originZ+z*cellSize+halfCell;
+                                int qx=bx>>2,qy=by>>2,qz=bz>>2;
+                                if(qx==lastQx&&qy==lastQy&&qz==lastQz)biome=lastBiome;
+                                else{
+                                    biome=biomes==null?Integer.MIN_VALUE:biomes.quartBiomeId(bx,by,bz);
+                                    if(biome==Integer.MIN_VALUE){
+                                        if(tintedCount>0)ID_COARSE_TINTED.add(tintedCount);
+                                        if(missingCount>0)ID_COARSE_MISSING.add(missingCount);
+                                        return -1;
+                                    }
+                                    lastQx=qx;lastQy=qy;lastQz=qz;lastBiome=biome;
+                                }
+                            }
+                            if(state[n+id]==biome){
+                                mat=state[2*n+id];tn=state[3*n+id];
+                            }else if(state[4*n+id]==biome){
+                                mat=state[5*n+id];tn=state[6*n+id];
+                            }else{
+                                var captured=idTinted(t,r,palette,id,biome,fluid,key);
+                                mat=grid.bindMaterial(captured.key());tn=captured.tint();
+                                state[4*n+id]=state[n+id];state[5*n+id]=state[2*n+id];state[6*n+id]=state[3*n+id];
+                                state[n+id]=biome;state[2*n+id]=mat;state[3*n+id]=tn;
+                            }
+                            tintedCount++;
+                        }else{mat=state[id];if(mat<0)state[id]=mat=grid.bindMaterial(keys[id]);tn=tint[id];}
+                    }else{missingCount++;continue;}
+                    int occ=(lo>>>8)&63;
+                    if(FLUID_SEAMS&&fluid&&i>=3840&&around!=null&&around[3]!=null&&(fluidDrops==null||fluidDrops[i]==0)&&(around[3].cell(i&255)>>>8)==id)occ|=8;
+                    int own=value&255;
+                    if(!interior){
+                        int zy=(z<<4)|yGrid,unk=dev.farfield.lod.ids.IdNode.UNKNOWN;
+                        wc=x>0?cells[i-1]:around!=null&&around[0]!=null?around[0].cell(15|zy):unk;
+                        ec=x<15?cells[i+1]:around!=null&&around[1]!=null?around[1].cell(zy):unk;
+                        dc=y>0?cells[i-256]:around!=null&&around[2]!=null?around[2].cell(x|(z<<4)|(15<<8)):unk;
+                        uc=y<15?cells[i+256]:around!=null&&around[3]!=null?around[3].cell(x|(z<<4)):unk;
+                        nc=z>0?cells[i-16]:around!=null&&around[4]!=null?around[4].cell(x|(15<<4)|yGrid):unk;
+                        sc=z<15?cells[i+16]:around!=null&&around[5]!=null?around[5].cell(x|yGrid):unk;
+                    }
+                    long facesLight=Integer.toUnsignedLong(faceLightByte(own,wc)|(faceLightByte(own,ec)<<8)|(faceLightByte(own,dc)<<16)|(faceLightByte(own,uc)<<24))
+                            |((long)(faceLightByte(own,nc)|(faceLightByte(own,sc)<<8))<<32);
+                    if(!exposed)exposed=(wc>>>8)==empty||(ec>>>8)==empty||(dc>>>8)==empty||(uc>>>8)==empty||(nc>>>8)==empty||(sc>>>8)==empty;
+                    if(fluid)grid.setFluid(i,c,mat,tn,lo&255,occ,own,facesLight);
+                    else grid.setSolid(i,c,mat,tn,lo&255,occ,own,facesLight);
                 }
             }
-            int c,mat,tn,lo;
-            if(!fluid&&(f&IdBakeTable.PROXY)!=0){c=color[id];mat=0;tn=-1;lo=0;}
-            else if((f&need)!=0){
-                c=color[id];lo=layerOcc[id];
-                if((f&tinted)!=0){
-                    int biome;
-                    if(ID_FAST_SINGLE_TINT&&singleBiome!=Integer.MIN_VALUE)biome=singleBiome;
-                    else{
-                        int bx=originX+x*cellSize+halfCell,by=originY+y*cellSize+halfCell,bz=originZ+z*cellSize+halfCell;
-                        int qx=bx>>2,qy=by>>2,qz=bz>>2;
-                        if(qx==lastQx&&qy==lastQy&&qz==lastQz)biome=lastBiome;
-                        else{
-                            biome=biomes==null?Integer.MIN_VALUE:biomes.quartBiomeId(bx,by,bz);
-                            if(biome==Integer.MIN_VALUE){
-                                if(tintedCount>0)ID_COARSE_TINTED.add(tintedCount);
-                                if(missingCount>0)ID_COARSE_MISSING.add(missingCount);
-                                return -1;
-                            }
-                            lastQx=qx;lastQy=qy;lastQz=qz;lastBiome=biome;
-                        }
-                    }
-                    if(state[n+id]==biome){
-                        mat=state[2*n+id];tn=state[3*n+id];
-                    }else if(state[4*n+id]==biome){
-                        mat=state[5*n+id];tn=state[6*n+id];
-                    }else{
-                        var captured=idTinted(t,r,palette,id,biome,fluid,key);
-                        mat=grid.bindMaterial(captured.key());tn=captured.tint();
-                        state[4*n+id]=state[n+id];state[5*n+id]=state[2*n+id];state[6*n+id]=state[3*n+id];
-                        state[n+id]=biome;state[2*n+id]=mat;state[3*n+id]=tn;
-                    }
-                    tintedCount++;
-                }else{mat=state[id];if(mat<0)state[id]=mat=grid.bindMaterial(keys[id]);tn=tint[id];}
-            }else{missingCount++;continue;}
-            int occ=(lo>>>8)&63;
-            if(FLUID_SEAMS&&fluid&&i>=3840&&around!=null&&around[3]!=null&&(fluidDrops==null||fluidDrops[i]==0)&&(around[3].cell(i&255)>>>8)==id)occ|=8;
-            int own=value&255;
-            if(!interior){
-                int zy=(z<<4)|(y<<8),unk=dev.farfield.lod.ids.IdNode.UNKNOWN;
-                wc=x>0?cells[i-1]:around!=null&&around[0]!=null?around[0].cell(15|zy):unk;
-                ec=x<15?cells[i+1]:around!=null&&around[1]!=null?around[1].cell(zy):unk;
-                dc=y>0?cells[i-256]:around!=null&&around[2]!=null?around[2].cell(x|(z<<4)|(15<<8)):unk;
-                uc=y<15?cells[i+256]:around!=null&&around[3]!=null?around[3].cell(x|(z<<4)):unk;
-                nc=z>0?cells[i-16]:around!=null&&around[4]!=null?around[4].cell(x|(15<<4)|(y<<8)):unk;
-                sc=z<15?cells[i+16]:around!=null&&around[5]!=null?around[5].cell(x|(y<<8)):unk;
-            }
-            long facesLight=Integer.toUnsignedLong(faceLightByte(own,wc)|(faceLightByte(own,ec)<<8)|(faceLightByte(own,dc)<<16)|(faceLightByte(own,uc)<<24))
-                    |((long)(faceLightByte(own,nc)|(faceLightByte(own,sc)<<8))<<32);
-            if(!exposed)exposed=(wc>>>8)==empty||(ec>>>8)==empty||(dc>>>8)==empty||(uc>>>8)==empty||(nc>>>8)==empty||(sc>>>8)==empty;
-            if(fluid)grid.setFluid(i,c,mat,tn,lo&255,occ,own,facesLight);
-            else grid.setSolid(i,c,mat,tn,lo&255,occ,own,facesLight);
         }
         if(tintedCount>0)ID_COARSE_TINTED.add(tintedCount);
         if(missingCount>0)ID_COARSE_MISSING.add(missingCount);
@@ -533,9 +538,12 @@ public final class TerrainRebaker {
     private static boolean coarseReady(IdBakeTable t,Resources r,int[] cells){
         if(t.seen!=r)t.refreshMissing(r);
         var v=t.view;int[] flags=v.flags();boolean filled=true;
+        int lastId=-1;
         for(int value:cells){
-            if(value==dev.farfield.lod.ids.IdNode.UNKNOWN||(value>>>8)==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
-            int id=value>>>8;int f=id<flags.length?(int)IdBakeTable.FLAG.getAcquire(flags,id):0;
+            int id=value>>>8;
+            if(id==lastId||value==dev.farfield.lod.ids.IdNode.UNKNOWN||id==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
+            lastId=id;
+            int f=id<flags.length?(int)IdBakeTable.FLAG.getAcquire(flags,id):0;
             if(f==0){filled=false;break;}
             if((f&IdBakeTable.MISSING)!=0)return false;
         }
@@ -1010,69 +1018,93 @@ public final class TerrainRebaker {
         int n2=flags.length*2;java.util.Arrays.fill(materials,0,n2,-1);java.util.Arrays.fill(materials,n2,n2*2,Integer.MIN_VALUE);
         boolean checkBoundaryCover=meshOnly&&dev.farfield.lod.TileMesher.usesGridBoundaryCover();
         final int unknown=dev.farfield.lod.ids.IdNode.UNKNOWN,W=18,P=324;
-        for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++){
-            int at=x+1+(z+1)*W+(y+1)*P,cell=window[at];
-            if(cell==unknown)continue;
-            int id=cell>>>8,f=flags[id];
-            if((f&(IdBakeTable.SKIP|IdBakeTable.MISSING))!=0)continue;
-            int index=x+z*16+y*256;
-            if(meshOnly&&(f&IdBakeTable.FLUID)==0&&(f&IdBakeTable.SOLID)!=0){
-                int lo=layerOcc[id];
-                if((lo&3)!=2&&(checkBoundaryCover||(x>0&&x<15&&y>0&&y<15&&z>0&&z<15))){
+        for(int y=0;y<16;y++){
+            int yWin=(y+1)*P+1,yGrid=y<<8;
+            boolean interiorY=y>0&&y<15;
+            for(int z=0;z<16;z++){
+                int zWin=yWin+(z+1)*W,zGrid=yGrid|(z<<4);
+                boolean interiorYZ=interiorY&&z>0&&z<15;
+                for(int x=0;x<16;x++){
+                    int at=zWin+x,cell=window[at];
+                    if(cell==unknown)continue;
+                    int id=cell>>>8,f=flags[id];
+                    if((f&(IdBakeTable.SKIP|IdBakeTable.MISSING))!=0)continue;
+                    int index=zGrid|x;
                     int wc=window[at-1],ec=window[at+1],dc=window[at-P],uc=window[at+P],nc=window[at-W],sc=window[at+W];
-                    if(wc!=unknown&&ec!=unknown&&dc!=unknown&&uc!=unknown&&nc!=unknown&&sc!=unknown){
-                        int wi=wc>>>8,ei=ec>>>8,di=dc>>>8,ui=uc>>>8,ni=nc>>>8,si=sc>>>8;
-                        int wf=x==0?cover[wi]:(layerOcc[wi]>>>8),ef=x==15?cover[ei]:(layerOcc[ei]>>>8),
-                            df=y==0?cover[di]:(layerOcc[di]>>>8),uf=y==15?cover[ui]:(layerOcc[ui]>>>8),
-                            nf=z==0?cover[ni]:(layerOcc[ni]>>>8),sf=z==15?cover[si]:(layerOcc[si]>>>8);
-                        if((wf&2)!=0&&(ef&1)!=0&&(df&8)!=0&&(uf&4)!=0&&(nf&32)!=0&&(sf&16)!=0){
-                            grid.setSolidOccluded(index,lo&255,(lo>>>8)&63);
-                            continue;
+                    if(meshOnly&&(f&IdBakeTable.FLUID)==0&&(f&IdBakeTable.SOLID)!=0){
+                        int lo=layerOcc[id];
+                        if((lo&3)!=2&&(checkBoundaryCover||(interiorYZ&&x>0&&x<15))){
+                            if((wc|ec|dc|uc|nc|sc)>=0){
+                                int wi=wc>>>8,ei=ec>>>8,di=dc>>>8,ui=uc>>>8,ni=nc>>>8,si=sc>>>8;
+                                int wf=x==0?cover[wi]:(layerOcc[wi]>>>8),ef=x==15?cover[ei]:(layerOcc[ei]>>>8),
+                                    df=y==0?cover[di]:(layerOcc[di]>>>8),uf=y==15?cover[ui]:(layerOcc[ui]>>>8),
+                                    nf=z==0?cover[ni]:(layerOcc[ni]>>>8),sf=z==15?cover[si]:(layerOcc[si]>>>8);
+                                if((wf&2)!=0&&(ef&1)!=0&&(df&8)!=0&&(uf&4)!=0&&(nf&32)!=0&&(sf&16)!=0){
+                                    grid.setSolidOccluded(index,lo&255,(lo>>>8)&63);
+                                    continue;
+                                }
+                            }
                         }
+                    }
+                    int c=cell&255;
+                    int w=lightOf(wc,unknownLight),e=lightOf(ec,unknownLight),d=lightOf(dc,unknownLight),
+                            u=lightOf(uc,unknownLight),n=lightOf(nc,unknownLight),s=lightOf(sc,unknownLight);
+                    int ownLight;
+                    if((f&IdBakeTable.PROXY)!=0){
+                        int m=materials[id*2];if(m<0)materials[id*2]=m=grid.bindMaterial("");
+                        grid.setSolid(index,color[id],m,-1,0,0,c,(c&255L)*0x010101010101L);ownLight=c;
+                    }else{
+                        long sampled=CellLight.combine(c,w,e,d,u,n,s,light[id]&15,(light[id]&16)!=0);ownLight=(int)(sampled>>>48);
+                        if((f&IdBakeTable.SOLID)!=0){
+                            int m,tn;
+                            if((f&IdBakeTable.SOLID_TINTED)!=0){
+                                int biome=biomeAt(noise,x,y,z),slot=id*2;
+                                if(materials[n2+slot]!=biome){var captured=idTinted(t,r,palette,id,biome,false,key);
+                                    materials[n2+slot]=biome;materials[n2*2+slot]=grid.bindMaterial(captured.key());materials[n2*2+slot+n2]=captured.tint();}
+                                m=materials[n2*2+slot];tn=materials[n2*3+slot];
+                            }else{m=materials[id*2];if(m<0)materials[id*2]=m=grid.bindMaterial(keys[id]);tn=tint[id];}
+                            grid.setSolid(index,color[id],m,tn,layerOcc[id]&255,(layerOcc[id]>>>8)&63,ownLight,sampled&0xffffffffffffL);
+                        }
+                    }
+                    if((f&IdBakeTable.FLUID)!=0){
+                        long fluidSampled=CellLight.combine(c,w,e,d,u,n,s,fLight[id]&15,(fLight[id]&16)!=0);
+                        int m,tn;
+                        if((f&IdBakeTable.FLUID_TINTED)!=0){
+                            int biome=biomeAt(noise,x,y,z),slot=id*2+1;
+                            if(materials[n2+slot]!=biome){var captured=idTinted(t,r,palette,id,biome,true,key);
+                                materials[n2+slot]=biome;materials[n2*2+slot]=grid.bindMaterial(captured.key());materials[n2*2+slot+n2]=captured.tint();}
+                            m=materials[n2*2+slot];tn=materials[n2*3+slot];
+                        }else{m=materials[id*2+1];if(m<0)materials[id*2+1]=m=grid.bindMaterial(fKeys[id]);tn=fTint[id];}
+                        grid.setFluid(index,fColor[id],m,tn,fLayerOcc[id]&255,(fLayerOcc[id]>>>8)&63,ownLight,fluidSampled&0xffffffffffffL);
+                        if(FLUID_SEAMS&&y==15){if(uc!=unknown&&(uc>>>8)<fluidType.length&&fluidType[uc>>>8]==fluidType[id])grid.continuesFluid(index,3);}
                     }
                 }
             }
-            int c=cell&255;
-            int w=lightOf(window[at-1],unknownLight),e=lightOf(window[at+1],unknownLight),d=lightOf(window[at-P],unknownLight),
-                    u=lightOf(window[at+P],unknownLight),n=lightOf(window[at-W],unknownLight),s=lightOf(window[at+W],unknownLight);
-            int ownLight;
-            if((f&IdBakeTable.PROXY)!=0){
-                int m=materials[id*2];if(m<0)materials[id*2]=m=grid.bindMaterial("");
-                grid.setSolid(index,color[id],m,-1,0,0,c,(c&255L)*0x010101010101L);ownLight=c;
-            }else{
-                long sampled=CellLight.combine(c,w,e,d,u,n,s,light[id]&15,(light[id]&16)!=0);ownLight=(int)(sampled>>>48);
-                if((f&IdBakeTable.SOLID)!=0){
-                    int m,tn;
-                    if((f&IdBakeTable.SOLID_TINTED)!=0){
-                        int biome=biomeAt(noise,x,y,z),slot=id*2;
-                        if(materials[n2+slot]!=biome){var captured=idTinted(t,r,palette,id,biome,false,key);
-                            materials[n2+slot]=biome;materials[n2*2+slot]=grid.bindMaterial(captured.key());materials[n2*2+slot+n2]=captured.tint();}
-                        m=materials[n2*2+slot];tn=materials[n2*3+slot];
-                    }else{m=materials[id*2];if(m<0)materials[id*2]=m=grid.bindMaterial(keys[id]);tn=tint[id];}
-                    grid.setSolid(index,color[id],m,tn,layerOcc[id]&255,(layerOcc[id]>>>8)&63,ownLight,sampled&0xffffffffffffL);
+        }
+        if(!meshOnly||checkBoundaryCover){
+            int covLen=cover.length;
+            for(int y=0;y<16;y++){
+                int yOff=(y+1)*P;
+                for(int z=0;z<16;z++){
+                    int row=yOff+(z+1)*W;
+                    int wc=window[row];if(wc!=unknown){int id=wc>>>8;if(id<covLen&&(cover[id]&2)!=0)grid.setBoundaryCover(0,0,y,z);}
+                    int ec=window[row+17];if(ec!=unknown){int id=ec>>>8;if(id<covLen&&(cover[id]&1)!=0)grid.setBoundaryCover(1,15,y,z);}
                 }
             }
-            if((f&IdBakeTable.FLUID)!=0){
-                long fluidSampled=CellLight.combine(c,w,e,d,u,n,s,fLight[id]&15,(fLight[id]&16)!=0);
-                int m,tn;
-                if((f&IdBakeTable.FLUID_TINTED)!=0){
-                    int biome=biomeAt(noise,x,y,z),slot=id*2+1;
-                    if(materials[n2+slot]!=biome){var captured=idTinted(t,r,palette,id,biome,true,key);
-                        materials[n2+slot]=biome;materials[n2*2+slot]=grid.bindMaterial(captured.key());materials[n2*2+slot+n2]=captured.tint();}
-                    m=materials[n2*2+slot];tn=materials[n2*3+slot];
-                }else{m=materials[id*2+1];if(m<0)materials[id*2+1]=m=grid.bindMaterial(fKeys[id]);tn=fTint[id];}
-                grid.setFluid(index,fColor[id],m,tn,fLayerOcc[id]&255,(fLayerOcc[id]>>>8)&63,ownLight,fluidSampled&0xffffffffffffL);
-                if(FLUID_SEAMS&&y==15){int above=window[at+P];if(above!=dev.farfield.lod.ids.IdNode.UNKNOWN&&(above>>>8)<fluidType.length&&fluidType[above>>>8]==fluidType[id])grid.continuesFluid(index,3);}
+            for(int z=0;z<16;z++){
+                int zOff=(z+1)*W+1;
+                for(int x=0;x<16;x++){
+                    int dc=window[zOff+x];if(dc!=unknown){int id=dc>>>8;if(id<covLen&&(cover[id]&8)!=0)grid.setBoundaryCover(2,x,0,z);}
+                    int uc=window[zOff+17*P+x];if(uc!=unknown){int id=uc>>>8;if(id<covLen&&(cover[id]&4)!=0)grid.setBoundaryCover(3,x,15,z);}
+                }
             }
-        }
-        // Boundary cover (PreparedBake.withCover) from the table's occlusion.
-        for(int face=0;face<6;face++)for(int a=0;a<16;a++)for(int b=0;b<16;b++){
-            int x,y,z;
-            switch(face){case 0->{x=0;y=a;z=b;} case 1->{x=15;y=a;z=b;} case 2->{y=0;z=a;x=b;} case 3->{y=15;z=a;x=b;} case 4->{z=0;y=a;x=b;} default->{z=15;y=a;x=b;}}
-            int nx=x+(face==0?-1:face==1?1:0),ny=y+(face==2?-1:face==3?1:0),nz=z+(face==4?-1:face==5?1:0);
-            int cell=window[nx+1+(nz+1)*W+(ny+1)*P];if(cell==dev.farfield.lod.ids.IdNode.UNKNOWN)continue;
-            int id=cell>>>8;if(id>=cover.length)continue;
-            if((cover[id]&(1<<(face^1)))!=0)grid.setBoundaryCover(face,x,y,z);
+            for(int y=0;y<16;y++){
+                int yOff=(y+1)*P+1;
+                for(int x=0;x<16;x++){
+                    int nc=window[yOff+x];if(nc!=unknown){int id=nc>>>8;if(id<covLen&&(cover[id]&32)!=0)grid.setBoundaryCover(4,x,y,0);}
+                    int sc=window[yOff+17*W+x];if(sc!=unknown){int id=sc>>>8;if(id<covLen&&(cover[id]&16)!=0)grid.setBoundaryCover(5,x,y,15);}
+                }
+            }
         }
         return true;
     }

@@ -218,9 +218,11 @@ public final class PackedGeometry {
         return new PackedGeometry(expanded,usedMaterials,quads,texturedQuads,detailQuads,cutoutQuads,translucentQuads,this);
     }
     /** A worker keeps its ready bytes while publishing only the compact form to the CPU cache. */
-    public PackedGeometry prepareWithResidentCopy() {
+    public PackedGeometry prepareWithResidentCopy() {return prepareWithResidentCopy(true);}
+    public PackedGeometry prepareWithResidentCopy(boolean compress) {
         if(!uploadReady)return prepareForUpload();
         for(var part:parts)part.warmOpaqueFaceGroups();
+        if(!compress)return this;
         var resident=compactForResidency();
         return resident==this?this:new PackedGeometry(parts,usedMaterials,quads,texturedQuads,detailQuads,cutoutQuads,translucentQuads,resident);
     }

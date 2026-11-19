@@ -40,10 +40,14 @@ public final class IdSectionStore implements AutoCloseable {
     public record Put(LodNodeKey key, int[] cells, int[] noise) {}
     /** A pre-encoded section ready to write to RocksDB and insert into IdWorld without re-converting cells. */
     public record PreparedPut(LodNodeKey key, IdNode node, int[] cells, int[] noise, byte[] value, long encodeNanos,
-                              int stateMask, boolean lightSame, int firstLight, long contentHash) {
+                              int stateMask, boolean lightSame, int firstLight, long contentHash, IdWorld.L1Reduction l1) {
         public PreparedPut(LodNodeKey key, IdNode node, int[] cells, int[] noise, byte[] value, long encodeNanos,
                            int stateMask, boolean lightSame, int firstLight) {
-            this(key, node, cells, noise, value, encodeNanos, stateMask, lightSame, firstLight, 0L);
+            this(key, node, cells, noise, value, encodeNanos, stateMask, lightSame, firstLight, 0L, null);
+        }
+        public PreparedPut(LodNodeKey key, IdNode node, int[] cells, int[] noise, byte[] value, long encodeNanos,
+                           int stateMask, boolean lightSame, int firstLight, long contentHash) {
+            this(key, node, cells, noise, value, encodeNanos, stateMask, lightSame, firstLight, contentHash, null);
         }
     }
     /** A stored section. */
@@ -135,8 +139,10 @@ public final class IdSectionStore implements AutoCloseable {
         int[] noise = source.compactNoiseBiomeIds(palette);
         byte[] value = encodeValue(prepared.node(), noise);
         long contentHash = IdWorld.computeEntryHash(prepared.node(), prepared.cells());
+        var l1 = IdWorld.reduceLevelOne(prepared.node(), prepared.cells(), prepared.stateMask(),
+                prepared.node().uniformValue(), false, prepared.lightSame(), palette);
         return new PreparedPut(key, prepared.node(), prepared.cells(), noise, value, System.nanoTime() - started,
-                prepared.stateMask(), prepared.lightSame(), prepared.firstLight(), contentHash);
+                prepared.stateMask(), prepared.lightSame(), prepared.firstLight(), contentHash, l1);
     }
 
     private static byte[] encodeValue(IdNode node, int[] noise) {

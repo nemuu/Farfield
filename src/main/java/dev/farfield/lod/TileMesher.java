@@ -73,8 +73,9 @@ public final class TileMesher {
         public void reset(){reset(1);}
         public void reset(int scale){
             this.scale=scale;
-            Arrays.fill(solidApp,0L);Arrays.fill(cover,0L);
-            fluidDrops=null;hasCover=false;hasFluid=false;keyCount=1;keys[0]="";keyIds.clear();keyIds.put("",0);
+            Arrays.fill(solidApp,0L);
+            if(hasCover){Arrays.fill(cover,0L);hasCover=false;}
+            fluidDrops=null;hasFluid=false;keyCount=1;keys[0]="";keyIds.clear();keyIds.put("",0);
         }
         public void setFluidDrops(byte[] drops){this.fluidDrops=drops;}
         public int bindMaterial(String key){
