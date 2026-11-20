@@ -95,6 +95,8 @@ final class VulkanVisibility implements AutoCloseable {
     private final ComputePipeline hizPipeline, traversalPipeline, orderedGatherPipeline, orderedCompactPipeline;
     private final VulkanGpuTimings timings;
     private final VulkanSubmission submissions;
+    private final boolean bdaEnabled;
+    private final boolean subgroupBallot;
     private VulkanQuadIndexing quadIndexing;
     private boolean quadIndexingEnabled,quadIndexingFailed,indexableCandidates;
     private final SceneEligibility<Candidate> indexEligibility=new SceneEligibility<>();
@@ -165,6 +167,8 @@ final class VulkanVisibility implements AutoCloseable {
         int drawLimit=device.getDeviceInfo().limits().maxDrawIndirectDrawCount();
         maxDrawsPerBatch=maxDrawsPerBatch(drawLimit);
         indirectCount=drawLimit!=0 && ((VulkanDeviceAccessor)device).farfield$enabledFeatures().contains(VulkanIndirectCount.FEATURE);
+        bdaEnabled=VulkanBda.isEnabled(device);
+        subgroupBallot=supportsComputeSubgroupBallot(device);
         ComputePipeline hi=null,traverse=null,gather=null,compact=null;
         long createdSampler=0;
         try {
@@ -172,7 +176,9 @@ final class VulkanVisibility implements AutoCloseable {
             // Bindings 0-14 of traverse.comp; 14 is the per-node visible-last flags.
             int[] types=new int[15]; Arrays.fill(types,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             types[10]=types[11]=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            traverse=new ComputePipeline(device,"traverse.comp",types,96);
+            traverse=subgroupBallot
+                    ?new ComputePipeline(device,"traverse.comp",types,96,"FARFIELD_SUBGROUP_BALLOT")
+                    :new ComputePipeline(device,"traverse.comp",types,96);
             gather=new ComputePipeline(device,"gather_ordered.comp",new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},8);
             int[] compactTypes=new int[5];Arrays.fill(compactTypes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
@@ -192,8 +198,23 @@ final class VulkanVisibility implements AutoCloseable {
         hizPipeline=hi; traversalPipeline=traverse; orderedGatherPipeline=gather; orderedCompactPipeline=compact; sampler=createdSampler;
         timings=VulkanGpuTimings.create(device,slots.length);
         submissions=VulkanSubmission.create(device,indirectCount,maxDrawsPerBatch);
-        FarField.LOGGER.info("FarField persistent GPU tree attached to native queue {}: indirectCount={}, screenPixels={}",
-                device.graphicsQueue().queueFamilyIndex(),indirectCount,screenPixels);
+        FarField.LOGGER.info("FarField persistent GPU tree attached to native queue {}: indirectCount={}, screenPixels={}, bda={}, subgroupBallot={}",
+                device.graphicsQueue().queueFamilyIndex(),indirectCount,screenPixels,bdaEnabled,subgroupBallot);
+    }
+
+    private static boolean supportsComputeSubgroupBallot(VulkanDevice device) {
+        if (Boolean.getBoolean("farfield.disableSubgroupBallot")) return false;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var subgroup = VkPhysicalDeviceSubgroupProperties.calloc(stack).sType$Default();
+            var props2 = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(subgroup.address());
+            vkGetPhysicalDeviceProperties2(device.vkDevice().getPhysicalDevice(), props2);
+            int requiredOps = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
+            return subgroup.subgroupSize() >= 4
+                    && (subgroup.supportedStages() & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+                    && (subgroup.supportedOperations() & requiredOps) == requiredOps;
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
+        }
     }
     Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
                    SceneMap<LodNodeKey,List<Integer>> owners,
@@ -1184,13 +1205,19 @@ final class VulkanVisibility implements AutoCloseable {
     static final class NativeBuffer extends VulkanGpuBuffer {
         private final VulkanDevice device;
         private final long allocation;
+        private final long bda;
         private boolean closed;
-        private NativeBuffer(VulkanDevice device, long handle, long allocation, long size, int usage) {
-            super(handle, usage, size); this.device = device; this.allocation = allocation;
+        private NativeBuffer(VulkanDevice device, long handle, long allocation, long size, int usage, long bda) {
+            super(handle, usage, size); this.device = device; this.allocation = allocation; this.bda = bda;
         }
         static NativeBuffer create(VulkanDevice device, long size, int usage, boolean host) {
+            return create(device, size, usage, host, false);
+        }
+        static NativeBuffer create(VulkanDevice device, long size, int usage, boolean host, boolean deviceAddress) {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 int nativeUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                boolean withBda = deviceAddress && VulkanBda.isEnabled(device);
+                if (withBda) nativeUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
                 if ((usage & GpuBuffer.USAGE_INDIRECT_PARAMETERS) != 0) nativeUsage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
                 if ((usage & GpuBuffer.USAGE_COPY_DST) != 0) nativeUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
                 if ((usage & GpuBuffer.USAGE_COPY_SRC) != 0) nativeUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -1202,9 +1229,11 @@ final class VulkanVisibility implements AutoCloseable {
                         .flags((usage & GpuBuffer.USAGE_MAP_READ) != 0 ? Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
                 var handle = stack.mallocLong(1); var allocation = stack.mallocPointer(1);
                 check(Vma.vmaCreateBuffer(device.vma(), info, alloc, handle, allocation, null), "allocate compute storage buffer");
-                return new NativeBuffer(device, handle.get(0), allocation.get(0), size, usage);
+                long addr = withBda ? VulkanBda.deviceAddress(device, handle.get(0)) : 0L;
+                return new NativeBuffer(device, handle.get(0), allocation.get(0), size, usage, addr);
             }
         }
+        long deviceAddress() { return bda; }
         @Override public GpuBufferSlice.MappedView map(long offset, long length, boolean read, boolean write) {
             if (closed || offset < 0 || length < 0 || offset + length > size() || length > Integer.MAX_VALUE
                     || (!read && !write) || (read && (usage() & USAGE_MAP_READ) == 0) || (write && (usage() & USAGE_MAP_WRITE) == 0))
@@ -1225,7 +1254,7 @@ final class VulkanVisibility implements AutoCloseable {
         private final VulkanDevice device;
         private long descriptors;
         long layout, pipeline;
-        ComputePipeline(VulkanDevice device, String resource, int[] types, int pushBytes) {
+        ComputePipeline(VulkanDevice device, String resource, int[] types, int pushBytes, String... defines) {
             this.device = device;
             long module = 0;
             try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -1240,7 +1269,7 @@ final class VulkanVisibility implements AutoCloseable {
                 var layoutInfo = VkPipelineLayoutCreateInfo.calloc(stack).sType$Default().pSetLayouts(stack.longs(descriptors)).pPushConstantRanges(push);
                 check(vkCreatePipelineLayout(device.vkDevice(), layoutInfo, null, handle), "create compute pipeline layout");
                 layout = handle.get(0);
-                module = shader(device, resource);
+                module = shader(device, resource, defines);
                 var pipelineInfo = VkComputePipelineCreateInfo.calloc(1, stack).sType$Default().layout(layout);
                 pipelineInfo.stage().sType$Default().stage(VK_SHADER_STAGE_COMPUTE_BIT).module(module).pName(stack.UTF8("main"));
                 check(vkCreateComputePipelines(device.vkDevice(), VK_NULL_HANDLE, pipelineInfo, null, handle), "create " + resource + " pipeline");
@@ -1255,7 +1284,7 @@ final class VulkanVisibility implements AutoCloseable {
             if (descriptors != 0) vkDestroyDescriptorSetLayout(device.vkDevice(), descriptors, null);
             pipeline = layout = descriptors = 0;
         }
-        private static long shader(VulkanDevice device, String name) {
+        private static long shader(VulkanDevice device, String name, String... defines) {
             String source;
             try (var input = VulkanVisibility.class.getResourceAsStream("/assets/farfield/shaders/compute/" + name)) {
                 if (input == null) throw new IOException("Missing compute shader " + name);
@@ -1268,6 +1297,9 @@ final class VulkanVisibility implements AutoCloseable {
                 Shaderc.shaderc_compile_options_set_optimization_level(options, Shaderc.shaderc_optimization_level_performance);
                 if(dev.farfield.lod.selection.ContentLod.FORCED_LEVEL>=0)
                     Shaderc.shaderc_compile_options_add_macro_definition(options,"FARFIELD_FORCE_LOD",Integer.toString(dev.farfield.lod.selection.ContentLod.FORCED_LEVEL));
+                for (String def : defines) {
+                    if (def != null && !def.isEmpty()) Shaderc.shaderc_compile_options_add_macro_definition(options, def, "1");
+                }
                 result = Shaderc.shaderc_compile_into_spv(compiler, source, Shaderc.shaderc_compute_shader, name, "main", options);
                 if (Shaderc.shaderc_result_get_compilation_status(result) != Shaderc.shaderc_compilation_status_success)
                     throw new IllegalStateException("FarField " + name + ": " + Shaderc.shaderc_result_get_error_message(result));

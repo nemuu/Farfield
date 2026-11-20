@@ -219,7 +219,7 @@ void main() {
     uint format=GeometryInfo.y&127u,kind=format&3u;
     uint baseWords=kind==1u?4u:kind==2u?3u:kind==3u?16u:8u;
     uint colorWords=(format&4u)==0u?0u:(format&32u)!=0u?3u:4u;
-    uint stride=(format==18u||format==66u)?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
+    uint stride=(format==18u||format==66u||format==82u)?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
     uint address=GeometryInfo.x+uint(quadIndex)*stride;
     uvec4 first;
     if(format==66u){
@@ -230,6 +230,14 @@ void main() {
         uvec2 record=geometryPair(address+4u);
         uint attributes=lodGeometryPaletteBase()+record.y*2u;
         first=uvec4(record.x,geometryPair(attributes),0u);
+    }else if(format==82u){
+        uvec2 record=geometryPair(address);
+        uint expBits=(GeometryInfo.y>>8u)&15u;
+        uint grid=(record.x&0x1ffffffu)|(expBits<<25u);
+        uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
+        uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
+                :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+        first=uvec4(grid,record.y&0x1fffffffu,color,0u);
     }else first=kind==2u?geometryThree(address):geometryFour(address);
     uvec4 second;
     uint gridGeometry=first.x;

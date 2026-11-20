@@ -461,18 +461,23 @@ tasks.named('test') {
     systemProperty 'farfield.idCoarseOnDemand', 'false'
     systemProperty 'farfield.idFactsLite', 'false'
     systemProperty 'farfield.dbFastMeta', 'false'
+    systemProperty 'farfield.direct8bGeometry', 'false'
     exclude '**/PipelineOptionsTest.class'
     exclude '**/DefaultPipelineStackTest.class'
+    exclude '**/Direct8bGeometryTest.class'
     finalizedBy 'defaultStackTest'
 }
 
 tasks.register('defaultStackTest', Test) {
-    description = 'Runs PipelineOptions and default P0-P6 pipeline stack verification with zero -Dfarfield.* overrides.'
+    description = 'Runs PipelineOptions, DIRECT_8B geometry, and default P0-P6 pipeline stack verification with zero -Dfarfield.* overrides.'
     group = 'verification'
     testClassesDirs = sourceSets.test.output.classesDirs
     classpath = sourceSets.test.runtimeClasspath
     include '**/PipelineOptionsTest.class'
     include '**/DefaultPipelineStackTest.class'
+    include '**/Direct8bGeometryTest.class'
+    include '**/BdaArenaAllocatorTest.class'
+    include '**/TraverseShaderCompileTest.class'
     shouldRunAfter tasks.named('test')
 }
 

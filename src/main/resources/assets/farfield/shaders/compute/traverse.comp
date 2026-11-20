@@ -1,4 +1,8 @@
 #version 450
+#ifdef FARFIELD_SUBGROUP_BALLOT
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 layout(local_size_x=64) in;
 struct Node { ivec4 origin; uvec4 child0; uvec4 child1; uvec4 data; };
 struct Candidate { uvec4 draw; uvec4 batch; };
@@ -38,6 +42,8 @@ layout(push_constant) uniform Params {
 const uint NODE_MASK=2097151u,ACTIVE=256u,FINE=512u,FREEZE=1u<<31u;
 // Without ACTIVE the alpha bits are unused: bit 0 marks an underlay drawn without its descendants, so unclipped.
 const uint WHOLE=1u;
+shared mat4 sViewProjection;
+shared vec3 sAbsPlanes[6];
 void diagnostic(uint index) { if((p.options.x&1u)!=0u) atomicAdd(stats[index],1u); }
 uint queued(uint id,uint blend) { return id|(blend<<21u); }
 History history(uint id) {
@@ -53,20 +59,55 @@ History history(uint id) {
 bool recent(History h) { return h.tracking.w!=0u && p.options.w-h.tracking.x<=1u; }
 
 uint child(Node n,uint i) { return i<4u?n.child0[i]:n.child1[i-4u]; }
-void appendQueue(uint level,uint id) {
+void appendUniformQueue(uint level,uint id) {
+#ifdef FARFIELD_SUBGROUP_BALLOT
+    uvec4 activeMask=subgroupBallot(true);
+    uint total=subgroupBallotBitCount(activeMask);
+    uint offset=subgroupBallotExclusiveBitCount(activeMask);
+    uint base=0u;
+    if(subgroupElect()) base=atomicAdd(control[level*4u+3u],total);
+    base=subgroupBroadcastFirst(base);
+    uint slot=base+offset;
+    if(slot<p.dimensions.x) queue[level*p.dimensions.x+slot]=id;
+    uint lastValid=min(base+total,p.dimensions.x);
+    if(subgroupElect() && lastValid>base) atomicMax(control[level*4u],(lastValid-1u)/64u+1u);
+#else
     uint slot=atomicAdd(control[level*4u+3u],1u);
     if(slot<p.dimensions.x) {
         queue[level*p.dimensions.x+slot]=id;
         atomicMax(control[level*4u],slot/64u+1u);
     }
+#endif
 }
+void appendSelectedQueue(uint id) { appendUniformQueue((p.options.x>>8u)-1u,id); }
+void appendChildQueue(uint id) { appendUniformQueue(uint(p.camera.w)+1u,id); }
 void request(uint id) {
-    if(id==0xffffffffu || (nodes[id].data.z&3u)!=2u) return;
-    History h=history(id);
-    if(p.options.z-h.state.w<uint(p.handoff.w)) { diagnostic(15u); return; }
+    bool eligible=id!=0xffffffffu && (nodes[id].data.z&3u)==2u;
+    History h;
+    bool throttled=false;
+    if(eligible){
+        h=history(id);
+        throttled=(p.options.z-h.state.w<uint(p.handoff.w));
+        if(throttled) diagnostic(15u);
+    }
+    bool emitReq=eligible && !throttled;
+#ifdef FARFIELD_SUBGROUP_BALLOT
+    uvec4 mask=subgroupBallot(emitReq);
+    uint total=subgroupBallotBitCount(mask);
+    uint base=0u;
+    if(total>0u && subgroupElect()) base=atomicAdd(stats[9],total);
+    base=subgroupBroadcastFirst(base);
+    if(emitReq){
+        uint index=base+subgroupBallotExclusiveBitCount(mask);
+        // An overflowed request has not been sent; do not throttle its next retry.
+        if(index<16384u){requests[index]=id;h.state.w=p.options.z;histories[id]=h;}
+    }
+#else
+    if(!emitReq) return;
     uint index=atomicAdd(stats[9],1u);
     // An overflowed request has not been sent; do not throttle its next retry.
     if(index<16384u){requests[index]=id;h.state.w=p.options.z;histories[id]=h;}
+#endif
 }
 float triangleArea(vec2 a,vec2 b,vec2 c) {
     vec2 x=b-a,y=c-a; return abs(x.x*y.y-x.y*y.x)*.5;
@@ -81,21 +122,17 @@ bool visible(Node n,out float screenArea) {
     if(dot(nearestPoint.xz,nearestPoint.xz)>p.range.x*p.range.x || nearestPoint.y>p.range.x) {
         diagnostic(1u); return false;
     }
-    mat4 viewProjection=projection*modelView;
+    mat4 viewProjection=sViewProjection;
     // Reject whole bricks with a conservative clip-space AABB before projecting
     // eight corners. The exact corner/Hi-Z test below still decides survivors.
     vec3 center=(minimum+maximum)*.5, radius=(maximum-minimum)*.5;
     vec4 clipCenter=viewProjection*vec4(center,1.0);
-    mat4 rows=transpose(viewProjection);
-    vec4 left=rows[3]+rows[0], right=rows[3]-rows[0];
-    vec4 bottom=rows[3]+rows[1], top=rows[3]-rows[1];
-    vec4 nearPlane=rows[2], farPlane=rows[3]-rows[2];
-    if(clipCenter.w+clipCenter.x+dot(abs(left.xyz),radius)<0.0
-        || clipCenter.w-clipCenter.x+dot(abs(right.xyz),radius)<0.0
-        || clipCenter.w+clipCenter.y+dot(abs(bottom.xyz),radius)<0.0
-        || clipCenter.w-clipCenter.y+dot(abs(top.xyz),radius)<0.0
-        || clipCenter.z+dot(abs(nearPlane.xyz),radius)<0.0
-        || clipCenter.w-clipCenter.z+dot(abs(farPlane.xyz),radius)<0.0) {
+    if(clipCenter.w+clipCenter.x+dot(sAbsPlanes[0],radius)<0.0
+        || clipCenter.w-clipCenter.x+dot(sAbsPlanes[1],radius)<0.0
+        || clipCenter.w+clipCenter.y+dot(sAbsPlanes[2],radius)<0.0
+        || clipCenter.w-clipCenter.y+dot(sAbsPlanes[3],radius)<0.0
+        || clipCenter.z+dot(sAbsPlanes[4],radius)<0.0
+        || clipCenter.w-clipCenter.z+dot(sAbsPlanes[5],radius)<0.0) {
         diagnostic(1u); return false;
     }
     uint outside[6]=uint[6](0u,0u,0u,0u,0u,0u);
@@ -149,8 +186,21 @@ bool visible(Node n,out float screenArea) {
 }
 void emit(uint id,Node node,uint blend) {
     // Reuse the fence-protected submitted ID map. Overflow only drops a cache hint.
-    if(node.data.y>0u){uint used=atomicAdd(stats[16],1u);if(used<p.dimensions.x)requests[16384u+used]=id;}
-    if(node.data.y>0u) diagnostic(3u);
+    bool hasParts=node.data.y>0u;
+#ifdef FARFIELD_SUBGROUP_BALLOT
+    uvec4 usedMask=subgroupBallot(hasParts);
+    uint totalUsed=subgroupBallotBitCount(usedMask);
+    uint usedBase=0u;
+    if(totalUsed>0u && subgroupElect()) usedBase=atomicAdd(stats[16],totalUsed);
+    usedBase=subgroupBroadcastFirst(usedBase);
+    if(hasParts){
+        uint used=usedBase+subgroupBallotExclusiveBitCount(usedMask);
+        if(used<p.dimensions.x)requests[16384u+used]=id;
+    }
+#else
+    if(hasParts){uint used=atomicAdd(stats[16],1u);if(used<p.dimensions.x)requests[16384u+used]=id;}
+#endif
+    if(hasParts) diagnostic(3u);
     for(uint j=0u;j<node.data.y;j++) {
         uint index=parts[node.data.x+j];
         Candidate c=candidates[index];
@@ -186,7 +236,7 @@ void emit(uint id,Node node,uint blend) {
     }
 }
 void selectNode(uint id,Node node,uint blend) {
-    appendQueue((p.options.x>>8u)-1u,queued(id,blend));
+    appendSelectedQueue(queued(id,blend));
     diagnostic(4u);
     if(node.origin.w>0) diagnostic(5u);
     // Temporal split: only nodes that passed their last own-depth test draw now; the late
@@ -206,10 +256,22 @@ bool childrenBusy(Node node) {
 void visitChildren(Node node,uint level,uint blend,bool freeze) {
     for(uint i=0u;i<8u;i++) {
         uint next=child(node,i);
-        if(next!=0xffffffffu) appendQueue(level+1u,queued(next,blend)|(freeze?FREEZE:0u));
+        if(next!=0xffffffffu) appendChildQueue(queued(next,blend)|(freeze?FREEZE:0u));
     }
 }
 void main() {
+    if(gl_LocalInvocationIndex==0u) {
+        mat4 vp=projection*modelView;
+        sViewProjection=vp;
+        mat4 rows=transpose(vp);
+        sAbsPlanes[0]=abs((rows[3]+rows[0]).xyz);
+        sAbsPlanes[1]=abs((rows[3]-rows[0]).xyz);
+        sAbsPlanes[2]=abs((rows[3]+rows[1]).xyz);
+        sAbsPlanes[3]=abs((rows[3]-rows[1]).xyz);
+        sAbsPlanes[4]=abs(rows[2].xyz);
+        sAbsPlanes[5]=abs((rows[3]-rows[2]).xyz);
+    }
+    barrier();
     uint lane=gl_GlobalInvocationID.x, level=uint(p.camera.w);
     if(lane>=control[level*4u+3u]) return;
     uint entry=queue[level*p.dimensions.x+lane],id=entry&NODE_MASK,blend=(entry>>21u)&1023u;

@@ -47,6 +47,21 @@ public final class PackedGeometry {
                 if(!ownsData)for(int i=0;i<quadCount;i++)if(Integer.compareUnsigned(header.getInt(20+i*8),entries)>=0)
                     throw new IllegalArgumentException("Invalid geometry dictionary index");
             }
+            if(format==PagedGeometryCodec.DIRECT_8B){
+                if(data==null||data.length<quadCount*8+4)throw new IllegalArgumentException("Truncated direct 8B geometry");
+                var tail=ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+                int ctrl=tail.getInt(quadCount*8);
+                int tints=ctrl&0x7ff;
+                if((ctrl&~0x000f07ff)!=0||tints>PagedGeometryCodec.DIRECT_8B_MAX_TINTS)
+                    throw new IllegalArgumentException("Invalid direct 8B control word");
+                payload+=4L+tints*4L;
+                if(payload>data.length)throw new IllegalArgumentException("Truncated direct 8B tint palette");
+                if(!ownsData)for(int i=0;i<quadCount;i++){
+                    int w0=tail.getInt(i*8),w1=tail.getInt(i*8+4);
+                    int tintIdx=((w0>>>25)&127)|((w1>>>29)<<7);
+                    if(tintIdx>tints)throw new IllegalArgumentException("Invalid direct 8B tint index");
+                }
+            }
             if(format==PagedGeometryCodec.INLINE_TINT){
                 if(data==null||data.length<16)throw new IllegalArgumentException("Truncated inline tint palette");
                 var header=ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);int colors=header.getInt(4);
