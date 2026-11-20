@@ -102,6 +102,10 @@ public class CoreSectionSource {
             if(!air(blocks.state(x,y,z))){knownAir=2;return false;}
         knownAir=1;return true;
     }
+    /** True when both light sections are uniform at the default unknown-air light (block=0, sky=15 or 0). */
+    public boolean hasDefaultAirLight(boolean sky){
+        return blockLight.uniformNibbleValue()==0&&skyLight.uniformNibbleValue()==(sky?15:0);
+    }
     private static boolean air(String state){return "minecraft:air".equals(state)||"minecraft:cave_air".equals(state)||"minecraft:void_air".equals(state);}
     /** At least one non-air block in the core. */
     public boolean hasBlocks(){

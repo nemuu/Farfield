@@ -697,7 +697,14 @@ public final class GenerationService implements AutoCloseable {
         FarFieldServer.LOGGER.info("FarField server stopped: {}", status());
     }
     private void requireOwner() { if (!server.isSameThread()) throw new IllegalStateException("Server thread required"); }
-    private record Key(ServerLevel level, int x, int z) {}
+    private record Key(ServerLevel level, int x, int z) {
+        @Override
+        public int hashCode() {
+            int h = x * 0x9E3779B9 + z * 0x85EBCA6B;
+            h ^= h >>> 16;
+            return System.identityHashCode(level) ^ h;
+        }
+    }
     private static final class Job {
         final Key key; final long started;
         final long startedAt=System.nanoTime();long loadedAt,saveStartedAt;volatile long persistedAt;

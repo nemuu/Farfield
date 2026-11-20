@@ -1376,7 +1376,12 @@ final class TerrainCache {
     /** Client owner: invalidate old data first, then publish the current certificate without a mesh task. */
     private void publishEmptyPublications(Session current,Map<LodNodeKey,EmptyPublication> values,boolean addSources){
         if(values.isEmpty())return;
-        if(session==current){if(addSources)addSourceKeys(values.keySet());addDiskKeys(values.keySet());}
+        if(session==current){
+            if(addSources)addSourceKeys(values.keySet());
+            if(dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.ENABLED){
+                for(var k:values.keySet())if(!dev.farfield.lod.MeshGroups.grouped(k)||dev.farfield.lod.MeshGroups.isOwner(k))addDiskKey(k);
+            }else addDiskKeys(values.keySet());
+        }
         for(var entry:values.entrySet()){
             var key=entry.getKey();var value=entry.getValue();
             try{
@@ -2834,7 +2839,7 @@ final class TerrainCache {
             }
         }
         if(lite&&!settled.isEmpty())stampBumps.addAll(settled);
-        if(lite&&stampBumps!=null&&!stampBumps.isEmpty()){
+        if(lite&&geometryCacheActive(current)&&stampBumps!=null&&!stampBumps.isEmpty()){
             try{current.facts.bumpNodeStamps(stampBumps);current.idCoarseStamps+=stampBumps.size();}
             catch(IOException error){FarField.LOGGER.warn("Cannot bump ID coarse stamps",error);}
         }
@@ -2860,12 +2865,26 @@ final class TerrainCache {
         if(fromFill)current.idFillRepaired+=ready.size();
         else current.idCoarseOnDemandAds+=ready.size();
         if(refreshExisting)for(var key:ready)current.versions.remove(key);
+        var world=current.idWorld;
+        Set<LodNodeKey> emptyComplete=null;
+        if(world!=null){
+            for(var key:ready){
+                if(world.isEmptyComplete(key,current.minY,current.height)){
+                    if(emptyComplete==null)emptyComplete=new HashSet<>();
+                    emptyComplete.add(key);
+                }
+            }
+        }
+        final Set<LodNodeKey> emptySet=emptyComplete==null?Set.of():emptyComplete;
+        final long drvVer=current.idStoreGeneration;
         complete(()->{
             if(session!=current||current.cancelled)return;
             var refresh=new ArrayList<LodNodeKey>();
             var gpuOnlyRefresh=new ArrayList<LodNodeKey>();
             var missed=new ArrayList<LodNodeKey>();
             for(var key:ready){
+                boolean isEmpty=emptySet.contains(key);
+                if(refreshExisting&&!isEmpty&&emptyResidentContains(key))removeEmptyResident(key);
                 if(refreshExisting&&(residentContains(key)||diskKeys.contains(key)))refresh.add(key);
                 else if(refreshExisting&&gpuOnlyResidentKeys.contains(key))gpuOnlyRefresh.add(key);
                 else if(missingDerived.contains(key)||failedLoads.contains(key))missed.add(key);
@@ -2873,9 +2892,22 @@ final class TerrainCache {
             // Invalidate BEFORE addDiskKeys so invalidateNodes's removeDiskKey(key) never drops re-advertised ID nodes.
             if(!refresh.isEmpty())invalidateNodes(new HierarchyStorage.Invalidations(Set.copyOf(refresh),Set.of()));
             addDiskKeys(ready);
+            if(!emptySet.isEmpty()){
+                for(var key:emptySet){
+                    if(wanted(current,key)){
+                        if(!emptyResidentContains(key)){
+                            putEmptyResidentNow(key,0L,drvVer);
+                            emptyMeshPublications++;
+                            idCoarseOnDemandEmpty.incrementAndGet();
+                        }
+                        failedLoads.remove(key);
+                    }
+                }
+            }
             if(!gpuOnlyRefresh.isEmpty()){
                 int limit=gpuRequestLimit();
                 for(var key:gpuOnlyRefresh){
+                    if(emptySet.contains(key))continue;
                     refreshingResidents.add(key);
                     if(gpuRequests.size()<limit)gpuRequests.add(key);
                 }
@@ -3009,9 +3041,18 @@ final class TerrainCache {
     }
     private void publishGpuDrivenIdWrites(Session current,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> batch){
         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN||current.cancelled||current.idStoreFailed||batch.isEmpty())return;
-        var keys=new ArrayList<LodNodeKey>(batch.size());var solid=new ArrayList<LodNodeKey>(batch.size());
-        for(var core:batch){keys.add(core.key());if(!core.source().hasKnownAirCore())solid.add(core.key());}
-        complete(()->{if(session==current){addDiskKeys(keys);refreshGpuDrivenNeighbors(keys,solid);}});
+        boolean skipMemberAirDisk=dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.ENABLED;
+        var diskAdd=new ArrayList<LodNodeKey>(batch.size());
+        var watchKeys=new ArrayList<LodNodeKey>(batch.size());
+        var solid=new ArrayList<LodNodeKey>(batch.size());
+        for(var core:batch){
+            var k=core.key();
+            boolean air=core.source().hasKnownAirCore();
+            if(!air||!skipMemberAirDisk||!dev.farfield.lod.MeshGroups.grouped(k)||dev.farfield.lod.MeshGroups.isOwner(k))diskAdd.add(k);
+            if(!air){solid.add(k);watchKeys.add(k);}
+            else if(!core.source().hasDefaultAirLight(current.nativeSky))watchKeys.add(k);
+        }
+        complete(()->{if(session==current){if(!diskAdd.isEmpty())addDiskKeys(diskAdd);if(!watchKeys.isEmpty()||!solid.isEmpty())refreshGpuDrivenNeighbors(watchKeys,solid);}});
     }
     /** Columns within 1 chunk of any level-0 resident or GPU-only non-empty mesh (Render thread). */
     private final Set<LodNodeKey> activeL0WatchedKeys=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
@@ -4323,15 +4364,37 @@ final class TerrainCache {
                             if(warmCoarse.size()>1)warmCoarse.sort(Comparator.comparingInt(LodNodeKey::level).reversed().thenComparingDouble(k->k.distanceSquaredTo(requested.x(),requested.y(),requested.z())));
                             if(delta.size()>1)delta.sort(Comparator.comparingDouble(k->k.distanceSquaredTo(requested.x(),requested.y(),requested.z())));
                             if(warmL0.size()>1)warmL0.sort(Comparator.comparingDouble(k->k.distanceSquaredTo(requested.x(),requested.y(),requested.z())));
+                            Set<LodNodeKey> warmEmptyCoarse=null;
+                            for(var k:warmCoarse){
+                                if(current.idWorld.isEmptyComplete(k,current.minY,current.height)){
+                                    if(warmEmptyCoarse==null)warmEmptyCoarse=new HashSet<>();
+                                    warmEmptyCoarse.add(k);
+                                }
+                            }
+                            final Set<LodNodeKey> emptyCoarseSet=warmEmptyCoarse==null?Set.of():warmEmptyCoarse;
+                            final long drvVer=current.idStoreGeneration;
                             current.surfaceHintsDirty|=surfacesChanged;flushSurfaceHints(current);
                             complete(()->{
                                 if(session!=current)return;factsIndexQueued=false;
                                 if(windowEpoch!=epoch)return;
                                 pendingWarmDiskKeys.clear();
                                 pendingWarmSourceKeys.clear();
-                                if(!warmCoarse.isEmpty()){current.idAdvertised.addAll(warmCoarse);current.idFillRepaired+=warmCoarse.size();pendingWarmDiskKeys.addAll(warmCoarse);}
+                                if(!warmCoarse.isEmpty()){
+                                    current.idAdvertised.addAll(warmCoarse);current.idFillRepaired+=warmCoarse.size();pendingWarmDiskKeys.addAll(warmCoarse);
+                                    for(var k:emptyCoarseSet)if(wanted(current,k)&&!emptyResidentContains(k)){putEmptyResidentNow(k,0L,drvVer);emptyMeshPublications++;}
+                                }
                                 if(!delta.isEmpty()){pendingWarmSourceKeys.addAll(delta);pendingWarmDiskKeys.addAll(delta);current.idFill.addAll(delta);}
-                                if(!warmL0.isEmpty()){pendingWarmSourceKeys.addAll(warmL0);pendingWarmDiskKeys.addAll(warmL0);}
+                                if(!warmL0.isEmpty()){
+                                    pendingWarmSourceKeys.addAll(warmL0);
+                                    if(dev.farfield.lod.MeshGroups.ENABLED){
+                                        for(var k:warmL0){
+                                            if(current.facts.hasInMemoryKnownAirProof(k)){
+                                                if(dev.farfield.lod.MeshGroups.isOwner(k))pendingWarmDiskKeys.add(k);
+                                                if(wanted(current,k)&&!emptyResidentContains(k))publishDirectGroupEmpty(current,k,0L,drvVer);
+                                            }else pendingWarmDiskKeys.add(k);
+                                        }
+                                    }else pendingWarmDiskKeys.addAll(warmL0);
+                                }
                                 factsIndexReady=true;nextFactsIndexTick=ticks;
                             });
                         }else{
@@ -4352,7 +4415,10 @@ final class TerrainCache {
                         boolean cached=dev.farfield.lod.ids.IdSource.DIRECT_L0&&key.level()==0
                                 ?(current.facts.hasKnownAirProof(key)||idStoreContains(current,key))
                                 :current.storage.contains(key);
-                        if(cached&&readyL0!=null)readyL0.add(key);
+                        if(cached&&readyL0!=null){
+                            if(!dev.farfield.lod.MeshGroups.ENABLED||!current.facts.hasInMemoryKnownAirProof(key)||dev.farfield.lod.MeshGroups.isOwner(key))
+                                readyL0.add(key);
+                        }
                         if(ID_COARSE_DIRECT&&current.idWorld!=null&&key.level()==0&&!current.idWorld.hasSection(key))current.idFill.add(key);
                         if(!CACHE_REPLAY&&!cached)missing.add(key);
                         // Broad geometry discovery shells deliberately omit some fine records.
@@ -5224,19 +5290,42 @@ final class TerrainCache {
         if(!refreshing&&cpuLoadSatisfied(key,flags))
             return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
         boolean inWindow=session.window!=null&&session.window.includes(key);
-        if(inWindow&&dev.farfield.lod.MeshGroups.ENABLED&&dev.farfield.lod.ids.IdSource.DIRECT_L0
-                &&key.level()==0&&!dev.farfield.lod.MeshGroups.isOwner(key)){
-            var owner=dev.farfield.lod.MeshGroups.owner(key);
-            boolean ownerSettled=(residentContains(owner)||emptyResidentContains(owner)||gpuOnlyResidentKeys.contains(owner))
-                    &&!refreshingResidents.contains(owner);
-            if(!ownerSettled){
-                int ownerFlags=nodeStates.flags(owner);
-                if(loadEligible(owner,view,ownerFlags)&&!sink.contains(owner)){
-                    sink.add(owner);
-                    if(remainingRotate!=null)remainingRotate[0]++;
+        if(inWindow&&dev.farfield.lod.MeshGroups.ENABLED&&dev.farfield.lod.ids.IdSource.DIRECT_L0){
+            if(key.level()==0&&!dev.farfield.lod.MeshGroups.isOwner(key)){
+                var owner=dev.farfield.lod.MeshGroups.owner(key);
+                boolean ownerSettled=(residentContains(owner)||emptyResidentContains(owner)||gpuOnlyResidentKeys.contains(owner))
+                        &&!refreshingResidents.contains(owner);
+                if(!ownerSettled){
+                    int ownerFlags=nodeStates.flags(owner);
+                    if(loadEligible(owner,view,ownerFlags)&&!sink.contains(owner)){
+                        sink.add(owner);
+                        if(remainingRotate!=null)remainingRotate[0]++;
+                    }
+                    refreshingResidents.remove(key);
+                    return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
                 }
-                refreshingResidents.remove(key);
-                return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
+            }else if(key.level()==1&&!refreshing&&session.idAdvertised.contains(key)
+                    &&!residentContains(key)&&!emptyResidentContains(key)&&!gpuOnlyResidentKeys.contains(key)
+                    &&key.distanceSquaredTo(view.x(),view.y(),view.z())<=256.0*256.0){
+                var owner=new LodNodeKey(0,key.x()<<1,key.y()<<1,key.z()<<1);
+                boolean ownerSettled=(residentContains(owner)||emptyResidentContains(owner)||gpuOnlyResidentKeys.contains(owner))
+                        &&!refreshingResidents.contains(owner);
+                if(!ownerSettled){
+                    int ownerFlags=nodeStates.flags(owner);
+                    if(loadEligible(owner,view,ownerFlags)&&!sink.contains(owner)){
+                        sink.add(owner);
+                        if(remainingRotate!=null)remainingRotate[0]++;
+                    }
+                    return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
+                }else{
+                    boolean allOctantsReady=true;
+                    int ox=owner.x(),oy=owner.y(),oz=owner.z();
+                    for(int o=1;o<8;o++){
+                        var m=new LodNodeKey(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+                        if(!residentContains(m)&&!emptyResidentContains(m)&&!gpuOnlyResidentKeys.contains(m)){allOctantsReady=false;break;}
+                    }
+                    if(allOctantsReady)return dev.farfield.lod.hierarchy.PackedRequestQueue.DECISION_DROP;
+                }
             }
         }
         if(inWindow&&loadEligible(key,view,flags)){
@@ -5697,6 +5786,16 @@ final class TerrainCache {
         if(centre==null)return Optional.empty();
         return Optional.ofNullable(current.rebaker.bakeIds(member,window,current.idWorld.palette(),centre.noise(),current.nativeSky));
     }
+    private java.util.function.BooleanSupplier meshCancelSupplier(Session current,LodNodeKey key,long version){
+        return new java.util.function.BooleanSupplier(){
+            private int calls=1;
+            @Override public boolean getAsBoolean(){
+                if(current.cancelled||current.diagnosticPaused)return true;
+                if(((++calls)&31)!=0)return false;
+                return !Objects.equals(current.versions.get(key),version)||!wanted(current,key);
+            }
+        };
+    }
     /** farfield.idDirectL0: reload an L0 geometry-cache miss straight from IdSectionStore on MESH workers. */
     private void loadIdDirectL0(Session current,LodNodeKey key,Set<LodNodeKey> missing,Set<LodNodeKey> decoding)throws IOException{
         ensureIdStore(current);
@@ -5720,7 +5819,7 @@ final class TerrainCache {
                 var centre=store.faceWindow(key,window);
                 if(centre==null)absent=true;
                 else{
-                    java.util.function.BooleanSupplier cancelled=()->!wanted(current,key)||!Objects.equals(current.versions.get(key),version);
+                    java.util.function.BooleanSupplier cancelled=meshCancelSupplier(current,key,version);
                     var built=buildIdSection(current,key,window,centre.noise(),version,submitted,current.sourceTimeline.receipt(key,sourceStamp),lease,cancelled);
                     if(built==null)failed=true;
                     else{
@@ -5849,7 +5948,7 @@ final class TerrainCache {
                         if(current.facts.hasKnownAirProof(m)){diskMask|=1<<o;readyMask|=1<<o;}
                         else if(current.storage.exterior(m)){readyMask|=1<<o;}
                     }
-                    java.util.function.BooleanSupplier cancelled=()->!wanted(current,owner)||!Objects.equals(current.versions.get(owner),version);
+                    java.util.function.BooleanSupplier cancelled=meshCancelSupplier(current,owner,version);
                     long start=PerformanceMetrics.start();
                     dev.farfield.lod.QuadMesh mesh;
                     try{mesh=current.rebaker.meshGroup32Ids(owner,window34,current.idWorld.palette(),octantNoise,current.nativeSky,cancelled);}
@@ -5973,7 +6072,7 @@ final class TerrainCache {
                 if(idCoarsePending(current,key))throw new CancellationException();
                 if(!current.rebaker.hasCurrentResources())failed=true;
                 else if(meshBuilder!=null){
-                    java.util.function.BooleanSupplier cancelled=()->!wanted(current,key)||!Objects.equals(current.versions.get(key),version);
+                    java.util.function.BooleanSupplier cancelled=meshCancelSupplier(current,key,version);
                     long start=PerformanceMetrics.start();
                     dev.farfield.client.facts.TerrainRebaker.CoarseMeshResult built;
                     try{built=meshBuilder.apply(key,cancelled);}
@@ -6814,7 +6913,7 @@ final class TerrainCache {
         boolean diskMembershipChanged = false;
         for (var key : changes.keys()) {
             residentCostHints.invalidate(key);
-            if (residentContains(key) || diskKeys.contains(key)) relevant.add(key);
+            if (residentContains(key) || emptyResidentContains(key) || diskKeys.contains(key)) relevant.add(key);
             if(changes.discarded().contains(key)) {
                 removeResident(key);discarded.add(key);
             } else if(residentContains(key)) {
@@ -7055,10 +7154,10 @@ final class TerrainCache {
         }
         var emptyDelta=emptyBuilder.build();
         if(gpuDriven&&(!changed.isEmpty()||!removed.isEmpty()||!emptyDelta.isEmpty()||dirtyDiskAdded.size()>=1024||!dirtyDiskRemoved.isEmpty())){
-            for(var it=dirtyDiskAdded.iterator();it.hasNext()&&addedDisk.size()<2048&&System.nanoTime()<deadline;){
+            for(var it=dirtyDiskAdded.iterator();it.hasNext()&&System.nanoTime()<deadline;){
                 addedDisk.add(it.next());it.remove();
             }
-            for(var it=dirtyDiskRemoved.iterator();it.hasNext()&&removedDisk.size()<1024&&System.nanoTime()<deadline;){
+            for(var it=dirtyDiskRemoved.iterator();it.hasNext()&&System.nanoTime()<deadline;){
                 removedDisk.add(it.next());it.remove();
             }
         }
@@ -7623,7 +7722,6 @@ final class TerrainCache {
         boolean skipCpuCompression=GPU_ONLY_RESIDENCY&&!geometryCacheActive(current);
         long start=PerformanceMetrics.start();PackedGeometry packed;
         try{packed=PackedGeometry.pack(mesh).prepareWithResidentCopy(!skipCpuCompression);}finally{PerformanceMetrics.end(PerformanceMetrics.Stage.GEOMETRY_ENCODE,start);}
-        if(cancelled.getAsBoolean())throw new CancellationException();
         if(!skipCpuCompression)mesh=mesh.compactForResidency();
         return new RenderTile(key,minY,mesh,new dev.farfield.client.render.BuildArtifact(mesh,packed,current.materialGeneration,version,submitted,sourceAccepted),lodError);
     }
@@ -7914,7 +8012,10 @@ final class TerrainCache {
     }
     private boolean columnKnown(int x, int z, Session current) {
         int first = current.minY >> 4, last = (current.minY + current.height) >> 4;
-        for (int y = first; y < last; y++) if (!diskKeys.contains(new LodNodeKey(0, x, y, z))) return false;
+        for (int y = first; y < last; y++) {
+            var key = new LodNodeKey(0, x, y, z);
+            if (!diskKeys.contains(key) && !emptyResidentContains(key)) return false;
+        }
         return true;
     }
     private void importJob(Session current, long packed, CapturedTerrain captured, Consumer<Throwable> completion) {

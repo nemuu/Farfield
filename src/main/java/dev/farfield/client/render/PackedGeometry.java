@@ -187,13 +187,32 @@ public final class PackedGeometry {
             float[] center=GeometryEncoder.partCenter(mesh,planned,order);
             parts.add(new Part(planned.quadCount(),planned.bytes(),planned.rectangle(),planned.detailAttributes(),layerMask,center[0],center[1],center[2],bytes,planned.format(),true));
         }
-        int textured=0,detail=0,cutout=0,translucent=0;Map<Integer,Integer> used=new HashMap<>();
+        int textured=0,detail=0,cutout=0,translucent=0;
+        int maxToken=Math.max(8,mesh.materialKeys().length)<<3;
+        byte[] seenLayer=new byte[maxToken];
+        int[] seenTokens=new int[Math.min(maxToken,Math.max(8,view.count()))];
+        int seenCount=0;
         for(int q=0;q<view.count();q++){
             int metadata=view.metadata(q),local=metadata&65535,face=(metadata>>>24)&7,layer=(metadata>>>27)&3;
-            if(local!=0){textured++;used.put((local<<3)|face,layer);}
+            if(local!=0){
+                textured++;
+                int token=(local<<3)|face;
+                if(token>=seenLayer.length){
+                    seenLayer=java.util.Arrays.copyOf(seenLayer,Math.max(token+1,seenLayer.length*2));
+                }
+                if(seenLayer[token]==0){
+                    if(seenCount==seenTokens.length)seenTokens=java.util.Arrays.copyOf(seenTokens,seenTokens.length*2);
+                    seenTokens[seenCount++]=token;
+                }
+                seenLayer[token]=(byte)(layer+1);
+            }
             if((metadata&QuadMesh.DETAIL_FLAG)!=0)detail++;if(layer==1)cutout++;if(layer==2)translucent++;
         }
-        var materials=used.entrySet().stream().map(e->new Material(e.getKey(),e.getValue())).toList();
+        var materials=new ArrayList<Material>(seenCount);
+        for(int i=0;i<seenCount;i++){
+            int token=seenTokens[i];
+            materials.add(new Material(token,(seenLayer[token]&255)-1));
+        }
         return new PackedGeometry(parts,materials,mesh.quadCount(),textured,detail,cutout,translucent);
     }
 

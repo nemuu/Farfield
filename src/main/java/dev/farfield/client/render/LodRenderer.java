@@ -3618,6 +3618,24 @@ public final class LodRenderer implements AutoCloseable {
                 key.originChunkX(), key.originSectionY(), key.originChunkZ());
     }
 
+    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<LodNodeKey> canonicalRoots = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(256);
+    private LodNodeKey rootOfPacked(long packed) {
+        int level = LodNodeKey.unpackLevel(packed);
+        int shift = dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL - level;
+        int x = LodNodeKey.unpackX(packed), y = LodNodeKey.unpackY(packed), z = LodNodeKey.unpackZ(packed);
+        int rx = shift >= 0 ? x >> shift : x << -shift;
+        int ry = shift >= 0 ? y >> shift : y << -shift;
+        int rz = shift >= 0 ? z >> shift : z << -shift;
+        long rootPacked = LodNodeKey.pack(dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL, rx, ry, rz);
+        if (rootPacked == LodNodeKey.UNPACKED) return new LodNodeKey(dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL, rx, ry, rz);
+        LodNodeKey cached = canonicalRoots.get(rootPacked);
+        if (cached == null) {
+            cached = new LodNodeKey(dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL, rx, ry, rz);
+            canonicalRoots.put(rootPacked, cached);
+        }
+        return cached;
+    }
+
     private void adoptScene(SceneInputService.State scene,CameraRenderState camera) {
         if(scene==preparedScene&&invalidatedSources.isEmpty())return;
         boolean gpuDriven=gpuDrivenMode();
@@ -4050,16 +4068,20 @@ public final class LodRenderer implements AutoCloseable {
         byte prev = emptyResidents.putPacked(packed, flags);
         if (prev == flags) return;
         if (prev == 0) {
-            LodNodeKey key = LodNodeKey.unpack(packed);
-            emptyRootKeys.computeIfAbsent(rootOf(key), unused -> new it.unimi.dsi.fastutil.longs.LongOpenHashSet(64)).add(packed);
-            if (!residents.isEmpty()) {
-                ResidentMesh stale = removeResident(key);
-                if (stale != null) retire(stale);
+            LodNodeKey root = rootOfPacked(packed);
+            emptyRootKeys.computeIfAbsent(root, unused -> new it.unimi.dsi.fastutil.longs.LongOpenHashSet(64)).add(packed);
+            boolean needKey = !residents.isEmpty() || !pendingSceneUploads.isEmpty() || !materialDeferredUploads.isEmpty() || !adoptedCut.isEmpty();
+            if (needKey) {
+                LodNodeKey key = LodNodeKey.unpack(packed);
+                if (!residents.isEmpty()) {
+                    ResidentMesh stale = removeResident(key);
+                    if (stale != null) retire(stale);
+                }
+                if (!pendingSceneUploads.isEmpty()) pendingSceneUploads.remove(key);
+                if (!materialDeferredUploads.isEmpty()) materialDeferredUploads.remove(key);
+                if (!adoptedCut.isEmpty() && adoptedCut.contains(key)) setActive(key, true);
             }
-            if (!pendingSceneUploads.isEmpty()) pendingSceneUploads.remove(key);
-            if (!materialDeferredUploads.isEmpty()) materialDeferredUploads.remove(key);
             if (!gpuDrivenMode()) refinementDirty = true;
-            if (!adoptedCut.isEmpty() && adoptedCut.contains(key)) setActive(key, true);
         }
         residentRevision++;
         activeFingerprintDirty = true;
@@ -4155,14 +4177,25 @@ public final class LodRenderer implements AutoCloseable {
         }
         var emptyPacked = emptyRootKeys.remove(root);
         if (emptyPacked != null && !emptyPacked.isEmpty()) {
+            boolean gpuDriven = gpuDrivenMode();
+            boolean needKey = !gpuDriven || !adoptedCut.isEmpty() || (requeue && !debugEvicted.isEmpty());
             for (var it = emptyPacked.iterator(); it.hasNext(); ) {
                 long pk = it.nextLong();
                 if (emptyResidents.removePacked(pk) == 0) continue;
-                LodNodeKey key = LodNodeKey.unpack(pk);
-                afterEmptyRemoved(key);
-                if (requeue && !debugEvicted.contains(key)) {
-                    byte ef = input.emptyMap().getPacked(pk);
-                    if (ef != 0) putEmptyPacked(pk, ef);
+                if (needKey) {
+                    LodNodeKey key = LodNodeKey.unpack(pk);
+                    afterEmptyRemoved(key);
+                    if (requeue && !debugEvicted.contains(key)) {
+                        byte ef = input.emptyMap().getPacked(pk);
+                        if (ef != 0) putEmptyPacked(pk, ef);
+                    }
+                } else {
+                    residentRevision++;
+                    activeFingerprintDirty = true;
+                    if (requeue) {
+                        byte ef = input.emptyMap().getPacked(pk);
+                        if (ef != 0) putEmptyPacked(pk, ef);
+                    }
                 }
             }
         }
@@ -4321,7 +4354,7 @@ public final class LodRenderer implements AutoCloseable {
         geometryPageBytes = GEOMETRY_MODE.pageBytes;
         geometryPlans.setPageBytes(geometryPageBytes);
         residents.clear();
-        emptyResidents.clear();emptyRootKeys.clear();if(emptyOverflowRootKeys!=null)emptyOverflowRootKeys.clear();emptyOrphanCandidates.clear();
+        emptyResidents.clear();emptyRootKeys.clear();canonicalRoots.clear();if(emptyOverflowRootKeys!=null)emptyOverflowRootKeys.clear();emptyOrphanCandidates.clear();
         residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();descendantMaskChanges.clear();cpuReadyCoverage.clear();
         refinementService.clear();refinementStates.clear();geometryTargets=geometryDemandTargets=Set.of();refinementSubmittedReady=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
         refinementSourceRequests=refinementSourceGaps=Set.of();

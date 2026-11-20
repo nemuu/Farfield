@@ -66,7 +66,7 @@ final class BinaryIdMesher {
 
         boolean anySolid = false, anyFluid = false, hasTranslucentSolid = false;
         for (int y = 0; y < side; y++) {
-            if (cancelled != null && cancelled.getAsBoolean()) {
+            if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) {
                 throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
             }
             int yPad = (y + 1) * W, yWin = (y + 1) * P + 1;
@@ -132,9 +132,6 @@ final class BinaryIdMesher {
         if (anyFluid) {
             meshWindowFluid(side, window, flags, dLayerOcc, fColor, fTint, fLayerOcc, fLight, fKeys, fluidType,
                     noise16, noise32, unknownLight, materials, n2, ctx, tintResolver, cancelled);
-        }
-        if (cancelled != null && cancelled.getAsBoolean()) {
-            throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
         }
         return ctx.finish(anyFluid);
     }
@@ -249,12 +246,12 @@ final class BinaryIdMesher {
         for (int f = 0; f < 6; f++) {
             int sm = ctx.faceSliceMask[f];
             if (sm == 0) continue;
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
+            }
             int stepOff = stepOffset(f, W, P);
             long[] rows = ctx.faces[f];
             while (sm != 0) {
-                if (cancelled != null && cancelled.getAsBoolean()) {
-                    throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
-                }
                 int slice = Integer.numberOfTrailingZeros(sm); sm &= sm - 1;
                 int rowBase = slice * side;
                 boolean atInnerBoundary = (f & 1) == 0 ? slice == 0 : slice == side - 1;
@@ -345,7 +342,7 @@ final class BinaryIdMesher {
         final int[] sm = ctx.faceSliceMask;
 
         for (int y = 0; y < side; y++) {
-            if (cancelled != null && cancelled.getAsBoolean()) {
+            if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) {
                 throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
             }
             int yRow = y * side, yWin = (y + 1) * P + 1;
@@ -358,13 +355,15 @@ final class BinaryIdMesher {
                     int at = zWin + x, cell = window[at], id = cell >>> 8, flg = flags[id];
                     int solidOcc = (flg & TerrainRebaker.IdBakeTable.SOLID) != 0 && (flg & TerrainRebaker.IdBakeTable.PROXY) == 0
                             ? (dLayerOcc[id] >>> 8) & 63 : 0;
+                    if (solidOcc == 63) continue;
                     int mat = -1;
                     int selfLayer = fLayerOcc[id] & 3;
                     for (int f = 0; f < 6; f++) {
                         if ((solidOcc & (1 << f)) != 0) continue;
+                        int stepOff = stepOffset(f, W, P);
                         int nx = x + stepX(f), ny = y + stepY(f), nz = z + stepZ(f);
                         int nbId = -1, nbF = 0, nbLo = 0;
-                        if (nx < 0 || nx >= side || ny < 0 || ny >= side || nz < 0 || nz >= side) {
+                        if ((nx | ny | nz) < 0 || nx >= side || ny >= side || nz >= side) {
                             if (fluidSeams) {
                                 if (f != 3) continue;
                                 int uc = window[at + P];
@@ -373,9 +372,10 @@ final class BinaryIdMesher {
                                 }
                             }
                         } else {
-                            int nb = window[at + stepOffset(f, W, P)];
+                            int nb = window[at + stepOff];
                             if (nb != UNKNOWN) {
                                 nbId = nb >>> 8;
+                                if (nbId == id && (((fLayerOcc[id] >>> 8) & (1 << (f ^ 1))) != 0 || selfLayer == 2)) continue;
                                 nbF = flags[nbId];
                                 if ((nbF & TerrainRebaker.IdBakeTable.SOLID) != 0 && (nbF & TerrainRebaker.IdBakeTable.PROXY) == 0
                                         && (((dLayerOcc[nbId] >>> 8) & (1 << (f ^ 1))) != 0)) continue;
@@ -414,12 +414,12 @@ final class BinaryIdMesher {
         for (int f = 0; f < 6; f++) {
             int activeSlices = sm[f];
             if (activeSlices == 0) continue;
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
+            }
             int stepOff = stepOffset(f, W, P);
             long[] rows = faces[f];
             while (activeSlices != 0) {
-                if (cancelled != null && cancelled.getAsBoolean()) {
-                    throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
-                }
                 int slice = Integer.numberOfTrailingZeros(activeSlices); activeSlices &= activeSlices - 1;
                 int rowBase = slice * side, vMask = 0;
                 for (int v = 0; v < side; v++) {
@@ -539,7 +539,6 @@ final class BinaryIdMesher {
         }
         if (tintedCount > 0) TerrainRebaker.ID_COARSE_TINTED.add(tintedCount);
         if (missingCount > 0) TerrainRebaker.ID_COARSE_MISSING.add(missingCount);
-        if (cancelled != null && cancelled.getAsBoolean()) return null;
         var mesh = ctx.finish(fluidCells != null);
         return new TerrainRebaker.CoarseMeshResult(mesh, exposed ? 1.733f * (cellSize - 1) : 0f, false);
     }
@@ -556,7 +555,7 @@ final class BinaryIdMesher {
         boolean hasTranslucentSolid = false, anySolid = false;
 
         for (int y = 0; y < 16; y++) {
-            if (cancelled != null && cancelled.getAsBoolean()) return -1;
+            if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) return -1;
             int yGrid = y << 8, yPad = (y + 1) * W;
             for (int z = 0; z < 16; z++) {
                 int zGrid = yGrid | (z << 4), padRow = yPad + z + 1;
@@ -619,10 +618,10 @@ final class BinaryIdMesher {
         for (int f = 0; f < 6; f++) {
             int sm = ctx.faceSliceMask[f];
             if (sm == 0) continue;
+            if (cancelled != null && cancelled.getAsBoolean()) return -1;
             long[] rows = ctx.faces[f];
             IdNode aroundFace = around != null ? around[f] : null;
             while (sm != 0) {
-                if (cancelled != null && cancelled.getAsBoolean()) return -1;
                 int slice = Integer.numberOfTrailingZeros(sm); sm &= sm - 1;
                 int rowBase = slice * 16, vMask = 0;
                 boolean boundary = (f & 1) == 0 ? slice == 0 : slice == 15;
@@ -729,7 +728,7 @@ final class BinaryIdMesher {
         int missingCount = 0, tintedCount = 0;
         boolean anyFluid = false;
         for (int y = 0; y < 16; y++) {
-            if (cancelled != null && cancelled.getAsBoolean()) return -1;
+            if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) return -1;
             int yGrid = y << 8, yPad = (y + 1) * W;
             for (int z = 0; z < 16; z++) {
                 int zGrid = yGrid | (z << 4), padRow = yPad + z + 1;
@@ -761,7 +760,7 @@ final class BinaryIdMesher {
         final IdNode aboveFluid = fluidAround != null ? fluidAround[3] : null;
 
         for (int y = 0; y < 16; y++) {
-            if (cancelled != null && cancelled.getAsBoolean()) return -1;
+            if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) return -1;
             int yRow = y * 16;
             for (int z = 0; z < 16; z++) {
                 long fl = fluidRows[yRow + z];
@@ -769,29 +768,6 @@ final class BinaryIdMesher {
                 while (fl != 0L) {
                     int x = Long.numberOfTrailingZeros(fl); fl &= fl - 1;
                     int i = x | (z << 4) | (y << 8), val = fluidCells[i], id = val >>> 8, flg = flags[id];
-                    int mat, tn;
-                    if ((flg & TerrainRebaker.IdBakeTable.FLUID_TINTED) != 0) {
-                        int biome;
-                        if (TerrainRebaker.ID_FAST_SINGLE_TINT && singleBiome != Integer.MIN_VALUE) biome = singleBiome;
-                        else {
-                            int bx = originX + x * cellSize + halfCell, by = originY + y * cellSize + halfCell, bz = originZ + z * cellSize + halfCell;
-                            int qx = bx >> 2, qy = by >> 2, qz = bz >> 2;
-                            if (qx == lastQx && qy == lastQy && qz == lastQz) biome = lastBiome;
-                            else {
-                                biome = biomes == null ? Integer.MIN_VALUE : biomes.quartBiomeId(bx, by, bz);
-                                if (biome == Integer.MIN_VALUE) return -1;
-                                lastQx = qx; lastQy = qy; lastQz = qz; lastBiome = biome;
-                            }
-                        }
-                        long mt = lookupCoarseTinted(id, biome, true, state, sOff, n, ctx, tintResolver);
-                        mat = (int) (mt >>> 32); tn = (int) mt;
-                        tintedCount++;
-                    } else {
-                        mat = state[sOff + id];
-                        if (mat < 0) state[sOff + id] = mat = ctx.bindMaterial(fKeys[id]);
-                        tn = fTint[id];
-                    }
-                    matPerCell[i] = mat; tintPerCell[i] = tn;
                     int ownSolidOcc = 0;
                     if (solidCells != null) {
                         int sv = solidCells[i];
@@ -799,13 +775,16 @@ final class BinaryIdMesher {
                             int sid = sv >>> 8, sf = flags[sid];
                             if ((sf & TerrainRebaker.IdBakeTable.SOLID) != 0 && (sf & TerrainRebaker.IdBakeTable.PROXY) == 0) {
                                 ownSolidOcc = (sLayerOcc[sid] >>> 8) & 63;
+                                if (ownSolidOcc == 63) continue;
                             }
                         }
                     }
+                    int mat = -1, tn = 0;
                     int selfLayer = fLayerOcc[id] & 3;
                     for (int f = 0; f < 6; f++) {
-                        if (ctx.isEmptyFace(mat, f) || (ownSolidOcc & (1 << f)) != 0) continue;
+                        if ((ownSolidOcc & (1 << f)) != 0) continue;
                         int nx = x + stepX(f), ny = y + stepY(f), nz = z + stepZ(f);
+                        int ofid = -1, off = 0, olo = 0;
                         if ((nx | ny | nz) < 0 || nx >= 16 || ny >= 16 || nz >= 16) {
                             if (fluidSeams) {
                                 if (f != 3) continue;
@@ -815,6 +794,16 @@ final class BinaryIdMesher {
                             }
                         } else {
                             int other = i + coarseStep(f);
+                            int ofv = fluidCells[other];
+                            if (ofv != UNKNOWN && (ofv >>> 8) != EMPTY) {
+                                ofid = ofv >>> 8;
+                                if (ofid == id && (((fLayerOcc[id] >>> 8) & (1 << (f ^ 1))) != 0 || selfLayer == 2)) continue;
+                                off = flags[ofid];
+                                if ((off & TerrainRebaker.IdBakeTable.FLUID) != 0) {
+                                    olo = fLayerOcc[ofid];
+                                    if (((olo >>> 8) & (1 << (f ^ 1))) != 0) continue;
+                                }
+                            }
                             if (solidCells != null) {
                                 int osv = solidCells[other];
                                 if (osv != UNKNOWN && (osv >>> 8) != EMPTY) {
@@ -823,27 +812,44 @@ final class BinaryIdMesher {
                                             && (((sLayerOcc[osid] >>> 8) & (1 << (f ^ 1))) != 0)) continue;
                                 }
                             }
-                            int ofv = fluidCells[other];
-                            if (ofv != UNKNOWN && (ofv >>> 8) != EMPTY) {
-                                int ofid = ofv >>> 8, off = flags[ofid];
-                                if ((off & TerrainRebaker.IdBakeTable.FLUID) != 0) {
-                                    int olo = fLayerOcc[ofid];
-                                    if (((olo >>> 8) & (1 << (f ^ 1))) != 0) continue;
-                                    if (selfLayer == 2 && (olo & 3) == 2) {
-                                        int oMat;
-                                        if ((off & TerrainRebaker.IdBakeTable.FLUID_TINTED) != 0) {
-                                            int nbx = originX + nx * cellSize + halfCell, nby = originY + ny * cellSize + halfCell, nbz = originZ + nz * cellSize + halfCell;
-                                            int nbBiome = biomes == null ? Integer.MIN_VALUE : (TerrainRebaker.ID_FAST_SINGLE_TINT && singleBiome != Integer.MIN_VALUE ? singleBiome : biomes.quartBiomeId(nbx, nby, nbz));
-                                            if (nbBiome == Integer.MIN_VALUE) return -1;
-                                            oMat = (int) (lookupCoarseTinted(ofid, nbBiome, true, state, sOff, n, ctx, tintResolver) >>> 32);
-                                        } else {
-                                            oMat = state[sOff + ofid];
-                                            if (oMat < 0) state[sOff + ofid] = oMat = ctx.bindMaterial(fKeys[ofid]);
-                                        }
-                                        if (mat == oMat && (mat != 0 || (0xff000000 | fColor[id]) == (0xff000000 | fColor[ofid]))) continue;
+                        }
+                        if (mat < 0) {
+                            if ((flg & TerrainRebaker.IdBakeTable.FLUID_TINTED) != 0) {
+                                int biome;
+                                if (TerrainRebaker.ID_FAST_SINGLE_TINT && singleBiome != Integer.MIN_VALUE) biome = singleBiome;
+                                else {
+                                    int bx = originX + x * cellSize + halfCell, by = originY + y * cellSize + halfCell, bz = originZ + z * cellSize + halfCell;
+                                    int qx = bx >> 2, qy = by >> 2, qz = bz >> 2;
+                                    if (qx == lastQx && qy == lastQy && qz == lastQz) biome = lastBiome;
+                                    else {
+                                        biome = biomes == null ? Integer.MIN_VALUE : biomes.quartBiomeId(bx, by, bz);
+                                        if (biome == Integer.MIN_VALUE) return -1;
+                                        lastQx = qx; lastQy = qy; lastQz = qz; lastBiome = biome;
                                     }
                                 }
+                                long mt = lookupCoarseTinted(id, biome, true, state, sOff, n, ctx, tintResolver);
+                                mat = (int) (mt >>> 32); tn = (int) mt;
+                                tintedCount++;
+                            } else {
+                                mat = state[sOff + id];
+                                if (mat < 0) state[sOff + id] = mat = ctx.bindMaterial(fKeys[id]);
+                                tn = fTint[id];
                             }
+                            matPerCell[i] = mat; tintPerCell[i] = tn;
+                        }
+                        if (ctx.isEmptyFace(mat, f)) continue;
+                        if (ofid >= 0 && (off & TerrainRebaker.IdBakeTable.FLUID) != 0 && selfLayer == 2 && (olo & 3) == 2) {
+                            int oMat;
+                            if ((off & TerrainRebaker.IdBakeTable.FLUID_TINTED) != 0) {
+                                int nbx = originX + nx * cellSize + halfCell, nby = originY + ny * cellSize + halfCell, nbz = originZ + nz * cellSize + halfCell;
+                                int nbBiome = biomes == null ? Integer.MIN_VALUE : (TerrainRebaker.ID_FAST_SINGLE_TINT && singleBiome != Integer.MIN_VALUE ? singleBiome : biomes.quartBiomeId(nbx, nby, nbz));
+                                if (nbBiome == Integer.MIN_VALUE) return -1;
+                                oMat = (int) (lookupCoarseTinted(ofid, nbBiome, true, state, sOff, n, ctx, tintResolver) >>> 32);
+                            } else {
+                                oMat = state[sOff + ofid];
+                                if (oMat < 0) state[sOff + ofid] = oMat = ctx.bindMaterial(fKeys[ofid]);
+                            }
+                            if (mat == oMat && (mat != 0 || (0xff000000 | fColor[id]) == (0xff000000 | fColor[ofid]))) continue;
                         }
                         int slice = f / 2 == 0 ? x : (f / 2 == 1 ? y : z);
                         int u = f / 2 == 0 ? y : (f / 2 == 1 ? z : x);
@@ -861,10 +867,10 @@ final class BinaryIdMesher {
         for (int f = 0; f < 6; f++) {
             int activeSlices = sm[f];
             if (activeSlices == 0) continue;
+            if (cancelled != null && cancelled.getAsBoolean()) return -1;
             long[] rows = faces[f];
             IdNode aroundFace = fluidAround != null ? fluidAround[f] : null;
             while (activeSlices != 0) {
-                if (cancelled != null && cancelled.getAsBoolean()) return -1;
                 int slice = Integer.numberOfTrailingZeros(activeSlices); activeSlices &= activeSlices - 1;
                 int rowBase = slice * 16, vMask = 0;
                 boolean boundary = (f & 1) == 0 ? slice == 0 : slice == 15;

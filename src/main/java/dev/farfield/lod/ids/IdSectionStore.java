@@ -670,27 +670,7 @@ public final class IdSectionStore implements AutoCloseable {
 
     private static void copyGroupOctant(Stored stored, int dx, int dy, int dz, int[] out, int[] centreScratch) {
         final int W = GROUP_WINDOW_SIDE, P = W * W;
-        int xOff = 1 + dx * 16, yOff = 1 + dy * 16, zOff = 1 + dz * 16;
-        IdNode node = stored.node();
-        if (node.uniformValue()) {
-            int uniformCell = node.uniformCell();
-            for (int y = 0; y < 16; y++) {
-                int yBase = (yOff + y) * P + xOff;
-                for (int z = 0; z < 16; z++) {
-                    int row = yBase + (zOff + z) * W;
-                    Arrays.fill(out, row, row + 16, uniformCell);
-                }
-            }
-            return;
-        }
-        node.cellsInto(centreScratch);
-        for (int y = 0; y < 16; y++) {
-            int yBase = (yOff + y) * P + xOff;
-            int srcY = y * 256;
-            for (int z = 0; z < 16; z++) {
-                System.arraycopy(centreScratch, srcY + z * 16, out, yBase + (zOff + z) * W, 16);
-            }
-        }
+        stored.node().cellsIntoWindow(out, 1 + dx * 16, 1 + dy * 16, 1 + dz * 16, W, P);
     }
 
     private static void copyGroupBoundaryLayer(Stored stored, int face, int a, int b, int[] out) {
@@ -938,27 +918,7 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private static void copyCentre(Stored stored, int[] out) {
-        IdNode node = stored.node();
-        if (node.uniformValue()) {
-            int uniformCell = node.uniformCell();
-            for (int y = 0; y < 16; y++) {
-                int yBase = 1 + (y + 1) * 324;
-                for (int z = 0; z < 16; z++) {
-                    int row = yBase + (z + 1) * 18;
-                    Arrays.fill(out, row, row + 16, uniformCell);
-                }
-            }
-            return;
-        }
-        int[] centre = WINDOW_CENTRE.get();
-        node.cellsInto(centre);
-        for (int y = 0; y < 16; y++) {
-            int yBase = 1 + (y + 1) * 324;
-            int srcY = y * 256;
-            for (int z = 0; z < 16; z++) {
-                System.arraycopy(centre, srcY + z * 16, out, yBase + (z + 1) * 18, 16);
-            }
-        }
+        stored.node().cellsIntoWindow(out, 1, 1, 1, 18, 324);
     }
 
     private static void copyNeighbourLayer(Stored stored, int dx, int dy, int dz, int[] out) {

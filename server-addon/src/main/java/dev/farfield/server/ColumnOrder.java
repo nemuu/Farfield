@@ -1,5 +1,7 @@
 package dev.farfield.server;
 
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
 import java.util.*;
 import net.minecraft.world.level.ChunkPos;
 
@@ -15,7 +17,7 @@ final class ColumnOrder {
         // A square-ring point keeps the whole first halo outside the native square when space permits.
         double scale = distance / Math.max(Math.abs(forwardX), Math.abs(forwardZ));
         int firstX = (int) Math.round(forwardX * scale), firstZ = (int) Math.round(forwardZ * scale);
-        var result = new LinkedHashSet<Long>();
+        var result = new LongLinkedOpenHashSet();
         addHalo(result, x, z, radius, firstX, firstZ);
         var centers = new ArrayList<int[]>();
         for (int dz = -radius; dz <= radius; dz += 3)
@@ -26,13 +28,13 @@ final class ColumnOrder {
         return List.copyOf(result);
     }
 
-    private static void addHalo(Set<Long> result, int x, int z, int radius, int cx, int cz) {
+    private static void addHalo(LongSet result, int x, int z, int radius, int cx, int cz) {
         add(result, x, z, radius, cx, cz);
         for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++)
             add(result, x, z, radius, cx + dx, cz + dz);
     }
 
-    private static void add(Set<Long> result, int x, int z, int radius, int dx, int dz) {
+    private static void add(LongSet result, int x, int z, int radius, int dx, int dz) {
         if (Math.abs(dx) <= radius && Math.abs(dz) <= radius) result.add(ChunkPos.pack(x + dx, z + dz));
     }
 

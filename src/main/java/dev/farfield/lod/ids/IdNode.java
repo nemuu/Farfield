@@ -188,37 +188,222 @@ public final class IdNode {
             int st=palette[0];
             if(st==UNKNOWN){Arrays.fill(out,UNKNOWN);return out;}
             int hi=st<<8;
-            if(blockLight==null&&skyLight==null){Arrays.fill(out,hi|cl);return out;}
-            for(int i=0;i<CELLS;i++){
-                int b=blockLight==null?cb:(blockLight[i>>1]>>((i&1)*4))&15;
-                int s=skyLight==null?cs:(skyLight[i>>1]>>((i&1)*4))&15;
-                out[i]=hi|b|(s<<4);
+            byte[] bl=this.blockLight,sl=this.skyLight;
+            if(bl==null&&sl==null){Arrays.fill(out,hi|cl);return out;}
+            if(bl!=null&&sl!=null){
+                for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                    int bb=bl[j]&255,sb=sl[j]&255;
+                    out[i]=hi|(bb&15)|((sb&15)<<4);
+                    out[i+1]=hi|(bb>>>4)|(sb&0xf0);
+                }
+            }else if(bl!=null){
+                int hcs=hi|(cs<<4);
+                for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                    int bb=bl[j]&255;
+                    out[i]=hcs|(bb&15);
+                    out[i+1]=hcs|(bb>>>4);
+                }
+            }else{
+                int hcb=hi|cb;
+                for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                    int sb=sl[j]&255;
+                    out[i]=hcb|((sb&15)<<4);
+                    out[i+1]=hcb|(sb&0xf0);
+                }
             }
             return out;
         }
         int bBits=this.bits,mask=(1<<bBits)-1;long[] pWords=this.packed;int[] pal=this.palette;
-        if(blockLight==null&&skyLight==null){
-            for(int i=0;i<CELLS;i++){
-                long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
-                long v=pWords[word]>>>offset;
-                if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
-                int st=pal[(int)(v&mask)];
-                out[i]=st==UNKNOWN?UNKNOWN:(st<<8)|cl;
+        byte[] bl=this.blockLight,sl=this.skyLight;
+        int palLen=pal.length;
+        int[] spal=new int[palLen];
+        if(bl==null&&sl==null){
+            for(int k=0;k<palLen;k++){int s=pal[k];spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|cl);}
+            if((bBits&(bBits-1))==0){
+                int per=64/bBits;
+                for(int w=0,i=0;w<pWords.length;w++){
+                    long word=pWords[w];
+                    for(int k=0;k<per;k++,i++){
+                        out[i]=spal[(int)(word&mask)];
+                        word>>>=bBits;
+                    }
+                }
+            }else{
+                for(int i=0;i<CELLS;i++){
+                    long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
+                    long v=pWords[word]>>>offset;
+                    if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
+                    out[i]=spal[(int)(v&mask)];
+                }
             }
             return out;
         }
-        byte[] bl=this.blockLight,sl=this.skyLight;
+        int baseLight=(bl==null?cb:0)|(sl==null?(cs<<4):0);
+        boolean anyUnk=false;
+        for(int k=0;k<palLen;k++){
+            int s=pal[k];
+            if(s==UNKNOWN){spal[k]=UNKNOWN;anyUnk=true;}
+            else spal[k]=(s<<8)|baseLight;
+        }
+        if((bBits&(bBits-1))==0&&!anyUnk){
+            int pairs=32/bBits,bBits2=bBits<<1;
+            if(bl!=null&&sl!=null){
+                for(int w=0,j=0,i=0;w<pWords.length;w++){
+                    long word=pWords[w];
+                    for(int p=0;p<pairs;p++,j++,i+=2){
+                        int bb=bl[j]&255,sb=sl[j]&255;
+                        out[i]=spal[(int)(word&mask)]|(bb&15)|((sb&15)<<4);
+                        out[i+1]=spal[(int)((word>>>bBits)&mask)]|(bb>>>4)|(sb&0xf0);
+                        word>>>=bBits2;
+                    }
+                }
+            }else if(bl!=null){
+                for(int w=0,j=0,i=0;w<pWords.length;w++){
+                    long word=pWords[w];
+                    for(int p=0;p<pairs;p++,j++,i+=2){
+                        int bb=bl[j]&255;
+                        out[i]=spal[(int)(word&mask)]|(bb&15);
+                        out[i+1]=spal[(int)((word>>>bBits)&mask)]|(bb>>>4);
+                        word>>>=bBits2;
+                    }
+                }
+            }else{
+                for(int w=0,j=0,i=0;w<pWords.length;w++){
+                    long word=pWords[w];
+                    for(int p=0;p<pairs;p++,j++,i+=2){
+                        int sb=sl[j]&255;
+                        out[i]=spal[(int)(word&mask)]|((sb&15)<<4);
+                        out[i+1]=spal[(int)((word>>>bBits)&mask)]|(sb&0xf0);
+                        word>>>=bBits2;
+                    }
+                }
+            }
+            return out;
+        }
         for(int i=0;i<CELLS;i++){
             long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
             long v=pWords[word]>>>offset;
             if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
-            int st=pal[(int)(v&mask)];
+            int st=spal[(int)(v&mask)];
             if(st==UNKNOWN){out[i]=UNKNOWN;continue;}
-            int b=bl==null?cb:(bl[i>>1]>>((i&1)*4))&15;
-            int s=sl==null?cs:(sl[i>>1]>>((i&1)*4))&15;
-            out[i]=(st<<8)|b|(s<<4);
+            int b=bl==null?0:(bl[i>>1]>>((i&1)*4))&15;
+            int s=sl==null?0:((sl[i>>1]>>((i&1)*4))&15)<<4;
+            out[i]=st|b|s;
         }
         return out;
+    }
+
+    /**
+     * Unpacks all 4096 cells directly into a 3D padded window {@code out} at {@code (xOff, yOff, zOff)} with
+     * Z-stride {@code strideW} and Y-stride {@code strideP}, avoiding intermediate {@code int[4096]} buffers.
+     */
+    public void cellsIntoWindow(int[] out,int xOff,int yOff,int zOff,int strideW,int strideP){
+        if(uniformValue()){
+            int uniformCell=uniformCell();
+            for(int y=0;y<16;y++){
+                int yBase=(yOff+y)*strideP+xOff;
+                for(int z=0;z<16;z++){
+                    int row=yBase+(zOff+z)*strideW;
+                    Arrays.fill(out,row,row+16,uniformCell);
+                }
+            }
+            return;
+        }
+        int cb=constantBlock&15,cs=constantSky&15,cl=cb|(cs<<4);
+        byte[] bl=this.blockLight,sl=this.skyLight;
+        if(bits==0){
+            int st=palette[0];
+            int hi=st<<8;
+            for(int y=0,j=0;y<16;y++){
+                int yBase=(yOff+y)*strideP+xOff;
+                for(int z=0;z<16;z++){
+                    int row=yBase+(zOff+z)*strideW;
+                    for(int x=0;x<16;x+=2,j++){
+                        int b0=bl==null?cb:(bl[j]&15),b1=bl==null?cb:((bl[j]>>>4)&15);
+                        int s0=sl==null?cs:(sl[j]&15),s1=sl==null?cs:((sl[j]>>>4)&15);
+                        out[row+x]=hi|b0|(s0<<4);
+                        out[row+x+1]=hi|b1|(s1<<4);
+                    }
+                }
+            }
+            return;
+        }
+        int bBits=this.bits,mask=(1<<bBits)-1;long[] pWords=this.packed;int[] pal=this.palette;
+        int palLen=pal.length;
+        int[] spal=new int[palLen];
+        if(bl==null&&sl==null){
+            for(int k=0;k<palLen;k++){int s=pal[k];spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|cl);}
+            if((bBits&(bBits-1))==0){
+                int wIdx=0,rem=0;long word=0;
+                for(int y=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        for(int x=0;x<16;x++){
+                            if(rem==0){word=pWords[wIdx++];rem=64/bBits;}
+                            out[row+x]=spal[(int)(word&mask)];
+                            word>>>=bBits;rem--;
+                        }
+                    }
+                }
+            }else{
+                for(int y=0,i=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        for(int x=0;x<16;x++,i++){
+                            long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
+                            long v=pWords[word]>>>offset;
+                            if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
+                            out[row+x]=spal[(int)(v&mask)];
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        int baseLight=(bl==null?cb:0)|(sl==null?(cs<<4):0);
+        boolean anyUnk=false;
+        for(int k=0;k<palLen;k++){
+            int s=pal[k];
+            if(s==UNKNOWN){spal[k]=UNKNOWN;anyUnk=true;}
+            else spal[k]=(s<<8)|baseLight;
+        }
+        if((bBits&(bBits-1))==0&&!anyUnk){
+            int wIdx=0,remPairs=0,bBits2=bBits<<1;long word=0;
+            for(int y=0,j=0;y<16;y++){
+                int yBase=(yOff+y)*strideP+xOff;
+                for(int z=0;z<16;z++){
+                    int row=yBase+(zOff+z)*strideW;
+                    for(int x=0;x<16;x+=2,j++){
+                        if(remPairs==0){word=pWords[wIdx++];remPairs=32/bBits;}
+                        int l0=0,l1=0;
+                        if(bl!=null){int bb=bl[j]&255;l0|=bb&15;l1|=bb>>>4;}
+                        if(sl!=null){int sb=sl[j]&255;l0|=(sb&15)<<4;l1|=sb&0xf0;}
+                        out[row+x]=spal[(int)(word&mask)]|l0;
+                        out[row+x+1]=spal[(int)((word>>>bBits)&mask)]|l1;
+                        word>>>=bBits2;remPairs--;
+                    }
+                }
+            }
+            return;
+        }
+        for(int y=0,i=0;y<16;y++){
+            int yBase=(yOff+y)*strideP+xOff;
+            for(int z=0;z<16;z++){
+                int row=yBase+(zOff+z)*strideW;
+                for(int x=0;x<16;x++,i++){
+                    long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
+                    long v=pWords[word]>>>offset;
+                    if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
+                    int st=spal[(int)(v&mask)];
+                    if(st==UNKNOWN){out[row+x]=UNKNOWN;continue;}
+                    int b=bl==null?0:(bl[i>>1]>>((i&1)*4))&15;
+                    int s=sl==null?0:((sl[i>>1]>>((i&1)*4))&15)<<4;
+                    out[row+x]=st|b|s;
+                }
+            }
+        }
     }
     /** Whether any cell is unknown (no source below it yet). */
     public boolean hasUnknown(){for(int state:palette)if(state==UNKNOWN)return true;return false;}

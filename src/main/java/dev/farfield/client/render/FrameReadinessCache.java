@@ -62,7 +62,7 @@ final class FrameReadinessCache {
         long key = key(chunkX, chunkZ, index + 1);
         // A column's four words (eight halves) almost always share one page.
         if (key == lastKey && lastPage != null) return lastPage[Math.floorMod(offset, 128) >>> 5];
-        int[] page = pages.getAndMoveToLast(key);
+        int[] page = pages.size() < MAX_PAGES ? pages.get(key) : pages.getAndMoveToLast(key);
         if (page == null) {
             page = source.read(chunkX, chunkZ, worldMinSectionY + index * 128);
             pages.putAndMoveToLast(key, page);

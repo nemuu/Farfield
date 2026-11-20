@@ -3,6 +3,9 @@ package dev.farfield.server;
 import dev.farfield.server.generation.GenerationService;
 import dev.farfield.server.generation.SharedRequests;
 import dev.farfield.server.protocol.*;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -422,25 +425,32 @@ public final class ServerStreams {
     }
     private static void retire(Session session){if(session!=null){if(session.coarse!=null)session.coarse.close();for(var pending:session.pending.values()){pending.subscription.close();if(pending.lease!=null)pending.lease.close();if(pending.column!=null)LocalColumnBridge.release(pending.column.data().hash());}session.pending.clear();session.active.values().forEach(t->{t.lease.close();LocalColumnBridge.release(t.column.data().hash());});session.active.clear();session.activeByKey.clear();LocalColumnBridge.unregisterSession(session.nonce);}}
     public void close(){sessions.values().forEach(ServerStreams::retire);sessions.clear();coarse.close();preview.close();dirty.clear();deferred.clear();}
-    private record Change(ServerLevel level,int x,int z){}
+    private record Change(ServerLevel level,int x,int z){
+        @Override
+        public int hashCode() {
+            int h = x * 0x9E3779B9 + z * 0x85EBCA6B;
+            h ^= h >>> 16;
+            return System.identityHashCode(level) ^ h;
+        }
+    }
     private static final class Session {
         final ServerPlayer player;final ServerLevel level;final UUID nonce=UUID.randomUUID();final int radius,requested;final long started;final ByteBudget budget;
         /** In-memory (singleplayer) connection: sendRate's local budget and LOCAL_FRAGMENTS_PER_TICK apply. */
         boolean local;
-        final Map<Long,Long> sent=new HashMap<>(),retry=new HashMap<>();final Set<Long> refresh=new LinkedHashSet<>();long admissions;
+        final Map<Long,Long> sent=new Long2LongOpenHashMap(),retry=new Long2LongOpenHashMap();final Set<Long> refresh=new LinkedHashSet<>();long admissions;
         /** Changed sent columns inside the view distance, refreshed once they leave it (HOLD_NEAR_REFRESH). */
         final HeldRefreshes heldNear=new HeldRefreshes();
-        final Set<Long> known=new HashSet<>();int hintsX,hintsZ;boolean hintsEnabled,hintsComplete;
+        final Set<Long> known=new LongOpenHashSet();int hintsX,hintsZ;boolean hintsEnabled,hintsComplete;
         final DetailSourceRequests detailSources=new DetailSourceRequests();
         final LinkedHashMap<Long,Pending> pending=new LinkedHashMap<>();
         final LinkedHashMap<Long,Transfer> active=new LinkedHashMap<>();final TransferBudget window;final boolean v2;
         /** The same transfers by column; at most one per column, since a transferring column is never eligible. */
-        final Map<Long,Transfer> activeByKey=new HashMap<>();
+        final Map<Long,Transfer> activeByKey=new Long2ObjectOpenHashMap<>();
         final AheadFeed ahead=new AheadFeed();
         final OrderScan missingScan=new OrderScan(),hintedScan=new OrderScan();
         final StreamSettle settle=new StreamSettle(STREAM_SETTLE_TICKS);
         void resetScans(){missingScan.reset();hintedScan.reset();}
-        int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1,sendCursor,sentOrdinary;List<Long> order=List.of();final Set<Long> orderSet=new HashSet<>();CoarseStream coarse;boolean gated,gateable,gateDone;long accepted,readyAccepted=-1;
+        int x=Integer.MIN_VALUE,z=Integer.MIN_VALUE,direction=-1,nativeRadius=-1,sendCursor,sentOrdinary;List<Long> order=List.of();final Set<Long> orderSet=new LongOpenHashSet();CoarseStream coarse;boolean gated,gateable,gateDone;long accepted,readyAccepted=-1;
         Session(ServerPlayer p,int radius,int requested,long tick,int rate,boolean v2,boolean local,int slots,TransferBudget.Pool pool){player=p;level=p.level();this.radius=radius;this.requested=requested;started=tick;budget=new ByteBudget(rate,System.nanoTime());this.v2=v2;this.local=local;window=new TransferBudget(pool,v2?slots:3,TransferBudget.PLAYER_BYTES);}
     }
     private static final class Pending {
