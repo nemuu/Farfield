@@ -40,7 +40,7 @@ public final class WorldDatabase implements AutoCloseable {
      * thread applies the batches to RocksDB in commit order.
      */
     static final boolean WRITE_BEHIND=!"false".equalsIgnoreCase(System.getProperty("farfield.writeBehind"));
-    private static final boolean FAST_META=Boolean.getBoolean("farfield.dbFastMeta");
+    private static final boolean FAST_META=dev.farfield.PipelineOptions.enabledByDefault("farfield.dbFastMeta");
     private static final long WRITE_BEHIND_BYTES=Math.max(16L,Long.getLong("farfield.writeBehindMiB",256L))*1024*1024;
     /**
      * farfield.dbMaxOpenFiles (read per open): RocksDB table-reader handles kept open (-1 keeps every SST open).

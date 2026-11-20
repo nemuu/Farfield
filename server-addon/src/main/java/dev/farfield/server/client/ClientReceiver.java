@@ -45,9 +45,9 @@ public final class ClientReceiver {
      * opened they waited behind the rest of the window for about a minute.
      */
     private static final int READY_TICKS=Math.clamp(Integer.getInteger("farfield.server.viewReadySeconds",10),1,120)*20;
-    private static final boolean VIEW_GATE_OVERLAP=Boolean.getBoolean("farfield.server.viewGateOverlap");
+    private static final boolean VIEW_GATE_OVERLAP=dev.farfield.server.FastDefaults.enabled("farfield.server.viewGateOverlap");
     private static final int OVERLAP_READY_TICKS=Math.clamp(Integer.getInteger("farfield.server.viewReadyOverlapTicks",10),1,200);
-    private static final boolean LOCAL_FAST_STREAM=Boolean.getBoolean("farfield.server.localFastStream");
+    private static final boolean LOCAL_FAST_STREAM=dev.farfield.server.FastDefaults.enabled("farfield.server.localFastStream");
     private static final boolean VIEW_READY_TRACE=Boolean.getBoolean("farfield.server.viewReadyTrace");
     private static final java.lang.reflect.Method OFFER_CORES=optionalMethod("offerCores",RemoteSession.class,int.class,int.class,List.class);
     private static final java.lang.reflect.Method CORE_INTAKE_READY=optionalMethod("coreIntakeReady",RemoteSession.class);

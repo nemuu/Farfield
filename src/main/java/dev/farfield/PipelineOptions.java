@@ -26,29 +26,36 @@ public final class PipelineOptions {
     }
 
     public static final List<Option> OPTIONS = List.of(
-            // Client data pipeline.
-            new Option("farfield.idDirectL0", false, true, "client"),
+            // Client data pipeline defaults.
+            new Option("farfield.idDirectL0", true, true, "client"),
             new Option("farfield.idDirectMesh", true, true, "client"),
-            new Option("farfield.meshGroups", false, true, "client"),
-            new Option("farfield.gpuDriven", false, true, "client"),
-            new Option("farfield.idCoarseOnDemand", false, true, "client"),
-            new Option("farfield.idFactsLite", false, true, "client"),
-            new Option("farfield.idOnlyStorage", false, true, "client"),
-            new Option("farfield.dbFastMeta", false, true, "client"),
+            new Option("farfield.meshGroups", true, true, "client"),
+            new Option("farfield.gpuDriven", true, true, "client"),
+            new Option("farfield.idCoarseOnDemand", true, true, "client"),
+            new Option("farfield.idFactsLite", true, true, "client"),
+            new Option("farfield.idOnlyStorage", true, true, "client"),
+            new Option("farfield.dbFastMeta", true, true, "client"),
             new Option("farfield.idCoarseFast", true, true, "client"),
-            new Option("farfield.sodiumBorrow", false, true, "client"),
+            new Option("farfield.sodiumBorrow", true, true, "client"),
             // Appearance and meshing.
             new Option("farfield.fastAppearance", true, true, "appearance"),
             new Option("farfield.idFastSingleTint", false, false, "appearance"),
             new Option("farfield.fluidSeams", true, true, "appearance"),
             new Option("farfield.emptyFaceCulling", true, true, "appearance"),
             // Integrated server streaming.
-            new Option("farfield.server.localDirect", false, true, "server"),
-            new Option("farfield.server.localFastStream", false, true, "server"),
-            new Option("farfield.server.disableCoarse", false, true, "server"),
+            new Option("farfield.server.localDirect", true, true, "server"),
+            new Option("farfield.server.localFastStream", true, true, "server"),
+            new Option("farfield.server.disableCoarse", true, true, "server"),
             new Option("farfield.server.viewGate", true, true, "server"),
-            new Option("farfield.server.viewGateOverlap", false, true, "server"),
+            new Option("farfield.server.viewGateOverlap", true, true, "server"),
             new Option("farfield.server.fastPreview", true, true, "server"));
+
+    private static final Set<String> LEGACY_OFF = Set.of(
+            "farfield.idDirectL0", "farfield.meshGroups", "farfield.gpuDriven",
+            "farfield.idCoarseOnDemand", "farfield.idFactsLite", "farfield.idOnlyStorage",
+            "farfield.dbFastMeta", "farfield.sodiumBorrow",
+            "farfield.server.localDirect", "farfield.server.localFastStream",
+            "farfield.server.disableCoarse", "farfield.server.viewGateOverlap");
 
     private static final Set<String> JVM_SET = new HashSet<>();
     private static final Map<String, Boolean> APPLIED = new HashMap<>();
@@ -135,9 +142,26 @@ public final class PipelineOptions {
         return result;
     }
 
+    /** True unless explicitly set to "false" via JVM -D flag or saved config (for default-on pipeline switches). */
+    public static boolean enabledByDefault(String property) {
+        apply();
+        String value = System.getProperty(property);
+        return value == null || !"false".equalsIgnoreCase(value.trim());
+    }
+
     public static Map<String, Boolean> recommendedMap() {
         var result = new LinkedHashMap<String, Boolean>();
         for (var option : OPTIONS) result.put(option.property(), fixedByJvm(option) ? active(option) : option.recommended());
+        return result;
+    }
+
+    /** Conservative legacy compatibility preset (world-db-v2 / CPU refinement / non-grouped L0). */
+    public static Map<String, Boolean> legacyMap() {
+        var result = new LinkedHashMap<String, Boolean>();
+        for (var option : OPTIONS) {
+            boolean legacyDefault = option.defaultValue() && !LEGACY_OFF.contains(option.property());
+            result.put(option.property(), fixedByJvm(option) ? active(option) : legacyDefault);
+        }
         return result;
     }
 

@@ -277,11 +277,11 @@ public final class FarFieldSettingsScreen extends Screen {
                 rebuildWidgets();
             }).bounds(x, bottomY, half, 20)
                     .tooltip(Tooltip.create(Component.translatable("farfield.pipeline.preset_fast.hint"))).build());
-            addRenderableWidget(Button.builder(Component.translatable("farfield.pipeline.preset_default"), b -> {
-                draft.putAll(PipelineOptions.defaultsMap());
+            addRenderableWidget(Button.builder(Component.translatable("farfield.pipeline.preset_legacy"), b -> {
+                draft.putAll(PipelineOptions.legacyMap());
                 rebuildWidgets();
             }).bounds(x + half + gap, bottomY, panel - half - gap, 20)
-                    .tooltip(Tooltip.create(Component.translatable("farfield.pipeline.preset_default.hint"))).build());
+                    .tooltip(Tooltip.create(Component.translatable("farfield.pipeline.preset_legacy.hint"))).build());
 
             if (saveOnClose) {
                 addRenderableWidget(Button.builder(Component.translatable("gui.cancel"), b -> minecraft.gui.setScreen(returnScreen))

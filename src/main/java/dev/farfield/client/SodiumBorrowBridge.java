@@ -12,7 +12,7 @@ import java.util.concurrent.locks.LockSupport;
  * <p>Uses LIFO waiter ordering so hot Sodium threads are reused first while remaining Sodium threads
  * stay cold, and per-park {@link WaiterNode} instances for O(1), ABA-free cancellation.
  *
- * <p>Opt-in via {@code -Dfarfield.sodiumBorrow=true} (default {@code false}).
+ * <p>Opt-out via {@code -Dfarfield.sodiumBorrow=false} (default {@code true}).
  */
 public final class SodiumBorrowBridge {
     static { dev.farfield.PipelineOptions.apply(); }
@@ -63,7 +63,7 @@ public final class SodiumBorrowBridge {
         }
     }
 
-    private static volatile boolean borrowEnabled = Boolean.getBoolean("farfield.sodiumBorrow");
+    private static volatile boolean borrowEnabled = dev.farfield.PipelineOptions.enabledByDefault("farfield.sodiumBorrow");
     private static volatile BoundedCpuExecutor pool;
     private static volatile int sodiumBuilderThreads;
     private static volatile WaiterQueue primaryQueue;

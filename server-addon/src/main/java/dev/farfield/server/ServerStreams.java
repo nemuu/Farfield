@@ -26,8 +26,8 @@ public final class ServerStreams {
      * the client draws coarse nodes, so full-resolution columns there only queue up behind the near ones.
      */
     private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
-    private static final boolean DISABLE_COARSE=Boolean.getBoolean("farfield.server.disableCoarse");
-    private static final boolean LOCAL_FAST_STREAM=Boolean.getBoolean("farfield.server.localFastStream");
+    private static final boolean DISABLE_COARSE=dev.farfield.server.FastDefaults.enabled("farfield.server.disableCoarse");
+    private static final boolean LOCAL_FAST_STREAM=dev.farfield.server.FastDefaults.enabled("farfield.server.localFastStream");
     private static final int NATIVE_SLOTS=CoarseStream.FAST?TransferBudget.MAX_SLOTS:TransferBudget.SLOTS,FRAGMENTS_PER_TICK=CoarseStream.FAST?16:4;
     private static final int LOCAL_NATIVE_SLOTS=Math.clamp(Integer.getInteger("farfield.server.localSlots",256),TransferBudget.MAX_SLOTS,1024);
     public static int effectiveNativeSlots(boolean local,boolean v2,boolean localFastStream,boolean localDirect){

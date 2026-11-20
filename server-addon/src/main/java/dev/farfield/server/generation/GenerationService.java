@@ -47,7 +47,7 @@ public final class GenerationService implements AutoCloseable {
      * its fsync'd writes and the stream's cache reads. With 64 ahead jobs its 72-slot queue overflowed: 7.6% of jobs
      * failed with RejectedExecutionException and lost their column. They now run here; only file work stays serial.
      */
-    private static final boolean LOCAL_FAST_STREAM = Boolean.getBoolean("farfield.server.localFastStream");
+    private static final boolean LOCAL_FAST_STREAM = dev.farfield.server.FastDefaults.enabled("farfield.server.localFastStream");
     private final ThreadPoolExecutor encoders=encodeExecutor();
     private static ThreadPoolExecutor encodeExecutor(){
         int defaultWorkers=LOCAL_FAST_STREAM&&LocalColumnBridge.ENABLED

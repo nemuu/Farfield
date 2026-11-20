@@ -449,8 +449,35 @@ tasks.withType(JavaCompile).configureEach {
 
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
-    // Unit tests check exact vanilla appearance; the default fast appearance is covered separately.
+}
+
+tasks.named('test') {
+    // Legacy baseline suite: unit tests check exact vanilla appearance and legacy pipeline defaults unless testing the default pipeline stack directly.
     systemProperty 'farfield.fastAppearance', 'false'
+    systemProperty 'farfield.idDirectL0', 'false'
+    systemProperty 'farfield.idOnlyStorage', 'false'
+    systemProperty 'farfield.meshGroups', 'false'
+    systemProperty 'farfield.gpuDriven', 'false'
+    systemProperty 'farfield.idCoarseOnDemand', 'false'
+    systemProperty 'farfield.idFactsLite', 'false'
+    systemProperty 'farfield.dbFastMeta', 'false'
+    exclude '**/PipelineOptionsTest.class'
+    exclude '**/DefaultPipelineStackTest.class'
+    finalizedBy 'defaultStackTest'
+}
+
+tasks.register('defaultStackTest', Test) {
+    description = 'Runs PipelineOptions and default P0-P6 pipeline stack verification with zero -Dfarfield.* overrides.'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    include '**/PipelineOptionsTest.class'
+    include '**/DefaultPipelineStackTest.class'
+    shouldRunAfter tasks.named('test')
+}
+
+tasks.named('check') {
+    dependsOn 'defaultStackTest'
 }
 
 def smokeReport = layout.projectDirectory.file('run-smoke/smoke-result.json').asFile

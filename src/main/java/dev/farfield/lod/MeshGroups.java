@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.TreeSet;
 
 /**
- * farfield.meshGroups (default off): level-0 leaves are meshed and drawn in 32³ groups, the
+ * farfield.meshGroups (default on): level-0 leaves are meshed and drawn in 32³ groups, the
  * eight children of one level-1 node, like Voxy's sections. Storage, selection and traversal stay per 16³ leaf: the
  * group's owner (the octant-0 child) carries the whole group's mesh and a doubled culling box, and its seven siblings
  * are published ready with no geometry. Greedy merging then crosses the inner 16-block boundaries (about 20% fewer
@@ -14,7 +14,7 @@ import java.util.TreeSet;
  */
 public final class MeshGroups {
     static { dev.farfield.PipelineOptions.apply(); }
-    public static final boolean ENABLED=Boolean.getBoolean("farfield.meshGroups");
+    public static final boolean ENABLED=dev.farfield.PipelineOptions.enabledByDefault("farfield.meshGroups");
     private MeshGroups(){}
 
     /** Whether this key's geometry belongs to a group (every level-0 key while enabled). */

@@ -2565,16 +2565,16 @@ final class TerrainCache {
      * Leaf commits stop touching ancestors.
      */
     static final boolean ID_COARSE_DIRECT=ID_COARSE&&defaultOn("farfield.idCoarseDirect");
-    /** farfield.idCoarseOnDemand (opt-in): with gpuDriven + idDirectL0 + idCoarseDirect, skip eager coarse brick builds and HierarchyStorage coarse writes; advertise complete ancestors from IdWorld and mesh requested coarse nodes on demand. */
-    static final boolean ID_COARSE_ON_DEMAND=Boolean.getBoolean("farfield.idCoarseOnDemand");
+    /** farfield.idCoarseOnDemand (default on): with gpuDriven + idDirectL0 + idCoarseDirect, skip eager coarse brick builds and HierarchyStorage coarse writes; advertise complete ancestors from IdWorld and mesh requested coarse nodes on demand. */
+    static final boolean ID_COARSE_ON_DEMAND=dev.farfield.PipelineOptions.enabledByDefault("farfield.idCoarseOnDemand");
     private static boolean idCoarseOnDemandMode(){
         return ID_COARSE_ON_DEMAND&&ID_COARSE_DIRECT&&dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.client.ExecutionDefaults.GPU_DRIVEN;
     }
     private boolean idCoarseOnDemandActive(Session current){
         return idCoarseOnDemandMode()&&renderer.gpuDrivenMode()&&current!=null&&current.idWorld!=null;
     }
-    /** farfield.idFactsLite (opt-in): skip CoreSourceCodec Zstd payload encoding and ancestor RocksDB nodeStamps on new sections. */
-    static final boolean ID_FACTS_LITE=Boolean.getBoolean("farfield.idFactsLite");
+    /** farfield.idFactsLite (default on): skip CoreSourceCodec Zstd payload encoding and ancestor RocksDB nodeStamps on new sections. */
+    static final boolean ID_FACTS_LITE=dev.farfield.PipelineOptions.enabledByDefault("farfield.idFactsLite");
     private boolean idFactsLiteActive(Session current){return ID_FACTS_LITE&&idCoarseOnDemandActive(current);}
     private static final boolean FORCE_GEOMETRY_CACHE=Boolean.getBoolean("farfield.forceGeometryCache");
     private boolean idWarmManaged(Session current){return current!=null&&dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()&&dev.farfield.lod.ids.IdSource.DIRECT_L0&&idCoarseOnDemandActive(current);}

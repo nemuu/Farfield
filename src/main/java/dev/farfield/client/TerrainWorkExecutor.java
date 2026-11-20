@@ -27,7 +27,7 @@ public final class TerrainWorkExecutor {
      * The renderer's byte lease still bounds expansion memory.
      */
     public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
-    private static final int DEFAULT_MESH_WORKERS=Boolean.getBoolean("farfield.sodiumBorrow")?Math.clamp(WORKERS/2,3,5):3;
+    private static final int DEFAULT_MESH_WORKERS=dev.farfield.PipelineOptions.enabledByDefault("farfield.sodiumBorrow")?Math.clamp(WORKERS/2,3,5):3;
     private static final int ENCODE_WORKERS=Math.clamp(Integer.getInteger("farfield.encodeWorkers",Math.clamp(WORKERS/3,2,4)),1,WORKERS);
     private static final int ENCODE_CAPACITY=Math.max(32,ENCODE_IN_FLIGHT*4);
     private static final int ENCODE_URGENT_RESERVE=Math.min(32,Math.max(8,ENCODE_CAPACITY/8));

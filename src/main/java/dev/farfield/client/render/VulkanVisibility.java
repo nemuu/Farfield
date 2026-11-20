@@ -78,7 +78,7 @@ final class VulkanVisibility implements AutoCloseable {
     private static String byLevel(Collection<LodNodeKey> keys){int[] n=new int[8];for(var k:keys)if(k.level()>=0&&k.level()<8)n[k.level()]++;return Arrays.toString(n);}
     private final TableImage image=new TableImage();
     /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
-    private static int knownStep(){return Integer.getInteger("farfield.knownStep",dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?0:(Boolean.getBoolean("farfield.server.localFastStream")?4096:512));}
+    private static int knownStep(){return Integer.getInteger("farfield.knownStep",dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?0:(dev.farfield.PipelineOptions.enabledByDefault("farfield.server.localFastStream")?4096:512));}
     /** A larger disk-membership gap is a catch-up (join, teleport, cache reopen) and is applied at once. */
     private static final int KNOWN_CATCH_UP=8192;
     private boolean knownLagging;

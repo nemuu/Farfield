@@ -81,8 +81,8 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
     private final LinkedHashMap<LodNodeKey,StoredSource> coreCache=new LinkedHashMap<>(128,.75f,true);
     private final LongBitSetMap coreColumnBits=new LongBitSetMap();
-    public static boolean idOnlyStorage(){return Boolean.getBoolean("farfield.idOnlyStorage");}
-    private static boolean idSourceEnabled(){return dev.farfield.lod.ids.IdSource.ENABLED||Boolean.getBoolean("farfield.idDirectL0")||Boolean.getBoolean("farfield.idSource");}
+    public static boolean idOnlyStorage(){return dev.farfield.PipelineOptions.enabledByDefault("farfield.idOnlyStorage");}
+    private static boolean idSourceEnabled(){return dev.farfield.lod.ids.IdSource.ENABLED||dev.farfield.PipelineOptions.enabledByDefault("farfield.idDirectL0")||Boolean.getBoolean("farfield.idSource");}
     /**
      * farfield.factsHashMemo (default off): a paged record is immutable for its revision and its pages are verified by
      * their own hashes, so a (key, revision) that already matched its stored content hash is not re-serialized and

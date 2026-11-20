@@ -76,11 +76,11 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
                     applyPipelinePresetInSodium(PipelineOptions.recommendedMap());
                     Minecraft.getInstance().gui.setScreen(parent);
                 }));
-        pipeline.addOption(builder.createExternalButtonOption(optionId("pipeline_preset_default"))
-                .setName(Component.translatable("farfield.pipeline.preset_default"))
-                .setTooltip(Component.translatable("farfield.pipeline.preset_default.hint"))
+        pipeline.addOption(builder.createExternalButtonOption(optionId("pipeline_preset_legacy"))
+                .setName(Component.translatable("farfield.pipeline.preset_legacy"))
+                .setTooltip(Component.translatable("farfield.pipeline.preset_legacy.hint"))
                 .setScreenConsumer(parent -> {
-                    applyPipelinePresetInSodium(PipelineOptions.defaultsMap());
+                    applyPipelinePresetInSodium(PipelineOptions.legacyMap());
                     Minecraft.getInstance().gui.setScreen(parent);
                 }));
         for (var opt : PipelineOptions.OPTIONS) {

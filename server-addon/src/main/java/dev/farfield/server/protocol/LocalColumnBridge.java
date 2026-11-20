@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * and transfers so remote/multiplayer sessions keep the wire codec path unchanged.
  */
 public final class LocalColumnBridge {
-    public static final boolean ENABLED = Boolean.getBoolean("farfield.server.localDirect");
+    public static final boolean ENABLED = dev.farfield.server.FastDefaults.enabled("farfield.server.localDirect");
     private static final String TOKEN_PREFIX = "ff010c0a0000000000000000000000000000000000000000";
     private static final byte[] PLACEHOLDER_BYTES = {1};
     private static final AtomicLong NEXT_ID = new AtomicLong();

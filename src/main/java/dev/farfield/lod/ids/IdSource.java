@@ -1,8 +1,8 @@
 package dev.farfield.lod.ids;
 
 /**
- * The ID section store as the source of terrain content (farfield.idSource, default off), and direct
- * L0 mode (farfield.idDirectL0, default off).
+ * The ID section store as the source of terrain content (farfield.idSource, default off unless DIRECT_L0),
+ * and direct L0 mode (farfield.idDirectL0, default on).
  * <p>
  * Facts keep their metadata (revisions, content hashes, node stamps, air proofs, core counts), which scheduling,
  * derived-record staleness and recovery read, but no longer the core payload: each core record is a one-byte marker that
@@ -13,7 +13,7 @@ package dev.farfield.lod.ids;
 public final class IdSource {
     static { dev.farfield.PipelineOptions.apply(); }
     private IdSource(){}
-    public static final boolean DIRECT_L0=Boolean.getBoolean("farfield.idDirectL0");
+    public static final boolean DIRECT_L0=dev.farfield.PipelineOptions.enabledByDefault("farfield.idDirectL0");
     public static final boolean ENABLED=Boolean.getBoolean("farfield.idSource")||DIRECT_L0;
     /** The payload marker written in place of a core record. */
     public static final byte[] MARKER={0x49};
