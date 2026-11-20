@@ -983,12 +983,14 @@ public final class IdWorld {
                     for(int y=0;y<8;y++){
                         int pyOff=(oy+y)*256,lBase=y<<6;boolean yDiff=false;
                         for(int z=0;z<8;z++){
-                            int pRow=(oz+z)*16+pyOff+ox,lzBase=lBase|(z<<3),rMinX=16,rMaxX=-1;
+                            int pRow=(oz+z)*16+pyOff+ox,lzBase=lBase|(z<<3),diffMask=0;
                             for(int x=0;x<8;x++){
-                                int at=pRow+x,v=l1[lzBase|x];
-                                if(parent[at]!=v){parent[at]=v;if(rMaxX<0)rMinX=ox+x;rMaxX=ox+x;}
+                                int v=l1[lzBase+x];
+                                if(parent[pRow+x]!=v){parent[pRow+x]=v;diffMask|=1<<x;}
                             }
-                            if(rMaxX>=0){
+                            if(diffMask!=0){
+                                int rMinX=ox+Integer.numberOfTrailingZeros(diffMask);
+                                int rMaxX=ox+(31-Integer.numberOfLeadingZeros(diffMask));
                                 if(rMinX<cMinX)cMinX=rMinX;if(rMaxX>cMaxX)cMaxX=rMaxX;
                                 int pz=oz+z;if(pz<cMinZ)cMinZ=pz;if(pz>cMaxZ)cMaxZ=pz;
                                 yDiff=true;
@@ -1154,7 +1156,10 @@ public final class IdWorld {
         }
     }
 
-    private static final long HASH_K0=0x9E3779B97F4A7C15L,HASH_K1=0xBF58476D1CE4E5B9L,HASH_K2=0x94D049BB133111EBL,HASH_K3=0xD6E8FEB86659FD93L;
+    public static final long HASH_K0=0x9E3779B97F4A7C15L,HASH_K1=0xBF58476D1CE4E5B9L,HASH_K2=0x94D049BB133111EBL,HASH_K3=0xD6E8FEB86659FD93L;
+    public static long finalizeEntryHash(long h0,long h1,long h2,long h3){
+        return finalizeHash(h0,h1,h2,h3)|1L;
+    }
     private static long finalizeHash(long h0,long h1,long h2,long h3){
         long h=h0^Long.rotateLeft(h1,13)^Long.rotateLeft(h2,29)^Long.rotateLeft(h3,47);
         h^=h>>>31;h*=HASH_K1;h^=h>>>29;
@@ -1424,6 +1429,24 @@ public final class IdWorld {
             if((c0<0||c0==first)&&(c1<0||c1==first)&&(c2<0||c2==first)&&(c3<0||c3==first)
                     &&(c4<0||c4==first)&&(c5<0||c5==first)&&(c6<0||c6==first)&&(c7<0||c7==first)){
                 return (first<<8)|knownLight;
+            }
+            // Fast 2-state register-only majority + upper-half tie-break (covers >95% of multi-state 2x2x2 cells).
+            int second=(c0>=0&&c0!=first)?c0:(c1>=0&&c1!=first)?c1:(c2>=0&&c2!=first)?c2:(c3>=0&&c3!=first)?c3
+                    :(c4>=0&&c4!=first)?c4:(c5>=0&&c5!=first)?c5:(c6>=0&&c6!=first)?c6:c7;
+            if((c0<0||c0==first||c0==second)&&(c1<0||c1==first||c1==second)&&(c2<0||c2==first||c2==second)&&(c3<0||c3==first||c3==second)
+                    &&(c4<0||c4==first||c4==second)&&(c5<0||c5==first||c5==second)&&(c6<0||c6==first||c6==second)&&(c7<0||c7==first||c7==second)){
+                int cntA=(c0==first?1:0)+(c1==first?1:0)+(c2==first?1:0)+(c3==first?1:0)
+                        +(c4==first?1:0)+(c5==first?1:0)+(c6==first?1:0)+(c7==first?1:0);
+                int cntB=(c0==second?1:0)+(c1==second?1:0)+(c2==second?1:0)+(c3==second?1:0)
+                        +(c4==second?1:0)+(c5==second?1:0)+(c6==second?1:0)+(c7==second?1:0);
+                if(cntA>cntB)return (first<<8)|knownLight;
+                if(cntB>cntA)return (second<<8)|knownLight;
+                boolean topA=c4==first||c5==first||c6==first||c7==first;
+                boolean topB=c4==second||c5==second||c6==second||c7==second;
+                if(topA!=topB)return ((topA?first:second)<<8)|knownLight;
+                if(!topA)return (first<<8)|knownLight;
+                int winner=c4==first?first:(c4==second?second:(c5==first?first:(c5==second?second:(c6==first?first:second))));
+                return (winner<<8)|knownLight;
             }
             int[] raw=rep.raw;
             raw[0]=c0;raw[1]=c1;raw[2]=c2;raw[3]=c3;raw[4]=c4;raw[5]=c5;raw[6]=c6;raw[7]=c7;

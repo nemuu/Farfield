@@ -69,8 +69,21 @@ public final class NativeCaptureBuffer {
         if(pk!=LodNodeKey.UNPACKED)clean.remove(pk);
         else if(unpackedClean!=null)unpackedClean.remove(key);
     }
+    /** Batched direct offer: acquires the buffer lock and clock once per column instead of per section. */
+    public synchronized boolean offerBatch(List<NativeSectionSnapshot> cores){
+        if(retiring)throw new IllegalStateException("Retired native intake");
+        if(cores.isEmpty())return true;
+        long now=clock.getAsLong();
+        for(int i=0,n=cores.size();i<n;i++){
+            if(offerUnlocked(cores.get(i),now)==Offer.FULL)return false;
+        }
+        return true;
+    }
     public synchronized Offer offer(NativeSectionSnapshot core){
         if(retiring)throw new IllegalStateException("Retired native intake");
+        return offerUnlocked(core,clock.getAsLong());
+    }
+    private Offer offerUnlocked(NativeSectionSnapshot core,long now){
         var coreKey=core.key();long corePk=coreKey.packed();
         var old=getEntry(coreKey,corePk);
         if(old!=null&&old.valid&&old.owned.core.same(core)){reused++;return Offer.UNCHANGED;}
@@ -105,7 +118,7 @@ public final class NativeCaptureBuffer {
         removeClean(coreKey,corePk);
         var next=new Entry(coreKey,new Owned(core));putEntry(coreKey,corePk,next);
         if(old!=null){next.flight=old.flight;next.firstDirty=old.firstDirty;old.owned.release();}
-        accepted++;long now=clock.getAsLong();
+        accepted++;
         if(direct){
             if(!isDirty(coreKey,corePk))next.firstDirty=now;
             next.changedAt=now;next.revision=++version;addDirty(coreKey,corePk);return Offer.ACCEPTED;

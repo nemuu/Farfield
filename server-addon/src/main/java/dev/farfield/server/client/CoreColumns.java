@@ -16,6 +16,7 @@ final class CoreColumns {
     private static final CapturedNeighborhood.BlockSection AIR_BLOCKS=new CapturedNeighborhood.BlockSection(0,AIR,new long[0],null);
     private static final CapturedNeighborhood.BlockSection CAVE_AIR_BLOCKS=new CapturedNeighborhood.BlockSection(0,new String[]{"minecraft:cave_air"},new long[0],null);
     private static final CapturedNeighborhood.BlockSection VOID_AIR_BLOCKS=new CapturedNeighborhood.BlockSection(0,new String[]{"minecraft:void_air"},new long[0],null);
+    private static final java.util.concurrent.ConcurrentHashMap<String,CapturedNeighborhood.BlockSection> UNIFORM_BLOCK_CACHE=new java.util.concurrent.ConcurrentHashMap<>();
     private static final CapturedNeighborhood.LightSection[] CONST_LIGHTS=new CapturedNeighborhood.LightSection[16];
     static{for(int i=0;i<16;i++)CONST_LIGHTS[i]=CapturedNeighborhood.LightSection.constant(i);}
     private CoreColumns(){}
@@ -29,7 +30,7 @@ final class CoreColumns {
             if(section==null)blocks=AIR_BLOCKS;
             else{
                 String uniformState=section.uniformState();
-                blocks=uniformState!=null?uniformBlocks(uniformState):new CapturedNeighborhood.BlockSection(section.blockBits(),section.states(),section.blockData(),null);
+                blocks=uniformState!=null?uniformBlocks(uniformState):CapturedNeighborhood.BlockSection.trusted(section.blockBits(),section.statesShared(),section.blockDataShared());
             }
             CapturedNeighborhood.LightSection blockLight=section==null||!section.hasBlockLight()?CONST_LIGHTS[0]:lightLayer(section,false);
             CapturedNeighborhood.LightSection skyLight;
@@ -61,12 +62,16 @@ final class CoreColumns {
         if("minecraft:air".equals(state))return AIR_BLOCKS;
         if("minecraft:cave_air".equals(state))return CAVE_AIR_BLOCKS;
         if("minecraft:void_air".equals(state))return VOID_AIR_BLOCKS;
-        return new CapturedNeighborhood.BlockSection(0,new String[]{state},new long[0],null);
+        var cached=UNIFORM_BLOCK_CACHE.get(state);
+        if(cached!=null)return cached;
+        var created=CapturedNeighborhood.BlockSection.trusted(0,new String[]{state},new long[0]);
+        if(UNIFORM_BLOCK_CACHE.size()<256)UNIFORM_BLOCK_CACHE.putIfAbsent(state,created);
+        return created;
     }
     private static CapturedNeighborhood.LightSection lightLayer(NativeColumn.Section section,boolean sky){
         int constant=section.uniformLightValue(sky);
         if(constant>=0)return CONST_LIGHTS[constant];
-        return CapturedNeighborhood.LightSection.layer(sky?section.skyLight():section.blockLight());
+        return CapturedNeighborhood.LightSection.trustedLayer(sky?section.skyLightShared():section.blockLightShared());
     }
     private static CapturedNeighborhood.LightSection missingSky(NativeColumn column,int sectionY){
         var plane=new byte[128];int first=-1;boolean uniform=true;int y=sectionY*16;

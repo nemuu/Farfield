@@ -32,15 +32,20 @@ public final class IdNode {
     /** Packs 4096 cell values ({@code state << 8 | light}, or UNKNOWN). */
     public static IdNode of(int[] cells){
         if(cells.length!=CELLS)throw new IllegalArgumentException("An ID node has 4096 cells");
-        int first=cells[0];boolean uniform=true;
-        for(int i=1;i<CELLS;i++)if(cells[i]!=first){uniform=false;break;}
-        if(uniform)return uniform(first);
+        int first=cells[0];
+        // Quick probe before full scan: avoids an extra 4096-element pass on non-uniform nodes.
+        if(cells[CELLS-1]==first&&cells[CELLS/2]==first&&cells[1]==first){
+            boolean uniform=true;
+            for(int i=1;i<CELLS;i++)if(cells[i]!=first){uniform=false;break;}
+            if(uniform)return uniform(first);
+        }
         // States: first-use palette; UNKNOWN keeps its own palette entry and reads back as UNKNOWN.
         var s=PACK_SCRATCH.get();
         int[] palette=new int[16];int size=0;int[] index=s.index; // every entry is written below
         // Open-addressed state -> palette index (at most 4096 states, so 8192 slots never fill).
         int[] slotKeys=s.slotKeys,slotValues=s.slotValues,used=s.used;
         int lastValue=Integer.MIN_VALUE,lastIndex=-1;
+        int prevValue=Integer.MIN_VALUE,prevIndex=-1;
         int firstLight=first==UNKNOWN?0:(first&255),lightDiff=0;
         for(int i=0;i<CELLS;i++){
             int v=cells[i];
@@ -53,19 +58,27 @@ public final class IdNode {
                 lightDiff|=(v&255)^firstLight;
             }
             if(state!=lastValue){
-                int slot=(state*0x9E3779B1>>>19)&(SLOTS-1);
-                while(slotKeys[slot]!=Integer.MIN_VALUE&&slotKeys[slot]!=state)slot=(slot+1)&(SLOTS-1);
-                int found;
-                if(slotKeys[slot]==state)found=slotValues[slot];
-                else{
-                    if(size==palette.length)palette=Arrays.copyOf(palette,size*2);
-                    palette[size]=state;used[size]=slot;found=size++;slotKeys[slot]=state;slotValues[slot]=found;
+                if(state==prevValue){
+                    int tv=lastValue,ti=lastIndex;
+                    lastValue=prevValue;lastIndex=prevIndex;
+                    prevValue=tv;prevIndex=ti;
+                }else{
+                    int slot=(state*0x9E3779B1>>>19)&(SLOTS-1);
+                    while(slotKeys[slot]!=Integer.MIN_VALUE&&slotKeys[slot]!=state)slot=(slot+1)&(SLOTS-1);
+                    int found;
+                    if(slotKeys[slot]==state)found=slotValues[slot];
+                    else{
+                        if(size==palette.length)palette=Arrays.copyOf(palette,size*2);
+                        palette[size]=state;used[size]=slot;found=size++;slotKeys[slot]=state;slotValues[slot]=found;
+                    }
+                    prevValue=lastValue;prevIndex=lastIndex;
+                    lastValue=state;lastIndex=found;
                 }
-                lastValue=state;lastIndex=found;
             }
             index[i]=lastIndex;
         }
         for(int u=0;u<size;u++)slotKeys[used[u]]=Integer.MIN_VALUE;
+        if(size==1&&lightDiff==0)return uniform(first);
         boolean blockSame=(lightDiff&15)==0,skySame=(lightDiff&0xF0)==0;
         int firstBlock=firstLight&15,firstSky=firstLight>>>4;
         int bits=size<=1?0:32-Integer.numberOfLeadingZeros(size-1);
@@ -190,6 +203,11 @@ public final class IdNode {
 
     public int state(int i){
         int p=bits==0?0:paletteIndex(i);return palette[p];
+    }
+    /** True when the node's local palette contains {@code state} (O(palette.length), no unpacking). */
+    public boolean paletteContains(int state){
+        for(int s:palette)if(s==state)return true;
+        return false;
     }
     private int paletteIndex(int i){
         long at=(long)i*bits;int word=(int)(at>>>6),offset=(int)(at&63);
@@ -385,7 +403,32 @@ public final class IdNode {
         int[] spal=new int[palLen];
         if(bl==null&&sl==null){
             for(int k=0;k<palLen;k++){int s=pal[k];spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|cl);}
-            if((bBits&(bBits-1))==0){
+            if(bBits==4){
+                int wIdx=0;
+                for(int y=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        long word=pWords[wIdx++];
+                        out[row]=spal[(int)(word&15)];
+                        out[row+1]=spal[(int)((word>>>4)&15)];
+                        out[row+2]=spal[(int)((word>>>8)&15)];
+                        out[row+3]=spal[(int)((word>>>12)&15)];
+                        out[row+4]=spal[(int)((word>>>16)&15)];
+                        out[row+5]=spal[(int)((word>>>20)&15)];
+                        out[row+6]=spal[(int)((word>>>24)&15)];
+                        out[row+7]=spal[(int)((word>>>28)&15)];
+                        out[row+8]=spal[(int)((word>>>32)&15)];
+                        out[row+9]=spal[(int)((word>>>36)&15)];
+                        out[row+10]=spal[(int)((word>>>40)&15)];
+                        out[row+11]=spal[(int)((word>>>44)&15)];
+                        out[row+12]=spal[(int)((word>>>48)&15)];
+                        out[row+13]=spal[(int)((word>>>52)&15)];
+                        out[row+14]=spal[(int)((word>>>56)&15)];
+                        out[row+15]=spal[(int)(word>>>60)];
+                    }
+                }
+            }else if((bBits&(bBits-1))==0){
                 int wIdx=0,rem=0,per=64/bBits;long word=0;
                 for(int y=0;y<16;y++){
                     int yBase=(yOff+y)*strideP+xOff;
@@ -420,6 +463,53 @@ public final class IdNode {
         for(int k=0;k<palLen;k++){
             int s=pal[k];
             spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|baseLight);
+        }
+        if(bBits==4){
+            int wIdx=0;
+            if(bl!=null&&sl!=null){
+                for(int y=0,j=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        long word=pWords[wIdx++];
+                        for(int x=0;x<16;x+=2,j++){
+                            int bb=bl[j]&255,sb=sl[j]&255;
+                            out[row+x]=spal[(int)(word&15)]|(bb&15)|((sb&15)<<4);
+                            out[row+x+1]=spal[(int)((word>>>4)&15)]|(bb>>>4)|(sb&0xf0);
+                            word>>>=8;
+                        }
+                    }
+                }
+            }else if(bl!=null){
+                for(int y=0,j=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        long word=pWords[wIdx++];
+                        for(int x=0;x<16;x+=2,j++){
+                            int bb=bl[j]&255;
+                            out[row+x]=spal[(int)(word&15)]|(bb&15);
+                            out[row+x+1]=spal[(int)((word>>>4)&15)]|(bb>>>4);
+                            word>>>=8;
+                        }
+                    }
+                }
+            }else{
+                for(int y=0,j=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        long word=pWords[wIdx++];
+                        for(int x=0;x<16;x+=2,j++){
+                            int sb=sl[j]&255;
+                            out[row+x]=spal[(int)(word&15)]|((sb&15)<<4);
+                            out[row+x+1]=spal[(int)((word>>>4)&15)]|(sb&0xf0);
+                            word>>>=8;
+                        }
+                    }
+                }
+            }
+            return;
         }
         if((bBits&(bBits-1))==0){
             int wIdx=0,remPairs=0,pairs=32/bBits,bBits2=bBits<<1;long word=0;

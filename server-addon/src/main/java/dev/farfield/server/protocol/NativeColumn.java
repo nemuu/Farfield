@@ -180,10 +180,16 @@ public final class NativeColumn {
         /** Block palette and its packed indices (vanilla layout: 64/bits values per long, x + z*16 + y*256). */
         public String[] states(){return states.clone();}
         public long[] blockData(){return blocks.clone();}
+        /** Immutable shared arrays for trusted internal consumers (never mutate). */
+        public String[] statesShared(){return states;}
+        public long[] blockDataShared(){return blocks;}
         public int blockBits(){return blockBits;}
         /** Nibble arrays as saved, or null when the save holds no layer for this section. */
         public byte[] blockLight(){return light==null?null:light.clone();}
         public byte[] skyLight(){return sun==null?null:sun.clone();}
+        /** Immutable shared nibble arrays for trusted internal consumers (never mutate). */
+        public byte[] blockLightShared(){return light;}
+        public byte[] skyLightShared(){return sun;}
         public boolean hasBlockLight(){return light!=null;}
         public boolean hasSkyLight(){return sun!=null;}
         /** Returns the single block state name if uniform across the section, or null when mixed. */
@@ -194,9 +200,10 @@ public final class NativeColumn {
         public int uniformLightValue(boolean sky){
             byte[] data=sky?sun:light;
             if(data==null)return -1;
-            int first=data[0]&15;
-            if(((data[0]>>4)&15)!=first)return -1;
-            for(int i=1;i<data.length;i++)if(data[i]!=data[0])return -1;
+            int b0=data[0]&255,first=b0&15;
+            if((b0>>>4)!=first)return -1;
+            byte expected=(byte)b0;
+            for(int i=1;i<data.length;i++)if(data[i]!=expected)return -1;
             return first;
         }
         long bytes(){long size=128+(blocks.length+noise.length)*8L+(light==null?0:2048)+(sun==null?0:2048);

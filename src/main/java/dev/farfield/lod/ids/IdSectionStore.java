@@ -140,7 +140,7 @@ public final class IdSectionStore implements AutoCloseable {
         var prepared = source.toPreparedNode(palette, PREPARE_CELLS.get());
         int[] noise = source.compactNoiseBiomeIds(palette);
         byte[] value = encodeValue(prepared.node(), noise);
-        long contentHash = IdWorld.computeEntryHash(prepared.node(), prepared.cells());
+        long contentHash = prepared.contentHash() != 0L ? prepared.contentHash() : IdWorld.computeEntryHash(prepared.node(), prepared.cells());
         var l1 = IdWorld.reduceLevelOne(prepared.node(), prepared.cells(), prepared.stateMask(),
                 prepared.node().uniformValue(), false, prepared.lightSame(), palette);
         return new PreparedPut(key, prepared.node(), null, noise, value, System.nanoTime() - started,
@@ -217,6 +217,8 @@ public final class IdSectionStore implements AutoCloseable {
                 }
                 epoch.incrementAndGet();
                 for (int i = 0; i < nodes.length; i++) putWrite(keys[i], nodes[i]);
+                if (writeBudget > 0 && writeTotalBytes.get() > writeBudget) trimGlobalWrite();
+                if (readBudget > 0 && readTotalBytes.get() > readBudget) trimGlobalRead();
                 puts.add(nodes.length);
                 putBytes.add(bytes);
                 encodeNanos.add(encodeElapsed);
@@ -974,8 +976,6 @@ public final class IdSectionStore implements AutoCloseable {
     private void putWrite(LodNodeKey key, Stored stored) {
         long packed = key.packed();
         CacheShard shard = shardFor(packed);
-        boolean trimWrite = false;
-        boolean trimRead = false;
         long bytes = stored.bytes();
         synchronized (shard) {
             if (packed != LodNodeKey.UNPACKED) {
@@ -985,14 +985,12 @@ public final class IdSectionStore implements AutoCloseable {
                     long delta = bytes - old.bytes();
                     shard.readBytes += delta;
                     readTotalBytes.addAndGet(delta);
-                    trimRead = readTotalBytes.get() > readBudget;
                 } else if (writeBudget > 0 && bytes <= writeBudget) {
                     Stored old = shard.write.putAndMoveToLast(packed, stored);
                     long delta = bytes - (old == null ? 0L : old.bytes());
                     shard.writeBytes += delta;
                     writeTotalBytes.addAndGet(delta);
                     trimLocalWrite(shard);
-                    trimWrite = writeTotalBytes.get() > writeBudget;
                 }
             } else {
                 if (shard.unpackedAbsent != null) shard.unpackedAbsent.remove(key);
@@ -1001,7 +999,6 @@ public final class IdSectionStore implements AutoCloseable {
                     long delta = bytes - old.bytes();
                     shard.readBytes += delta;
                     readTotalBytes.addAndGet(delta);
-                    trimRead = readTotalBytes.get() > readBudget;
                 } else if (writeBudget > 0 && bytes <= writeBudget) {
                     if (shard.unpackedWrite == null) shard.unpackedWrite = new HashMap<>(4);
                     Stored old = shard.unpackedWrite.put(key, stored);
@@ -1009,12 +1006,9 @@ public final class IdSectionStore implements AutoCloseable {
                     shard.writeBytes += delta;
                     writeTotalBytes.addAndGet(delta);
                     trimLocalWrite(shard);
-                    trimWrite = writeTotalBytes.get() > writeBudget;
                 }
             }
         }
-        if (trimWrite) trimGlobalWrite();
-        if (trimRead) trimGlobalRead();
     }
 
     private Stored putLoaded(long packed, LodNodeKey keyOrNull, Stored stored, long seenEpoch) {
@@ -1112,18 +1106,19 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private void trimGlobalWrite() {
-        for (int spins = 0; spins < SHARDS * 2 && writeTotalBytes.get() > writeBudget; spins++) {
+        long target = writeBudget - (writeBudget >>> 4);
+        for (int spins = 0; spins < SHARDS * 2 && writeTotalBytes.get() > target; spins++) {
             CacheShard peer = shards[writeEvictCursor.getAndIncrement() & SHARD_MASK];
             synchronized (peer) {
-                for (int n = 0; n < 4 && !peer.write.isEmpty() && writeTotalBytes.get() > writeBudget; n++) {
+                for (int n = 0; n < 16 && !peer.write.isEmpty() && writeTotalBytes.get() > target; n++) {
                     Stored evicted = peer.write.removeFirst();
                     long eb = evicted.bytes();
                     peer.writeBytes -= eb;
                     writeTotalBytes.addAndGet(-eb);
                 }
-                if (peer.unpackedWrite != null && !peer.unpackedWrite.isEmpty() && writeTotalBytes.get() > writeBudget) {
+                if (peer.unpackedWrite != null && !peer.unpackedWrite.isEmpty() && writeTotalBytes.get() > target) {
                     var it = peer.unpackedWrite.values().iterator();
-                    while (it.hasNext() && writeTotalBytes.get() > writeBudget) {
+                    while (it.hasNext() && writeTotalBytes.get() > target) {
                         long eb = it.next().bytes();
                         it.remove();
                         peer.writeBytes -= eb;

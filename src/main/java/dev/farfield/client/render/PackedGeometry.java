@@ -24,13 +24,14 @@ public final class PackedGeometry {
         private final int format;
         private final boolean compressed;
         private final int materialCount;
+        private final boolean faceOrdered;
         private volatile boolean opaqueFaceGroupsReady;
         private OpaqueFaceGroups opaqueFaceGroups;
         public Part(int quadCount,int bytes,boolean rectangle,boolean detailAttributes,int layerMask,float centerX,float centerY,float centerZ,byte[] data) {
             this(quadCount,bytes,rectangle,detailAttributes,layerMask,centerX,centerY,centerZ,data,rectangle?1:detailAttributes?3:0);
         }
-        public Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format) {this(quadCount, bytes, rectangle, detailAttributes, layerMask, centerX, centerY, centerZ, data, format,false,null,false);}
-        private Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format,boolean ownsData,OpaqueFaceGroups precomputedFaceGroups,boolean faceGroupsPrecomputed) {
+        public Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format) {this(quadCount, bytes, rectangle, detailAttributes, layerMask, centerX, centerY, centerZ, data, format,false,null,false,false);}
+        private Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format,boolean ownsData,OpaqueFaceGroups precomputedFaceGroups,boolean faceGroupsPrecomputed,boolean faceOrdered) {
             int stride = PagedGeometryCodec.stride(format);
             long payload=(long)quadCount*stride;
             int matCount=quadCount;
@@ -75,6 +76,7 @@ public final class PackedGeometry {
             this.format = format;
             this.compressed = false;
             this.materialCount = matCount;
+            this.faceOrdered = faceOrdered;
             if(faceGroupsPrecomputed){
                 this.opaqueFaceGroups = precomputedFaceGroups;
                 this.opaqueFaceGroupsReady = true;
@@ -84,9 +86,13 @@ public final class PackedGeometry {
             this.quadCount=from.quadCount;this.bytes=from.bytes;this.rectangle=from.rectangle;
             this.detailAttributes=from.detailAttributes;this.layerMask=from.layerMask;
             this.centerX=from.centerX;this.centerY=from.centerY;this.centerZ=from.centerZ;
-            this.format=from.format;this.materialCount=from.materialCount;this.data=data;this.compressed=compressed;
+            this.format=from.format;this.materialCount=from.materialCount;this.faceOrdered=from.faceOrdered;
+            boolean ready=from.opaqueFaceGroupsReady;
+            this.opaqueFaceGroups=ready?from.opaqueFaceGroups:null;this.opaqueFaceGroupsReady=ready;
+            this.data=data;this.compressed=compressed;
             if(!compressed&&data.length!=bytes)throw new IllegalArgumentException("Invalid expanded geometry length");
         }
+        boolean faceOrdered(){return faceOrdered;}
         private Part compact() {
             if(compressed||data.length<4096)return this;
             byte[] encoded=com.github.luben.zstd.Zstd.compress(data,1);
@@ -202,6 +208,8 @@ public final class PackedGeometry {
             PagedGeometryCodec.writePart(out,view,planned,order,hint);
             int layerMask=0;
             boolean wantFaces=OpaqueFaceGroups.ENABLED&&planned.rectangle()&&planned.quadCount()>=24;
+            boolean faceOrdered=wantFaces;
+            int prevFace=0;
             if(wantFaces)java.util.Arrays.fill(faceCounts,0);
             int start=planned.sourceQuad(),end=start+planned.quadCount();
             for(int i=start;i<end;i++){
@@ -210,13 +218,15 @@ public final class PackedGeometry {
                 if(wantFaces){
                     int f=(meta>>>24)&7;
                     if(f>=6||++faceCounts[f]>32767)wantFaces=false;
+                    else if(f<prevFace)faceOrdered=false;
+                    else prevFace=f;
                 }
             }
             OpaqueFaceGroups faceGroups=(wantFaces&&layerMask==1)
                     ?new OpaqueFaceGroups(faceCounts[0]|(faceCounts[1]<<15),faceCounts[2]|(faceCounts[3]<<15),faceCounts[4]|(faceCounts[5]<<15))
                     :null;
             float[] center=GeometryEncoder.partCenter(mesh,planned,order);
-            parts.add(new Part(planned.quadCount(),planned.bytes(),planned.rectangle(),planned.detailAttributes(),layerMask,center[0],center[1],center[2],bytes,planned.format(),true,faceGroups,true));
+            parts.add(new Part(planned.quadCount(),planned.bytes(),planned.rectangle(),planned.detailAttributes(),layerMask,center[0],center[1],center[2],bytes,planned.format(),true,faceGroups,true,faceGroups!=null&&faceOrdered));
         }
         int textured=0,detail=0,cutout=0,translucent=0;
         int maxToken=Math.max(8,mesh.materialKeys().length)<<3;

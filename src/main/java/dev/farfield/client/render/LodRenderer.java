@@ -3172,23 +3172,24 @@ public final class LodRenderer implements AutoCloseable {
 
     private UploadResult uploadPaged(RenderTile tile,PackedGeometry cached) {
         if(pagedGeometry==null)pagedGeometry=new PagedGeometryStore(maxArenaBytes,VulkanGeometryLimits.pageBytes(GeometryMode.COMPACT));
-        QuadMesh mesh=tile.mesh();PackedGeometry packed=cached;int[] ids=null;
+        QuadMesh mesh=tile.mesh();PackedGeometry packed=cached;int[] ids=null,idLayers=null;
         if(packed!=null){
-            String[] keys=mesh.materialKeys();ids=new int[keys.length*8];boolean layerChanged=false;
+            String[] keys=mesh.materialKeys();ids=new int[keys.length*8];idLayers=new int[keys.length*8];boolean layerChanged=false;
             for(var material:packed.usedMaterials()){
                 int local=material.token()>>>3,face=material.token()&7;
                 if(local==0||local>=keys.length||face>5)throw new IllegalArgumentException("Invalid hot material token");
-                int id=materials.resolve(keys[local],face);ids[material.token()]=id;
-                layerChanged|=(materials.layer(id)==2)!=(material.layer()==2);
+                int id=materials.resolve(keys[local],face);
+                int layer=materials.layer(id);
+                ids[material.token()]=id;
+                idLayers[material.token()]=layer;
+                layerChanged|=(layer==2)!=(material.layer()==2);
             }
             if(layerChanged){
                 geometryEncodingDeferred=true;
-                int[] layers=new int[ids.length];
-                for(var material:packed.usedMaterials())layers[material.token()]=materials.layer(ids[material.token()]);
                 // This ready upload cannot be used with the new layer classification. Release its
                 // expansion before reserving the replacement, so a full work budget cannot deadlock.
                 releasePrepacked(mesh);
-                requestEncoding(tile,layers);packedLayerRemapTiles++;packedLayerRemapQuads+=mesh.quadCount();return null;
+                requestEncoding(tile,idLayers);packedLayerRemapTiles++;packedLayerRemapQuads+=mesh.quadCount();return null;
             }
         }
         if(packed==null){geometryEncodingDeferred=true;requestEncoding(tile,null);return null;}
@@ -3204,30 +3205,43 @@ public final class LodRenderer implements AutoCloseable {
                 parts.add(new MeshPart(null,allocation.range().offset()+prefix,source.quadCount(),size,
                         source.rectangle(),source.detailAttributes(),source.layerMask(),batch,source.centerX(),source.centerY(),source.centerZ(),GeometryInstanceHeader.encode(source),allocation,faces));
             }
+            long totalPartBytes=0L;
             for(int i=0;i<parts.size();i++){
                 var source=packed.parts().get(i);
                 var target=parts.get(i);int prefix=target.faces()==null?0:OpaqueFaceGroups.HEADER_BYTES;
+                totalPartBytes+=target.bytes();
                 ByteBuffer upload=uploadScratch(target.bytes());
-                if(prefix>0)MemoryUtil.memSet(MemoryUtil.memAddress(upload),0,prefix);
+                long uploadAddr=MemoryUtil.memAddress(upload);
+                if(prefix>0)MemoryUtil.memSet(uploadAddr,0,prefix);
                 int tail=target.bytes()-prefix-source.bytes();
-                if(tail>0)MemoryUtil.memSet(MemoryUtil.memAddress(upload)+prefix+source.bytes(),0,tail);
+                if(tail>0)MemoryUtil.memSet(uploadAddr+prefix+source.bytes(),0,tail);
                 ByteBuffer bytes=upload.slice(prefix,source.bytes()).order(ByteOrder.LITTLE_ENDIAN);
                 source.copyTo(bytes);bytes.flip();
                 if(ids!=null){
-                for(int q=0;q<source.materialCount();q++){
-                    int at=source.materialOffset(q),metadata=bytes.getInt(at),local=metadata&65535;
-                    if(local!=0){int id=ids[(local<<3)|((metadata>>>24)&7)];bytes.putInt(at,MaterialTable.remapMetadata(metadata,id,materials.layer(id)));}
-                }
+                    long baseAddr=uploadAddr+prefix;
+                    int matCount=source.materialCount();
+                    if(ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN){
+                        for(int q=0;q<matCount;q++){
+                            long p=baseAddr+source.materialOffset(q);
+                            int metadata=MemoryUtil.memGetInt(p),local=metadata&65535;
+                            if(local!=0){int token=(local<<3)|((metadata>>>24)&7);MemoryUtil.memPutInt(p,MaterialTable.remapMetadata(metadata,ids[token],idLayers[token]));}
+                        }
+                    }else{
+                        for(int q=0;q<matCount;q++){
+                            int at=source.materialOffset(q),metadata=bytes.getInt(at),local=metadata&65535;
+                            if(local!=0){int token=(local<<3)|((metadata>>>24)&7);bytes.putInt(at,MaterialTable.remapMetadata(metadata,ids[token],idLayers[token]));}
+                        }
+                    }
                 }
                 if(target.faces()!=null){
-                    target.faces().reorder(bytes,source.format(),source.quadCount());
+                    if(!source.faceOrdered())target.faces().reorder(bytes,source.format(),source.quadCount());
                     upload.putInt(0,target.faces().first()).putInt(4,target.faces().second()).putInt(8,target.faces().third());
                 }
                 pagedGeometry.write(target.paged(),upload);uploadedBytesTotal+=target.bytes();uploadCallsTotal++;
             }
             tile=resolvedGeometrySink.apply(tile,packed.residentForm());
             var b=mesh.bounds();var resident=new ResidentMesh(tile,List.copyOf(parts),
-                    new AABB(b.minX(),b.minY(),b.minZ(),b.maxX(),b.maxY(),b.maxZ()),parts.stream().mapToLong(MeshPart::bytes).sum(),
+                    new AABB(b.minX(),b.minY(),b.minZ(),b.maxX(),b.maxY(),b.maxZ()),totalPartBytes,
                     packed.texturedQuads(),packed.detailQuads(),packed.cutoutQuads(),packed.translucentQuads());
             if(cached!=null){releasePrepacked(mesh);packedUsedTiles++;}
             allocatedArenaBytes=pagedGeometry.allocatedBytes();complete=true;return new UploadResult(resident,false);

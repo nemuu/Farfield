@@ -855,14 +855,16 @@ public final class TileMesher {
             while(vm!=0){
                 int v=Integer.numberOfTrailingZeros(vm);vm&=vm-1;
                 int row=rowBase+v,vOff=v*side;
-                while(true){
-                    long active=rows[row];if(active==0L)break;
-                    int u=Long.numberOfTrailingZeros(active),idx=vOff+u;
-                    long surface=sliceKeys[idx];
-                    int spanU=1;
-                    if(checkDrops){
+                long active=rows[row];
+                if(active==0L)continue;
+                if(checkDrops){
+                    while(active!=0L){
+                        int u=Long.numberOfTrailingZeros(active),idx=vOff+u;
+                        long surface=sliceKeys[idx];
                         int dk=sliceDropKeys[idx];
-                        while(u+spanU<side&&(active&(1L<<(u+spanU)))!=0&&surface==sliceKeys[vOff+u+spanU]&&dk==sliceDropKeys[vOff+u+spanU])spanU++;
+                        int maxRunU=Long.numberOfTrailingZeros(~(active>>>u));
+                        int spanU=1;
+                        while(spanU<maxRunU&&surface==sliceKeys[idx+spanU]&&dk==sliceDropKeys[idx+spanU])spanU++;
                         long range=((1L<<spanU)-1L)<<u;
                         int spanV=1;
                         rowsLoop:while(v+spanV<side){
@@ -888,20 +890,37 @@ public final class TileMesher {
                         }else{
                             builder.rectangle(face,slice,u,v,spanU,spanV,scale,sliceMetas[idx],sliceColors[idx],0);
                         }
-                        for(int y=0;y<spanV;y++)rows[row+y]&=~range;
-                    }else{
-                        while(u+spanU<side&&(active&(1L<<(u+spanU)))!=0&&surface==sliceKeys[vOff+u+spanU])spanU++;
+                        active&=~range;
+                        for(int y=1;y<spanV;y++)rows[row+y]&=~range;
+                    }
+                    rows[row]=0L;
+                }else{
+                    while(active!=0L){
+                        int u=Long.numberOfTrailingZeros(active),idx=vOff+u;
+                        long surface=sliceKeys[idx];
+                        int maxRunU=Long.numberOfTrailingZeros(~(active>>>u));
+                        int spanU=1;
+                        while(spanU<maxRunU&&surface==sliceKeys[idx+spanU])spanU++;
                         long range=((1L<<spanU)-1L)<<u;
                         int spanV=1;
-                        rowsLoop:while(v+spanV<side){
-                            if((rows[row+spanV]&range)!=range)break;
-                            int nextBase=(v+spanV)*side+u;
-                            for(int offset=0;offset<spanU;offset++)if(surface!=sliceKeys[nextBase+offset])break rowsLoop;
-                            spanV++;
+                        if(spanU==1){
+                            int nextIdx=idx+side;
+                            while(v+spanV<side&&(rows[row+spanV]&range)!=0L&&surface==sliceKeys[nextIdx]){
+                                spanV++;nextIdx+=side;
+                            }
+                        }else{
+                            rowsLoop:while(v+spanV<side){
+                                if((rows[row+spanV]&range)!=range)break;
+                                int nextBase=(v+spanV)*side+u;
+                                for(int offset=0;offset<spanU;offset++)if(surface!=sliceKeys[nextBase+offset])break rowsLoop;
+                                spanV++;
+                            }
                         }
                         builder.rectangle(face,slice,u,v,spanU,spanV,scale,sliceMetas[idx],sliceColors[idx],0);
-                        for(int y=0;y<spanV;y++)rows[row+y]&=~range;
+                        active&=~range;
+                        for(int y=1;y<spanV;y++)rows[row+y]&=~range;
                     }
+                    rows[row]=0L;
                 }
             }
         }

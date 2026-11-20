@@ -71,7 +71,11 @@ public class CoreSectionSource {
         blocks.fillIdCells(ids,blockLight,skyLight,out);
         return out;
     }
-    public record PreparedNode(dev.farfield.lod.ids.IdNode node,int[] cells,int stateMask,boolean lightSame,int firstLight){}
+    public record PreparedNode(dev.farfield.lod.ids.IdNode node,int[] cells,int stateMask,boolean lightSame,int firstLight,long contentHash){
+        public PreparedNode(dev.farfield.lod.ids.IdNode node,int[] cells,int stateMask,boolean lightSame,int firstLight){
+            this(node,cells,stateMask,lightSame,firstLight,0L);
+        }
+    }
     /** Builds an immutable IdNode directly from block/light sections plus cells only when coarse propagation reads them. */
     public PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids){
         return blocks.toPreparedNode(ids,blockLight,skyLight);

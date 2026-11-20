@@ -1230,12 +1230,10 @@ final class TerrainCache {
             if(core.key().x()!=x||core.key().z()!=z||core.minY()!=session.minY||core.height()!=session.height||core.hasSky()!=mc.level.dimensionType().hasSkyLight())
                 throw new IllegalArgumentException("Remote native section does not match this dimension");
         }
-        for(var core:cores){
-            if(session.nativeCapture.offer(core)==dev.farfield.client.facts.NativeCaptureBuffer.Offer.FULL){
-                pumpNativeFacts(session);return dev.farfield.api.remote.RemoteCommitResult.Status.RETRY;
-            }
-            dev.farfield.diagnostics.DisplayTrace.offer(core.key());
+        if(!session.nativeCapture.offerBatch(cores)){
+            pumpNativeFacts(session);return dev.farfield.api.remote.RemoteCommitResult.Status.RETRY;
         }
+        for(int i=0,n=cores.size();i<n;i++)dev.farfield.diagnostics.DisplayTrace.offer(cores.get(i).key());
         remoteCoreColumns++;remoteCoreSections+=cores.size();
         pumpNativeFacts(session);
         return dev.farfield.api.remote.RemoteCommitResult.Status.COMMITTED;

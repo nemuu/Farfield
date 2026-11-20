@@ -493,8 +493,78 @@ final class BinaryIdMesher {
             }
         }
 
+        if ((sm[0] | sm[1] | sm[2] | sm[3] | sm[4] | sm[5]) == 0) return;
         final long[] sliceKeys = ctx.sliceKeys;
         final int[] sliceMetas = ctx.sliceMetas, sliceColors = ctx.sliceColors;
+        if (singlePureFluidId >= 0) {
+            int spId = singlePureFluidId;
+            int spFlg = flags[spId];
+            boolean spTinted = (spFlg & TerrainRebaker.IdBakeTable.FLUID_TINTED) != 0;
+            int spUnshaded = fColor[spId];
+            int spLayer = fLayerOcc[spId] & 3;
+            int spLi = fLight[spId];
+            boolean spExtLight = (spLi & 16) != 0;
+            int spEmit = spLi & 15;
+            int uniformMat = -1, uniformTint = 0;
+            if (!spTinted) {
+                long mt = resolveWindowMat(spId, true, 0, 0, 0, spFlg, fKeys, fTint,
+                        noise16, noise32, materials, n2, ctx, tintResolver);
+                uniformMat = (int) (mt >>> 32);
+                uniformTint = (int) mt;
+            } else {
+                int uniformBiome = uniformWindowBiome(noise16, noise32);
+                if (uniformBiome != Integer.MIN_VALUE) {
+                    int slot = spId * 2 + 1;
+                    if (materials[n2 + slot] != uniformBiome) {
+                        var captured = tintResolver.resolve(spId, uniformBiome, true);
+                        materials[n2 + slot] = uniformBiome;
+                        materials[n2 * 2 + slot] = ctx.bindMaterial(captured.key());
+                        materials[n2 * 3 + slot] = captured.tint();
+                    }
+                    uniformMat = materials[n2 * 2 + slot];
+                    uniformTint = materials[n2 * 3 + slot];
+                }
+            }
+            if (uniformMat >= 0) {
+                for (int f = 0; f < 6; f++) {
+                    int activeSlices = sm[f];
+                    if (activeSlices == 0 || ctx.isEmptyFace(uniformMat, f)) continue;
+                    if (cancelled != null && cancelled.getAsBoolean()) {
+                        throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
+                    }
+                    int stepOff = stepOffset(f, W, P);
+                    int axis = f >>> 1;
+                    int atStep = axis == 0 ? P : (axis == 1 ? W : 1);
+                    int metaBase = uniformMat | (f << 24) | (spLayer << 27);
+                    int faceColor = uniformMat == 0 ? TileMesher.shadeFaceColor(spUnshaded, f) : uniformTint;
+                    long[] rows = faces[f];
+                    while (activeSlices != 0) {
+                        int slice = Integer.numberOfTrailingZeros(activeSlices); activeSlices &= activeSlices - 1;
+                        int rowBase = slice * side, vMask = 0;
+                        for (int v = 0; v < side; v++) {
+                            long bits = rows[rowBase + v];
+                            if (bits == 0L) continue;
+                            vMask |= 1 << v;
+                            int vOff = v * side;
+                            int atBase = axis == 0 ? (P + (v + 1) * W + slice + 1)
+                                    : (axis == 1 ? ((slice + 1) * P + W + v + 1) : ((v + 1) * P + (slice + 1) * W + 1));
+                            while (bits != 0L) {
+                                int u = Long.numberOfTrailingZeros(bits); bits &= bits - 1;
+                                int at = atBase + u * atStep;
+                                int raw = spExtLight ? lightOf(window[at + stepOff], unknownLight) : (window[at] & 255);
+                                int faceLight = (raw & 240) | Math.max(spEmit, raw & 15);
+                                int idx = vOff + u;
+                                sliceKeys[idx] = TileMesher.binarySurfaceKey(uniformMat, spUnshaded, uniformTint, spLayer, faceLight);
+                                sliceMetas[idx] = metaBase | (faceLight << 16);
+                                sliceColors[idx] = faceColor;
+                            }
+                        }
+                        if (vMask != 0) ctx.mergeSlice(side, f, slice, vMask, false);
+                    }
+                }
+                return;
+            }
+        }
         for (int f = 0; f < 6; f++) {
             int activeSlices = sm[f];
             if (activeSlices == 0) continue;
@@ -565,6 +635,22 @@ final class BinaryIdMesher {
         int m = materials[slot];
         if (m < 0) materials[slot] = m = ctx.bindMaterial(keys[id]);
         return (Integer.toUnsignedLong(m) << 32) | Integer.toUnsignedLong(tintTable[id]);
+    }
+
+    private static int uniformWindowBiome(int[] noise16, int[][] noise32) {
+        if (noise32 == null) {
+            return noise16 != null && noise16.length == 1 ? noise16[0] : Integer.MIN_VALUE;
+        }
+        int first = Integer.MIN_VALUE;
+        for (int o = 0; o < 8; o++) {
+            int[] n = noise32[o];
+            if (n == null) continue;
+            if (n.length != 1) return Integer.MIN_VALUE;
+            int b = n[0];
+            if (first == Integer.MIN_VALUE) first = b;
+            else if (b != first) return Integer.MIN_VALUE;
+        }
+        return first;
     }
 
     private static int windowBiomeAt(int[] noise16, int[][] noise32, int x, int y, int z) {
@@ -719,8 +805,13 @@ final class BinaryIdMesher {
             int sm = ctx.faceSliceMask[f];
             if (sm == 0) continue;
             if (cancelled != null && cancelled.getAsBoolean()) return -1;
+            int axis = f >>> 1, cStep = coarseStep(f);
+            int sx = stepX(f), sy = stepY(f), sz = stepZ(f);
+            int iStep = axis == 0 ? 256 : (axis == 1 ? 16 : 1);
             long[] rows = ctx.faces[f];
             IdNode aroundFace = around != null ? around[f] : null;
+            boolean aroundUniform = aroundFace == null || aroundFace.uniformValue();
+            int aroundUniformVal = aroundFace == null ? UNKNOWN : (aroundUniform ? aroundFace.uniformCell() : 0);
             while (sm != 0) {
                 int slice = Integer.numberOfTrailingZeros(sm); sm &= sm - 1;
                 int rowBase = slice * 16, vMask = 0;
@@ -729,13 +820,14 @@ final class BinaryIdMesher {
                     long bits = rows[rowBase + v];
                     if (bits == 0L) continue;
                     int vOff = v * 16;
+                    int iBase = axis == 0 ? (slice | (v << 4)) : (axis == 1 ? (v | (slice << 8)) : ((slice << 4) | (v << 8)));
                     long kept = bits;
                     while (bits != 0L) {
                         int u = Long.numberOfTrailingZeros(bits); bits &= bits - 1;
-                        int x = f / 2 == 0 ? slice : (f / 2 == 1 ? v : u);
-                        int y = f / 2 == 0 ? u : (f / 2 == 1 ? slice : v);
-                        int z = f / 2 == 0 ? v : (f / 2 == 1 ? u : slice);
-                        int i = x | (z << 4) | (y << 8);
+                        int x = axis == 0 ? slice : (axis == 1 ? v : u);
+                        int y = axis == 0 ? u : (axis == 1 ? slice : v);
+                        int z = axis == 0 ? v : (axis == 1 ? u : slice);
+                        int i = iBase + u * iStep;
                         int val = cells[i], id = val >>> 8, flg = flags[id], own = val & 255;
                         int mat, tn, layer, unshaded;
                         if ((flg & TerrainRebaker.IdBakeTable.PROXY) != 0) {
@@ -771,13 +863,13 @@ final class BinaryIdMesher {
                                 tn = tint[id];
                             }
                             if (hasTranslucentSolid && layer == 2 && !boundary) {
-                                int nbVal = cells[i + coarseStep(f)];
+                                int nbVal = cells[i + cStep];
                                 if (nbVal != UNKNOWN && (nbVal >>> 8) != EMPTY) {
                                     int nbId = nbVal >>> 8, nbF = flags[nbId];
                                     if ((nbF & TerrainRebaker.IdBakeTable.SOLID) != 0 && (nbF & TerrainRebaker.IdBakeTable.PROXY) == 0 && (layerOcc[nbId] & 3) == 2) {
                                         int nbMat;
                                         if ((nbF & TerrainRebaker.IdBakeTable.SOLID_TINTED) != 0) {
-                                            int nbx = originX + (x + stepX(f)) * cellSize + halfCell, nby = originY + (y + stepY(f)) * cellSize + halfCell, nbz = originZ + (z + stepZ(f)) * cellSize + halfCell;
+                                            int nbx = originX + (x + sx) * cellSize + halfCell, nby = originY + (y + sy) * cellSize + halfCell, nbz = originZ + (z + sz) * cellSize + halfCell;
                                             int nbBiome = biomes == null ? Integer.MIN_VALUE : (TerrainRebaker.ID_FAST_SINGLE_TINT && singleBiome != Integer.MIN_VALUE ? singleBiome : biomes.quartBiomeId(nbx, nby, nbz));
                                             if (nbBiome == Integer.MIN_VALUE) return -1;
                                             nbMat = (int) (lookupCoarseTinted(nbId, nbBiome, false, state, 0, n, ctx, tintResolver) >>> 32);
@@ -798,8 +890,8 @@ final class BinaryIdMesher {
                             }
                         }
                         int nbVal = boundary
-                                ? (aroundFace == null ? UNKNOWN : aroundFace.cell(((x + stepX(f)) & 15) | (((z + stepZ(f)) & 15) << 4) | (((y + stepY(f)) & 15) << 8)))
-                                : cells[i + coarseStep(f)];
+                                ? (aroundUniform ? aroundUniformVal : aroundFace.cell(((x + sx) & 15) | (((z + sz) & 15) << 4) | (((y + sy) & 15) << 8)))
+                                : cells[i + cStep];
                         int fl = TerrainRebaker.faceLightByte(own, nbVal);
                         int idx = vOff + u;
                         sliceKeys[idx] = TileMesher.binarySurfaceKey(mat, unshaded, tn, layer, fl);
@@ -968,8 +1060,13 @@ final class BinaryIdMesher {
             int activeSlices = sm[f];
             if (activeSlices == 0) continue;
             if (cancelled != null && cancelled.getAsBoolean()) return -1;
+            int axis = f >>> 1, cStep = coarseStep(f);
+            int sx = stepX(f), sy = stepY(f), sz = stepZ(f);
+            int iStep = axis == 0 ? 256 : (axis == 1 ? 16 : 1);
             long[] rows = faces[f];
             IdNode aroundFace = fluidAround != null ? fluidAround[f] : null;
+            boolean aroundUniform = aroundFace == null || aroundFace.uniformValue();
+            int aroundUniformVal = aroundFace == null ? UNKNOWN : (aroundUniform ? aroundFace.uniformCell() : 0);
             while (activeSlices != 0) {
                 int slice = Integer.numberOfTrailingZeros(activeSlices); activeSlices &= activeSlices - 1;
                 int rowBase = slice * 16, vMask = 0;
@@ -979,15 +1076,16 @@ final class BinaryIdMesher {
                     if (bits == 0L) continue;
                     vMask |= 1 << v;
                     int vOff = v * 16;
+                    int iBase = axis == 0 ? (slice | (v << 4)) : (axis == 1 ? (v | (slice << 8)) : ((slice << 4) | (v << 8)));
                     while (bits != 0L) {
                         int u = Long.numberOfTrailingZeros(bits); bits &= bits - 1;
-                        int x = f / 2 == 0 ? slice : (f / 2 == 1 ? v : u);
-                        int y = f / 2 == 0 ? u : (f / 2 == 1 ? slice : v);
-                        int z = f / 2 == 0 ? v : (f / 2 == 1 ? u : slice);
-                        int i = x | (z << 4) | (y << 8), val = fluidCells[i], id = val >>> 8, own = val & 255;
+                        int x = axis == 0 ? slice : (axis == 1 ? v : u);
+                        int y = axis == 0 ? u : (axis == 1 ? slice : v);
+                        int z = axis == 0 ? v : (axis == 1 ? u : slice);
+                        int i = iBase + u * iStep, val = fluidCells[i], id = val >>> 8, own = val & 255;
                         int nbVal = boundary
-                                ? (aroundFace == null ? UNKNOWN : aroundFace.cell(((x + stepX(f)) & 15) | (((z + stepZ(f)) & 15) << 4) | (((y + stepY(f)) & 15) << 8)))
-                                : fluidCells[i + coarseStep(f)];
+                                ? (aroundUniform ? aroundUniformVal : aroundFace.cell(((x + sx) & 15) | (((z + sz) & 15) << 4) | (((y + sy) & 15) << 8)))
+                                : fluidCells[i + cStep];
                         int fl = TerrainRebaker.faceLightByte(own, nbVal);
                         int mat = matPerCell[i], tn = tintPerCell[i], layer = fLayerOcc[id] & 3, unshaded = fColor[id];
                         int idx = vOff + u;
@@ -1024,12 +1122,12 @@ final class BinaryIdMesher {
         if (around == null) return false;
         for (int f = 0; f < 6; f++) {
             IdNode nb = around[f];
-            if (nb == null) continue;
+            if (nb == null || !nb.paletteContains(EMPTY)) continue;
             if (nb.uniformValue()) {
-                int v = nb.uniformCell();
-                if (v != UNKNOWN && (v >>> 8) == EMPTY && anyOnBoundaryFace(present, f)) return true;
+                if (anyOnBoundaryFace(present, f)) return true;
                 continue;
             }
+            if (!anyOnBoundaryFace(present, f)) continue;
             for (int a = 0; a < 16; a++) {
                 for (int b = 0; b < 16; b++) {
                     int x = f == 0 ? 0 : f == 1 ? 15 : b;
@@ -1037,8 +1135,7 @@ final class BinaryIdMesher {
                     int z = f == 4 ? 0 : f == 5 ? 15 : (f < 2 ? b : a);
                     if ((present[(y + 1) * W + (z + 1)] & (1L << (x + 1))) == 0L) continue;
                     int nx = (x + stepX(f)) & 15, ny = (y + stepY(f)) & 15, nz = (z + stepZ(f)) & 15;
-                    int nv = nb.cell(nx | (nz << 4) | (ny << 8));
-                    if (nv != UNKNOWN && (nv >>> 8) == EMPTY) return true;
+                    if (nb.state(nx | (nz << 4) | (ny << 8)) == EMPTY) return true;
                 }
             }
         }

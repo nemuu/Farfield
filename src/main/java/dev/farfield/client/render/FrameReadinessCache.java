@@ -25,11 +25,11 @@ final class FrameReadinessCache {
 
     private long lastKey;
     private int[] lastPage;
-    private final long[] l1Keys = new long[256];
-    private final int[][] l1Pages = new int[256][];
+    private final long[] l1Keys = new long[2048];
+    private final int[][] l1Pages = new int[2048][];
 
     private static int l1Slot(long key) {
-        return (int) ((key * 0x9E3779B97F4A7C15L) >>> 56);
+        return (int) ((key * 0x9E3779B97F4A7C15L) >>> 53);
     }
 
     void clear() {

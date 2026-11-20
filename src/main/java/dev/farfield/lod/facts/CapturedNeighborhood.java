@@ -374,15 +374,22 @@ public class CapturedNeighborhood {
         private final int[] globalIds;
         private long cachedBytes = -1L;
         /** Global block IDs of the palette for one registry; kept only when every entry is bound. */
-        private record Bound(NumericFactRegistry registry,int[] ids){}
+        private record Bound(java.lang.ref.WeakReference<NumericFactRegistry> registry,int[] ids){}
         private volatile Bound bound;
         int[] boundIds(NumericFactRegistry registry){
-            var value=bound;if(value!=null&&value.registry==registry)return value.ids;
+            var value=bound;if(value!=null&&value.registry.get()==registry)return value.ids;
             int[] ids=new int[palette.length];boolean complete=true;
             for(int i=0;i<ids.length;i++){ids[i]=registry.blockId(palette[i]);complete&=ids[i]>=0;}
             // An unbound key may be bound later in the same registry; such palettes are mapped again on each use.
-            if(complete)bound=new Bound(registry,ids);
+            if(complete)bound=new Bound(new java.lang.ref.WeakReference<>(registry),ids);
             return ids;
+        }
+        private BlockSection(int bits, String[] palette, long[] storage, int[] globalIds, boolean trusted) {
+            this.bits = bits; this.palette = palette; this.storage = storage; this.globalIds = globalIds;
+        }
+        /** Wraps already-validated immutable arrays without cloning (for remote/decoded columns). */
+        public static BlockSection trusted(int bits, String[] palette, long[] storage) {
+            return new BlockSection(bits, palette, storage, null, true);
         }
         public BlockSection(int bits, String[] palette, long[] storage, int[] globalIds) {
             if (bits < 0 || bits > 31 || palette.length < 1 || bits == 0 && palette.length != 1)
@@ -408,22 +415,28 @@ public class CapturedNeighborhood {
         public int raw(int x,int y,int z) {
             return packedId(bits, storage, x + z * 16 + y * 256);
         }
-        private record BoundIds(dev.farfield.lod.ids.IdPalette palette, int[] states) {}
+        private record BoundIds(java.lang.ref.WeakReference<dev.farfield.lod.ids.IdPalette> palette, int[] states) {}
         private volatile BoundIds boundIds;
         int[] idStates(dev.farfield.lod.ids.IdPalette ids) {
             var value = boundIds;
-            if (value != null && value.palette == ids) return value.states;
+            if (value != null && value.palette.get() == ids) return value.states;
             int[] states = new int[palette.length];
             for (int i = 0; i < states.length; i++) states[i] = ids.state(palette[i]);
-            boundIds = new BoundIds(ids, states);
+            boundIds = new BoundIds(new java.lang.ref.WeakReference<>(ids), states);
             return states;
         }
         int[] fillIdCells(dev.farfield.lod.ids.IdPalette ids, LightSection blockLight, LightSection skyLight, int[] out) {
+            return fillIdCellsInternal(ids, blockLight, skyLight, out, null);
+        }
+        private int[] fillIdCellsInternal(dev.farfield.lod.ids.IdPalette ids, LightSection blockLight, LightSection skyLight, int[] out, long[] hashOut) {
             int[] stateIds = idStates(ids);
             int constLight = (blockLight.values == null ? blockLight.constant : 0)
                     | ((skyLight.values == null ? skyLight.constant : 0) << 4);
+            boolean fuseHashOnFill = hashOut != null && blockLight.values == null && skyLight.values == null;
             if (bits == 0) {
-                Arrays.fill(out, (stateIds[0] << 8) | constLight);
+                int v = (stateIds[0] << 8) | constLight;
+                Arrays.fill(out, v);
+                if (fuseHashOnFill) hashOut[0] = 0L; // caller computes O(1) uniformHash
             } else {
                 int[] shifted = new int[stateIds.length];
                 for (int i = 0; i < stateIds.length; i++) shifted[i] = (stateIds[i] << 8) | constLight;
@@ -432,6 +445,27 @@ public class CapturedNeighborhood {
                 int cell = 0;
                 if (globalIds == null) {
                     int sLen = shifted.length;
+                    if (fuseHashOnFill && bits == 4) {
+                        long h0 = dev.farfield.lod.ids.IdWorld.HASH_K0, h1 = dev.farfield.lod.ids.IdWorld.HASH_K1,
+                                h2 = dev.farfield.lod.ids.IdWorld.HASH_K2, h3 = dev.farfield.lod.ids.IdWorld.HASH_K3;
+                        for (int w = 0; w < 256; w++) {
+                            long v = storage[w];
+                            for (int q = 0; q < 4; q++) {
+                                int r0 = (int) (v & 15), r1 = (int) ((v >>> 4) & 15), r2 = (int) ((v >>> 8) & 15), r3 = (int) ((v >>> 12) & 15);
+                                if (r0 >= sLen || r1 >= sLen || r2 >= sLen || r3 >= sLen) throw new IllegalArgumentException("Missing copied block palette entry");
+                                int c0 = shifted[r0], c1 = shifted[r1], c2 = shifted[r2], c3 = shifted[r3];
+                                out[cell] = c0; out[cell + 1] = c1; out[cell + 2] = c2; out[cell + 3] = c3;
+                                cell += 4;
+                                h0 = (h0 ^ c0) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                                h1 = (h1 ^ c1) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                                h2 = (h2 ^ c2) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                                h3 = (h3 ^ c3) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                                v >>>= 16;
+                            }
+                        }
+                        hashOut[0] = dev.farfield.lod.ids.IdWorld.finalizeEntryHash(h0, h1, h2, h3);
+                        return out;
+                    }
                     for (int w = 0; w < storage.length; w++) {
                         long v = storage[w];
                         int end = Math.min(4096, cell + per);
@@ -461,12 +495,68 @@ public class CapturedNeighborhood {
             }
             if (blockLight.values != null && skyLight.values != null && !blockLight.column && !skyLight.column) {
                 byte[] bv = blockLight.values, sv = skyLight.values;
-                for (int j = 0; j < 2048; j++) {
-                    int bb = bv[j] & 255, sb = sv[j] & 255;
-                    int idx = j << 1;
-                    out[idx] |= (bb & 15) | ((sb & 15) << 4);
-                    out[idx + 1] |= (bb >>> 4) | (sb & 0xF0);
+                if (hashOut != null) {
+                    long h0 = dev.farfield.lod.ids.IdWorld.HASH_K0, h1 = dev.farfield.lod.ids.IdWorld.HASH_K1,
+                            h2 = dev.farfield.lod.ids.IdWorld.HASH_K2, h3 = dev.farfield.lod.ids.IdWorld.HASH_K3;
+                    for (int j = 0; j < 2048; j += 2) {
+                        int bb0 = bv[j] & 255, sb0 = sv[j] & 255;
+                        int bb1 = bv[j + 1] & 255, sb1 = sv[j + 1] & 255;
+                        int idx = j << 1;
+                        int c0 = out[idx] | (bb0 & 15) | ((sb0 & 15) << 4);
+                        int c1 = out[idx + 1] | (bb0 >>> 4) | (sb0 & 0xF0);
+                        int c2 = out[idx + 2] | (bb1 & 15) | ((sb1 & 15) << 4);
+                        int c3 = out[idx + 3] | (bb1 >>> 4) | (sb1 & 0xF0);
+                        out[idx] = c0; out[idx + 1] = c1; out[idx + 2] = c2; out[idx + 3] = c3;
+                        h0 = (h0 ^ c0) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                        h1 = (h1 ^ c1) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                        h2 = (h2 ^ c2) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                        h3 = (h3 ^ c3) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    }
+                    hashOut[0] = dev.farfield.lod.ids.IdWorld.finalizeEntryHash(h0, h1, h2, h3);
+                } else {
+                    for (int j = 0; j < 2048; j++) {
+                        int bb = bv[j] & 255, sb = sv[j] & 255;
+                        int idx = j << 1;
+                        out[idx] |= (bb & 15) | ((sb & 15) << 4);
+                        out[idx + 1] |= (bb >>> 4) | (sb & 0xF0);
+                    }
                 }
+            } else if (hashOut != null && blockLight.values == null && skyLight.values != null && !skyLight.column) {
+                byte[] sv = skyLight.values;
+                long h0 = dev.farfield.lod.ids.IdWorld.HASH_K0, h1 = dev.farfield.lod.ids.IdWorld.HASH_K1,
+                        h2 = dev.farfield.lod.ids.IdWorld.HASH_K2, h3 = dev.farfield.lod.ids.IdWorld.HASH_K3;
+                for (int j = 0; j < 2048; j += 2) {
+                    int sb0 = sv[j] & 255, sb1 = sv[j + 1] & 255;
+                    int idx = j << 1;
+                    int c0 = out[idx] | ((sb0 & 15) << 4);
+                    int c1 = out[idx + 1] | (sb0 & 0xF0);
+                    int c2 = out[idx + 2] | ((sb1 & 15) << 4);
+                    int c3 = out[idx + 3] | (sb1 & 0xF0);
+                    out[idx] = c0; out[idx + 1] = c1; out[idx + 2] = c2; out[idx + 3] = c3;
+                    h0 = (h0 ^ c0) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h1 = (h1 ^ c1) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h2 = (h2 ^ c2) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h3 = (h3 ^ c3) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                }
+                hashOut[0] = dev.farfield.lod.ids.IdWorld.finalizeEntryHash(h0, h1, h2, h3);
+            } else if (hashOut != null && blockLight.values != null && !blockLight.column && skyLight.values == null) {
+                byte[] bv = blockLight.values;
+                long h0 = dev.farfield.lod.ids.IdWorld.HASH_K0, h1 = dev.farfield.lod.ids.IdWorld.HASH_K1,
+                        h2 = dev.farfield.lod.ids.IdWorld.HASH_K2, h3 = dev.farfield.lod.ids.IdWorld.HASH_K3;
+                for (int j = 0; j < 2048; j += 2) {
+                    int bb0 = bv[j] & 255, bb1 = bv[j + 1] & 255;
+                    int idx = j << 1;
+                    int c0 = out[idx] | (bb0 & 15);
+                    int c1 = out[idx + 1] | (bb0 >>> 4);
+                    int c2 = out[idx + 2] | (bb1 & 15);
+                    int c3 = out[idx + 3] | (bb1 >>> 4);
+                    out[idx] = c0; out[idx + 1] = c1; out[idx + 2] = c2; out[idx + 3] = c3;
+                    h0 = (h0 ^ c0) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h1 = (h1 ^ c1) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h2 = (h2 ^ c2) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h3 = (h3 ^ c3) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                }
+                hashOut[0] = dev.farfield.lod.ids.IdWorld.finalizeEntryHash(h0, h1, h2, h3);
             } else {
                 if (blockLight.values != null) blockLight.applyNibbles(0, out);
                 if (skyLight.values != null) skyLight.applyNibbles(4, out);
@@ -487,9 +577,10 @@ public class CapturedNeighborhood {
             if (bits == 0 || stateIds.length == 1) {
                 var node = dev.farfield.lod.ids.IdNode.ofUniformState(stateIds[0], bLayer, (byte) Math.max(0, bConst), sLayer, (byte) Math.max(0, sConst));
                 int[] cells = lightSame ? null : (scratchCells != null ? node.cellsInto(scratchCells) : node.cells());
-                return new CoreSectionSource.PreparedNode(node, cells, stateMask, lightSame, firstLight);
+                return new CoreSectionSource.PreparedNode(node, cells, stateMask, lightSame, firstLight, 0L);
             }
             boolean needCells = !lightSame || (stateMask & (dev.farfield.lod.ids.IdPalette.SOLID | dev.farfield.lod.ids.IdPalette.FLUID)) != 0;
+            long[] hashOut = scratchCells != null ? new long[1] : null;
             if (globalIds == null && bits >= 1 && bits <= 12 && storage.length == (4096 + 64 / bits - 1) / (64 / bits)) {
                 var bByte = (byte) Math.max(0, bConst);
                 var sByte = (byte) Math.max(0, sConst);
@@ -497,12 +588,12 @@ public class CapturedNeighborhood {
                 var node = ((bits == 1 || bits == 2 || bits == 4 || bits == 8) && targetBits == bits)
                         ? dev.farfield.lod.ids.IdNode.ofDirect(stateIds.clone(), bits, storage.clone(), bLayer, bByte, sLayer, sByte)
                         : dev.farfield.lod.ids.IdNode.repackLocal(stateIds.clone(), bits, storage, bLayer, bByte, sLayer, sByte);
-                int[] cells = needCells ? fillIdCells(ids, blockLight, skyLight, scratchCells != null ? scratchCells : new int[4096]) : null;
-                return new CoreSectionSource.PreparedNode(node, cells, stateMask, lightSame, firstLight);
+                int[] cells = needCells ? fillIdCellsInternal(ids, blockLight, skyLight, scratchCells != null ? scratchCells : new int[4096], hashOut) : null;
+                return new CoreSectionSource.PreparedNode(node, cells, stateMask, lightSame, firstLight, hashOut != null ? hashOut[0] : 0L);
             }
-            int[] cells = fillIdCells(ids, blockLight, skyLight, scratchCells != null ? scratchCells : new int[4096]);
+            int[] cells = fillIdCellsInternal(ids, blockLight, skyLight, scratchCells != null ? scratchCells : new int[4096], hashOut);
             var node = dev.farfield.lod.ids.IdNode.of(cells);
-            return new CoreSectionSource.PreparedNode(node, node.uniformValue() || !needCells ? null : cells, stateMask, lightSame, firstLight);
+            return new CoreSectionSource.PreparedNode(node, node.uniformValue() || !needCells ? null : cells, stateMask, lightSame, firstLight, hashOut != null ? hashOut[0] : 0L);
         }
         /** raw() of the 8 cells from {@code base} (same y and z, ascending x), one packed-word lookup in all. */
         void raw8(int base,int[] out){
@@ -594,8 +685,16 @@ public class CapturedNeighborhood {
                 throw new IllegalArgumentException("Invalid light snapshot");
             this.values = values == null ? null : values.clone(); this.constant = constant; this.column = column;
         }
+        private LightSection(byte[] values, int constant, boolean column, boolean trusted) {
+            this.values = values; this.constant = constant; this.column = column;
+        }
         public static LightSection constant(int value) {if(value<0||value>15)throw new IllegalArgumentException("Invalid light");return CONSTANTS[value];}
         public static LightSection layer(byte[] values) { return new LightSection(values, 0, false); }
+        /** Wraps an already-immutable 2048-byte nibble layer without cloning. */
+        public static LightSection trustedLayer(byte[] values) {
+            if (values == null || values.length != 2048) throw new IllegalArgumentException("Invalid light snapshot");
+            return new LightSection(values, 0, false, true);
+        }
         public static LightSection column(byte[] values) { return new LightSection(values, 0, true); }
         public int value(int x, int y, int z) {
             if (values == null) return constant;
