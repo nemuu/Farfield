@@ -19,8 +19,107 @@ final class CompactQuadSource {
     int metadata(int q){int token=records[q*2];return token<0?generic[(token&INDEX)*8+6]:(int)attributes[records[q*2+1]];}
     int color(int q){int token=records[q*2];return token<0?generic[(token&INDEX)*8+7]:(int)(attributes[records[q*2+1]]>>>32);}
     int grid(int q){int token=records[q*2];return (token&(RECT|FULL))==0?token:-1;}
+    int shapeFormat(int q){int token=records[q*2];return token<0?0:(token&RECT)!=0?1:2;}
+    boolean hasUniqueAttributes(){return lights.length==0;}
+    long compactAttribute(int id){return attributes[id];}
     long rectangle(int q){
         int token=records[q*2];return token<0?-1:(token&RECT)!=0?rectangles[token&INDEX]:fromGrid(token);
+    }
+    static int fastGrid(int x,int y,int z,int u,int v){
+        int maxPos=Math.max(Math.max(x,y),z),maxSpan=Math.max(u,v),max=Math.max(maxPos,maxSpan-1);
+        int shift=max<32?0:27-Integer.numberOfLeadingZeros(max);
+        if((maxPos>>>shift)>31||((maxSpan>>>shift)-1)>31)shift++;
+        if(shift>15||((x|y|z|u|v)&((1<<shift)-1))!=0)return -1;
+        return (x>>>shift)|((y>>>shift)<<5)|((z>>>shift)<<10)|(((u>>>shift)-1)<<15)|(((v>>>shift)-1)<<20)|(shift<<25);
+    }
+    QuadMesh.Bounds measureBounds(){
+        int n=count();
+        if(n==0)return new QuadMesh.Bounds(0,0,0,0,0,0);
+        int nx=Integer.MAX_VALUE,ny=Integer.MAX_VALUE,nz=Integer.MAX_VALUE;
+        int xx=Integer.MIN_VALUE,xy=Integer.MIN_VALUE,xz=Integer.MIN_VALUE;
+        float[] fb=null;
+        for(int q=0;q<n;q++){
+            int token=records[q*2];
+            if((token&(RECT|FULL))==0){
+                int exp=(token>>>25)&15;
+                int x0=(token&31)<<exp,y0=((token>>>5)&31)<<exp,z0=((token>>>10)&31)<<exp;
+                int u=(((token>>>15)&31)+1)<<exp,v=(((token>>>20)&31)+1)<<exp;
+                int axis=(((int)attributes[records[q*2+1]]>>>24)&7)>>>1;
+                int x1=x0+(axis==1?v:axis==2?u:0);
+                int y1=y0+(axis==0?u:axis==2?v:0);
+                int z1=z0+(axis==0?v:axis==1?u:0);
+                if(x0<nx)nx=x0;if(x1>xx)xx=x1;
+                if(y0<ny)ny=y0;if(y1>xy)xy=y1;
+                if(z0<nz)nz=z0;if(z1>xz)xz=z1;
+            }else if(token>=0){
+                long r=rectangles[token&INDEX];
+                int exp=(int)(r>>>50);
+                int x0=((int)r&1023)<<exp,y0=((int)(r>>>10)&1023)<<exp,z0=((int)(r>>>20)&1023)<<exp;
+                int u=((int)(r>>>30)&1023)<<exp,v=((int)(r>>>40)&1023)<<exp;
+                int axis=(((int)attributes[records[q*2+1]]>>>24)&7)>>>1;
+                int x1=x0+(axis==1?v:axis==2?u:0);
+                int y1=y0+(axis==0?u:axis==2?v:0);
+                int z1=z0+(axis==0?v:axis==1?u:0);
+                if(x0<nx)nx=x0;if(x1>xx)xx=x1;
+                if(y0<ny)ny=y0;if(y1>xy)xy=y1;
+                if(z0<nz)nz=z0;if(z1>xz)xz=z1;
+            }else{
+                if(fb==null)fb=new float[]{Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
+                for(int c=0;c<4;c++)for(int a=0;a<3;a++){float val=position(q,c,a);fb[a]=Math.min(fb[a],val);fb[a+3]=Math.max(fb[a+3],val);}
+            }
+        }
+        if(fb==null)return new QuadMesh.Bounds(nx/16f,ny/16f,nz/16f,xx/16f,xy/16f,xz/16f);
+        if(xx>=0){
+            fb[0]=Math.min(fb[0],nx/16f);fb[1]=Math.min(fb[1],ny/16f);fb[2]=Math.min(fb[2],nz/16f);
+            fb[3]=Math.max(fb[3],xx/16f);fb[4]=Math.max(fb[4],xy/16f);fb[5]=Math.max(fb[5],xz/16f);
+        }
+        return new QuadMesh.Bounds(fb[0],fb[1],fb[2],fb[3],fb[4],fb[5]);
+    }
+    float[] partCenter(int sourceQuad,int quadCount,int[] order){
+        int nx=Integer.MAX_VALUE,ny=Integer.MAX_VALUE,nz=Integer.MAX_VALUE;
+        int xx=Integer.MIN_VALUE,xy=Integer.MIN_VALUE,xz=Integer.MIN_VALUE;
+        float[] fb=null;
+        int end=sourceQuad+quadCount;
+        for(int i=sourceQuad;i<end;i++){
+            int q=order==null?i:order[i];
+            int token=records[q*2];
+            if((token&(RECT|FULL))==0){
+                int exp=(token>>>25)&15;
+                int x0=(token&31)<<exp,y0=((token>>>5)&31)<<exp,z0=((token>>>10)&31)<<exp;
+                int u=(((token>>>15)&31)+1)<<exp,v=(((token>>>20)&31)+1)<<exp;
+                int axis=(((int)attributes[records[q*2+1]]>>>24)&7)>>>1;
+                int x1=x0+(axis==1?v:axis==2?u:0);
+                int y1=y0+(axis==0?u:axis==2?v:0);
+                int z1=z0+(axis==0?v:axis==1?u:0);
+                if(x0<nx)nx=x0;if(x1>xx)xx=x1;
+                if(y0<ny)ny=y0;if(y1>xy)xy=y1;
+                if(z0<nz)nz=z0;if(z1>xz)xz=z1;
+            }else if(token>=0){
+                long r=rectangles[token&INDEX];
+                int exp=(int)(r>>>50);
+                int x0=((int)r&1023)<<exp,y0=((int)(r>>>10)&1023)<<exp,z0=((int)(r>>>20)&1023)<<exp;
+                int u=((int)(r>>>30)&1023)<<exp,v=((int)(r>>>40)&1023)<<exp;
+                int axis=(((int)attributes[records[q*2+1]]>>>24)&7)>>>1;
+                int x1=x0+(axis==1?v:axis==2?u:0);
+                int y1=y0+(axis==0?u:axis==2?v:0);
+                int z1=z0+(axis==0?v:axis==1?u:0);
+                if(x0<nx)nx=x0;if(x1>xx)xx=x1;
+                if(y0<ny)ny=y0;if(y1>xy)xy=y1;
+                if(z0<nz)nz=z0;if(z1>xz)xz=z1;
+            }else{
+                if(fb==null)fb=new float[]{Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
+                for(int c=0;c<4;c++)for(int a=0;a<3;a++){float val=position(q,c,a);fb[a]=Math.min(fb[a],val);fb[a+3]=Math.max(fb[a+3],val);}
+            }
+        }
+        if(fb==null){
+            if(xx<0)return new float[]{Float.NaN,Float.NaN,Float.NaN};
+            return new float[]{(nx/16f+xx/16f)*.5f,(ny/16f+xy/16f)*.5f,(nz/16f+xz/16f)*.5f};
+        }
+        if(xx>=0){
+            fb[0]=Math.min(fb[0],nx/16f);fb[1]=Math.min(fb[1],ny/16f);fb[2]=Math.min(fb[2],nz/16f);
+            fb[3]=Math.max(fb[3],xx/16f);fb[4]=Math.max(fb[4],xy/16f);fb[5]=Math.max(fb[5],xz/16f);
+        }
+        return new float[]{(fb[0]+fb[3])*.5f,(fb[1]+fb[4])*.5f,(fb[2]+fb[5])*.5f};
     }
     static long fromGrid(int bits){
         return (long)(bits&31)|((long)((bits>>>5)&31)<<10)|((long)((bits>>>10)&31)<<20)
@@ -150,38 +249,69 @@ final class CompactQuadSource {
     }
 
     static final class Builder {
-        int[] records=new int[64],generic=new int[0],corners=new int[0],slots=new int[32],lights=new int[16];
+        int[] records=new int[64],generic=new int[0],corners=new int[0],slots=new int[32],lights=new int[16],usedSlots=new int[16];
         long[] attributes=new long[16],rectangles=new long[0];
         int count,attributeCount,rectangleCount,genericCount;boolean hasCorners,fillNormals;
+        long lastAttrKey0,lastAttrKey1;int lastAttrLight0,lastAttrLight1,lastAttrId0=-1,lastAttrId1=-1;
+        int minX=Integer.MAX_VALUE,minY=Integer.MAX_VALUE,minZ=Integer.MAX_VALUE,maxX=Integer.MIN_VALUE,maxY=Integer.MIN_VALUE,maxZ=Integer.MIN_VALUE;
         String[] palette;boolean[] used=new boolean[0];final int[] temporary=new int[8],temporaryCorners=new int[5];
         Builder(String[] palette){reset(palette);}
         void reset(String[] palette){
             reset(palette,palette.length);
         }
         void reset(String[] palette,int paletteCount){
-            this.palette=palette;this.paletteCount=paletteCount;count=attributeCount=rectangleCount=genericCount=0;hasCorners=fillNormals=false;
-            Arrays.fill(slots,0);if(used.length<paletteCount)used=new boolean[paletteCount];else Arrays.fill(used,0,paletteCount,false);used[0]=true;
+            this.palette=palette;this.paletteCount=paletteCount;
+            if(attributeCount>0){
+                if(attributeCount*4<slots.length)for(int i=0;i<attributeCount;i++)slots[usedSlots[i]]=0;
+                else Arrays.fill(slots,0);
+            }
+            count=attributeCount=rectangleCount=genericCount=0;hasCorners=fillNormals=false;lastAttrId0=-1;lastAttrId1=-1;
+            minX=minY=minZ=Integer.MAX_VALUE;maxX=maxY=maxZ=Integer.MIN_VALUE;
+            if(used.length<paletteCount)used=new boolean[paletteCount];else Arrays.fill(used,0,paletteCount,false);used[0]=true;
         }
         int paletteCount;
         void clearAndTrim(){
             palette=null;
             if(records.length>131072)records=new int[64];
-            if(attributes.length>8192){attributes=new long[16];lights=new int[16];slots=new int[32];}
+            if(attributes.length>8192){attributes=new long[16];lights=new int[16];usedSlots=new int[16];slots=new int[32];attributeCount=0;}
             if(rectangles.length>8192)rectangles=new long[0];
             if(generic.length>65536){generic=new int[0];corners=new int[0];}
         }
         private static int hash(long key,int light){long h=key^Integer.toUnsignedLong(light)*0x9e3779b97f4a7c15L;h^=h>>>33;h*=0xff51afd7ed558ccdL;return (int)(h^(h>>>33));}
         private void rehash(){
             slots=new int[slots.length*2];
-            for(int i=0;i<attributeCount;i++){int at=hash(attributes[i],lights[i])&(slots.length-1);while(slots[at]!=0)at=(at+1)&(slots.length-1);slots[at]=i+1;}
+            int mask=slots.length-1;
+            for(int i=0;i<attributeCount;i++){int at=hash(attributes[i],lights[i])&mask;while(slots[at]!=0)at=(at+1)&mask;slots[at]=i+1;usedSlots[i]=at;}
         }
         private int attribute(int meta,int color,int light){
             long key=Integer.toUnsignedLong(meta)|(Integer.toUnsignedLong(color)<<32);
+            if(lastAttrId0>=0&&lastAttrKey0==key&&lastAttrLight0==light)return lastAttrId0;
+            if(lastAttrId1>=0&&lastAttrKey1==key&&lastAttrLight1==light){
+                long tk=lastAttrKey0;int tl=lastAttrLight0,ti=lastAttrId0;
+                lastAttrKey0=key;lastAttrLight0=light;lastAttrId0=lastAttrId1;
+                lastAttrKey1=tk;lastAttrLight1=tl;lastAttrId1=ti;
+                return lastAttrId0;
+            }
             if((attributeCount+1)*2>slots.length)rehash();
-            int at=hash(key,light)&(slots.length-1);
-            while(slots[at]!=0){int id=slots[at]-1;if(attributes[id]==key&&lights[id]==light)return id;at=(at+1)&(slots.length-1);}
-            if(attributeCount==attributes.length){attributes=Arrays.copyOf(attributes,attributes.length*2);lights=Arrays.copyOf(lights,lights.length*2);}
-            int id=attributeCount++;attributes[id]=key;lights[id]=light;slots[at]=id+1;return id;
+            int mask=slots.length-1;
+            int at=hash(key,light)&mask;
+            while(slots[at]!=0){
+                int id=slots[at]-1;
+                if(attributes[id]==key&&lights[id]==light){
+                    lastAttrKey1=lastAttrKey0;lastAttrLight1=lastAttrLight0;lastAttrId1=lastAttrId0;
+                    lastAttrKey0=key;lastAttrLight0=light;lastAttrId0=id;
+                    return id;
+                }
+                at=(at+1)&mask;
+            }
+            if(attributeCount==attributes.length){
+                int nextLen=attributes.length*2;
+                attributes=Arrays.copyOf(attributes,nextLen);lights=Arrays.copyOf(lights,nextLen);usedSlots=Arrays.copyOf(usedSlots,nextLen);
+            }
+            int id=attributeCount++;attributes[id]=key;lights[id]=light;slots[at]=id+1;usedSlots[id]=at;
+            lastAttrKey1=lastAttrKey0;lastAttrLight1=lastAttrLight0;lastAttrId1=lastAttrId0;
+            lastAttrKey0=key;lastAttrLight0=light;lastAttrId0=id;
+            return id;
         }
         private void record(int token,int attr,int meta){
             if(count==QuadMesh.MAX_QUADS)throw new IllegalArgumentException("Too many compact quads");
@@ -189,10 +319,25 @@ final class CompactQuadSource {
             records[count*2]=token;records[count*2+1]=attr;count++;used[meta&65535]=true;
         }
         void rectangle(int face,int slice,int u,int v,int spanU,int spanV,int scale,int meta,int color,int light){
-            int axis=face/2,ua=(axis+1)%3;
-            long x=(long)(axis==0?slice+(face&1):ua==0?u:v)*scale*16;
-            long y=(long)(axis==1?slice+(face&1):ua==1?u:v)*scale*16;
-            long z=(long)(axis==2?slice+(face&1):ua==2?u:v)*scale*16;
+            int axis=face>>>1;
+            int bx=axis==0?slice+(face&1):(axis==2?u:v);
+            int by=axis==1?slice+(face&1):(axis==0?u:v);
+            int bz=axis==2?slice+(face&1):(axis==1?u:v);
+            if(scale>0&&scale<=64&&(scale&(scale-1))==0&&((bx|by|bz)&~31)==0&&spanU>=1&&spanU<=32&&spanV>=1&&spanV<=32
+                    &&(meta&QuadMesh.COARSE_LIGHT_FLAG)==0){
+                int shift=4+Integer.numberOfTrailingZeros(scale);
+                int ix=bx<<shift,iy=by<<shift,iz=bz<<shift,isu=spanU<<shift,isv=spanV<<shift;
+                int ex=ix+(axis==1?isv:axis==2?isu:0);
+                int ey=iy+(axis==0?isu:axis==2?isv:0);
+                int ez=iz+(axis==0?isv:axis==1?isu:0);
+                if(ix<minX)minX=ix;if(ex>maxX)maxX=ex;
+                if(iy<minY)minY=iy;if(ey>maxY)maxY=ey;
+                if(iz<minZ)minZ=iz;if(ez>maxZ)maxZ=ez;
+                int grid=fastGrid(ix,iy,iz,isu,isv);
+                record(grid,attribute(meta,color,light),meta);
+                return;
+            }
+            long x=(long)bx*scale*16,y=(long)by*scale*16,z=(long)bz*scale*16;
             long su=(long)spanU*scale*16,sv=(long)spanV*scale*16;
             rectangleFixed(face,x,y,z,su,sv,meta,color,light);
         }
@@ -202,15 +347,27 @@ final class CompactQuadSource {
             int axis=face>>>1,ua=(axis+1)%3,va=(axis+2)%3;
             long uOrigin=ua==0?x:ua==1?y:z,vOrigin=va==0?x:va==1?y:z;
             if(uOrigin+su>65535||vOrigin+sv>65535)throw new IllegalArgumentException("Rectangle outside coordinate range");
-            long r=CompactQuadSource.rectangle((int)x,(int)y,(int)z,(int)su,(int)sv);
+            int ix=(int)x,iy=(int)y,iz=(int)z,isu=(int)su,isv=(int)sv;
+            int ex=ix+(axis==1?isv:axis==2?isu:0);
+            int ey=iy+(axis==0?isu:axis==2?isv:0);
+            int ez=iz+(axis==0?isv:axis==1?isu:0);
+            if(ix<minX)minX=ix;if(ex>maxX)maxX=ex;
+            if(iy<minY)minY=iy;if(ey>maxY)maxY=ey;
+            if(iz<minZ)minZ=iz;if(ez>maxZ)maxZ=ez;
             if((meta&QuadMesh.COARSE_LIGHT_FLAG)!=0)hasCorners=true;
+            int grid=fastGrid(ix,iy,iz,isu,isv);
+            if(grid>=0){
+                record(grid,attribute(meta,color,light),meta);
+                return;
+            }
+            long r=CompactQuadSource.rectangle(ix,iy,iz,isu,isv);
             if(r<0){
                 TileMesher.writeRectangleFixed(temporary,0,face,x,y,z,su,sv,meta&65535,(meta>>>16)&255,(meta>>>27)&3,color);
                 temporary[6]=meta;Arrays.fill(temporaryCorners,0,4,color);temporaryCorners[4]=light;generic(temporary,temporaryCorners);records[(count-1)*2+1]=-1;return;
             }
-            int grid=grid(r),token=grid;
-            if(grid<0){if(rectangleCount==rectangles.length)rectangles=Arrays.copyOf(rectangles,Math.max(16,rectangles.length*2));rectangles[rectangleCount]=r;token=RECT|rectangleCount++;}
-            record(token,attribute(meta,color,light),meta);
+            if(rectangleCount==rectangles.length)rectangles=Arrays.copyOf(rectangles,Math.max(16,rectangles.length*2));
+            rectangles[rectangleCount]=r;
+            record(RECT|rectangleCount++,attribute(meta,color,light),meta);
         }
         void generic(int[] words,int[] cornerWords){
             if((genericCount+1)*8>generic.length){generic=Arrays.copyOf(generic,Math.max(128,generic.length*2));corners=Arrays.copyOf(corners,generic.length/8*5);}
@@ -245,8 +402,10 @@ final class CompactQuadSource {
             for(int i=0;i<attrs.length;i++){int meta=(int)attrs[i];attrs[i]=(attrs[i]&0xffffffff00000000L)|Integer.toUnsignedLong((meta&0xffff0000)|remap[meta&65535]);gradient|=(meta&QuadMesh.COARSE_LIGHT_FLAG)!=0;}
             int[] full=Arrays.copyOf(generic,genericCount*8);
             for(int i=6;i<full.length;i+=8)full[i]=(full[i]&0xffff0000)|remap[full[i]&65535];
-            return QuadMesh.fromCompactSource(new CompactQuadSource(Arrays.copyOf(records,count*2),attrs,gradient?Arrays.copyOf(lights,attributeCount):new int[0],
-                    Arrays.copyOf(rectangles,rectangleCount),full,Arrays.copyOf(corners,genericCount*5),hasCorners,fillNormals),keys);
+            var source=new CompactQuadSource(Arrays.copyOf(records,count*2),attrs,gradient?Arrays.copyOf(lights,attributeCount):new int[0],
+                    Arrays.copyOf(rectangles,rectangleCount),full,Arrays.copyOf(corners,genericCount*5),hasCorners,fillNormals);
+            QuadMesh.Bounds precomputed=genericCount==0&&maxX>=0?new QuadMesh.Bounds(minX/16f,minY/16f,minZ/16f,maxX/16f,maxY/16f,maxZ/16f):null;
+            return QuadMesh.fromCompactSource(source,keys,precomputed);
         }
     }
 }

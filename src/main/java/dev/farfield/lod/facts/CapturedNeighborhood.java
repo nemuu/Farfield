@@ -372,6 +372,7 @@ public class CapturedNeighborhood {
         private final String[] palette;
         private final long[] storage;
         private final int[] globalIds;
+        private long cachedBytes = -1L;
         /** Global block IDs of the palette for one registry; kept only when every entry is bound. */
         private record Bound(NumericFactRegistry registry,int[] ids){}
         private volatile Bound bound;
@@ -424,17 +425,20 @@ public class CapturedNeighborhood {
             if (bits == 0) {
                 Arrays.fill(out, (stateIds[0] << 8) | constLight);
             } else {
+                int[] shifted = new int[stateIds.length];
+                for (int i = 0; i < stateIds.length; i++) shifted[i] = (stateIds[i] << 8) | constLight;
                 int per = 64 / bits;
                 long mask = (1L << bits) - 1;
                 int cell = 0;
                 if (globalIds == null) {
+                    int sLen = shifted.length;
                     for (int w = 0; w < storage.length; w++) {
                         long v = storage[w];
                         int end = Math.min(4096, cell + per);
                         while (cell < end) {
                             int raw = (int) (v & mask);
-                            if (raw >= stateIds.length) throw new IllegalArgumentException("Missing copied block palette entry");
-                            out[cell++] = (stateIds[raw] << 8) | constLight;
+                            if (raw >= sLen) throw new IllegalArgumentException("Missing copied block palette entry");
+                            out[cell++] = shifted[raw];
                             v >>>= bits;
                         }
                     }
@@ -446,7 +450,7 @@ public class CapturedNeighborhood {
                         while (cell < end) {
                             int raw = (int) (v & mask);
                             if (raw != lastRaw) {
-                                lastCell = (stateIds[paletteIndex(raw)] << 8) | constLight;
+                                lastCell = shifted[paletteIndex(raw)];
                                 lastRaw = raw;
                             }
                             out[cell++] = lastCell;
@@ -455,11 +459,24 @@ public class CapturedNeighborhood {
                     }
                 }
             }
-            if (blockLight.values != null) blockLight.applyNibbles(0, out);
-            if (skyLight.values != null) skyLight.applyNibbles(4, out);
+            if (blockLight.values != null && skyLight.values != null && !blockLight.column && !skyLight.column) {
+                byte[] bv = blockLight.values, sv = skyLight.values;
+                for (int j = 0; j < 2048; j++) {
+                    int bb = bv[j] & 255, sb = sv[j] & 255;
+                    int idx = j << 1;
+                    out[idx] |= (bb & 15) | ((sb & 15) << 4);
+                    out[idx + 1] |= (bb >>> 4) | (sb & 0xF0);
+                }
+            } else {
+                if (blockLight.values != null) blockLight.applyNibbles(0, out);
+                if (skyLight.values != null) skyLight.applyNibbles(4, out);
+            }
             return out;
         }
         CoreSectionSource.PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids, LightSection blockLight, LightSection skyLight) {
+            return toPreparedNode(ids, blockLight, skyLight, null);
+        }
+        CoreSectionSource.PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids, LightSection blockLight, LightSection skyLight, int[] scratchCells) {
             int[] stateIds = idStates(ids);
             int stateMask = 0;
             for (int s : stateIds) stateMask |= ids.flags(s);
@@ -469,7 +486,8 @@ public class CapturedNeighborhood {
             int firstLight = lightSame ? ((bConst & 15) | ((sConst & 15) << 4)) : 0;
             if (bits == 0 || stateIds.length == 1) {
                 var node = dev.farfield.lod.ids.IdNode.ofUniformState(stateIds[0], bLayer, (byte) Math.max(0, bConst), sLayer, (byte) Math.max(0, sConst));
-                return new CoreSectionSource.PreparedNode(node, lightSame ? null : node.cells(), stateMask, lightSame, firstLight);
+                int[] cells = lightSame ? null : (scratchCells != null ? node.cellsInto(scratchCells) : node.cells());
+                return new CoreSectionSource.PreparedNode(node, cells, stateMask, lightSame, firstLight);
             }
             boolean needCells = !lightSame || (stateMask & (dev.farfield.lod.ids.IdPalette.SOLID | dev.farfield.lod.ids.IdPalette.FLUID)) != 0;
             if (globalIds == null && bits >= 1 && bits <= 12 && storage.length == (4096 + 64 / bits - 1) / (64 / bits)) {
@@ -479,10 +497,10 @@ public class CapturedNeighborhood {
                 var node = ((bits == 1 || bits == 2 || bits == 4 || bits == 8) && targetBits == bits)
                         ? dev.farfield.lod.ids.IdNode.ofDirect(stateIds.clone(), bits, storage.clone(), bLayer, bByte, sLayer, sByte)
                         : dev.farfield.lod.ids.IdNode.repackLocal(stateIds.clone(), bits, storage, bLayer, bByte, sLayer, sByte);
-                int[] cells = needCells ? fillIdCells(ids, blockLight, skyLight, new int[4096]) : null;
+                int[] cells = needCells ? fillIdCells(ids, blockLight, skyLight, scratchCells != null ? scratchCells : new int[4096]) : null;
                 return new CoreSectionSource.PreparedNode(node, cells, stateMask, lightSame, firstLight);
             }
-            int[] cells = fillIdCells(ids, blockLight, skyLight, new int[4096]);
+            int[] cells = fillIdCells(ids, blockLight, skyLight, scratchCells != null ? scratchCells : new int[4096]);
             var node = dev.farfield.lod.ids.IdNode.of(cells);
             return new CoreSectionSource.PreparedNode(node, node.uniformValue() || !needCells ? null : cells, stateMask, lightSame, firstLight);
         }
@@ -502,9 +520,18 @@ public class CapturedNeighborhood {
             return id;
         }
         public long estimatedBytes() {
+            long cached = cachedBytes;
+            if (cached >= 0L) return cached;
             long bytes = 96L + palette.length * 8L + storage.length * 8L + (globalIds == null ? 0 : globalIds.length * 4L);
             for (String name : palette) bytes += 64L + name.length() * 2L;
+            cachedBytes = bytes;
             return bytes;
+        }
+        boolean allPaletteAir() {
+            for (String s : palette) {
+                if (!"minecraft:air".equals(s) && !"minecraft:cave_air".equals(s) && !"minecraft:void_air".equals(s)) return false;
+            }
+            return true;
         }
         public boolean same(BlockSection other){return bits==other.bits&&Arrays.equals(palette,other.palette)
                 &&Arrays.equals(storage,other.storage)&&Arrays.equals(globalIds,other.globalIds);}
@@ -595,7 +622,7 @@ public class CapturedNeighborhood {
         }
         byte[] toLayerBytes(){
             if(values==null)return null;
-            if(!column)return values.clone();
+            if(!column)return values;
             byte[] full=new byte[2048];
             for(int y=0;y<16;y++)System.arraycopy(values,0,full,y*128,128);
             return full;

@@ -342,15 +342,15 @@ public final class TerrainRebaker {
             return new CoarseMeshResult(dev.farfield.lod.QuadMesh.empty(),0f,true);
         }
         var t=idBakeTable(r,palette);
+        if((!noSolid&&!coarseReadyNode(t,r,solid))||(!noFluid&&!coarseReadyNode(t,r,fluid))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
         int[] solidCells=noSolid?null:solid.cellsInto(ID_SOLID_CELLS.get()),fluidCells=noFluid?null:fluid.cellsInto(ID_CHANNEL_CELLS.get());
-        if((solidCells!=null&&!coarseReady(t,r,solidCells))||(fluidCells!=null&&!coarseReady(t,r,fluidCells))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
         if(biomes!=null)biomes=biomes.bindThread();
         int originX=key.x()*16*cellSize,originY=key.y()*16*cellSize,originZ=key.z()*16*cellSize;
         var v=t.view;
         byte[] fluidDrops=fluidCells==null||neighbours==null?null:neighbours.fluidDrops(key);
         if(BINARY_MESHER){
-            var result=BinaryIdMesher.meshCoarse(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),
-                    fluidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,
+            var result=BinaryIdMesher.meshCoarse(key,solidCells,solidCells==null?null:around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),
+                    fluidCells,fluidCells==null?null:around(key,neighbours,dev.farfield.lod.ids.IdWorld.FLUID),fluidDrops,
                     v,biomes,cellSize,originX,originY,originZ,(id,biome,fl)->idTinted(t,r,palette,id,biome,fl,key),cancelled);
             if(result==null)return null;
             ID_COARSE_TILES.increment();ID_COARSE_FAST_TILES.increment();ID_COARSE_NANOS.add(System.nanoTime()-started);
@@ -530,8 +530,8 @@ public final class TerrainRebaker {
             return VoxelTile.emptyBrick(key.originChunkX(),key.originChunkZ(),key.originBlockY(),cellSize);
         }
         var t=idBakeTable(r,palette);
+        if((!noSolid&&!coarseReadyNode(t,r,solid))||(!noFluid&&!coarseReadyNode(t,r,fluid))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
         int[] solidCells=noSolid?null:solid.cellsInto(ID_SOLID_CELLS.get()),fluidCells=noFluid?null:fluid.cellsInto(ID_CHANNEL_CELLS.get());
-        if((solidCells!=null&&!coarseReady(t,r,solidCells))||(fluidCells!=null&&!coarseReady(t,r,fluidCells))){ID_COARSE_FAST_FALLBACKS.increment();return null;}
         var v=t.view;
         var solidTile=solidCells==null?null:idChannelFast(key,solidCells,around(key,neighbours,dev.farfield.lod.ids.IdWorld.SOLID),null,t,v,r,palette,biomes,false,cellSize,originX,originY,originZ);
         byte[] fluidDrops=fluidCells==null||neighbours==null?null:neighbours.fluidDrops(key);
@@ -543,6 +543,31 @@ public final class TerrainRebaker {
         }
         ID_COARSE_TILES.increment();ID_COARSE_FAST_TILES.increment();ID_COARSE_NANOS.add(System.nanoTime()-started);
         return result;
+    }
+    /** Palette-level readiness check (O(palette.length) instead of O(4096) cells). */
+    private static boolean coarseReadyNode(IdBakeTable t,Resources r,dev.farfield.lod.ids.IdNode node){
+        if(t.seen!=r)t.refreshMissing(r);
+        var v=t.view;int[] flags=v.flags();boolean filled=true;
+        int palSize=node.paletteSize();
+        for(int k=0;k<palSize;k++){
+            int id=node.paletteState(k);
+            if(id==dev.farfield.lod.ids.IdNode.UNKNOWN||id==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
+            int f=id<flags.length?(int)IdBakeTable.FLAG.getAcquire(flags,id):0;
+            if(f==0){filled=false;break;}
+            if((f&IdBakeTable.MISSING)!=0)return false;
+        }
+        if(filled)return true;
+        synchronized(t){
+            t.refreshMissing(r);
+            for(int k=0;k<palSize;k++){
+                int id=node.paletteState(k);
+                if(id==dev.farfield.lod.ids.IdNode.UNKNOWN||id==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
+                if(id>=t.flags.length)t.grow(Math.max(id+1,t.flags.length*2));
+                if(t.flags[id]==0)t.fill(id,r);
+                if((t.flags[id]&IdBakeTable.MISSING)!=0)return false;
+            }
+        }
+        return true;
     }
     /** Every state in these cells has a table entry, none missing (unknown and empty cells aside); fills under the lock when needed. */
     private static boolean coarseReady(IdBakeTable t,Resources r,int[] cells){
@@ -773,13 +798,11 @@ public final class TerrainRebaker {
     /** Whether a node has an unknown cell inside the dimension; cells wholly above or below it are empty, as exterior children are. */
     public static boolean unknownInside(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode node,int minY,int height){
         if(!node.hasUnknown())return false;
-        int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize;
-        for(int y=0;y<16;y++){
-            long bottom=originY+(long)y*cellSize,top=bottom+cellSize;
-            if(top<=minY||bottom>=(long)minY+height)continue;
-            for(int i=y*256;i<y*256+256;i++)if(node.cell(i)==dev.farfield.lod.ids.IdNode.UNKNOWN)return true;
-        }
-        return false;
+        int cellSize=1<<key.level();long originY=(long)key.y()*16*cellSize,maxY=(long)minY+height;
+        int yStart=0,yEnd=16;
+        while(yStart<16&&originY+(long)(yStart+1)*cellSize<=minY)yStart++;
+        while(yEnd>yStart&&originY+(long)(yEnd-1)*cellSize>=maxY)yEnd--;
+        return node.hasUnknownInYRange(yStart,yEnd);
     }
     private static VoxelTile idChannelEmpty(dev.farfield.lod.hierarchy.LodNodeKey key,int cellSize){
         return new VoxelTile(key.originChunkX(),key.originChunkZ(),key.originBlockY(),16,16,16,cellSize,new int[4096],new String[]{""},new int[4096],new int[4096],
@@ -867,7 +890,7 @@ public final class TerrainRebaker {
      * Filled lazily under its own lock; a bake reads the arrays it got back from {@link #ensure}.
      */
     static final class IdBakeTable {
-        static final int FILLED=1,SKIP=2,SOLID=4,PROXY=8,FLUID=16,MISSING=32,SOLID_TINTED=64,FLUID_TINTED=128;
+        static final int FILLED=1,SKIP=2,SOLID=4,PROXY=8,FLUID=16,MISSING=32,SOLID_TINTED=64,FLUID_TINTED=128,FULL_OPAQUE=256;
         final long generation;final dev.farfield.lod.ids.IdPalette palette;
         int[] flags=new int[0],color=new int[0],tint=new int[0],layerOcc=new int[0],light=new int[0],cover=new int[0],
                 fColor=new int[0],fTint=new int[0],fLayerOcc=new int[0],fLight=new int[0],fluidType=new int[0];
@@ -916,6 +939,10 @@ public final class TerrainRebaker {
         boolean fastReady(Resources r){
             int n=palette.flagsSnapshot().length;
             return n>0&&seen==r&&cleanUpTo>=n&&view.flags().length>=n;
+        }
+        boolean paletteFilled(Resources r){
+            int n=palette.flagsSnapshot().length;
+            return n>0&&seen==r&&filledUpTo>=n&&view.flags().length>=n;
         }
         boolean needsPaletteFill(Resources r){
             return seen!=r||filledUpTo<palette.flagsSnapshot().length;
@@ -995,6 +1022,10 @@ public final class TerrainRebaker {
                     if(t.positionIndependent()){var m=t.capture(l,null,BlockPos.ZERO);fKey[id]=m.key();fTint[id]=m.tint();fLayerOcc[id]=Byte.toUnsignedInt(m.layer())|Byte.toUnsignedInt(m.occlusion())<<8;}
                     else{f|=FLUID_TINTED;fLayerOcc[id]=t.layer()&255|Byte.toUnsignedInt(t.occlusion())<<8;}
                 }
+                if((f&(SOLID|FLUID|PROXY|MISSING))==SOLID){
+                    int lo=layerOcc[id];
+                    if((lo&3)!=2&&((lo>>>8)&63)==63)f|=FULL_OPAQUE;
+                }
                 publish(id,f);
             }catch(RuntimeException failure){publish(id,FILLED|MISSING);}
         }
@@ -1032,12 +1063,25 @@ public final class TerrainRebaker {
         var t=idBakeTable(r,palette);
         if(t.needsPaletteFill(r)){t.ensurePalette(r);ID_BAKE_SLOW.increment();}
         var v=t.view;
-        if(!t.fastReady(r)&&!IdBakeTable.ready(v,window,16)){
-            if(!t.ensure(window,r,16)){ID_BAKE_NULLS.increment();return null;}
-            v=t.view;ID_BAKE_SLOW.increment();
+        QuadMesh mesh;
+        if(t.paletteFilled(r)){
+            mesh=BinaryIdMesher.meshWindow(16,key,window,v,noise,null,sky,true,
+                    (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,key),cancelled);
+            if(mesh==null){
+                if(!t.ensure(window,r,16)){ID_BAKE_NULLS.increment();return null;}
+                v=t.view;ID_BAKE_SLOW.increment();
+                mesh=BinaryIdMesher.meshWindow(16,key,window,v,noise,null,sky,true,
+                        (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,key),cancelled);
+            }
+        }else{
+            if(!IdBakeTable.ready(v,window,16)){
+                if(!t.ensure(window,r,16)){ID_BAKE_NULLS.increment();return null;}
+                v=t.view;ID_BAKE_SLOW.increment();
+            }
+            mesh=BinaryIdMesher.meshWindow(16,key,window,v,noise,null,sky,true,
+                    (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,key),cancelled);
         }
-        var mesh=BinaryIdMesher.meshWindow(16,key,window,v,noise,null,sky,true,
-                (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,key),cancelled);
+        if(mesh==null){ID_BAKE_NULLS.increment();return null;}
         ID_BAKES.increment();ID_BAKE_NANOS.add(System.nanoTime()-started);
         return mesh;
     }
@@ -1050,12 +1094,25 @@ public final class TerrainRebaker {
         var t=idBakeTable(r,palette);
         if(t.needsPaletteFill(r)){t.ensurePalette(r);ID_BAKE_SLOW.increment();}
         var v=t.view;
-        if(!t.fastReady(r)&&!IdBakeTable.ready(v,window34,32)){
-            if(!t.ensure(window34,r,32)){ID_BAKE_NULLS.increment();return null;}
-            v=t.view;ID_BAKE_SLOW.increment();
+        QuadMesh mesh;
+        if(t.paletteFilled(r)){
+            mesh=BinaryIdMesher.meshWindow(32,owner,window34,v,null,octantNoise,sky,true,
+                    (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,owner),cancelled);
+            if(mesh==null){
+                if(!t.ensure(window34,r,32)){ID_BAKE_NULLS.increment();return null;}
+                v=t.view;ID_BAKE_SLOW.increment();
+                mesh=BinaryIdMesher.meshWindow(32,owner,window34,v,null,octantNoise,sky,true,
+                        (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,owner),cancelled);
+            }
+        }else{
+            if(!IdBakeTable.ready(v,window34,32)){
+                if(!t.ensure(window34,r,32)){ID_BAKE_NULLS.increment();return null;}
+                v=t.view;ID_BAKE_SLOW.increment();
+            }
+            mesh=BinaryIdMesher.meshWindow(32,owner,window34,v,null,octantNoise,sky,true,
+                    (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,owner),cancelled);
         }
-        var mesh=BinaryIdMesher.meshWindow(32,owner,window34,v,null,octantNoise,sky,true,
-                (id,biome,fl)->idTinted(t,r,palette,id,biome,fl,owner),cancelled);
+        if(mesh==null){ID_BAKE_NULLS.increment();return null;}
         ID_BAKES.increment();ID_BAKE_NANOS.add(System.nanoTime()-started);
         return mesh;
     }
@@ -1341,7 +1398,12 @@ public final class TerrainRebaker {
     public void collectMissing(dev.farfield.lod.facts.CoreSectionSource core,java.util.Set<String> states,java.util.Set<String> biomes){
         var r=resources;boolean stale=r==null||r.generation!=MaterialResolver.generation();
         for(String key:core.blockPalette())if(!key.equals("minecraft:air")&&(stale||!r.keys.containsKey(key)))states.add(key);
-        for(String key:core.noiseBiomes())if(key!=null&&(stale||!r.biomes.containsKey(key)))biomes.add(key);
+        String lastBiome=null;
+        for(String key:core.noiseBiomes()){
+            if(key==null||key.equals(lastBiome))continue;
+            lastBiome=key;
+            if(stale||!r.biomes.containsKey(key))biomes.add(key);
+        }
         // Assembled facts always carry this placeholder biome.
         if(stale||!r.biomes.containsKey("minecraft:plains"))biomes.add("minecraft:plains");
     }

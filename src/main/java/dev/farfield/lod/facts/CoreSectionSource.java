@@ -76,6 +76,10 @@ public class CoreSectionSource {
     public PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids){
         return blocks.toPreparedNode(ids,blockLight,skyLight);
     }
+    /** Builds an immutable IdNode using caller-provided 4096-cell scratch for transient hashing/L1 reduction. */
+    public PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids,int[] scratchCells){
+        return blocks.toPreparedNode(ids,blockLight,skyLight,scratchCells);
+    }
     /** Direct path: the 64 noise biomes (quart x fastest, then z, then y) as IDs; -1 where unknown. */
     public int[] noiseBiomeIds(dev.farfield.lod.ids.IdPalette ids){
         int[] out=new int[64];
@@ -97,7 +101,8 @@ public class CoreSectionSource {
     /** Positive proof from all 4096 authoritative cells; unused palette entries are harmless. */
     public boolean hasKnownAirCore(){
         byte cached=knownAir;if(cached!=0)return cached==1;
-        if(blocks.uniform()){boolean empty=air(blocks.state(0,0,0));knownAir=(byte)(empty?1:2);return empty;}
+        if(blocks.allPaletteAir()){knownAir=1;return true;}
+        if(blocks.uniform()){knownAir=2;return false;}
         for(int y=0;y<16;y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++)
             if(!air(blocks.state(x,y,z))){knownAir=2;return false;}
         knownAir=1;return true;

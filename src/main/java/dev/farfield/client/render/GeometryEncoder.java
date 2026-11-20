@@ -100,6 +100,8 @@ final class GeometryEncoder {
         return partCenter(mesh, part, null);
     }
     static float[] partCenter(QuadMesh mesh, PackedPart part, int[] order) {
+        float[] fast=mesh.compactPartCenter(part.sourceQuad(),part.quadCount(),order);
+        if(fast!=null)return fast;
         float[] bounds={Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY,Float.NEGATIVE_INFINITY};
         for(int q=part.sourceQuad();q<part.sourceQuad()+part.quadCount();q++)mesh.includeBounds(order==null?q:order[q],bounds);
         return new float[]{(bounds[0]+bounds[3])*.5f,(bounds[1]+bounds[4])*.5f,(bounds[2]+bounds[5])*.5f};

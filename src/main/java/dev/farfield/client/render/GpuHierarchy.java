@@ -102,8 +102,8 @@ final class GpuHierarchy {
         private Set<LodNodeKey> readyOverflow;
         private PersistentEmptyMap emptyReady = PersistentEmptyMap.EMPTY;
         private PersistentKeySet known = PersistentKeySet.EMPTY;
-        private final dev.farfield.lod.selection.SubtreeCoverage coverageProof =
-                new dev.farfield.lod.selection.SubtreeCoverage(ROOT_LEVEL, dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES);
+        private final boolean ownerOnlyL0;
+        private final dev.farfield.lod.selection.SubtreeCoverage coverageProof;
         private Set<LodNodeKey> partOwners = Set.of();
         private SceneMap<LodNodeKey, List<Integer>> sceneOwners = SceneMap.empty();
         private SceneSet<LodNodeKey> terminalEmpty = SceneSet.empty(), underlayKeys = SceneSet.empty();
@@ -127,7 +127,20 @@ final class GpuHierarchy {
         private Object2IntOpenHashMap<LodNodeKey> scratchRefsOverflow;
         private Object2IntOpenHashMap<LodNodeKey> scratchCoverageOverflow;
 
+        static boolean defaultOwnerOnlyL0() {
+            return dev.farfield.lod.MeshGroups.ENABLED
+                    && dev.farfield.lod.ids.IdSource.DIRECT_L0
+                    && dev.farfield.client.ExecutionDefaults.GPU_DRIVEN;
+        }
+
         Persistent() {
+            this(defaultOwnerOnlyL0());
+        }
+
+        Persistent(boolean ownerOnlyL0) {
+            this.ownerOnlyL0 = ownerOnlyL0;
+            this.coverageProof = new dev.farfield.lod.selection.SubtreeCoverage(
+                    ROOT_LEVEL, dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES, ownerOnlyL0);
             idByPacked.defaultReturnValue(-1);
             rootPositions.defaultReturnValue(-1);
             Arrays.fill(slotPacked, LodNodeKey.UNPACKED);
@@ -695,17 +708,34 @@ final class GpuHierarchy {
             boolean recordChanged = (slotMeta[id] & META_HAS_RECORD) == 0;
             int childBase = id * 8;
             if (level > 0) {
-                for (int i = 0; i < 8; i++) {
-                    long cp = LodNodeKey.childPacked(pk, i);
+                if (ownerOnlyL0 && level == 1) {
+                    long cp = LodNodeKey.childPacked(pk, 0);
                     int cid = cp == LodNodeKey.UNPACKED ? -1 : idByPacked.get(cp);
-                    if (slotChildren[childBase + i] != cid) {
-                        slotChildren[childBase + i] = cid;
+                    if (slotChildren[childBase] != cid) {
+                        slotChildren[childBase] = cid;
                         recordChanged = true;
                     }
-                    if (cid >= 0 && coverageProof.coversPacked(cp)) mask |= 1 << i;
+                    for (int i = 1; i < 8; i++) {
+                        if (slotChildren[childBase + i] != -1) {
+                            slotChildren[childBase + i] = -1;
+                            recordChanged = true;
+                        }
+                    }
+                    if (cid >= 0 && coverageProof.coversPacked(cp)) mask = 0xFF;
+                } else {
+                    for (int i = 0; i < 8; i++) {
+                        long cp = LodNodeKey.childPacked(pk, i);
+                        int cid = cp == LodNodeKey.UNPACKED ? -1 : idByPacked.get(cp);
+                        if (slotChildren[childBase + i] != cid) {
+                            slotChildren[childBase + i] = cid;
+                            recordChanged = true;
+                        }
+                        if (cid >= 0 && coverageProof.coversPacked(cp)) mask |= 1 << i;
+                    }
                 }
             }
-            boolean groupOwner = dev.farfield.lod.MeshGroups.isOwnerPacked(pk);
+            boolean groupOwner = dev.farfield.lod.MeshGroups.isOwnerPacked(pk)
+                    || (ownerOnlyL0 && level == 0 && (pk & ((1L << 50) | (1L << 25) | 1L)) == 0L);
             finalizeSlotRecord(id, groupOwner, mask, recordChanged, dirtyNodes);
         }
 
@@ -715,17 +745,34 @@ final class GpuHierarchy {
             int childBase = id * 8;
             if (key.level() > 0) {
                 var childKeys = key.children();
-                for (int i = 0; i < 8; i++) {
-                    LodNodeKey ck = childKeys.get(i);
+                if (ownerOnlyL0 && key.level() == 1) {
+                    LodNodeKey ck = childKeys.get(0);
                     int cid = id(ck);
-                    if (slotChildren[childBase + i] != cid) {
-                        slotChildren[childBase + i] = cid;
+                    if (slotChildren[childBase] != cid) {
+                        slotChildren[childBase] = cid;
                         recordChanged = true;
                     }
-                    if (cid >= 0 && coverageProof.covers(ck)) mask |= 1 << i;
+                    for (int i = 1; i < 8; i++) {
+                        if (slotChildren[childBase + i] != -1) {
+                            slotChildren[childBase + i] = -1;
+                            recordChanged = true;
+                        }
+                    }
+                    if (cid >= 0 && coverageProof.covers(ck)) mask = 0xFF;
+                } else {
+                    for (int i = 0; i < 8; i++) {
+                        LodNodeKey ck = childKeys.get(i);
+                        int cid = id(ck);
+                        if (slotChildren[childBase + i] != cid) {
+                            slotChildren[childBase + i] = cid;
+                            recordChanged = true;
+                        }
+                        if (cid >= 0 && coverageProof.covers(ck)) mask |= 1 << i;
+                    }
                 }
             }
-            boolean groupOwner = dev.farfield.lod.MeshGroups.isOwner(key);
+            boolean groupOwner = dev.farfield.lod.MeshGroups.isOwner(key)
+                    || (ownerOnlyL0 && key.level() == 0 && (key.x() & 1) == 0 && (key.y() & 1) == 0 && (key.z() & 1) == 0);
             finalizeSlotRecord(id, groupOwner, mask, recordChanged, dirtyNodes);
         }
 

@@ -41,13 +41,17 @@ public final class IdNode {
         // Open-addressed state -> palette index (at most 4096 states, so 8192 slots never fill).
         int[] slotKeys=s.slotKeys,slotValues=s.slotValues,used=s.used;
         int lastValue=Integer.MIN_VALUE,lastIndex=-1;
-        boolean blockSame=true,skySame=true;
-        int firstBlock=first==UNKNOWN?0:first&15,firstSky=first==UNKNOWN?0:(first>>>4)&15;
+        int firstLight=first==UNKNOWN?0:(first&255),lightDiff=0;
         for(int i=0;i<CELLS;i++){
             int v=cells[i];
-            int state=v==UNKNOWN?UNKNOWN:v>>>8;
-            if(v==UNKNOWN){blockSame&=firstBlock==0;skySame&=firstSky==0;}
-            else{blockSame&=(v&15)==firstBlock;skySame&=((v>>>4)&15)==firstSky;}
+            int state;
+            if(v==UNKNOWN){
+                state=UNKNOWN;
+                lightDiff|=firstLight;
+            }else{
+                state=v>>>8;
+                lightDiff|=(v&255)^firstLight;
+            }
             if(state!=lastValue){
                 int slot=(state*0x9E3779B1>>>19)&(SLOTS-1);
                 while(slotKeys[slot]!=Integer.MIN_VALUE&&slotKeys[slot]!=state)slot=(slot+1)&(SLOTS-1);
@@ -62,6 +66,8 @@ public final class IdNode {
             index[i]=lastIndex;
         }
         for(int u=0;u<size;u++)slotKeys[used[u]]=Integer.MIN_VALUE;
+        boolean blockSame=(lightDiff&15)==0,skySame=(lightDiff&0xF0)==0;
+        int firstBlock=firstLight&15,firstSky=firstLight>>>4;
         int bits=size<=1?0:32-Integer.numberOfLeadingZeros(size-1);
         long[] packed=bits==0?EMPTY_PACKED:new long[(CELLS*bits+63)/64];
         if(bits==4){
@@ -72,10 +78,26 @@ public final class IdNode {
                         |((long)index[i+8]<<32)|((long)index[i+9]<<36)|((long)index[i+10]<<40)|((long)index[i+11]<<44)
                         |((long)index[i+12]<<48)|((long)index[i+13]<<52)|((long)index[i+14]<<56)|((long)index[i+15]<<60);
             }
-        }else if(bits>0)for(int i=0;i<CELLS;i++){
-            long at=(long)i*bits;int word=(int)(at>>>6),offset=(int)(at&63);
-            packed[word]|=(long)index[i]<<offset;
-            if(offset+bits>64)packed[word+1]|=(long)index[i]>>>(64-offset);
+        }else if(bits>0&&(bits&(bits-1))==0){
+            int per=64/bits;
+            for(int w=0,i=0;w<packed.length;w++){
+                long cur=0L;
+                for(int k=0,sh=0;k<per;k++,sh+=bits,i++)cur|=(long)index[i]<<sh;
+                packed[w]=cur;
+            }
+        }else if(bits>0){
+            long cur=0L;int shift=0,w=0;
+            for(int i=0;i<CELLS;i++){
+                long idx=index[i];
+                cur|=idx<<shift;
+                shift+=bits;
+                if(shift>=64){
+                    packed[w++]=cur;
+                    shift-=64;
+                    cur=shift==0?0L:(idx>>>(bits-shift));
+                }
+            }
+            if(shift>0)packed[w]=cur;
         }
         // Nibble arrays only for light that varies (most nodes have constant sky or block light).
         byte[] block=blockSame?null:new byte[CELLS/2],sky=skySame?null:new byte[CELLS/2];
@@ -137,6 +159,7 @@ public final class IdNode {
                 }
             }
         }else{
+            long outWord=0L;int outShift=0,outWordIdx=0;
             for(int w=0;w<srcStorage.length;w++){
                 long v=srcStorage[w];
                 int end=Math.min(CELLS,i+per);
@@ -144,13 +167,17 @@ public final class IdNode {
                     int idx=(int)(v&srcMask);
                     if(idx>=palette.length)throw new IllegalArgumentException("Missing copied block palette entry");
                     v>>>=srcBits;
-                    long at=(long)i*targetBits;
-                    int word=(int)(at>>>6),offset=(int)(at&63);
-                    packed[word]|=(long)idx<<offset;
-                    if(offset+targetBits>64)packed[word+1]|=(long)idx>>>(64-offset);
+                    outWord|=(long)idx<<outShift;
+                    outShift+=targetBits;
+                    if(outShift>=64){
+                        packed[outWordIdx++]=outWord;
+                        outShift-=64;
+                        outWord=outShift==0?0L:((long)idx>>>(targetBits-outShift));
+                    }
                     i++;
                 }
             }
+            if(outShift>0)packed[outWordIdx]=outWord;
         }
         return new IdNode(palette,packed,targetBits,blockLight,constantBlock,skyLight,constantSky);
     }
@@ -229,23 +256,23 @@ public final class IdNode {
                     }
                 }
             }else{
+                long word=pWords[0];int avail=64,wIdx=1;
                 for(int i=0;i<CELLS;i++){
-                    long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
-                    long v=pWords[word]>>>offset;
-                    if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
-                    out[i]=spal[(int)(v&mask)];
+                    int idx;
+                    if(avail>=bBits){idx=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                    else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                    out[i]=spal[idx];
                 }
             }
             return out;
         }
         int baseLight=(bl==null?cb:0)|(sl==null?(cs<<4):0);
-        boolean anyUnk=false;
+        // UNKNOWN == -1 (0xFFFFFFFF), so (UNKNOWN | lightByte) == UNKNOWN branchlessly.
         for(int k=0;k<palLen;k++){
             int s=pal[k];
-            if(s==UNKNOWN){spal[k]=UNKNOWN;anyUnk=true;}
-            else spal[k]=(s<<8)|baseLight;
+            spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|baseLight);
         }
-        if((bBits&(bBits-1))==0&&!anyUnk){
+        if((bBits&(bBits-1))==0){
             int pairs=32/bBits,bBits2=bBits<<1;
             if(bl!=null&&sl!=null){
                 for(int w=0,j=0,i=0;w<pWords.length;w++){
@@ -280,15 +307,40 @@ public final class IdNode {
             }
             return out;
         }
-        for(int i=0;i<CELLS;i++){
-            long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
-            long v=pWords[word]>>>offset;
-            if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
-            int st=spal[(int)(v&mask)];
-            if(st==UNKNOWN){out[i]=UNKNOWN;continue;}
-            int b=bl==null?0:(bl[i>>1]>>((i&1)*4))&15;
-            int s=sl==null?0:((sl[i>>1]>>((i&1)*4))&15)<<4;
-            out[i]=st|b|s;
+        long word=pWords[0];int avail=64,wIdx=1;
+        if(bl!=null&&sl!=null){
+            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                int idx0,idx1;
+                if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                int bb=bl[j]&255,sb=sl[j]&255;
+                out[i]=spal[idx0]|(bb&15)|((sb&15)<<4);
+                out[i+1]=spal[idx1]|(bb>>>4)|(sb&0xf0);
+            }
+        }else if(bl!=null){
+            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                int idx0,idx1;
+                if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                int bb=bl[j]&255;
+                out[i]=spal[idx0]|(bb&15);
+                out[i+1]=spal[idx1]|(bb>>>4);
+            }
+        }else{
+            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                int idx0,idx1;
+                if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                int sb=sl[j]&255;
+                out[i]=spal[idx0]|((sb&15)<<4);
+                out[i+1]=spal[idx1]|(sb&0xf0);
+            }
         }
         return out;
     }
@@ -334,28 +386,29 @@ public final class IdNode {
         if(bl==null&&sl==null){
             for(int k=0;k<palLen;k++){int s=pal[k];spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|cl);}
             if((bBits&(bBits-1))==0){
-                int wIdx=0,rem=0;long word=0;
+                int wIdx=0,rem=0,per=64/bBits;long word=0;
                 for(int y=0;y<16;y++){
                     int yBase=(yOff+y)*strideP+xOff;
                     for(int z=0;z<16;z++){
                         int row=yBase+(zOff+z)*strideW;
                         for(int x=0;x<16;x++){
-                            if(rem==0){word=pWords[wIdx++];rem=64/bBits;}
+                            if(rem==0){word=pWords[wIdx++];rem=per;}
                             out[row+x]=spal[(int)(word&mask)];
                             word>>>=bBits;rem--;
                         }
                     }
                 }
             }else{
-                for(int y=0,i=0;y<16;y++){
+                long word=pWords[0];int avail=64,wIdx=1;
+                for(int y=0;y<16;y++){
                     int yBase=(yOff+y)*strideP+xOff;
                     for(int z=0;z<16;z++){
                         int row=yBase+(zOff+z)*strideW;
-                        for(int x=0;x<16;x++,i++){
-                            long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
-                            long v=pWords[word]>>>offset;
-                            if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
-                            out[row+x]=spal[(int)(v&mask)];
+                        for(int x=0;x<16;x++){
+                            int idx;
+                            if(avail>=bBits){idx=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                            else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                            out[row+x]=spal[idx];
                         }
                     }
                 }
@@ -363,50 +416,139 @@ public final class IdNode {
             return;
         }
         int baseLight=(bl==null?cb:0)|(sl==null?(cs<<4):0);
-        boolean anyUnk=false;
+        // UNKNOWN == -1 (0xFFFFFFFF), so (UNKNOWN | lightByte) == UNKNOWN branchlessly.
         for(int k=0;k<palLen;k++){
             int s=pal[k];
-            if(s==UNKNOWN){spal[k]=UNKNOWN;anyUnk=true;}
-            else spal[k]=(s<<8)|baseLight;
+            spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|baseLight);
         }
-        if((bBits&(bBits-1))==0&&!anyUnk){
-            int wIdx=0,remPairs=0,bBits2=bBits<<1;long word=0;
-            for(int y=0,j=0;y<16;y++){
-                int yBase=(yOff+y)*strideP+xOff;
-                for(int z=0;z<16;z++){
-                    int row=yBase+(zOff+z)*strideW;
-                    for(int x=0;x<16;x+=2,j++){
-                        if(remPairs==0){word=pWords[wIdx++];remPairs=32/bBits;}
-                        int l0=0,l1=0;
-                        if(bl!=null){int bb=bl[j]&255;l0|=bb&15;l1|=bb>>>4;}
-                        if(sl!=null){int sb=sl[j]&255;l0|=(sb&15)<<4;l1|=sb&0xf0;}
-                        out[row+x]=spal[(int)(word&mask)]|l0;
-                        out[row+x+1]=spal[(int)((word>>>bBits)&mask)]|l1;
-                        word>>>=bBits2;remPairs--;
+        if((bBits&(bBits-1))==0){
+            int wIdx=0,remPairs=0,pairs=32/bBits,bBits2=bBits<<1;long word=0;
+            if(bl!=null&&sl!=null){
+                for(int y=0,j=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        for(int x=0;x<16;x+=2,j++){
+                            if(remPairs==0){word=pWords[wIdx++];remPairs=pairs;}
+                            int bb=bl[j]&255,sb=sl[j]&255;
+                            out[row+x]=spal[(int)(word&mask)]|(bb&15)|((sb&15)<<4);
+                            out[row+x+1]=spal[(int)((word>>>bBits)&mask)]|(bb>>>4)|(sb&0xf0);
+                            word>>>=bBits2;remPairs--;
+                        }
+                    }
+                }
+            }else if(bl!=null){
+                for(int y=0,j=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        for(int x=0;x<16;x+=2,j++){
+                            if(remPairs==0){word=pWords[wIdx++];remPairs=pairs;}
+                            int bb=bl[j]&255;
+                            out[row+x]=spal[(int)(word&mask)]|(bb&15);
+                            out[row+x+1]=spal[(int)((word>>>bBits)&mask)]|(bb>>>4);
+                            word>>>=bBits2;remPairs--;
+                        }
+                    }
+                }
+            }else{
+                for(int y=0,j=0;y<16;y++){
+                    int yBase=(yOff+y)*strideP+xOff;
+                    for(int z=0;z<16;z++){
+                        int row=yBase+(zOff+z)*strideW;
+                        for(int x=0;x<16;x+=2,j++){
+                            if(remPairs==0){word=pWords[wIdx++];remPairs=pairs;}
+                            int sb=sl[j]&255;
+                            out[row+x]=spal[(int)(word&mask)]|((sb&15)<<4);
+                            out[row+x+1]=spal[(int)((word>>>bBits)&mask)]|(sb&0xf0);
+                            word>>>=bBits2;remPairs--;
+                        }
                     }
                 }
             }
             return;
         }
-        for(int y=0,i=0;y<16;y++){
-            int yBase=(yOff+y)*strideP+xOff;
-            for(int z=0;z<16;z++){
-                int row=yBase+(zOff+z)*strideW;
-                for(int x=0;x<16;x++,i++){
-                    long at=(long)i*bBits;int word=(int)(at>>>6),offset=(int)(at&63);
-                    long v=pWords[word]>>>offset;
-                    if(offset+bBits>64)v|=pWords[word+1]<<(64-offset);
-                    int st=spal[(int)(v&mask)];
-                    if(st==UNKNOWN){out[row+x]=UNKNOWN;continue;}
-                    int b=bl==null?0:(bl[i>>1]>>((i&1)*4))&15;
-                    int s=sl==null?0:((sl[i>>1]>>((i&1)*4))&15)<<4;
-                    out[row+x]=st|b|s;
+        long word=pWords[0];int avail=64,wIdx=1;
+        if(bl!=null&&sl!=null){
+            for(int y=0,j=0;y<16;y++){
+                int yBase=(yOff+y)*strideP+xOff;
+                for(int z=0;z<16;z++){
+                    int row=yBase+(zOff+z)*strideW;
+                    for(int x=0;x<16;x+=2,j++){
+                        int idx0,idx1;
+                        if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                        else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                        if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                        else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                        int bb=bl[j]&255,sb=sl[j]&255;
+                        out[row+x]=spal[idx0]|(bb&15)|((sb&15)<<4);
+                        out[row+x+1]=spal[idx1]|(bb>>>4)|(sb&0xf0);
+                    }
+                }
+            }
+        }else if(bl!=null){
+            for(int y=0,j=0;y<16;y++){
+                int yBase=(yOff+y)*strideP+xOff;
+                for(int z=0;z<16;z++){
+                    int row=yBase+(zOff+z)*strideW;
+                    for(int x=0;x<16;x+=2,j++){
+                        int idx0,idx1;
+                        if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                        else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                        if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                        else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                        int bb=bl[j]&255;
+                        out[row+x]=spal[idx0]|(bb&15);
+                        out[row+x+1]=spal[idx1]|(bb>>>4);
+                    }
+                }
+            }
+        }else{
+            for(int y=0,j=0;y<16;y++){
+                int yBase=(yOff+y)*strideP+xOff;
+                for(int z=0;z<16;z++){
+                    int row=yBase+(zOff+z)*strideW;
+                    for(int x=0;x<16;x+=2,j++){
+                        int idx0,idx1;
+                        if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                        else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                        if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                        else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                        int sb=sl[j]&255;
+                        out[row+x]=spal[idx0]|((sb&15)<<4);
+                        out[row+x+1]=spal[idx1]|(sb&0xf0);
+                    }
                 }
             }
         }
     }
+    /** Number of distinct states in this node's palette. */
+    public int paletteSize(){return palette.length;}
+    /** State ID at palette index {@code i} (may be {@link #UNKNOWN}). */
+    public int paletteState(int i){return palette[i];}
     /** Whether any cell is unknown (no source below it yet). */
     public boolean hasUnknown(){for(int state:palette)if(state==UNKNOWN)return true;return false;}
+    /** Whether any cell in Y layers {@code [yStart, yEnd)} (0..16) is {@link #UNKNOWN}, without unpacking light. */
+    public boolean hasUnknownInYRange(int yStart,int yEnd){
+        if(yStart>=yEnd)return false;
+        int unkIdx=-1;
+        for(int k=0;k<palette.length;k++)if(palette[k]==UNKNOWN){unkIdx=k;break;}
+        if(unkIdx<0)return false;
+        if(bits==0)return true;
+        int start=yStart<<8,end=yEnd<<8,bBits=this.bits,mask=(1<<bBits)-1;
+        long[] pWords=this.packed;
+        long bitPos=(long)start*bBits;
+        int wIdx=(int)(bitPos>>>6),offset=(int)(bitPos&63);
+        long word=pWords[wIdx++]>>>offset;
+        int avail=64-offset;
+        for(int i=start;i<end;i++){
+            int idx;
+            if(avail>=bBits){idx=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+            else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+            if(idx==unkIdx)return true;
+        }
+        return false;
+    }
     /** Whether every cell holds the given state (even if light varies). */
     public boolean uniformState(int state){return bits==0&&palette[0]==state;}
     /** Whether the node palette contains only {@code emptyState} and/or {@link #UNKNOWN}. */

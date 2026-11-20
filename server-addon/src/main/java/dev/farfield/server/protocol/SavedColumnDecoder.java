@@ -33,7 +33,7 @@ public final class SavedColumnDecoder {
                 if(biome!=null){var palette=biome.getList("palette").orElseThrow(()->new IOException("Missing biome palette"));biomes=new String[palette.size()];
                     for(int n=0;n<biomes.length;n++)biomes[n]=palette.getString(n).orElseThrow(()->new IOException("Invalid biome"));
                     noise=biome.getLongArray("data").orElseGet(()->new long[0]);}
-                var value=new NativeColumn.Section(states,blocks,biomes,noise,section.getByteArray("BlockLight").orElse(null),section.getByteArray("SkyLight").orElse(null));
+                var value=NativeColumn.Section.validatedOwned(states,blocks,biomes,noise,section.getByteArray("BlockLight").orElse(null),section.getByteArray("SkyLight").orElse(null));
                 if(result.put(y,value)!=null)throw new IOException("Duplicate saved section");
             }
             return new NativeColumn(x,z,minY,height,sky,result);

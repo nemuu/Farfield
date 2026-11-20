@@ -126,10 +126,13 @@ public final class IdWorld {
     private static int packedY(long packed){return (int)(packed<<5>>55);}
     private static int packedZ(long packed){return (int)(packed<<39>>39);}
 
+    private record HotSnapshot(Channel.HotSlot slot,int[] cells,int version){}
+
     private final class Channel {
         private static final class HotSlot {
             final int[] cells;
             volatile IdNode compact;
+            volatile int version;
             int unknownHint;
             HotSlot(int[] cells){this.cells=cells;}
             IdNode compact(){
@@ -139,6 +142,30 @@ public final class IdWorld {
                     c=compact;
                     if(c==null)compact=c=IdNode.of(cells);
                     return c;
+                }
+            }
+            Object snapshot(){
+                IdNode c=compact;
+                if(c!=null)return c;
+                return new HotSnapshot(this,cells.clone(),version);
+            }
+            void cacheCompact(IdNode c,int expectedVersion){
+                if(version==expectedVersion&&compact==null){
+                    synchronized(this){
+                        if(version==expectedVersion&&compact==null)compact=c;
+                    }
+                }
+            }
+            void invalidate(){
+                synchronized(this){
+                    version++;
+                    compact=null;
+                }
+            }
+            void reset(IdNode initialCompact){
+                synchronized(this){
+                    version++;
+                    compact=initialCompact;
                 }
             }
         }
@@ -236,7 +263,8 @@ public final class IdWorld {
         /** An ancestor's cells to update in place: from the hot set, else decoded (or initialized from solid / unknown). */
         int[] hotCells(LodNodeKey key,long packed,Channel solidInit){
             if(packed==LodNodeKey.UNPACKED)return hotCellsUnpacked(key,solidInit);
-            HotSlot existing=hot.getAndMoveToLast(packed);if(existing!=null)return existing.cells;
+            HotSlot existing=hot.size()<hotLimit?hot.get(packed):hot.getAndMoveToLast(packed);
+            if(existing!=null)return existing.cells;
             long started=System.nanoTime();
             // Evict first and reuse the evicted slot/array: writers run under writeLock and readers cannot touch cells concurrently.
             HotSlot reuse=null;
@@ -252,9 +280,9 @@ public final class IdWorld {
             var compact=lookupAncestor(key,packed);
             if(compact!=null){
                 compact.cellsInto(slot.cells);
-                slot.compact=compact;
+                slot.reset(compact);
             }else{
-                slot.compact=null;
+                slot.reset(null);
                 if(solidInit==null||!solidInit.readEmptyFluidInto(key,packed,slot.cells))Arrays.fill(slot.cells,IdNode.UNKNOWN);
             }
             hot.putAndMoveToLast(packed,slot);
@@ -279,9 +307,9 @@ public final class IdWorld {
             var compact=lookupAncestor(key,LodNodeKey.UNPACKED);
             if(compact!=null){
                 compact.cellsInto(slot.cells);
-                slot.compact=compact;
+                slot.reset(compact);
             }else{
-                slot.compact=null;
+                slot.reset(null);
                 if(solidInit==null||!solidInit.readEmptyFluidInto(key,LodNodeKey.UNPACKED,slot.cells))Arrays.fill(slot.cells,IdNode.UNKNOWN);
             }
             unpackedHot.put(key,slot);
@@ -304,11 +332,11 @@ public final class IdWorld {
         }
         void invalidate(LodNodeKey key,long packed){
             if(packed!=LodNodeKey.UNPACKED){
-                HotSlot slot=hot.get(packed);if(slot!=null)slot.compact=null;
+                HotSlot slot=hot.get(packed);if(slot!=null)slot.invalidate();
                 var stale=ancestors.remove(packed);if(stale!=null)ancestorBytes-=stale.bytes();
                 var staleCold=cold.remove(packed);if(staleCold!=null)ancestorBytes-=coldBytes(staleCold);
             }else if(key!=null){
-                if(unpackedHot!=null){HotSlot slot=unpackedHot.get(key);if(slot!=null)slot.compact=null;}
+                if(unpackedHot!=null){HotSlot slot=unpackedHot.get(key);if(slot!=null)slot.invalidate();}
                 if(unpackedAncestors!=null){var stale=unpackedAncestors.remove(key);if(stale!=null)ancestorBytes-=stale.bytes();}
                 if(unpackedCold!=null){var staleCold=unpackedCold.remove(key);if(staleCold!=null)ancestorBytes-=coldBytes(staleCold);}
             }
@@ -320,7 +348,7 @@ public final class IdWorld {
                 byte[] blob=cold.get(packed);
                 if(blob!=null)return blob;
                 HotSlot slot=hot.get(packed);
-                return slot==null?null:slot.compact();
+                return slot==null?null:slot.snapshot();
             }
             if(key==null)return null;
             IdNode warm=unpackedAncestors==null?null:unpackedAncestors.get(key);
@@ -328,7 +356,7 @@ public final class IdWorld {
             byte[] blob=unpackedCold==null?null:unpackedCold.get(key);
             if(blob!=null)return blob;
             HotSlot slot=unpackedHot==null?null:unpackedHot.get(key);
-            return slot==null?null:slot.compact();
+            return slot==null?null:slot.snapshot();
         }
         void putAncestorIfAbsent(LodNodeKey key,long packed,IdNode node){
             if(packed!=LodNodeKey.UNPACKED){
@@ -480,19 +508,19 @@ public final class IdWorld {
         }finally{writeLock.unlock();}
     }
 
-    private record L0Summary(LodNodeKey key,long packed,int[] cells,boolean uniform,int first,boolean hasUnknown,boolean lightSame,int firstLight,int stateMask,L1Reduction l1){
-        L0Summary withL1(L1Reduction next){return new L0Summary(key,packed,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask,next);}
+    private record L0Summary(LodNodeKey key,long packed,IdNode node,int[] cells,boolean uniform,int first,boolean hasUnknown,boolean lightSame,int firstLight,int stateMask,L1Reduction l1){
+        L0Summary withL1(L1Reduction next){return new L0Summary(key,packed,node,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask,next);}
     }
     private L0Summary summarize(BatchEntry entry,long packed,boolean uniformVal){
         var key=entry.key();var node=entry.node();int[] cells=entry.cells();var l1=entry.l1();
         if(entry.hasSummary()){
             boolean uniform=cells==null&&node!=null&&node.uniformValue();
             int first=node!=null?node.cell(0):cells[0];
-            return new L0Summary(key,packed,uniform?null:cells,uniform,first,false,entry.lightSame(),entry.firstLight(),entry.stateMask(),l1);
+            return new L0Summary(key,packed,node,uniform?null:cells,uniform,first,false,entry.lightSame(),entry.firstLight(),entry.stateMask(),l1);
         }
         if(uniformVal){
             int first=node.cell(0);boolean hasUnknown=first==IdNode.UNKNOWN;
-            return new L0Summary(key,packed,null,true,first,hasUnknown,true,hasUnknown?0:first&255,hasUnknown?0:palette.flags(first>>>8),null);
+            return new L0Summary(key,packed,node,null,true,first,hasUnknown,true,hasUnknown?0:first&255,hasUnknown?0:palette.flags(first>>>8),null);
         }
         if(node!=null){
             boolean lightSame=node.lightSame();
@@ -500,8 +528,8 @@ public final class IdWorld {
             int stateMask=node.stateMask(palette);
             boolean hasUnknown=node.hasUnknown();
             boolean uniform=node.uniformValue();
-            int[] rawCells=uniform?null:(cells!=null?cells:node.cells());
-            return new L0Summary(key,packed,rawCells,uniform,node.cell(0),hasUnknown,lightSame,firstLight,stateMask,l1);
+            int[] rawCells=uniform||l1!=null?null:(cells!=null?cells:node.cells());
+            return new L0Summary(key,packed,node,rawCells,uniform,node.cell(0),hasUnknown,lightSame,firstLight,stateMask,l1);
         }
         int first=cells[0];boolean uniform=true,hasUnknown=first==IdNode.UNKNOWN,lightSame=true;
         int firstLight=hasUnknown?0:first&255,stateMask=hasUnknown?0:palette.flags(first>>>8);
@@ -516,11 +544,12 @@ public final class IdWorld {
                 if(st!=lastState){lastState=st;stateMask|=palette.flags(st);}
             }
         }
-        return new L0Summary(key,packed,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask,l1);
+        return new L0Summary(key,packed,null,cells,uniform,first,hasUnknown,lightSame,firstLight,stateMask,l1);
     }
     private static final class DirtyChild {
         final LodNodeKey key;
         final long packed;
+        final IdNode l0Node;
         final int[] l0Cells;
         final int[] l1Cells;
         final byte[] l1Drops;
@@ -529,10 +558,10 @@ public final class IdWorld {
         final int uniformValue;
         final boolean noCandidate;
         DirtyChild(LodNodeKey key,long packed,int[] l0Cells,int rx0,int ry0,int rz0,int rx1,int ry1,int rz1,boolean octantUniform,int uniformValue,boolean noCandidate){
-            this(key,packed,l0Cells,null,null,rx0,ry0,rz0,rx1,ry1,rz1,octantUniform,uniformValue,noCandidate);
+            this(key,packed,null,l0Cells,null,null,rx0,ry0,rz0,rx1,ry1,rz1,octantUniform,uniformValue,noCandidate);
         }
-        DirtyChild(LodNodeKey key,long packed,int[] l0Cells,int[] l1Cells,byte[] l1Drops,int rx0,int ry0,int rz0,int rx1,int ry1,int rz1,boolean octantUniform,int uniformValue,boolean noCandidate){
-            this.key=key;this.packed=packed;this.l0Cells=l0Cells;this.l1Cells=l1Cells;this.l1Drops=l1Drops;
+        DirtyChild(LodNodeKey key,long packed,IdNode l0Node,int[] l0Cells,int[] l1Cells,byte[] l1Drops,int rx0,int ry0,int rz0,int rx1,int ry1,int rz1,boolean octantUniform,int uniformValue,boolean noCandidate){
+            this.key=key;this.packed=packed;this.l0Node=l0Node;this.l0Cells=l0Cells;this.l1Cells=l1Cells;this.l1Drops=l1Drops;
             this.rx0=rx0;this.ry0=ry0;this.rz0=rz0;this.rx1=rx1;this.ry1=ry1;this.rz1=rz1;
             this.octantUniform=octantUniform;this.uniformValue=uniformValue;this.noCandidate=noCandidate;
         }
@@ -688,7 +717,7 @@ public final class IdWorld {
             var l1=s.l1();
             int[] l1Cells=l1==null?null:(channel.flag==IdPalette.SOLID?l1.solid():l1.fluid());
             byte[] l1Drops=l1==null||!trackDrops?null:l1.fluidDrops();
-            curDirty.add(new DirtyChild(s.key(),s.packed(),s.cells(),l1Cells,l1Drops,0,0,0,15,15,15,octantUniform,uniformValue,noCandidate));
+            curDirty.add(new DirtyChild(s.key(),s.packed(),s.node(),s.cells(),l1Cells,l1Drops,0,0,0,15,15,15,octantUniform,uniformValue,noCandidate));
         }
         for(int level=1;level<=3;level++){
             if(inSynLow!=null&&level>=2&&inSynLow[level-1]!=null&&!inSynLow[level-1].isEmpty())curDirty.addAll(inSynLow[level-1]);
@@ -849,7 +878,7 @@ public final class IdWorld {
                         boolean fluidDryChild=solidFallback!=null&&!channel.hasNode(childKey,childPacked);
                         int[] child;byte[] childDrops;
                         if(fluidDryChild){child=solidFallback.readExistingCells(childKey,childPacked,childScratch);childDrops=null;}
-                        else{child=channel.readExistingCells(childKey,childPacked,childScratch);channel.touchHot(parentKey,parentPacked);childDrops=trackDrops?channel.lookupDrops(childKey,childPacked):null;}
+                        else{child=channel.readExistingCells(childKey,childPacked,childScratch);childDrops=trackDrops?channel.lookupDrops(childKey,childPacked):null;}
                         int ox=(o&1)*8,oy=(o>>>2)*8,oz=((o>>>1)&1)*8;
                         for(int w=0;w<8;w++){
                             long word=octBits[octOff+w];
@@ -995,7 +1024,7 @@ public final class IdWorld {
                     }
                 }
             }else if(levelZeroChild&&c.noCandidate){
-                int[] child=c.l0Cells;
+                int[] child=c.l0Cells!=null?c.l0Cells:c.l0Node.cellsInto(childScratch);
                 if(parentDrops==null){
                     for(int y=y0;y<=y1;y++){
                         int pyOff=(oy+y)*256,cyBase=(y*2)*256;boolean yDiff=false;
@@ -1034,9 +1063,9 @@ public final class IdWorld {
             }else{
                 boolean fluidDryChild=!levelZeroChild&&solidFallback!=null&&!channel.hasNode(c.key,c.packed);
                 int[] child;byte[] childDrops;
-                if(levelZeroChild){child=c.l0Cells;childDrops=null;}
+                if(levelZeroChild){child=c.l0Cells!=null?c.l0Cells:c.l0Node.cellsInto(childScratch);childDrops=null;}
                 else if(fluidDryChild){child=solidFallback.readExistingCells(c.key,c.packed,childScratch);childDrops=null;}
-                else{child=channel.readExistingCells(c.key,c.packed,childScratch);channel.touchHot(parentKey,parentPacked);childDrops=trackDrops?channel.lookupDrops(c.key,c.packed):null;}
+                else{child=channel.readExistingCells(c.key,c.packed,childScratch);childDrops=trackDrops?channel.lookupDrops(c.key,c.packed):null;}
                 if(fluidDryChild){
                     for(int y=y0;y<=y1;y++){
                         int pyOff=(oy+y)*256,cyBase=(y*2)*256;boolean yDiff=false;
@@ -1131,12 +1160,23 @@ public final class IdWorld {
         h^=h>>>31;h*=HASH_K1;h^=h>>>29;
         return h;
     }
+    private static final class UniformHashCache {
+        final int[] keys=new int[64];
+        final long[] vals=new long[64];
+        final boolean[] valid=new boolean[64];
+    }
+    private static final ThreadLocal<UniformHashCache> UNIFORM_HASH_CACHE=ThreadLocal.withInitial(UniformHashCache::new);
     private static long uniformHash(int value){
+        var cache=UNIFORM_HASH_CACHE.get();
+        int slot=(value*0x9E3779B1)>>>26;
+        if(cache.valid[slot]&&cache.keys[slot]==value)return cache.vals[slot];
         long h0=HASH_K0,h1=HASH_K1,h2=HASH_K2,h3=HASH_K3;
         for(int i=0;i<IdNode.CELLS;i+=4){
             h0=(h0^value)*HASH_K1;h1=(h1^value)*HASH_K1;h2=(h2^value)*HASH_K1;h3=(h3^value)*HASH_K1;
         }
-        return finalizeHash(h0,h1,h2,h3);
+        long res=finalizeHash(h0,h1,h2,h3);
+        cache.keys[slot]=value;cache.vals[slot]=res;cache.valid[slot]=true;
+        return res;
     }
     private static int emptyRepresentative(int[] child,int base){
         int v0=child[base],v1=child[base+1],v2=child[base+16],v3=child[base+17],
@@ -1199,6 +1239,20 @@ public final class IdWorld {
         if(!needSolid&&!hasFluid)return null;
         int[] src=cells!=null?cells:node.cellsInto(REDUCE_CELLS_SCRATCH.get());
         byte[] flags=palette.flagsSnapshot();
+        int singleSolidState=-1,singleFluidState=-1;
+        if(node!=null&&!hasUnknown&&LIGHT_ALL){
+            int pSize=node.paletteSize(),flLen=flags.length,sc=0,fc=0,ss=-1,fs=-1;
+            for(int i=0;i<pSize;i++){
+                int st=node.paletteState(i);
+                if(st>=0&&st<flLen){
+                    int fl=flags[st];
+                    if((fl&IdPalette.SOLID)!=0){if(++sc==1)ss=st;}
+                    if((fl&IdPalette.FLUID)!=0){if(++fc==1)fs=st;}
+                }
+            }
+            if(sc==1)singleSolidState=ss;
+            if(fc==1)singleFluidState=fs;
+        }
         RepScratch rep=STATIC_REP.get();
         int[] solid=needSolid?new int[512]:null;
         int[] fluid=hasFluid?new int[512]:null;
@@ -1212,6 +1266,23 @@ public final class IdWorld {
                         for(int x=0;x<8;x++)solid[oZ|x]=emptyRepresentative(src,zBase+x*2);
                     }
                 }
+            }else if(singleSolidState>=0){
+                int sSt=singleSolidState,sBase=sSt<<8,eBase=EMPTY_STATE<<8;
+                for(int y=0;y<8;y++){
+                    int yBase=(y*2)*256,oY=y<<6;
+                    for(int z=0;z<8;z++){
+                        int zBase=yBase+(z*2)*16,oZ=oY|(z<<3);
+                        for(int x=0;x<8;x++){
+                            int base=zBase+x*2;
+                            int v0=src[base],v1=src[base+1],v2=src[base+16],v3=src[base+17],
+                                    v4=src[base+256],v5=src[base+257],v6=src[base+272],v7=src[base+273];
+                            int light=lightSame?(v0&255):fastLight8(v0,v1,v2,v3,v4,v5,v6,v7);
+                            boolean anyS=(v0>>>8)==sSt||(v1>>>8)==sSt||(v2>>>8)==sSt||(v3>>>8)==sSt
+                                    ||(v4>>>8)==sSt||(v5>>>8)==sSt||(v6>>>8)==sSt||(v7>>>8)==sSt;
+                            solid[oZ|x]=(anyS?sBase:eBase)|light;
+                        }
+                    }
+                }
             }else{
                 for(int y=0;y<8;y++){
                     int yBase=(y*2)*256,oY=y<<6;
@@ -1223,29 +1294,59 @@ public final class IdWorld {
             }
         }
         if(hasFluid){
-            for(int y=0;y<8;y++){
-                int yBase=(y*2)*256,oY=y<<6;
-                for(int z=0;z<8;z++){
-                    int zBase=yBase+(z*2)*16,oZ=oY|(z<<3);
-                    for(int x=0;x<8;x++){
-                        int base=zBase+x*2;
-                        int val=representativeStatic(src,base,IdPalette.FLUID,flags,rep);
-                        int idx=oZ|x;
-                        fluid[idx]=val;
-                        if(val!=IdNode.UNKNOWN&&(val>>>8)!=EMPTY_STATE){
-                            int upperFluid=0,lowerFluid=0;
-                            int up0=base+256,up1=base+272;
-                            if(isFluidCandidate(flags,src[up0],true,IdPalette.FLUID))upperFluid++;
-                            else if(isFluidCandidate(flags,src[base],true,IdPalette.FLUID))lowerFluid++;
-                            if(isFluidCandidate(flags,src[up0+1],true,IdPalette.FLUID))upperFluid++;
-                            else if(isFluidCandidate(flags,src[base+1],true,IdPalette.FLUID))lowerFluid++;
-                            if(isFluidCandidate(flags,src[up1],true,IdPalette.FLUID))upperFluid++;
-                            else if(isFluidCandidate(flags,src[base+16],true,IdPalette.FLUID))lowerFluid++;
-                            if(isFluidCandidate(flags,src[up1+1],true,IdPalette.FLUID))upperFluid++;
-                            else if(isFluidCandidate(flags,src[base+17],true,IdPalette.FLUID))lowerFluid++;
-                            if(lowerFluid>upperFluid){
-                                if(drops==null)drops=new byte[512];
-                                drops[idx]=1;
+            if(singleFluidState>=0){
+                int fSt=singleFluidState,fBase=fSt<<8,eBase=EMPTY_STATE<<8;
+                for(int y=0;y<8;y++){
+                    int yBase=(y*2)*256,oY=y<<6;
+                    for(int z=0;z<8;z++){
+                        int zBase=yBase+(z*2)*16,oZ=oY|(z<<3);
+                        for(int x=0;x<8;x++){
+                            int base=zBase+x*2;
+                            int v0=src[base],v1=src[base+1],v2=src[base+16],v3=src[base+17],
+                                    v4=src[base+256],v5=src[base+257],v6=src[base+272],v7=src[base+273];
+                            int light=lightSame?(v0&255):fastLight8(v0,v1,v2,v3,v4,v5,v6,v7);
+                            boolean u0=(v4>>>8)==fSt,u1=(v5>>>8)==fSt,u2=(v6>>>8)==fSt,u3=(v7>>>8)==fSt;
+                            boolean l0=(v0>>>8)==fSt,l1=(v1>>>8)==fSt,l2=(v2>>>8)==fSt,l3=(v3>>>8)==fSt;
+                            int idx=oZ|x;
+                            if(u0|u1|u2|u3|l0|l1|l2|l3){
+                                fluid[idx]=fBase|light;
+                                int upperFluid=(u0?1:0)+(u1?1:0)+(u2?1:0)+(u3?1:0);
+                                int lowerFluid=(!u0&&l0?1:0)+(!u1&&l1?1:0)+(!u2&&l2?1:0)+(!u3&&l3?1:0);
+                                if(lowerFluid>upperFluid){
+                                    if(drops==null)drops=new byte[512];
+                                    drops[idx]=1;
+                                }
+                            }else{
+                                fluid[idx]=eBase|light;
+                            }
+                        }
+                    }
+                }
+            }else{
+                for(int y=0;y<8;y++){
+                    int yBase=(y*2)*256,oY=y<<6;
+                    for(int z=0;z<8;z++){
+                        int zBase=yBase+(z*2)*16,oZ=oY|(z<<3);
+                        for(int x=0;x<8;x++){
+                            int base=zBase+x*2;
+                            int val=representativeStatic(src,base,IdPalette.FLUID,flags,rep);
+                            int idx=oZ|x;
+                            fluid[idx]=val;
+                            if(val!=IdNode.UNKNOWN&&(val>>>8)!=EMPTY_STATE){
+                                int upperFluid=0,lowerFluid=0;
+                                int up0=base+256,up1=base+272;
+                                if(isFluidCandidate(flags,src[up0],true,IdPalette.FLUID))upperFluid++;
+                                else if(isFluidCandidate(flags,src[base],true,IdPalette.FLUID))lowerFluid++;
+                                if(isFluidCandidate(flags,src[up0+1],true,IdPalette.FLUID))upperFluid++;
+                                else if(isFluidCandidate(flags,src[base+1],true,IdPalette.FLUID))lowerFluid++;
+                                if(isFluidCandidate(flags,src[up1],true,IdPalette.FLUID))upperFluid++;
+                                else if(isFluidCandidate(flags,src[base+16],true,IdPalette.FLUID))lowerFluid++;
+                                if(isFluidCandidate(flags,src[up1+1],true,IdPalette.FLUID))upperFluid++;
+                                else if(isFluidCandidate(flags,src[base+17],true,IdPalette.FLUID))lowerFluid++;
+                                if(lowerFluid>upperFluid){
+                                    if(drops==null)drops=new byte[512];
+                                    drops[idx]=1;
+                                }
                             }
                         }
                     }
@@ -1253,6 +1354,15 @@ public final class IdWorld {
             }
         }
         return new L1Reduction(solid,fluid,drops);
+    }
+
+    private static int fastLight8(int v0,int v1,int v2,int v3,int v4,int v5,int v6,int v7){
+        if((((v0^v1)|(v0^v2)|(v0^v3)|(v0^v4)|(v4^v5)|(v4^v6)|(v4^v7))&255)==0)return v0&255;
+        int b0=Math.max(Math.max(v0&15,v1&15),Math.max(v2&15,v3&15));
+        int b1=Math.max(Math.max(v4&15,v5&15),Math.max(v6&15,v7&15));
+        int s0=Math.max(Math.max(v0&0xF0,v1&0xF0),Math.max(v2&0xF0,v3&0xF0));
+        int s1=Math.max(Math.max(v4&0xF0,v5&0xF0),Math.max(v6&0xF0,v7&0xF0));
+        return Math.max(b0,b1)|Math.max(s0,s1);
     }
 
     int representative(int[] child,int x,int y,int z,int classFlag){
@@ -1270,53 +1380,92 @@ public final class IdWorld {
             return (fl&classFlag)!=0?v0:(EMPTY_STATE<<8|(v0&255));
         }
         int st0=v0>>>8,st4=v4>>>8;
-        if(st0!=0xFFFFFF&&st4!=0xFFFFFF&&(((v0^v1)|(v0^v2)|(v0^v3)|(v4^v5)|(v4^v6)|(v4^v7))>>>8)==0){
-            int b0=Math.max(Math.max(v0&15,v1&15),Math.max(v2&15,v3&15));
-            int b1=Math.max(Math.max(v4&15,v5&15),Math.max(v6&15,v7&15));
-            int s0=Math.max(Math.max(v0&0xF0,v1&0xF0),Math.max(v2&0xF0,v3&0xF0));
-            int s1=Math.max(Math.max(v4&0xF0,v5&0xF0),Math.max(v6&0xF0,v7&0xF0));
-            int allLight=Math.max(b0,b1)|Math.max(s0,s1);
+        int diffHalf=(v0^v1)|(v0^v2)|(v0^v3)|(v4^v5)|(v4^v6)|(v4^v7);
+        if(st0!=0xFFFFFF&&st4!=0xFFFFFF&&(diffHalf>>>8)==0){
+            int allLight=(((diffHalf|(v0^v4))&255)==0)?(v0&255):fastLight8(v0,v1,v2,v3,v4,v5,v6,v7);
             boolean cand0=classFlag!=0?(st0<paletteFlags.length&&(paletteFlags[st0]&classFlag)!=0):st0!=EMPTY_STATE;
             if(st0==st4)return (cand0?(st0<<8):(EMPTY_STATE<<8))|allLight;
             boolean cand4=classFlag!=0?(st4<paletteFlags.length&&(paletteFlags[st4]&classFlag)!=0):st4!=EMPTY_STATE;
-            if(cand4)return (st4<<8)|(LIGHT_ALL||cand0?allLight:(b1|s1));
-            if(cand0)return (st0<<8)|(LIGHT_ALL?allLight:(b0|s0));
+            if(cand4){
+                if(LIGHT_ALL||cand0)return (st4<<8)|allLight;
+                int b1=Math.max(Math.max(v4&15,v5&15),Math.max(v6&15,v7&15));
+                int s1=Math.max(Math.max(v4&0xF0,v5&0xF0),Math.max(v6&0xF0,v7&0xF0));
+                return (st4<<8)|(b1|s1);
+            }
+            if(cand0){
+                if(LIGHT_ALL)return (st0<<8)|allLight;
+                int b0=Math.max(Math.max(v0&15,v1&15),Math.max(v2&15,v3&15));
+                int s0=Math.max(Math.max(v0&0xF0,v1&0xF0),Math.max(v2&0xF0,v3&0xF0));
+                return (st0<<8)|(b0|s0);
+            }
             return (EMPTY_STATE<<8)|allLight;
         }
-        if((v0|v1|v2|v3|v4|v5|v6|v7)>=0&&LIGHT_ALL){
-            int b0=Math.max(Math.max(v0&15,v1&15),Math.max(v2&15,v3&15));
-            int b1=Math.max(Math.max(v4&15,v5&15),Math.max(v6&15,v7&15));
-            int s0=Math.max(Math.max(v0&0xF0,v1&0xF0),Math.max(v2&0xF0,v3&0xF0));
-            int s1=Math.max(Math.max(v4&0xF0,v5&0xF0),Math.max(v6&0xF0,v7&0xF0));
-            int knownLight=Math.max(b0,b1)|Math.max(s0,s1);
-            int[] samples=rep.samples;
-            int occupied=0,ys=0,lastState=Integer.MIN_VALUE;boolean lastCand=false;
-            int firstCandState=-1;boolean oneCandState=true;
+        if(LIGHT_ALL&&v0!=IdNode.UNKNOWN&&v1!=IdNode.UNKNOWN&&v2!=IdNode.UNKNOWN&&v3!=IdNode.UNKNOWN
+                &&v4!=IdNode.UNKNOWN&&v5!=IdNode.UNKNOWN&&v6!=IdNode.UNKNOWN&&v7!=IdNode.UNKNOWN){
+            int knownLight=(((diffHalf|(v0^v4))&255)==0)?(v0&255):fastLight8(v0,v1,v2,v3,v4,v5,v6,v7);
+            int s0=st0,s1=v1>>>8,s2=v2>>>8,s3=v3>>>8,s4=st4,s5=v5>>>8,s6=v6>>>8,s7=v7>>>8;
+            int c0,c1,c2,c3,c4,c5,c6,c7;
+            if(classFlag==0){
+                c0=s0!=EMPTY_STATE?s0:-1;c1=s1!=EMPTY_STATE?s1:-1;c2=s2!=EMPTY_STATE?s2:-1;c3=s3!=EMPTY_STATE?s3:-1;
+                c4=s4!=EMPTY_STATE?s4:-1;c5=s5!=EMPTY_STATE?s5:-1;c6=s6!=EMPTY_STATE?s6:-1;c7=s7!=EMPTY_STATE?s7:-1;
+            }else{
+                int flLen=paletteFlags.length;
+                c0=s0<flLen&&(paletteFlags[s0]&classFlag)!=0?s0:-1;
+                c1=s1<flLen&&(paletteFlags[s1]&classFlag)!=0?s1:-1;
+                c2=s2<flLen&&(paletteFlags[s2]&classFlag)!=0?s2:-1;
+                c3=s3<flLen&&(paletteFlags[s3]&classFlag)!=0?s3:-1;
+                c4=s4<flLen&&(paletteFlags[s4]&classFlag)!=0?s4:-1;
+                c5=s5<flLen&&(paletteFlags[s5]&classFlag)!=0?s5:-1;
+                c6=s6<flLen&&(paletteFlags[s6]&classFlag)!=0?s6:-1;
+                c7=s7<flLen&&(paletteFlags[s7]&classFlag)!=0?s7:-1;
+            }
+            int first=c0>=0?c0:(c1>=0?c1:(c2>=0?c2:(c3>=0?c3:(c4>=0?c4:(c5>=0?c5:(c6>=0?c6:c7))))));
+            if(first<0)return (EMPTY_STATE<<8)|knownLight;
+            if((c0<0||c0==first)&&(c1<0||c1==first)&&(c2<0||c2==first)&&(c3<0||c3==first)
+                    &&(c4<0||c4==first)&&(c5<0||c5==first)&&(c6<0||c6==first)&&(c7<0||c7==first)){
+                return (first<<8)|knownLight;
+            }
+            int[] raw=rep.raw;
+            raw[0]=c0;raw[1]=c1;raw[2]=c2;raw[3]=c3;raw[4]=c4;raw[5]=c5;raw[6]=c6;raw[7]=c7;
+            int stA=-1,scA=0,stB=-1,scB=0,occupied=0,uniq=0;
+            int[] uStates=null,uScores=null;
             for(int k=0;k<8;k++){
-                int value=switch(k){case 0->v0;case 1->v1;case 2->v2;case 3->v3;case 4->v4;case 5->v5;case 6->v6;default->v7;};
-                int state=value>>>8;
-                boolean candidate;
-                if(classFlag==0){
-                    candidate=state!=EMPTY_STATE;
-                }else if(state==lastState){
-                    candidate=lastCand;
+                int state=raw[k];
+                if(state<0)continue;
+                int a=occupied++,top=k>>>2;
+                if(uniq==0){
+                    if(stA<0){stA=state;scA=32|(top!=0?(15-a):(7-a));}
+                    else if(state==stA){scA+=32;if(top!=0&&(scA&31)<8)scA=(scA&~31)|(15-a);}
+                    else if(stB<0){stB=state;scB=32|(top!=0?(15-a):(7-a));}
+                    else if(state==stB){scB+=32;if(top!=0&&(scB&31)<8)scB=(scB&~31)|(15-a);}
+                    else{
+                        uStates=rep.uniqStates;uScores=rep.uniqScores;
+                        uStates[0]=stA;uScores[0]=scA;
+                        uStates[1]=stB;uScores[1]=scB;
+                        uStates[2]=state;uScores[2]=32|(top!=0?(15-a):(7-a));
+                        uniq=3;
+                    }
                 }else{
-                    lastState=state;
-                    candidate=state<paletteFlags.length&&(paletteFlags[state]&classFlag)!=0;
-                    lastCand=candidate;
+                    int hit=-1;
+                    for(int u=0;u<uniq;u++)if(uStates[u]==state){hit=u;break;}
+                    if(hit>=0){
+                        int sc=uScores[hit]+32;
+                        if(top!=0&&(sc&31)<8)sc=(sc&~31)|(15-a);
+                        uScores[hit]=sc;
+                    }else{
+                        uStates[uniq]=state;
+                        uScores[uniq]=32|(top!=0?(15-a):(7-a));
+                        uniq++;
+                    }
                 }
-                if(!candidate)continue;
-                if(occupied==0)firstCandState=state;
-                else if(state!=firstCandState)oneCandState=false;
-                samples[occupied]=state;ys|=(k>>>2)<<occupied;occupied++;
             }
-            if(occupied==0)return EMPTY_STATE<<8|knownLight;
-            if(oneCandState)return (firstCandState<<8)|knownLight;
-            if(occupied==2){
-                int st1=samples[1];
-                return ((ys&3)==2?st1:firstCandState)<<8|knownLight;
+            if(uniq==0)return ((scB>scA?stB:stA)<<8)|knownLight;
+            int bestState=uStates[0],bestScore=uScores[0];
+            for(int u=1;u<uniq;u++){
+                int sc=uScores[u];
+                if(sc>bestScore){bestScore=sc;bestState=uStates[u];}
             }
-            return scoreStates(samples,occupied,ys,firstCandState,knownLight,rep);
+            return (bestState<<8)|knownLight;
         }
         return representativeSlow(v0,v1,v2,v3,v4,v5,v6,v7,classFlag,paletteFlags,rep);
     }
@@ -1434,13 +1583,19 @@ public final class IdWorld {
         if(raw==null)return null;
         if(raw instanceof IdNode n)return n;
         if(raw instanceof byte[] blob)return IdNode.decodeCold(blob);
+        if(raw instanceof HotSnapshot snap){
+            IdNode c=IdNode.of(snap.cells);
+            snap.slot.cacheCompact(c,snap.version);
+            return c;
+        }
         return IdNode.of((int[])raw);
     }
     private static boolean rawNeedNeighbors(Object raw){
         if(raw==null)return false;
         if(raw instanceof IdNode n)return !n.onlyEmptyOrUnknown(EMPTY_STATE);
         if(raw instanceof byte[] blob)return !IdNode.coldOnlyEmptyOrUnknown(blob);
-        for(int c:(int[])raw)if(c!=IdNode.UNKNOWN&&(c>>>8)!=EMPTY_STATE)return true;
+        int[] cells=raw instanceof HotSnapshot snap?snap.cells:(int[])raw;
+        for(int c:cells)if(c!=IdNode.UNKNOWN&&(c>>>8)!=EMPTY_STATE)return true;
         return false;
     }
     /** An ancestor's channel node, compact; null when never written. */

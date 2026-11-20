@@ -11,19 +11,26 @@ import java.util.*;
 public final class SubtreeCoverage {
     private static final int MAX_INITIAL_CAPACITY = 16384;
     private final int maxLevel;
+    private final boolean ownerOnlyL0;
     private final LongOpenHashSet directPacked;
     private final Long2ByteOpenHashMap masksPacked;
     private Set<LodNodeKey> overflowDirect;
     private Object2ByteOpenHashMap<LodNodeKey> overflowMasks;
 
     public SubtreeCoverage(int maxLevel) {
-        this(maxLevel, 0);
+        this(maxLevel, 0, false);
     }
 
     /** {@code expected} hints initial capacity while avoiding multi-megabyte over-allocation on small trees. */
     public SubtreeCoverage(int maxLevel, int expected) {
+        this(maxLevel, expected, false);
+    }
+
+    /** When {@code ownerOnlyL0} is true, each 32³ L0 group owner (octant 0) covers all 8 octants of its L1 parent. */
+    public SubtreeCoverage(int maxLevel, int expected, boolean ownerOnlyL0) {
         if (maxLevel < 0 || maxLevel > 30) throw new IllegalArgumentException();
         this.maxLevel = maxLevel;
+        this.ownerOnlyL0 = ownerOnlyL0;
         int initial = Math.clamp(expected, 16, MAX_INITIAL_CAPACITY);
         this.directPacked = new LongOpenHashSet(initial);
         this.masksPacked = new Long2ByteOpenHashMap(initial);
@@ -62,9 +69,11 @@ public final class SubtreeCoverage {
         if (!changed) return;
         boolean after = coversPacked(cur);
         if (before != after && level < maxLevel) {
+            int oct = LodNodeKey.childOctantPacked(cur);
+            if (ownerOnlyL0 && level == 0 && oct != 0) return;
             long parent = LodNodeKey.parentPacked(cur);
             if (parent != LodNodeKey.UNPACKED) {
-                propagatePackedAncestors(parent, 1 << LodNodeKey.childOctantPacked(cur), after);
+                propagatePackedAncestors(parent, (ownerOnlyL0 && level == 0) ? 0xFF : (1 << oct), after);
             }
         }
     }
@@ -86,8 +95,10 @@ public final class SubtreeCoverage {
         boolean after = covers(key);
         LodNodeKey cur = key;
         while (before != after && cur.level() < maxLevel) {
+            int oct = (cur.x() & 1) | ((cur.z() & 1) << 1) | ((cur.y() & 1) << 2);
+            if (ownerOnlyL0 && cur.level() == 0 && oct != 0) return;
             LodNodeKey parent = cur.parent();
-            int bit = 1 << ((cur.x() & 1) | ((cur.z() & 1) << 1) | ((cur.y() & 1) << 2));
+            int bit = (ownerOnlyL0 && cur.level() == 0) ? 0xFF : (1 << oct);
             long parentPacked = parent.packed();
             if (parentPacked != LodNodeKey.UNPACKED) {
                 propagatePackedAncestors(parentPacked, bit, after);

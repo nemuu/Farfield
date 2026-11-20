@@ -25,12 +25,29 @@ final class FrameReadinessCache {
 
     private long lastKey;
     private int[] lastPage;
+    private final long[] l1Keys = new long[256];
+    private final int[][] l1Pages = new int[256][];
 
-    void clear() {pages.clear(); lastPage = null;}
+    private static int l1Slot(long key) {
+        return (int) ((key * 0x9E3779B97F4A7C15L) >>> 56);
+    }
+
+    void clear() {
+        pages.clear();
+        lastPage = null;
+        java.util.Arrays.fill(l1Pages, null);
+    }
 
     void invalidateColumns(Set<Long> columns) {
-        for (long column : columns)
-            for (int page = 0; page < columnPages; page++) pages.remove(key((int)(column >> 32), (int)column, page));
+        for (long column : columns) {
+            int cx = (int) (column >> 32), cz = (int) column;
+            for (int page = 0; page < columnPages; page++) {
+                long k = key(cx, cz, page);
+                pages.remove(k);
+                int slot = l1Slot(k);
+                if (l1Pages[slot] != null && l1Keys[slot] == k) l1Pages[slot] = null;
+            }
+        }
         lastPage = null;
     }
 
@@ -62,12 +79,24 @@ final class FrameReadinessCache {
         long key = key(chunkX, chunkZ, index + 1);
         // A column's four words (eight halves) almost always share one page.
         if (key == lastKey && lastPage != null) return lastPage[Math.floorMod(offset, 128) >>> 5];
-        int[] page = pages.size() < MAX_PAGES ? pages.get(key) : pages.getAndMoveToLast(key);
+        int slot = l1Slot(key);
+        int[] page = l1Pages[slot];
+        if (page != null && l1Keys[slot] == key) {
+            lastKey = key; lastPage = page;
+            return page[Math.floorMod(offset, 128) >>> 5];
+        }
+        page = pages.size() < MAX_PAGES ? pages.get(key) : pages.getAndMoveToLast(key);
         if (page == null) {
             page = source.read(chunkX, chunkZ, worldMinSectionY + index * 128);
             pages.putAndMoveToLast(key, page);
-            if (pages.size() > MAX_PAGES) pages.removeFirst();
+            if (pages.size() > MAX_PAGES) {
+                long evicted = pages.firstLongKey();
+                pages.removeFirst();
+                int evSlot = l1Slot(evicted);
+                if (l1Pages[evSlot] != null && l1Keys[evSlot] == evicted) l1Pages[evSlot] = null;
+            }
         }
+        l1Keys[slot] = key; l1Pages[slot] = page;
         lastKey = key; lastPage = page;
         return page[Math.floorMod(offset, 128) >>> 5];
     }

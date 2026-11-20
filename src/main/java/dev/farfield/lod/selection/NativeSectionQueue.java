@@ -1,6 +1,7 @@
 package dev.farfield.lod.selection;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.util.*;
 import java.util.function.Predicate;
 
@@ -13,7 +14,7 @@ public final class NativeSectionQueue {
         final long[] revisions,first,last,captured;
         Column(int x,int z,int height){this.x=x;this.z=z;revisions=new long[height];first=new long[height];last=new long[height];captured=new long[height];Arrays.fill(captured,NEVER);}
     }
-    private final LinkedHashMap<Long,Column> columns=new LinkedHashMap<>();
+    private final Long2ObjectLinkedOpenHashMap<Column> columns=new Long2ObjectLinkedOpenHashMap<>(256,0.75f);
     private final List<LinkedHashSet<Column>> lanes=List.of(new LinkedHashSet<>(),new LinkedHashSet<>(),new LinkedHashSet<>());
     private int min=-4,height=24,size,dirtyCount,turn;
     private long revision,omitted,lostFirst;

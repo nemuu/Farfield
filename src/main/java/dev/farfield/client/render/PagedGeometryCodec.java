@@ -48,6 +48,10 @@ final class PagedGeometryCodec {
     }
     static int format(QuadMesh mesh,int[] words,int quad) {return format(new QuadView(mesh,words,null),quad);}
     static int format(QuadView view,int quad) {
+        if(view.words==null&&!view.mesh.hasCornerAttributes()){
+            int sf=view.mesh.compactShapeFormat(quad);
+            if(sf>=0)return sf;
+        }
         int metadata=view.metadata(quad),result=view.grid(quad)>=0?GRID:view.rectangle(quad)>=0?RECT:FULL;
         if(!view.mesh.hasCornerAttributes())return result;
         boolean sharedAlpha=true;
@@ -59,68 +63,98 @@ final class PagedGeometryCodec {
         }
         return COLOR_PACKING&&sharedAlpha&&(result&COLORS)!=0?result|COLORS_RGB:result;
     }
+    record PreparedPlan(GeometryPlanCache.Plan plan,List<Object> hints){}
+    private record DictData(int[] indices,long[] keys,int size){}
     static GeometryPlanCache.Plan plan(QuadMesh mesh,int[] words,int maxPartBytes) {return plan(new QuadView(mesh,words,null),maxPartBytes);}
-    static GeometryPlanCache.Plan plan(QuadView view,int maxPartBytes) {
+    static GeometryPlanCache.Plan plan(QuadView view,int maxPartBytes) {return planPrepared(view,maxPartBytes,false).plan();}
+    static PreparedPlan planPrepared(QuadView view,int maxPartBytes) {return planPrepared(view,maxPartBytes,true);}
+    private static PreparedPlan planPrepared(QuadView view,int maxPartBytes,boolean retainHints) {
         if(maxPartBytes<64||(maxPartBytes&63)!=0)throw new IllegalArgumentException("Invalid geometry part limit");
         int count=view.count();
         int[] order=new int[count];byte[] formats=new byte[count];int[] counts=new int[64];
+        boolean[] translucent=new boolean[count];
         for(int q=0;q<count;q++) {
             int f=format(view,q);formats[q]=(byte)f;
-            if(((view.metadata(q)>>>27)&3)!=2)counts[f]++;
+            boolean alpha=((view.metadata(q)>>>27)&3)==2;
+            translucent[q]=alpha;
+            if(!alpha)counts[f]++;
         }
         int[] next=new int[64];int transparent=0;
         for(int f=0;f<64;f++){next[f]=transparent;transparent+=counts[f];}
-        for(int q=0;q<count;q++)order[((view.metadata(q)>>>27)&3)==2?transparent++:next[formats[q]]++]=q;
-        var parts=new ArrayList<GeometryEncoder.PackedPart>();long bytes=0;
+        for(int q=0;q<count;q++)order[translucent[q]?transparent++:next[formats[q]]++]=q;
+        var parts=new ArrayList<GeometryEncoder.PackedPart>();
+        var hints=retainHints?new ArrayList<Object>():null;
+        long bytes=0;
         for(int first=0;first<count;) {
             int f=formats[order[first]], stride=stride(f);
-            boolean alpha=((view.metadata(order[first])>>>27)&3)==2;
+            boolean alpha=translucent[order[first]];
             int limit=Math.min(count,first+(maxPartBytes&~63)/stride);
             if(alpha)limit=Math.min(limit,first+QuadMesh.TRANSLUCENT_SORT_THRESHOLD);
             int end=first+1;
-            while(end<limit&&formats[order[end]]==f&&(((view.metadata(order[end])>>>27)&3)==2)==alpha)end++;
-            int size=Math.addExact((end-first)*stride,63)&~63;
+            while(end<limit&&formats[order[end]]==f&&translucent[order[end]]==alpha)end++;
+            int quadCount=end-first;
+            int size=Math.addExact(quadCount*stride,63)&~63;
+            Object hint=null;
             if(INLINE_TINT_ENABLED&&f==GRID){
                 int[] colors=inlineColors(view,order,first,end);
                 if(colors!=null){
-                    int inlineSize=(16+(end-first)*8+colors.length*4+63)&~63;
-                    if(inlineSize<size){f=INLINE_TINT;size=inlineSize;}
+                    int inlineSize=(16+quadCount*8+colors.length*4+63)&~63;
+                    if(inlineSize<size){f=INLINE_TINT;size=inlineSize;if(retainHints)hint=colors;}
                 }
             }
-            if(DICTIONARY_ENABLED&&f==GRID&&end-first>=64) {
-                var attributes=new PartAttributes(view,end-first);
-                for(int i=first;i<end;i++)attributes.intern(view,order[i]);
-                int dictionarySize=(16+(end-first)*8+attributes.size()*8+63)&~63;
-                if(dictionarySize+64<=size){f=DICTIONARY;size=dictionarySize;}
+            if(DICTIONARY_ENABLED&&f==GRID&&quadCount>=64) {
+                var attributes=new PartAttributes(view,quadCount);
+                int[] indices=retainHints?new int[quadCount]:null;
+                for(int i=0;i<quadCount;i++){
+                    int idx=attributes.intern(view,order[first+i]);
+                    if(indices!=null)indices[i]=idx;
+                }
+                int dictionarySize=(16+quadCount*8+attributes.size()*8+63)&~63;
+                if(dictionarySize+64<=size){
+                    f=DICTIONARY;size=dictionarySize;
+                    if(retainHints)hint=new DictData(indices,attributes.keysSnapshot(),attributes.size());
+                }
             }
-            parts.add(new GeometryEncoder.PackedPart(first,end-first,size,(f&3)==RECT||(f&3)==GRID,
-                    (f&(COLORS|LIGHTS))!=0,f));bytes+=size;first=end;
+            parts.add(new GeometryEncoder.PackedPart(first,quadCount,size,(f&3)==RECT||(f&3)==GRID,
+                    (f&(COLORS|LIGHTS))!=0,f));
+            if(hints!=null)hints.add(hint);
+            bytes+=size;first=end;
         }
-        return new GeometryPlanCache.Plan(bytes,List.copyOf(parts),order);
+        return new PreparedPlan(new GeometryPlanCache.Plan(bytes,List.copyOf(parts),order),hints);
     }
     static long attribute(int[] words,int quad) {
         return Integer.toUnsignedLong(words[quad*8+6])|(Integer.toUnsignedLong(words[quad*8+7])<<32);
     }
     static long attribute(QuadView view,int quad){return Integer.toUnsignedLong(view.metadata(quad))|(Integer.toUnsignedLong(view.color(quad))<<32);}
-    static void writePart(ByteBuffer out,QuadMesh mesh,int[] words,GeometryEncoder.PackedPart part,int[] order) {writePart(out,new QuadView(mesh,words,null),part,order);}
-    static void writePart(ByteBuffer out,QuadView view,GeometryEncoder.PackedPart part,int[] order) {
-        int end=part.sourceQuad()+part.quadCount();
+    static void writePart(ByteBuffer out,QuadMesh mesh,int[] words,GeometryEncoder.PackedPart part,int[] order) {writePart(out,new QuadView(mesh,words,null),part,order,null);}
+    static void writePart(ByteBuffer out,QuadView view,GeometryEncoder.PackedPart part,int[] order) {writePart(out,view,part,order,null);}
+    static void writePart(ByteBuffer out,QuadView view,GeometryEncoder.PackedPart part,int[] order,Object hint) {
+        int start=part.sourceQuad(),count=part.quadCount(),end=start+count;
         if(part.format()==INLINE_TINT){
-            int[] colors=inlineColors(view,order,part.sourceQuad(),end);
+            int[] colors=hint instanceof int[] cached?cached:inlineColors(view,order,start,end);
             if(colors==null)throw new IllegalArgumentException("Inline tint palette no longer fits");
-            out.putInt(4+part.quadCount()*2).putInt(colors.length).putLong(0);
-            for(int i=part.sourceQuad();i<end;i++){
+            out.putInt(4+count*2).putInt(colors.length).putLong(0);
+            int cLen=colors.length;
+            for(int i=start;i<end;i++){
                 int quad=order[i],color=view.color(quad),index=0;
-                while(colors[index]!=color)index++;
+                while(index<cLen&&colors[index]!=color)index++;
                 out.putInt(view.grid(quad)).putInt(view.metadata(quad)|(index<<29));
             }
             for(int color:colors)out.putInt(color);
             return;
         }
-        if(part.format()!=DICTIONARY){for(int i=part.sourceQuad();i<end;i++)write(out,view,order[i],part.format());return;}
-        var dictionary=new PartAttributes(view,part.quadCount());
-        out.putInt(4+part.quadCount()*2).putInt(0).putLong(0);
-        for(int i=part.sourceQuad();i<end;i++) {
+        if(part.format()!=DICTIONARY){for(int i=start;i<end;i++)write(out,view,order[i],part.format());return;}
+        if(hint instanceof DictData dict){
+            out.putInt(4+count*2).putInt(dict.size).putLong(0);
+            int[] indices=dict.indices;
+            for(int i=0;i<count;i++)out.putInt(view.grid(order[start+i])).putInt(indices[i]);
+            long[] keys=dict.keys;
+            for(int i=0;i<dict.size;i++)out.putLong(keys[i]);
+            return;
+        }
+        var dictionary=new PartAttributes(view,count);
+        out.putInt(4+count*2).putInt(0).putLong(0);
+        for(int i=start;i<end;i++) {
             int q=order[i];
             int index=dictionary.intern(view,q);
             out.putInt(view.grid(q)).putInt(index);
@@ -139,25 +173,48 @@ final class PagedGeometryCodec {
         }
         return java.util.Arrays.copyOf(colors,size);
     }
-    /** Repeated source IDs bypass hashing; first encounters still deduplicate layer overlays exactly. */
+    /** Repeated source IDs bypass hashing; unique compact attributes skip AttributeDictionary completely. */
     private static final class PartAttributes {
         final int[] remap;
         final AttributeDictionary dictionary;
+        final long[] directKeys;
+        int directSize;
         PartAttributes(QuadView view,int count){
             int attributes=view.attributeCount();
-            remap=attributes>0&&attributes<=Math.max(256,count*4)?new int[attributes]:null;
+            boolean bounded=attributes>0&&attributes<=Math.max(256,count*4);
+            remap=bounded?new int[attributes]:null;
             if(remap!=null)java.util.Arrays.fill(remap,-1);
-            dictionary=new AttributeDictionary(count);
+            boolean direct=bounded&&view.words==null&&view.layers==null&&view.mesh.hasUniqueCompactAttributes();
+            if(direct){
+                directKeys=new long[Math.min(attributes,count)];
+                dictionary=null;
+            }else{
+                directKeys=null;
+                dictionary=new AttributeDictionary(count);
+            }
         }
         int intern(QuadView view,int quad){
             int source=remap==null?-1:view.attributeId(quad);
+            if(directKeys!=null){
+                int value=remap[source];
+                if(value<0){
+                    value=directSize++;
+                    remap[source]=value;
+                    directKeys[value]=view.mesh.compactAttribute(source);
+                }
+                return value;
+            }
             if(source<0)return dictionary.intern(attribute(view,quad));
             int value=remap[source];
             if(value<0)remap[source]=value=dictionary.intern(attribute(view,quad));
             return value;
         }
-        int size(){return dictionary.size();}
-        long key(int index){return dictionary.key(index);}
+        int size(){return directKeys!=null?directSize:dictionary.size();}
+        long key(int index){return directKeys!=null?directKeys[index]:dictionary.key(index);}
+        long[] keysSnapshot(){
+            if(directKeys!=null)return directKeys;
+            int n=dictionary.size();long[] out=new long[n];for(int i=0;i<n;i++)out[i]=dictionary.key(i);return out;
+        }
     }
     static void write(ByteBuffer out,QuadMesh mesh,int[] words,int quad,int format) {write(out,new QuadView(mesh,words,null),quad,format);}
     static void write(ByteBuffer out,QuadView view,int quad,int format) {

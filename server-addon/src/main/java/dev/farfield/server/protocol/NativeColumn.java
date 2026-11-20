@@ -135,6 +135,12 @@ public final class NativeColumn {
             if(light!=null&&light.length!=2048||sun!=null&&sun.length!=2048)throw new IllegalArgumentException("Invalid light layer");
             return new Section(states,blocks,biomes,noise,light,sun,true);
         }
+        /** Internal factory for freshly decoded untrusted arrays: validates in-place without cloning arrays. */
+        static Section validatedOwned(String[] states,long[] blocks,String[] biomes,long[] noise,byte[] light,byte[] sun){
+            validate(states,blocks,4096,4);validate(biomes,noise,64,1);
+            if(light!=null&&light.length!=2048||sun!=null&&sun.length!=2048)throw new IllegalArgumentException("Invalid light layer");
+            return new Section(states,blocks,biomes,noise,light,sun,true);
+        }
         private static void validate(String[] palette,long[] data,int count,int minimum){
             if(palette.length>count)throw new IllegalArgumentException("Palette too large");
             for(String key:palette)if(key==null||key.isEmpty()||key.length()>4096)throw new IllegalArgumentException("Invalid palette key");
@@ -142,7 +148,24 @@ public final class NativeColumn {
             if(data.length!=expected)throw new IllegalArgumentException("Invalid packed array");
             int per=bits==0?0:64/bits;
             if(bits>0&&palette.length<(1<<bits)){
-                long mask=(1L<<bits)-1;int remaining=count,n=palette.length;
+                int n=palette.length;
+                if(bits==4&&(count&15)==0){
+                    if(n<=8){
+                        long add=(8L-n)*0x1111111111111111L;
+                        for(long word:data){
+                            if((word&0x8888888888888888L)!=0L||(((word+add)&0x8888888888888888L)!=0L))
+                                throw new IllegalArgumentException("Invalid palette index");
+                        }
+                    }else{
+                        long add=(16L-n)*0x1111111111111111L;
+                        for(long word:data){
+                            if((((word&0x7777777777777777L)+add)&word&0x8888888888888888L)!=0L)
+                                throw new IllegalArgumentException("Invalid palette index");
+                        }
+                    }
+                    return;
+                }
+                long mask=(1L<<bits)-1;int remaining=count;
                 for(long word:data){
                     int entries=Math.min(per,remaining);
                     long v=word;

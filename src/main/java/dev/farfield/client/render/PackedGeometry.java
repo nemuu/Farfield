@@ -29,19 +29,21 @@ public final class PackedGeometry {
         public Part(int quadCount,int bytes,boolean rectangle,boolean detailAttributes,int layerMask,float centerX,float centerY,float centerZ,byte[] data) {
             this(quadCount,bytes,rectangle,detailAttributes,layerMask,centerX,centerY,centerZ,data,rectangle?1:detailAttributes?3:0);
         }
-        public Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format) {this(quadCount, bytes, rectangle, detailAttributes, layerMask, centerX, centerY, centerZ, data, format,false);}
-        private Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format,boolean ownsData) {
+        public Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format) {this(quadCount, bytes, rectangle, detailAttributes, layerMask, centerX, centerY, centerZ, data, format,false,null,false);}
+        private Part(int quadCount, int bytes, boolean rectangle, boolean detailAttributes, int layerMask, float centerX, float centerY, float centerZ, byte[] data, int format,boolean ownsData,OpaqueFaceGroups precomputedFaceGroups,boolean faceGroupsPrecomputed) {
             int stride = PagedGeometryCodec.stride(format);
             long payload=(long)quadCount*stride;
+            int matCount=quadCount;
             if(format==PagedGeometryCodec.DICTIONARY){
                 if(data==null||data.length<16)throw new IllegalArgumentException("Truncated geometry dictionary");
                 var header=ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
                 int entries=header.getInt(4);
+                matCount=entries;
                 if(entries<=0||entries>quadCount||header.getInt(0)!=4+quadCount*2)
                     throw new IllegalArgumentException("Invalid geometry dictionary");
                 payload+=16L+entries*8L;
                 if(payload>data.length)throw new IllegalArgumentException("Truncated geometry dictionary entries");
-                for(int i=0;i<quadCount;i++)if(Integer.compareUnsigned(header.getInt(20+i*8),entries)>=0)
+                if(!ownsData)for(int i=0;i<quadCount;i++)if(Integer.compareUnsigned(header.getInt(20+i*8),entries)>=0)
                     throw new IllegalArgumentException("Invalid geometry dictionary index");
             }
             if(format==PagedGeometryCodec.INLINE_TINT){
@@ -50,7 +52,7 @@ public final class PackedGeometry {
                 if(colors<1||colors>8||header.getInt(0)!=4+quadCount*2)throw new IllegalArgumentException("Invalid inline tint palette");
                 payload+=16L+colors*4L;
                 if(payload>data.length)throw new IllegalArgumentException("Truncated inline tint colors");
-                for(int i=0;i<quadCount;i++)if((header.getInt(20+i*8)>>>29)>=colors)
+                if(!ownsData)for(int i=0;i<quadCount;i++)if((header.getInt(20+i*8)>>>29)>=colors)
                     throw new IllegalArgumentException("Invalid inline tint index");
             }
             if (quadCount <= 0 || bytes <= 0 || (bytes & 63) != 0
@@ -72,7 +74,11 @@ public final class PackedGeometry {
             this.data = ownsData?data:data.clone();
             this.format = format;
             this.compressed = false;
-            this.materialCount = format==PagedGeometryCodec.DICTIONARY?ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getInt(4):quadCount;
+            this.materialCount = matCount;
+            if(faceGroupsPrecomputed){
+                this.opaqueFaceGroups = precomputedFaceGroups;
+                this.opaqueFaceGroupsReady = true;
+            }
         }
         private Part(Part from,byte[] data,boolean compressed) {
             this.quadCount=from.quadCount;this.bytes=from.bytes;this.rectangle=from.rectangle;
@@ -147,16 +153,22 @@ public final class PackedGeometry {
                            int texturedQuads,int detailQuads,int cutoutQuads,int translucentQuads,PackedGeometry residentForm) {
         this.parts = List.copyOf(parts);
         this.usedMaterials = List.copyOf(usedMaterials);
-        this.bytes = this.parts.stream().mapToLong(Part::bytes).sum();
-        this.retainedBytes=this.parts.stream().mapToLong(Part::retainedBytes).sum();
-        this.uploadReady=this.parts.stream().noneMatch(part->part.compressed);
+        long totalBytes=0,totalRetained=0,totalQuads=0;boolean ready=true;
+        for(int i=0,n=this.parts.size();i<n;i++){
+            Part p=this.parts.get(i);
+            totalBytes+=p.bytes;totalRetained+=p.retainedBytes();totalQuads+=p.quadCount;
+            if(p.compressed)ready=false;
+        }
+        this.bytes = totalBytes;
+        this.retainedBytes=totalRetained;
+        this.uploadReady=ready;
         this.residentForm=residentForm;
         this.quads = quads;
         this.texturedQuads = texturedQuads;
         this.detailQuads = detailQuads;
         this.cutoutQuads = cutoutQuads;
         this.translucentQuads = translucentQuads;
-        if (quads < 0 || this.parts.stream().mapToLong(Part::quadCount).sum() != quads
+        if (quads < 0 || totalQuads != quads
                 || texturedQuads < 0 || texturedQuads > quads || detailQuads < 0 || detailQuads > quads
                 || cutoutQuads < 0 || translucentQuads < 0 || cutoutQuads + translucentQuads > quads)
             throw new IllegalArgumentException("Packed geometry counts do not match");
@@ -164,7 +176,8 @@ public final class PackedGeometry {
 
     public static PackedGeometry pack(QuadMesh mesh) {
         if(!PagedGeometryCodec.ENABLED){int[] words=mesh.words();return pack(mesh,words,GeometryPlanCache.plan(words,GeometryMode.COMPACT));}
-        var view=new QuadView(mesh,null,null);return pack(view,PagedGeometryCodec.plan(view,GeometryMode.COMPACT.pageBytes));
+        var view=new QuadView(mesh,null,null);var prep=PagedGeometryCodec.planPrepared(view,GeometryMode.COMPACT.pageBytes);
+        return pack(view,prep.plan(),prep.hints());
     }
     /** Current resource layers overlay immutable source metadata without cloning its geometry. */
     public static PackedGeometry packWithLayers(QuadMesh mesh,int[] layers) {
@@ -173,19 +186,37 @@ public final class PackedGeometry {
             for(int at=6;at<words.length;at+=8){int token=((words[at]&65535)<<3)|((words[at]>>>24)&7);if((words[at]&65535)!=0)words[at]=(words[at]&~(3<<27))|(layers[token]<<27);}
             return pack(mesh,words,GeometryPlanCache.plan(words,GeometryMode.COMPACT));
         }
-        var view=new QuadView(mesh,null,layers);return pack(view,PagedGeometryCodec.plan(view,GeometryMode.COMPACT.pageBytes));
+        var view=new QuadView(mesh,null,layers);var prep=PagedGeometryCodec.planPrepared(view,GeometryMode.COMPACT.pageBytes);
+        return pack(view,prep.plan(),prep.hints());
     }
     public static boolean backgroundEnabled(){return "compact".equals(System.getProperty("farfield.geometry","compact"));}
-    static PackedGeometry pack(QuadMesh mesh,int[] words,GeometryPlanCache.Plan plan){return pack(new QuadView(mesh,words,null),plan);}
-    private static PackedGeometry pack(QuadView view,GeometryPlanCache.Plan plan) {
-        QuadMesh mesh=view.mesh;int[] order=plan.order();var parts=new ArrayList<Part>(plan.parts().size());
-        for(var planned:plan.parts()){
+    static PackedGeometry pack(QuadMesh mesh,int[] words,GeometryPlanCache.Plan plan){return pack(new QuadView(mesh,words,null),plan,null);}
+    private static PackedGeometry pack(QuadView view,GeometryPlanCache.Plan plan,List<Object> hints) {
+        QuadMesh mesh=view.mesh;int[] order=plan.order();var plannedParts=plan.parts();
+        var parts=new ArrayList<Part>(plannedParts.size());
+        int[] faceCounts=new int[6];
+        for(int p=0,pn=plannedParts.size();p<pn;p++){
+            var planned=plannedParts.get(p);
             byte[] bytes=new byte[planned.bytes()];ByteBuffer out=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-            PagedGeometryCodec.writePart(out,view,planned,order);
+            Object hint=hints!=null?hints.get(p):null;
+            PagedGeometryCodec.writePart(out,view,planned,order,hint);
             int layerMask=0;
-            for(int i=planned.sourceQuad();i<planned.sourceQuad()+planned.quadCount();i++)layerMask|=((view.metadata(order[i])>>>27)&3)==2?2:1;
+            boolean wantFaces=OpaqueFaceGroups.ENABLED&&planned.rectangle()&&planned.quadCount()>=24;
+            if(wantFaces)java.util.Arrays.fill(faceCounts,0);
+            int start=planned.sourceQuad(),end=start+planned.quadCount();
+            for(int i=start;i<end;i++){
+                int meta=view.metadata(order[i]);
+                layerMask|=((meta>>>27)&3)==2?2:1;
+                if(wantFaces){
+                    int f=(meta>>>24)&7;
+                    if(f>=6||++faceCounts[f]>32767)wantFaces=false;
+                }
+            }
+            OpaqueFaceGroups faceGroups=(wantFaces&&layerMask==1)
+                    ?new OpaqueFaceGroups(faceCounts[0]|(faceCounts[1]<<15),faceCounts[2]|(faceCounts[3]<<15),faceCounts[4]|(faceCounts[5]<<15))
+                    :null;
             float[] center=GeometryEncoder.partCenter(mesh,planned,order);
-            parts.add(new Part(planned.quadCount(),planned.bytes(),planned.rectangle(),planned.detailAttributes(),layerMask,center[0],center[1],center[2],bytes,planned.format(),true));
+            parts.add(new Part(planned.quadCount(),planned.bytes(),planned.rectangle(),planned.detailAttributes(),layerMask,center[0],center[1],center[2],bytes,planned.format(),true,faceGroups,true));
         }
         int textured=0,detail=0,cutout=0,translucent=0;
         int maxToken=Math.max(8,mesh.materialKeys().length)<<3;

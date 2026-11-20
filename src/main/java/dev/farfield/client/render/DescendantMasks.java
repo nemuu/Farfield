@@ -93,6 +93,7 @@ final class DescendantMasks {
         void clear(){ready=SceneSet.empty();readyPacked.clear();if(readyOverflow!=null)readyOverflow.clear();emptyReady=PersistentEmptyMap.EMPTY;}
     }
 
+    private final boolean ownerOnlyL0;
     private Set<LodNodeKey> ready=Set.of();
     private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
     private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
@@ -101,6 +102,11 @@ final class DescendantMasks {
     private Set<LodNodeKey> emptyOverflow;
 
     DescendantMasks(){
+        this(GpuHierarchy.Persistent.defaultOwnerOnlyL0());
+    }
+
+    DescendantMasks(boolean ownerOnlyL0){
+        this.ownerOnlyL0=ownerOnlyL0;
         emptyChildMasks.defaultReturnValue((short)0);
     }
 
@@ -203,6 +209,10 @@ final class DescendantMasks {
         if(anyMask==0||level==0)return;
         int directMask=packedMask>>>8;
         int cLevel=level-1;
+        if(directMask==0xff||(cLevel==0&&(anyMask==0xff||(ownerOnlyL0&&(anyMask&1)!=0)))){
+            fillPackedBits(rootChunkX,rootSecY,rootChunkZ,span,area,level,kx,ky,kz,result);
+            return;
+        }
         for(int octant=0;octant<8;octant++){
             int bit=1<<octant;
             if((anyMask&bit)==0)continue;
@@ -216,22 +226,42 @@ final class DescendantMasks {
         }
     }
 
-    private static void fillDescendantBits(LodNodeKey root,int span,int area,LodNodeKey below,int[][] result){
+    private void fillDescendantBits(LodNodeKey root,int span,int area,LodNodeKey below,int[][] result){
+        int bLevel=below.level(),bx=below.x(),by=below.y(),bz=below.z();
+        if(ownerOnlyL0&&bLevel==0&&((bx|by|bz)&1)==0){
+            bLevel=1;bx>>=1;by>>=1;bz>>=1;
+        }
         fillPackedBits(root.originChunkX(),root.originSectionY(),root.originChunkZ(),span,area,
-                below.level(),below.x(),below.y(),below.z(),result);
+                bLevel,bx,by,bz,result);
     }
 
     private static void fillPackedBits(int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,
                                        int bLevel,int bx,int by,int bz,int[][] result){
-        if(result[0]==null)result[0]=new int[area*8];
+        int[] arr=result[0];
+        if(arr==null){arr=new int[area*8];result[0]=arr;}
         int bSpan=1<<bLevel;
         int x0=(bx<<bLevel)-rootChunkX,z0=(bz<<bLevel)-rootChunkZ;
         int first=(by<<bLevel)-rootSecY,last=first+bSpan-1;
-        for(int z=z0;z<z0+bSpan;z++)for(int x=x0;x<x0+bSpan;x++){
-            int base=(z*span+x)*8+4;
-            for(int w=first>>>5;w<=last>>>5;w++){
-                int lo=Math.max(first,w*32)-w*32,hi=Math.min(last,w*32+31)-w*32;
-                result[0][base+w]|=(int)((0xffffffffL<<lo)&(0xffffffffL>>>(31-hi)));
+        int w0=first>>>5,w1=last>>>5;
+        int zEnd=z0+bSpan,xEnd=x0+bSpan;
+        if(w0==w1){
+            int mask=(int)((0xffffffffL<<(first&31))&(0xffffffffL>>>(31-(last&31))));
+            int off=4+w0;
+            for(int z=z0;z<zEnd;z++){
+                int rowBase=z*span*8+off;
+                for(int x=x0;x<xEnd;x++)arr[rowBase+(x<<3)]|=mask;
+            }
+            return;
+        }
+        int firstMask=(int)(0xffffffffL<<(first&31));
+        int lastMask=(int)(0xffffffffL>>>(31-(last&31)));
+        for(int z=z0;z<zEnd;z++){
+            int rowBase=z*span*8+4;
+            for(int x=x0;x<xEnd;x++){
+                int base=rowBase+(x<<3);
+                arr[base+w0]|=firstMask;
+                for(int w=w0+1;w<w1;w++)arr[base+w]=-1;
+                arr[base+w1]|=lastMask;
             }
         }
     }

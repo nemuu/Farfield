@@ -43,8 +43,44 @@ public final class WorldFactsStorage implements AutoCloseable {
     private final LinkedHashSet<LodNodeKey> rejectedKeys=new LinkedHashSet<>();
     private record SourceMeta(long revision,String hash,boolean core) {}
     private record StoredSource(long revision,CoreSectionSource core,WorldSectionFacts facts) {}
+    private static final class LongBitSetMap {
+        private long[] keys=new long[256];
+        private BitSet[] values=new BitSet[256];
+        private int size,mask=255;
+        private static int mix(long key){
+            long h=key*0x9E3779B97F4A7C15L;
+            h=(h^(h>>>30))*0xBF58476D1CE4E5B9L;
+            return (int)(h^(h>>>31));
+        }
+        BitSet get(long key){
+            for(int i=mix(key)&mask;;i=(i+1)&mask){
+                BitSet v=values[i];
+                if(v==null)return null;
+                if(keys[i]==key)return v;
+            }
+        }
+        void put(long key,BitSet value){
+            for(int i=mix(key)&mask;;i=(i+1)&mask){
+                BitSet v=values[i];
+                if(v==null){
+                    if((size+1)*4>keys.length*3){grow();put(key,value);return;}
+                    keys[i]=key;values[i]=value;size++;return;
+                }
+                if(keys[i]==key){values[i]=value;return;}
+            }
+        }
+        void clear(){if(size>0){Arrays.fill(values,null);size=0;}}
+        private void grow(){
+            long[] ok=keys;BitSet[] ov=values;
+            int cap=ok.length*2;keys=new long[cap];values=new BitSet[cap];mask=cap-1;
+            for(int i=0;i<ok.length;i++){
+                BitSet v=ov[i];
+                if(v!=null){int s=mix(ok[i])&mask;while(values[s]!=null)s=(s+1)&mask;keys[s]=ok[i];values[s]=v;}
+            }
+        }
+    }
     private final LinkedHashMap<LodNodeKey,StoredSource> coreCache=new LinkedHashMap<>(128,.75f,true);
-    private final Map<Long,BitSet> coreColumnBits=new HashMap<>();
+    private final LongBitSetMap coreColumnBits=new LongBitSetMap();
     public static boolean idOnlyStorage(){return Boolean.getBoolean("farfield.idOnlyStorage");}
     private static boolean idSourceEnabled(){return dev.farfield.lod.ids.IdSource.ENABLED||Boolean.getBoolean("farfield.idDirectL0")||Boolean.getBoolean("farfield.idSource");}
     /**
@@ -157,7 +193,15 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
     private static void forget(dev.farfield.lod.LongLongMap map,long packed){synchronized(map){map.remove(packed);}}
     private void rememberStamps(Collection<LodNodeKey> keys,long stamp){
-        for(var key:keys){long packed=key.packed();if(packed!=LodNodeKey.UNPACKED)remember(knownNodeStamps,packed,stamp);}
+        if(keys.isEmpty())return;
+        synchronized(knownNodeStamps){
+            for(var key:keys){
+                long packed=key.packed();
+                if(packed==LodNodeKey.UNPACKED)continue;
+                if(knownNodeStamps.size()>=KNOWN_LIMIT){coldAbsentKnown=false;knownNodeStamps.clear();}
+                knownNodeStamps.put(packed,stamp);
+            }
+        }
     }
     /** Any committed write of a revision record, air proof or node stamp (including one not made here) drops the remembered value. */
     private final WorldDatabase.MetadataWatcher knownWatcher=new WorldDatabase.MetadataWatcher(){
@@ -179,8 +223,23 @@ public final class WorldFactsStorage implements AutoCloseable {
     private boolean ownCommit;
     private static boolean startsWith(byte[] key,byte[] prefix){for(int i=0;i<prefix.length;i++)if(key[i]!=prefix[i])return false;return true;}
     private void rememberWritten(Collection<LodNodeKey> keys,long revision,java.util.function.Predicate<LodNodeKey> air){
-        for(var key:keys){long packed=key.packed();if(packed==LodNodeKey.UNPACKED)continue;
-            remember(knownRevisions,packed,revision);remember(knownAirProofs,packed,air.test(key)?revision:0);}
+        if(keys.isEmpty())return;
+        synchronized(knownRevisions){
+            for(var key:keys){
+                long packed=key.packed();
+                if(packed==LodNodeKey.UNPACKED)continue;
+                if(knownRevisions.size()>=KNOWN_LIMIT){coldAbsentKnown=false;knownRevisions.clear();}
+                knownRevisions.put(packed,revision);
+            }
+        }
+        synchronized(knownAirProofs){
+            for(var key:keys){
+                long packed=key.packed();
+                if(packed==LodNodeKey.UNPACKED)continue;
+                if(knownAirProofs.size()>=KNOWN_LIMIT){coldAbsentKnown=false;knownAirProofs.clear();}
+                knownAirProofs.put(packed,air.test(key)?revision:0L);
+            }
+        }
     }
     public boolean contains(LodNodeKey key)throws IOException{return revisionOf(key)!=0;}
     private static byte[] airProofKey(LodNodeKey key){
@@ -490,12 +549,19 @@ public final class WorldFactsStorage implements AutoCloseable {
     private record CoreCounts(long sections,long columns) {}
     /** Persist (or maintain in memory when {@code batch == null}) per-column membership; known air is also a section. */
     private CoreCounts updateCoreCounts(WorldDatabase.Batch batch,Collection<LodNodeKey> keys,boolean present)throws IOException{
-        var columns=new LinkedHashMap<Long,BitSet>();int sectionCount=height/16;
+        int maxCols=keys.size();
+        long[] touchedCols=batch!=null?new long[maxCols]:null;
+        BitSet[] touchedBits=batch!=null?new BitSet[maxCols]:null;
+        int touchedCount=0;
+        int sectionCount=height/16;
         long sections=coreSections,complete=coreCompleteColumns;
+        long lastCol=0L;BitSet lastBits=null;
         for(var key:keys){
             long column=(long)key.x()<<32|key.z()&0xffffffffL;
-            BitSet bits=columns.get(column);
-            if(bits==null){
+            BitSet bits;
+            if(lastBits!=null&&column==lastCol){
+                bits=lastBits;
+            }else{
                 bits=coreColumnBits.get(column);
                 if(bits==null){
                     byte[] old=(coldAbsentKnown||(batch==null&&!database.coreRecordsEnabled()))?null:database.get(Family.META,coreColumnKey(column));
@@ -504,7 +570,12 @@ public final class WorldFactsStorage implements AutoCloseable {
                     if(bits.length()>sectionCount)throw new IOException("Core bitmap outside dimension");
                     coreColumnBits.put(column,bits);
                 }
-                columns.put(column,bits);
+                lastCol=column;lastBits=bits;
+                if(batch!=null){
+                    boolean seen=false;
+                    for(int i=0;i<touchedCount;i++)if(touchedCols[i]==column){seen=true;break;}
+                    if(!seen){touchedCols[touchedCount]=column;touchedBits[touchedCount]=bits;touchedCount++;}
+                }
             }
             int section=key.y()-(minY>>4);boolean previous=bits.get(section);
             if(previous==present)continue;
@@ -515,9 +586,10 @@ public final class WorldFactsStorage implements AutoCloseable {
         }
         if(sections<0||complete<0)throw new IOException("Invalid core source counts");
         if(batch!=null){
-            for(var entry:columns.entrySet()){
-                byte[] key=coreColumnKey(entry.getKey());
-                if(entry.getValue().isEmpty())batch.delete(Family.META,key);else batch.put(Family.META,key,entry.getValue().toByteArray());
+            for(int i=0;i<touchedCount;i++){
+                byte[] key=coreColumnKey(touchedCols[i]);
+                BitSet b=touchedBits[i];
+                if(b.isEmpty())batch.delete(Family.META,key);else batch.put(Family.META,key,b.toByteArray());
             }
             batch.put(Family.META,CORE_SECTIONS,counter(sections));batch.put(Family.META,CORE_COLUMNS,counter(complete));
         }
@@ -611,9 +683,18 @@ public final class WorldFactsStorage implements AutoCloseable {
         }
         epoch=nextEpoch;coresWritten+=changed.size();coresReused+=skipped;savedSections+=changed.size();committedBatches++;
         {var cores=changed;rememberWritten(cores.keySet(),nextEpoch,key->cores.get(key).source().hasKnownAirCore());}
-        if(useCoreHashes)for(var core:changed.values()){
-            long packed=core.key().packed(),h=core.fastHash63(),hash=h>0L?h:coreHash63(core.hash());
-            if(packed!=LodNodeKey.UNPACKED&&hash>0)remember(knownCoreHashes,packed,hash);
+        if(useCoreHashes){
+            synchronized(knownCoreHashes){
+                for(var core:changed.values()){
+                    long packed=core.key().packed();
+                    if(packed==LodNodeKey.UNPACKED)continue;
+                    long h=core.fastHash63(),hash=h>0L?h:coreHash63(core.hash());
+                    if(hash>0){
+                        if(knownCoreHashes.size()>=KNOWN_LIMIT){coldAbsentKnown=false;knownCoreHashes.clear();}
+                        knownCoreHashes.put(packed,hash);
+                    }
+                }
+            }
         }
         rememberStamps(writtenStamps,nextEpoch);
         if(!dev.farfield.lod.ids.IdSource.ENABLED)for(var core:changed.values())encodedBytes+=core.storedBytes();

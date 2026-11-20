@@ -132,16 +132,18 @@ public final class IdSectionStore implements AutoCloseable {
         }
     }
 
+    private static final ThreadLocal<int[]> PREPARE_CELLS = ThreadLocal.withInitial(() -> new int[IdNode.CELLS]);
+
     /** Pre-encodes one core section into an immutable payload ready for batched DB writes and ID world insertion. */
     public static PreparedPut prepare(LodNodeKey key, dev.farfield.lod.facts.CoreSectionSource source, IdPalette palette) {
         long started = System.nanoTime();
-        var prepared = source.toPreparedNode(palette);
+        var prepared = source.toPreparedNode(palette, PREPARE_CELLS.get());
         int[] noise = source.compactNoiseBiomeIds(palette);
         byte[] value = encodeValue(prepared.node(), noise);
         long contentHash = IdWorld.computeEntryHash(prepared.node(), prepared.cells());
         var l1 = IdWorld.reduceLevelOne(prepared.node(), prepared.cells(), prepared.stateMask(),
                 prepared.node().uniformValue(), false, prepared.lightSame(), palette);
-        return new PreparedPut(key, prepared.node(), prepared.cells(), noise, value, System.nanoTime() - started,
+        return new PreparedPut(key, prepared.node(), null, noise, value, System.nanoTime() - started,
                 prepared.stateMask(), prepared.lightSame(), prepared.firstLight(), contentHash, l1);
     }
 

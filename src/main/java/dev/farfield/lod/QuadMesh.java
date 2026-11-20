@@ -154,15 +154,23 @@ public final class QuadMesh {
     }
 
     private QuadMesh(CompactQuadSource source,String[] keys){
+        this(source,keys,null);
+    }
+    private QuadMesh(CompactQuadSource source,String[] keys,Bounds precomputedBounds){
         this.sourceIdentity=new Object();this.metadataOnly=false;
         records=source;words=null;cornerAttributes=null;quadCount=source.count();materialKeys=VoxelTile.checkedMaterialKeys(keys);
         cornerWordCount=source.hasCorners?quadCount*CORNER_WORDS:0;retainedEncodingBytes=0;
-        bounds=measureRecords(source);contentHashComputed=false;RECORD_MESHES.increment();
+        bounds=precomputedBounds!=null?precomputedBounds:source.measureBounds();contentHashComputed=false;RECORD_MESHES.increment();
     }
-    static QuadMesh fromCompactSource(CompactQuadSource source,String[] keys){return new QuadMesh(source,keys);}
+    static QuadMesh fromCompactSource(CompactQuadSource source,String[] keys){return new QuadMesh(source,keys,null);}
+    static QuadMesh fromCompactSource(CompactQuadSource source,String[] keys,Bounds precomputedBounds){return new QuadMesh(source,keys,precomputedBounds);}
     public boolean hasCompactRecords(){return records!=null;}
+    public boolean hasUniqueCompactAttributes(){return records!=null&&records.hasUniqueAttributes();}
+    public long compactAttribute(int id){return records.compactAttribute(id);}
+    public int compactShapeFormat(int quad){offset(quad);return records==null?-1:records.shapeFormat(quad);}
     public int compactAttributeCount(){return records==null?0:records.attributes.length;}
     public int compactAttributeId(int quad){offset(quad);return records==null||records.records[quad*2]<0?-1:records.records[quad*2+1];}
+    public float[] compactPartCenter(int sourceQuad,int count,int[] order){return records==null?null:records.partCenter(sourceQuad,count,order);}
 
     public byte[] compactRecordEncoding(){return records==null?null:records.encode();}
     public static QuadMesh fromCompactRecordEncoding(byte[] encoded,String[] keys){
