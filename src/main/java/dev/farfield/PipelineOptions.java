@@ -141,12 +141,16 @@ public final class PipelineOptions {
         return result;
     }
 
-    /** Writes only pipeline.* keys; other settings are preserved. Also updates dynamic system properties. */
+    /** Writes only pipeline.* keys; other settings are preserved. Persists changes for next restart without mutating live session system properties. */
     public static void save(Map<String, Boolean> draft) throws IOException {
-        save(path(), draft, true);
+        saveInternal(path(), draft, false, true);
     }
 
-    public static synchronized void save(Path path, Map<String, Boolean> draft, boolean updateSystemProperties) throws IOException {
+    public static void save(Path path, Map<String, Boolean> draft, boolean updateSystemProperties) throws IOException {
+        saveInternal(path, draft, updateSystemProperties, updateSystemProperties);
+    }
+
+    private static synchronized void saveInternal(Path path, Map<String, Boolean> draft, boolean updateSystemProperties, boolean updateSaved) throws IOException {
         apply();
         path = path.toAbsolutePath();
         var values = read(path);
@@ -154,9 +158,9 @@ public final class PipelineOptions {
             Boolean value = draft.get(option.property());
             if (value == null) continue;
             values.setProperty(PREFIX + option.property(), Boolean.toString(value));
-            if (updateSystemProperties && !fixedByJvm(option)) {
-                System.setProperty(option.property(), Boolean.toString(value));
-                SAVED.put(option.property(), value);
+            if (!fixedByJvm(option)) {
+                if (updateSystemProperties) System.setProperty(option.property(), Boolean.toString(value));
+                if (updateSaved) SAVED.put(option.property(), value);
             }
         }
         Files.createDirectories(path.getParent());

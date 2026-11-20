@@ -12,6 +12,7 @@ import org.rocksdb.*;
 
 /** One generation, one native database. The caller serializes writes and owns its lifetime. */
 public final class WorldDatabase implements AutoCloseable {
+    static { dev.farfield.PipelineOptions.apply(); }
     /** farfield.idSource opens its own namespace: its facts carry no core payloads. */
     public static final String NAMESPACE=dev.farfield.lod.ids.IdSource.ENABLED?"world-db-v2-ids":"world-db-v2";
     public enum Family { META, MAPPINGS, FACTS, DERIVED }

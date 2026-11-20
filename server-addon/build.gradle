@@ -39,7 +39,14 @@ neoForge {
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 tasks.withType(Test).configureEach { useJUnitPlatform() }
 def addonVersion = project.version.toString()
+def addonNeoVersionRange = project.neo_version_range.toString()
+def addonMinecraftVersionRange = project.minecraft_version_range.toString()
 tasks.named('processResources') {
-    inputs.property 'version', addonVersion
-    filesMatching('META-INF/neoforge.mods.toml') { expand version: addonVersion }
+    def props = [
+        version: addonVersion,
+        neo_version_range: addonNeoVersionRange,
+        minecraft_version_range: addonMinecraftVersionRange
+    ]
+    inputs.properties props
+    filesMatching('META-INF/neoforge.mods.toml') { expand props }
 }

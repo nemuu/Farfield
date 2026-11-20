@@ -90,7 +90,7 @@ public final class LodRenderer implements AutoCloseable {
     private static final int MAX_DRAW_TILES = dev.farfield.client.FarFieldConfig.MAX_RESIDENT_TILES*2;
     private volatile long maxArenaBytes = GeometryMode.budgetBytes(System.getProperty("farfield.gpuBudgetMiB", "128"));
     private volatile long residentBudgetBytes = GeometryCapacity.residentLimit(maxArenaBytes,PAGED);
-    private volatile int lodPixels = Integer.getInteger("farfield.lodPixels", 64);
+    private volatile int lodPixels = Integer.getInteger("farfield.lodPixels", 32);
     private static com.mojang.renderpearl.api.textures.GpuSampler terrainSampler() {
         var sampler=((dev.farfield.mixin.LevelRendererSamplerAccessor)Minecraft.getInstance().levelRenderer).farfield$terrainSampler();
         return sampler==null || sampler.isClosed() ? RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR,true) : sampler;
@@ -244,7 +244,7 @@ public final class LodRenderer implements AutoCloseable {
      * three keyed alike: one lookup per update, and one resize instead of three in the same frame.
      */
     private record RefinementState(GeometryCost recorded,long submittedCost,int submittedCode) {}
-    private final Map<LodNodeKey,RefinementState> refinementStates=new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES);
+    private final Map<LodNodeKey,RefinementState> refinementStates=new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(dev.farfield.client.ExecutionDefaults.GPU_DRIVEN ? 16 : dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES);
     private Set<LodNodeKey> geometryTargets=Set.of();
     private Set<LodNodeKey> geometryDemandTargets=Set.of();
     private int geometryCachedNodes;

@@ -61,7 +61,11 @@ final class PreloadService implements AutoCloseable {
     }
     /** Keep detached metadata current during capture-only use without planning a view. */
     synchronized void maintain(){if(!closed&&view==null&&(!diskChanges.isEmpty()||!residentChanges.isEmpty())){requested++;schedule();}}
-    synchronized void pause(){if(closed)return;view=null;screen=null;selected=Set.of();latest=null;requested++;schedule();}
+    synchronized void pause(){
+        if(closed)return;
+        if(idleUnstarted()){return;}
+        view=null;screen=null;selected=Set.of();latest=null;requested++;schedule();
+    }
     private void schedule(){if(!running){running=true;worker.execute(this::drain);}}
     private void drain(){
         long ownerEpoch=-1;
@@ -180,8 +184,10 @@ final class PreloadService implements AutoCloseable {
     private Set<LodNodeKey> previousDesired=Set.of(),previousStreaming=Set.of();
     Plan latest(){return latest;}
     Throwable failure(){return failure;}
+    private boolean idleUnstarted(){return !running&&metadataEpoch<0&&requested==0&&diskChanges.isEmpty()&&residentChanges.isEmpty()&&view==null&&latest==null;}
     synchronized void clear(){
         if(closed)return;
+        if(idleUnstarted()){epoch++;failure=null;return;}
         epoch++;requested=1;completed=0;diskChanges.clear();residentChanges.clear();view=null;screen=null;selected=Set.of();surfaceHints=Map.of();nativeCoverage=NO_NATIVE;latest=null;failure=null;
         schedule(); // Release the previous world's metadata even if the user stays at the menu.
     }

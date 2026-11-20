@@ -11,6 +11,7 @@ package dev.farfield.lod.ids;
  * {@code GeometryPageStore}, while L1–L7 coarse bricks still come from {@code IdWorld}.
  */
 public final class IdSource {
+    static { dev.farfield.PipelineOptions.apply(); }
     private IdSource(){}
     public static final boolean DIRECT_L0=Boolean.getBoolean("farfield.idDirectL0");
     public static final boolean ENABLED=Boolean.getBoolean("farfield.idSource")||DIRECT_L0;

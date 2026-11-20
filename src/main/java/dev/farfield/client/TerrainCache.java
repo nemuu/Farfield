@@ -2336,7 +2336,8 @@ final class TerrainCache {
         indexReady = false; indexScanComplete = false; nextIndexTick = 0; indexFailures = 0;
         diskIndex = residentIndex = lastSelectedIndex = null;
         desiredResidency.clear();
-        preloadService.clear();preloadCursor.clear();lastPreloadView=null;lastPreloadTick=Long.MIN_VALUE;
+        if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.clear();
+        preloadCursor.clear();lastPreloadView=null;lastPreloadTick=Long.MIN_VALUE;
         preloadAppliedRevision=preloadScanned=0;preloadRequestedViewEpoch=-1;preloadAppliedView=null;preloadAppliedScreen=null;
         preloadBootstrap=Set.of();prefetchKeys=Set.of();prefetchedResident.clear();motionPrefetch.reset();prefetchRequested=prefetchUsed=prefetchCancelled=0;
         lastSelectedView = null;
@@ -6563,7 +6564,7 @@ final class TerrainCache {
         budgetDeferred.remove(key);
         boolean cpuPresent=residentContains(key);
         desiredResidency.changed(key,true,cpuPresent);
-        if(!cpuPresent)preloadService.missing(key);
+        if(!cpuPresent&&!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.missing(key);
     }
     private void requestCpuGeometry(RenderTile descriptor){
         var tile=resident.get(descriptor.key());
@@ -6684,7 +6685,7 @@ final class TerrainCache {
         if(delta>0&&delta>cpuBudget()-residentBytes)return uploaded;
         residentPut(next.key(),next);residentPayloads.replace(current,next,previousCost,cost);updateResidentBytes();
         residentBudget.put(next.key(),cost,next.mesh().quadCount()==0,next.lodCode(),dev.farfield.client.render.CpuResidentCost.retainedAfterEviction(next));
-        preloadService.resident(next.key(),next.lodCode(),cost);
+        if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.resident(next.key(),next.lodCode(),cost);
         residentCostHints.put(next.key(),cost,next.mesh().quadCount()==0);
         dirtyRenderNodes.add(next.key());residentContentRevision++;
         return next;
@@ -8121,7 +8122,7 @@ final class TerrainCache {
         // Republish unchanged CPU tiles too; ordinary dirty deltas cannot restore them.
         if (gpuBudgetChanged) resetRenderPublication();
         renderer.setLodPixels(next.lodPixels());
-        if (!enabled) { preloadService.pause();renderer.clear();resetRenderPublication(); selectedKeys = Set.of(); submittedNodes = 0; }
+        if (!enabled) { if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.pause();renderer.clear();resetRenderPublication(); selectedKeys = Set.of(); submittedNodes = 0; }
         if (!next.captureEnabled()) captures.clearPending();
         else if (!wasCapturing && !CACHE_REPLAY) for (long key : loaded) enqueueColumn(key,false);
         if (session != null && !session.diagnosticPaused && mc.level == session.level && mc.player != null) {
@@ -8337,7 +8338,7 @@ final class TerrainCache {
                 .then(Commands.literal("toggle").executes(context -> {
                     enabled = !enabled;
                     lastSelectedView = null;
-                    if (!enabled) { preloadService.pause();renderer.clear();resetRenderPublication(); selectedKeys = Set.of(); submittedNodes = 0; }
+                    if (!enabled) { if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.pause();renderer.clear();resetRenderPublication(); selectedKeys = Set.of(); submittedNodes = 0; }
                     context.getSource().sendSuccess(() -> Component.literal("FarField " + (enabled ? "enabled" : "disabled")), false);
                     return 1;
                 }))
