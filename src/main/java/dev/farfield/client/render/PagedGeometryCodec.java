@@ -65,38 +65,62 @@ final class PagedGeometryCodec {
     }
     record PreparedPlan(GeometryPlanCache.Plan plan,List<Object> hints){}
     private record DictData(int[] indices,long[] keys,int size){}
+    private static final int[] EMPTY_INTS=new int[0];
+    private static final class PlanScratch {
+        int[] order=EMPTY_INTS;
+        byte[] formatFlags=new byte[0];
+        final int[] counts=new int[64];
+        final int[] next=new int[64];
+        final int[] inlineColors=new int[8];
+        void prepare(int count,boolean reuseOrder){
+            if(reuseOrder&&order.length<count)order=new int[count];
+            if(formatFlags.length<count)formatFlags=new byte[count];
+            java.util.Arrays.fill(counts,0);
+        }
+        void trimIfOversized(){
+            if(order.length>65_536)order=EMPTY_INTS;
+            if(formatFlags.length>65_536)formatFlags=new byte[0];
+        }
+    }
+    private static final ThreadLocal<PlanScratch> PLAN_SCRATCH=ThreadLocal.withInitial(PlanScratch::new);
+    static void trimPlanScratch(){PLAN_SCRATCH.get().trimIfOversized();}
     static GeometryPlanCache.Plan plan(QuadMesh mesh,int[] words,int maxPartBytes) {return plan(new QuadView(mesh,words,null),maxPartBytes);}
-    static GeometryPlanCache.Plan plan(QuadView view,int maxPartBytes) {return planPrepared(view,maxPartBytes,false).plan();}
-    static PreparedPlan planPrepared(QuadView view,int maxPartBytes) {return planPrepared(view,maxPartBytes,true);}
-    private static PreparedPlan planPrepared(QuadView view,int maxPartBytes,boolean retainHints) {
+    static GeometryPlanCache.Plan plan(QuadView view,int maxPartBytes) {return planPrepared(view,maxPartBytes,false,false).plan();}
+    static PreparedPlan planPrepared(QuadView view,int maxPartBytes) {return planPrepared(view,maxPartBytes,true,false);}
+    static PreparedPlan planPreparedScratch(QuadView view,int maxPartBytes) {return planPrepared(view,maxPartBytes,true,true);}
+    private static PreparedPlan planPrepared(QuadView view,int maxPartBytes,boolean retainHints,boolean reuseOrder) {
         if(maxPartBytes<64||(maxPartBytes&63)!=0)throw new IllegalArgumentException("Invalid geometry part limit");
         int count=view.count();
-        int[] order=new int[count];byte[] formats=new byte[count];int[] counts=new int[64];
-        boolean[] translucent=new boolean[count];
+        if(count==0)return new PreparedPlan(new GeometryPlanCache.Plan(0L,List.of(),EMPTY_INTS),retainHints?List.of():null);
+        PlanScratch scratch=PLAN_SCRATCH.get();
+        scratch.prepare(count,reuseOrder);
+        int[] order=reuseOrder?scratch.order:new int[count];
+        byte[] formatFlags=scratch.formatFlags;
+        int[] counts=scratch.counts,next=scratch.next;
         for(int q=0;q<count;q++) {
-            int f=format(view,q);formats[q]=(byte)f;
+            int f=format(view,q);
             boolean alpha=((view.metadata(q)>>>27)&3)==2;
-            translucent[q]=alpha;
+            formatFlags[q]=(byte)(f|(alpha?0x80:0));
             if(!alpha)counts[f]++;
         }
-        int[] next=new int[64];int transparent=0;
+        int transparent=0;
         for(int f=0;f<64;f++){next[f]=transparent;transparent+=counts[f];}
-        for(int q=0;q<count;q++)order[translucent[q]?transparent++:next[formats[q]]++]=q;
+        for(int q=0;q<count;q++){int raw=formatFlags[q];order[raw<0?transparent++:next[raw]++]=q;}
         var parts=new ArrayList<GeometryEncoder.PackedPart>();
         var hints=retainHints?new ArrayList<Object>():null;
         long bytes=0;
         for(int first=0;first<count;) {
-            int f=formats[order[first]], stride=stride(f);
-            boolean alpha=translucent[order[first]];
+            int raw=formatFlags[order[first]],f=raw&0x3f,stride=stride(f);
+            boolean alpha=raw<0;
             int limit=Math.min(count,first+(maxPartBytes&~63)/stride);
             if(alpha)limit=Math.min(limit,first+QuadMesh.TRANSLUCENT_SORT_THRESHOLD);
             int end=first+1;
-            while(end<limit&&formats[order[end]]==f&&translucent[order[end]]==alpha)end++;
+            while(end<limit&&formatFlags[order[end]]==raw)end++;
             int quadCount=end-first;
             int size=Math.addExact(quadCount*stride,63)&~63;
             Object hint=null;
             if(INLINE_TINT_ENABLED&&f==GRID){
-                int[] colors=inlineColors(view,order,first,end);
+                int[] colors=inlineColors(view,order,first,end,scratch.inlineColors);
                 if(colors!=null){
                     int inlineSize=(16+quadCount*8+colors.length*4+63)&~63;
                     if(inlineSize<size){f=INLINE_TINT;size=inlineSize;if(retainHints)hint=colors;}
@@ -164,7 +188,10 @@ final class PagedGeometryCodec {
     }
     /** Up to eight exact colors fit in the unused top three bits of ordinary grid metadata. */
     private static int[] inlineColors(QuadView view,int[] order,int first,int end){
-        int[] colors=new int[8];int size=0;
+        return inlineColors(view,order,first,end,PLAN_SCRATCH.get().inlineColors);
+    }
+    private static int[] inlineColors(QuadView view,int[] order,int first,int end,int[] colors){
+        int size=0;
         for(int i=first;i<end;i++){
             int quad=order[i];if((view.metadata(quad)&0xe0000000)!=0)return null;
             int color=view.color(quad),index=0;

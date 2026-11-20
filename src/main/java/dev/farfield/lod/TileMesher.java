@@ -141,7 +141,7 @@ public final class TileMesher {
         }
     }
 
-    public static boolean usesGridBoundaryCover(){return boundaryCulling&&BOUNDARY_COVER.get()==null;}
+    public static boolean usesGridBoundaryCover(){return boundaryCulling&&(!boundaryCoverEverUsed||BOUNDARY_COVER.get()==null);}
 
     /** Directly meshes a populated 16³ unit-cell grid, byte-identical to {@link #quads(VoxelTile)}. */
     public static QuadMesh quadsFromGrid(Grid16 grid){return quadsFromGrid(grid,NEVER_CANCELLED);}
@@ -289,7 +289,7 @@ public final class TileMesher {
     public static long[] exposureCensus(VoxelTile tile,long[] marked){
         var out=new long[5];
         if(tile.width()!=16||tile.height()!=16||tile.depth()!=16)return out;
-        BoundaryCover localCover=BOUNDARY_COVER.get();
+        BoundaryCover localCover=localBoundaryCover();
         Scratch scratch=SCRATCH.get();
         scratch.empty.begin(tile,emptyFaceCulling?emptyFaces:null);
         scratch.buildMasks(tile,localCover,localCover==null&&boundaryCulling&&tile.hasBoundaryCover(),NEVER_CANCELLED);
@@ -423,7 +423,7 @@ public final class TileMesher {
     /** The bit path changes candidate enumeration, not greedy order or surface equivalence. */
     private static void packedRectangles(VoxelTile tile, VoxelTile owner, Scratch out,
                                          java.util.function.BooleanSupplier cancelled) {
-        BoundaryCover localCover=BOUNDARY_COVER.get();
+        BoundaryCover localCover=localBoundaryCover();
         boolean useTileCover=localCover==null&&boundaryCulling&&tile.hasBoundaryCover();
         out.empty.begin(tile,emptyFaceCulling?emptyFaces:null);
         var surfaces=tile.surfaceView();
@@ -684,7 +684,7 @@ public final class TileMesher {
                     occupied[row]=rowOccupied;o0[row]=r0;o1[row]=r1;o2[row]=r2;o3[row]=r3;o4[row]=r4;o5[row]=r5;
                 }
             }
-            BoundaryCover localCover=BOUNDARY_COVER.get();
+            BoundaryCover localCover=localBoundaryCover();
             boolean useCover=grid.hasCover&&boundaryCulling&&localCover==null;
             boolean checkTrans=grid.hasTranslucentSolid;
             for(int f=0;f<6;f++){
@@ -785,6 +785,7 @@ public final class TileMesher {
         public final long[][] occ=new long[6][MAX_PAD*MAX_PAD];
         public final long[] emptyNeighbors=new long[MAX_PAD*MAX_PAD];
         public final long[] fluidRows=new long[MAX_SIDE*MAX_SIDE];
+        public final long[] domFluidRows=new long[MAX_SIDE*MAX_SIDE];
         public final long[][] faces=new long[6][MAX_SIDE*MAX_SIDE];
         public final int[] faceSliceMask=new int[6];
         public final long[] sliceKeys=new long[MAX_SIDE*MAX_SIDE];
@@ -815,6 +816,7 @@ public final class TileMesher {
             }
             if(clearEmptyNeighbors)Arrays.fill(emptyNeighbors,0,padRows,0L);
             Arrays.fill(fluidRows,0,planeRows,0L);
+            Arrays.fill(domFluidRows,0,planeRows,0L);
             keyCount=1;keys[0]="";keyIds.clear();keyIds.put("",0);emptyMasks[0]=0;
             builder.reset(keys,1);
         }
@@ -1022,7 +1024,7 @@ public final class TileMesher {
     private static final boolean FLUID_SEAMS = Boolean.parseBoolean(System.getProperty("farfield.fluidSeams","true"));
     private static boolean boundaryExposed(VoxelTile tile, VoxelTile detailOwner, int index, int face) {
         if (tile == detailOwner) {
-            var local = BOUNDARY_COVER.get();
+            var local = localBoundaryCover();
             if (local == null && !(boundaryCulling && tile.hasBoundaryCover())) return true;
             int x = index % tile.width(), z = index / tile.width() % tile.depth(), y = index / (tile.width() * tile.depth());
             return local != null ? !local.covers(face, x, y, z) : !tile.boundaryCovered(face, x, y, z);
@@ -1071,11 +1073,20 @@ public final class TileMesher {
             return (mask & (1 << face)) != 0;
         }
     }
-    public static final ThreadLocal<BoundaryCover> BOUNDARY_COVER = new ThreadLocal<>();
+    private static volatile boolean boundaryCoverEverUsed;
+    public static final ThreadLocal<BoundaryCover> BOUNDARY_COVER = new ThreadLocal<>() {
+        @Override public void set(BoundaryCover value) {
+            if (value != null) boundaryCoverEverUsed = true;
+            super.set(value);
+        }
+    };
+    private static BoundaryCover localBoundaryCover() {
+        return boundaryCoverEverUsed ? BOUNDARY_COVER.get() : null;
+    }
     /** farfield.boundaryCulling (default on; =false draws every boundary face): use a leaf's baked boundary cover. The thread-local (benches) wins. */
     static boolean boundaryCulling = !"false".equalsIgnoreCase(System.getProperty("farfield.boundaryCulling"));
     private static BoundaryCover cover(VoxelTile tile) {
-        var local = BOUNDARY_COVER.get();
+        var local = localBoundaryCover();
         if (local != null) return local;
         return boundaryCulling && tile.hasBoundaryCover() ? tile::boundaryCovered : null;
     }
@@ -1105,7 +1116,7 @@ public final class TileMesher {
     }
 
     private static boolean exposedMaterial(VoxelTile tile, VoxelTile detailOwner, int x, int y, int z, int index, int face) {
-        var local = BOUNDARY_COVER.get();
+        var local = localBoundaryCover();
         return exposedMaterial(tile, detailOwner, local, local == null && boundaryCulling && tile.hasBoundaryCover(), x, y, z, index, face);
     }
     private static boolean exposedMaterial(VoxelTile tile, VoxelTile detailOwner, BoundaryCover localCover, boolean useTileCover, int x, int y, int z, int index, int face) {
@@ -1144,7 +1155,7 @@ public final class TileMesher {
         int lights=light*0x01010101;
         if(tile.cellSize()>1&&material!=0){
             int axis=face/2,slice=axis==0?x:axis==1?y:z,u=axis==0?y:axis==1?z:x,v=axis==0?z:axis==1?x:y;
-            var localCover=BOUNDARY_COVER.get();
+            var localCover=localBoundaryCover();
             int sampled=cornerLights(tile,owner,tile.surfaceView(),localCover,localCover==null&&boundaryCulling&&tile.hasBoundaryCover(),face,slice,u,v,1,1);
             if(lightRange(sampled)>1){words[quad*8+6]|=QuadMesh.COARSE_LIGHT_FLAG;lights=sampled;}
         }

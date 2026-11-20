@@ -265,25 +265,36 @@ public final class GenerationService implements AutoCloseable {
         }
     }
 
+    private static final long TICK_BUDGET_NANOS = Math.clamp(Long.getLong("farfield.server.tickBudgetMs", 8L), 1L, 50L) * 1_000_000L;
+
     public void tick() {
         requireOwner(); if (closed) return; ticks++;
+        long tickStart = System.nanoTime();
         if(ticks%400==0&&Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField server status {}",status());
         if(ticks%100==1)try{io.execute(()->{
             try{diskPaused=java.nio.file.Files.getFileStore(worldRoot).getUsableSpace()<256L*1024*1024;}
             catch(IOException unavailable){diskPaused=true;}
         });}catch(RejectedExecutionException busy){/* Keep the last observation; generation workers have priority. */}
-        for (Runnable completion; (completion = completions.poll()) != null;) completion.run();
+        int completed = 0;
+        for (Runnable completion; (completion = completions.poll()) != null;) {
+            completion.run();
+            if (++completed >= 16 && System.nanoTime() - tickStart >= TICK_BUDGET_NANOS) break;
+        }
         for(var key:lingering.expire(ticks))releaseLinger(key);
         for(Runnable task;io.getQueue().remainingCapacity()>8&&(task=deferredIo.pollFirst())!=null;)
             try{io.execute(task);}catch(RejectedExecutionException full){deferredIo.addFirst(task);break;}
         if(ticks%20==0&&!manualRecoveryBlocked&&manual.revision()!=manualScheduledRevision)checkpointManual(false);
+        int snapshots = 0;
         for (Job job : List.copyOf(jobs.values())) {
             if (ticks - job.started > 6000) finish(job, new TimeoutException("Chunk generation/save exceeded 6000 ticks"));
             else if (job.loaded && !job.saving) {
                 boolean requested=requests.containsKey(job.key);
                 if(litNow(job.key.level,job.key.x,job.key.z)&&!SETTLE.ready(job.task!=null||!requested&&!ahead.contains(job.key),requested,job.parked,parked,
                         job.parked?ticks-job.parkedTick:0,()->neighboursLit(job.key)))park(job);
-                else snapshot(job);
+                else if (snapshots == 0 || System.nanoTime() - tickStart < TICK_BUDGET_NANOS) {
+                    snapshots++;
+                    snapshot(job);
+                }
             }
         }
         long mspt = server.getAverageTickTimeNanos();
@@ -297,7 +308,9 @@ public final class GenerationService implements AutoCloseable {
                     var existing=jobs.get(key);if(existing!=null)existing.task=manual.id();
                     return true;
                 });
+            int started = 0;
             for (;;) {
+                if (started >= 1 && System.nanoTime() - tickStart >= TICK_BUDGET_NANOS) break;
                 // Online requests get three admissions, then background generation gets one.
                 java.util.function.Predicate<Key> eligible=k->!manual.paused()||!manual.contains(k.level,k.x,k.z)||requests.containsKey(k);
                 var next=queue.poll(foregroundStarts>=3?k->manual.contains(k.level,k.x,k.z):requests::containsKey,
@@ -308,6 +321,7 @@ public final class GenerationService implements AutoCloseable {
                 var key=next.get();
                 foregroundStarts=manual.contains(key.level,key.x,key.z)?0:Math.min(3,foregroundStarts+1);
                 start(key);
+                started++;
             }
         }
     }

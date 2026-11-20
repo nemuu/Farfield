@@ -60,13 +60,13 @@ final class BinaryIdMesher {
         Arrays.fill(materials, n2, n2 * 2, Integer.MIN_VALUE);
 
         final int W = side + 2, P = W * W, flagsLen = flags.length;
-        final long[] present = ctx.present, fluidRows = ctx.fluidRows;
+        final long[] present = ctx.present, fluidRows = ctx.fluidRows, domFluidRows = ctx.domFluidRows;
         final long[] occ0 = ctx.occ[0], occ1 = ctx.occ[1], occ2 = ctx.occ[2],
                 occ3 = ctx.occ[3], occ4 = ctx.occ[4], occ5 = ctx.occ[5];
 
         final int FLAG_SKIP = TerrainRebaker.IdBakeTable.SKIP, FLAG_FULL_OPAQUE = TerrainRebaker.IdBakeTable.FULL_OPAQUE;
         boolean anySolid = false, anyFluid = false, hasTranslucentSolid = false;
-        int singlePureFluidId = -1;
+        int singlePureFluidId = -1, domFluidId = -1;
         boolean singlePureFluid = true;
         for (int y = 0; y < side; y++) {
             if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) {
@@ -75,7 +75,7 @@ final class BinaryIdMesher {
             int yPad = (y + 1) * W, yWin = (y + 1) * P + 1;
             for (int z = 0; z < side; z++) {
                 int padRow = yPad + z + 1, zWin = yWin + (z + 1) * W;
-                long pRow = 0L, fullRow = 0L, r0 = 0L, r1 = 0L, r2 = 0L, r3 = 0L, r4 = 0L, r5 = 0L, flRow = 0L;
+                long pRow = 0L, fullRow = 0L, r0 = 0L, r1 = 0L, r2 = 0L, r3 = 0L, r4 = 0L, r5 = 0L, flRow = 0L, domRow = 0L;
                 for (int x = 0; x < side; x++) {
                     int cell = window[zWin + x];
                     if (cell == UNKNOWN) continue;
@@ -93,6 +93,12 @@ final class BinaryIdMesher {
                     if ((f & TerrainRebaker.IdBakeTable.FLUID) != 0) {
                         flRow |= 1L << x;
                         anyFluid = true;
+                        if (domFluidId < 0 && (f & TerrainRebaker.IdBakeTable.SOLID) == 0 && (fLayerOcc[id] & 3) == 2) {
+                            domFluidId = id;
+                        }
+                        if (id == domFluidId) {
+                            domRow |= 1L << x;
+                        }
                         if (singlePureFluid) {
                             if (singlePureFluidId < 0) {
                                 if ((f & TerrainRebaker.IdBakeTable.SOLID) == 0 && (fLayerOcc[id] & 3) == 2) singlePureFluidId = id;
@@ -135,6 +141,7 @@ final class BinaryIdMesher {
                     occ5[padRow] = fullRow | r5;
                 }
                 if (flRow != 0L) fluidRows[y * side + z] = flRow;
+                if (domRow != 0L) domFluidRows[y * side + z] = domRow;
             }
         }
         if (!anySolid && !anyFluid) return QuadMesh.empty();
@@ -152,7 +159,7 @@ final class BinaryIdMesher {
         }
         if (anyFluid) {
             meshWindowFluid(side, window, flags, dLayerOcc, fColor, fTint, fLayerOcc, fLight, fKeys, fluidType,
-                    noise16, noise32, unknownLight, singlePureFluid ? singlePureFluidId : -1,
+                    noise16, noise32, unknownLight, singlePureFluid ? singlePureFluidId : -1, domFluidId,
                     materials, n2, ctx, tintResolver, cancelled);
         }
         return ctx.finish(anyFluid);
@@ -358,13 +365,13 @@ final class BinaryIdMesher {
     private static void meshWindowFluid(
             int side, int[] window, int[] flags, int[] dLayerOcc,
             int[] fColor, int[] fTint, int[] fLayerOcc, int[] fLight, String[] fKeys, int[] fluidType,
-            int[] noise16, int[][] noise32, int unknownLight, int singlePureFluidId,
+            int[] noise16, int[][] noise32, int unknownLight, int singlePureFluidId, int domFluidId,
             int[] materials, int n2, TileMesher.BinaryIdContext ctx, WindowTintResolver tintResolver,
             BooleanSupplier cancelled) {
         ctx.beginFluid(side);
         final int W = side + 2, P = W * W;
         final boolean fluidSeams = TileMesher.fluidSeamsEnabled();
-        final long[] fluidRows = ctx.fluidRows;
+        final long[] fluidRows = ctx.fluidRows, domFluidRows = ctx.domFluidRows;
         final long[][] faces = ctx.faces;
         final int[] sm = ctx.faceSliceMask;
 
@@ -423,6 +430,137 @@ final class BinaryIdMesher {
                 }
             }
             sm[0] = sm0; sm[1] = sm1; sm[2] = sm2; sm[3] = sm3; sm[4] = sm4; sm[5] = sm5;
+        } else if (domFluidId >= 0 && fluidSeams) {
+            final long[] occ0 = ctx.occ[0], occ1 = ctx.occ[1], occ2 = ctx.occ[2],
+                    occ3 = ctx.occ[3], occ4 = ctx.occ[4], occ5 = ctx.occ[5];
+            final long[] f0 = faces[0], f1 = faces[1], f2 = faces[2], f3 = faces[3], f4 = faces[4], f5 = faces[5];
+            final long notLastX = ~(1L << (side - 1));
+            final int domFlg = flags[domFluidId], ftDom = fluidType[domFluidId];
+            final int domMatConst = (domFlg & TerrainRebaker.IdBakeTable.FLUID_TINTED) == 0
+                    ? (int) (resolveWindowMat(domFluidId, true, 0, 0, 0, domFlg, fKeys, fTint,
+                            noise16, noise32, materials, n2, ctx, tintResolver) >>> 32)
+                    : -1;
+            int sm0 = 0, sm1 = 0, sm2 = 0, sm3 = 0, sm4 = 0, sm5 = 0;
+            for (int y = 0; y < side; y++) {
+                if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) {
+                    throw new java.util.concurrent.CancellationException("Obsolete terrain mesh");
+                }
+                int yRow = y * side, yPad = (y + 1) * W, yWin = (y + 1) * P + 1;
+                long yBit = 1L << y;
+                for (int z = 0; z < side; z++) {
+                    long fl = fluidRows[yRow + z];
+                    if (fl == 0L) continue;
+                    long dom = domFluidRows[yRow + z];
+                    int zWin = yWin + (z + 1) * W;
+                    if (dom != 0L) {
+                        int padRow = yPad + z + 1;
+                        long otherRow = fl & ~dom;
+                        long v0 = (dom & ~1L) & ~(dom << 1) & ~occ1[padRow];
+                        long v1 = (dom & notLastX) & ~(dom >>> 1) & ~(occ0[padRow] >>> 2);
+                        long v2 = y == 0 ? 0L : dom & ~domFluidRows[yRow - side + z] & ~(occ3[padRow - W] >>> 1);
+                        long v3;
+                        if (y == side - 1) {
+                            v3 = 0L;
+                            long top = dom;
+                            while (top != 0L) {
+                                int x = Long.numberOfTrailingZeros(top); top &= top - 1;
+                                int uc = window[zWin + x + P];
+                                if (uc == UNKNOWN || (uc >>> 8) >= fluidType.length || fluidType[uc >>> 8] != ftDom) {
+                                    v3 |= 1L << x;
+                                }
+                            }
+                        } else {
+                            v3 = dom & ~domFluidRows[yRow + side + z] & ~(occ2[padRow + W] >>> 1);
+                        }
+                        long v4 = z == 0 ? 0L : dom & ~domFluidRows[yRow + z - 1] & ~(occ5[padRow - 1] >>> 1);
+                        long v5 = z == side - 1 ? 0L : dom & ~domFluidRows[yRow + z + 1] & ~(occ4[padRow + 1] >>> 1);
+
+                        if (v0 != 0L) {
+                            long nbOther = otherRow << 1;
+                            long pure = v0 & ~nbOther;
+                            long mixed = v0 & nbOther;
+                            if (mixed != 0L) {
+                                pure |= filterDomMixed(0, domFluidId, domFlg, domMatConst, mixed, -1,
+                                        y, z, zWin, window, flags, fColor, fTint, fLayerOcc, fKeys,
+                                        noise16, noise32, materials, n2, ctx, tintResolver);
+                            }
+                            while (pure != 0L) { int x = Long.numberOfTrailingZeros(pure); pure &= pure - 1; f0[x * side + z] |= yBit; sm0 |= 1 << x; }
+                        }
+                        if (v1 != 0L) {
+                            long nbOther = otherRow >>> 1;
+                            long pure = v1 & ~nbOther;
+                            long mixed = v1 & nbOther;
+                            if (mixed != 0L) {
+                                pure |= filterDomMixed(1, domFluidId, domFlg, domMatConst, mixed, 1,
+                                        y, z, zWin, window, flags, fColor, fTint, fLayerOcc, fKeys,
+                                        noise16, noise32, materials, n2, ctx, tintResolver);
+                            }
+                            while (pure != 0L) { int x = Long.numberOfTrailingZeros(pure); pure &= pure - 1; f1[x * side + z] |= yBit; sm1 |= 1 << x; }
+                        }
+                        long zBit = 1L << z;
+                        if (v2 != 0L) {
+                            int nbRow = yRow - side + z;
+                            long nbOther = fluidRows[nbRow] & ~domFluidRows[nbRow];
+                            long pure = v2 & ~nbOther;
+                            long mixed = v2 & nbOther;
+                            if (mixed != 0L) {
+                                pure |= filterDomMixed(2, domFluidId, domFlg, domMatConst, mixed, -P,
+                                        y, z, zWin, window, flags, fColor, fTint, fLayerOcc, fKeys,
+                                        noise16, noise32, materials, n2, ctx, tintResolver);
+                            }
+                            if (pure != 0L) {
+                                sm2 |= 1 << y;
+                                while (pure != 0L) { int x = Long.numberOfTrailingZeros(pure); pure &= pure - 1; f2[yRow + x] |= zBit; }
+                            }
+                        }
+                        if (v3 != 0L) {
+                            long nbOther = y == side - 1 ? 0L : (fluidRows[yRow + side + z] & ~domFluidRows[yRow + side + z]);
+                            long pure = v3 & ~nbOther;
+                            long mixed = v3 & nbOther;
+                            if (mixed != 0L) {
+                                pure |= filterDomMixed(3, domFluidId, domFlg, domMatConst, mixed, P,
+                                        y, z, zWin, window, flags, fColor, fTint, fLayerOcc, fKeys,
+                                        noise16, noise32, materials, n2, ctx, tintResolver);
+                            }
+                            if (pure != 0L) {
+                                sm3 |= 1 << y;
+                                while (pure != 0L) { int x = Long.numberOfTrailingZeros(pure); pure &= pure - 1; f3[yRow + x] |= zBit; }
+                            }
+                        }
+                        if (v4 != 0L) {
+                            int nbRow = yRow + z - 1;
+                            long nbOther = fluidRows[nbRow] & ~domFluidRows[nbRow];
+                            long pure = v4 & ~nbOther;
+                            long mixed = v4 & nbOther;
+                            if (mixed != 0L) {
+                                pure |= filterDomMixed(4, domFluidId, domFlg, domMatConst, mixed, -W,
+                                        y, z, zWin, window, flags, fColor, fTint, fLayerOcc, fKeys,
+                                        noise16, noise32, materials, n2, ctx, tintResolver);
+                            }
+                            if (pure != 0L) { f4[z * side + y] |= pure; sm4 |= 1 << z; }
+                        }
+                        if (v5 != 0L) {
+                            int nbRow = yRow + z + 1;
+                            long nbOther = fluidRows[nbRow] & ~domFluidRows[nbRow];
+                            long pure = v5 & ~nbOther;
+                            long mixed = v5 & nbOther;
+                            if (mixed != 0L) {
+                                pure |= filterDomMixed(5, domFluidId, domFlg, domMatConst, mixed, W,
+                                        y, z, zWin, window, flags, fColor, fTint, fLayerOcc, fKeys,
+                                        noise16, noise32, materials, n2, ctx, tintResolver);
+                            }
+                            if (pure != 0L) { f5[z * side + y] |= pure; sm5 |= 1 << z; }
+                        }
+                    }
+                    long other = fl & ~dom;
+                    if (other != 0L) {
+                        meshScalarFluidBits(other, y, z, zWin, side, W, P, true,
+                                window, flags, dLayerOcc, fColor, fTint, fLayerOcc, fKeys, fluidType,
+                                noise16, noise32, materials, n2, ctx, tintResolver, faces, sm);
+                    }
+                }
+            }
+            sm[0] |= sm0; sm[1] |= sm1; sm[2] |= sm2; sm[3] |= sm3; sm[4] |= sm4; sm[5] |= sm5;
         } else {
             for (int y = 0; y < side; y++) {
                 if ((y & 7) == 0 && cancelled != null && cancelled.getAsBoolean()) {
@@ -433,62 +571,9 @@ final class BinaryIdMesher {
                     long fl = fluidRows[yRow + z];
                     if (fl == 0L) continue;
                     int zWin = yWin + (z + 1) * W;
-                    while (fl != 0L) {
-                        int x = Long.numberOfTrailingZeros(fl); fl &= fl - 1;
-                        int at = zWin + x, cell = window[at], id = cell >>> 8, flg = flags[id];
-                        int solidOcc = (flg & TerrainRebaker.IdBakeTable.SOLID) != 0 && (flg & TerrainRebaker.IdBakeTable.PROXY) == 0
-                                ? (dLayerOcc[id] >>> 8) & 63 : 0;
-                        if (solidOcc == 63) continue;
-                        int mat = -1;
-                        int selfLayer = fLayerOcc[id] & 3;
-                        for (int f = 0; f < 6; f++) {
-                            if ((solidOcc & (1 << f)) != 0) continue;
-                            int stepOff = stepOffset(f, W, P);
-                            int nx = x + stepX(f), ny = y + stepY(f), nz = z + stepZ(f);
-                            int nbId = -1, nbF = 0, nbLo = 0;
-                            if ((nx | ny | nz) < 0 || nx >= side || ny >= side || nz >= side) {
-                                if (fluidSeams) {
-                                    if (f != 3) continue;
-                                    int uc = window[at + P];
-                                    if (uc != UNKNOWN && (uc >>> 8) < fluidType.length && fluidType[uc >>> 8] == fluidType[id]) {
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                int nb = window[at + stepOff];
-                                if (nb != UNKNOWN) {
-                                    nbId = nb >>> 8;
-                                    if (nbId == id && (((fLayerOcc[id] >>> 8) & (1 << (f ^ 1))) != 0 || selfLayer == 2)) continue;
-                                    nbF = flags[nbId];
-                                    if ((nbF & TerrainRebaker.IdBakeTable.SOLID) != 0 && (nbF & TerrainRebaker.IdBakeTable.PROXY) == 0
-                                            && (((dLayerOcc[nbId] >>> 8) & (1 << (f ^ 1))) != 0)) continue;
-                                    if ((nbF & TerrainRebaker.IdBakeTable.FLUID) != 0) {
-                                        nbLo = fLayerOcc[nbId];
-                                        if (((nbLo >>> 8) & (1 << (f ^ 1))) != 0) continue;
-                                    }
-                                }
-                            }
-                            if (mat < 0) {
-                                long selfMt = resolveWindowMat(id, true, x, y, z, flg, fKeys, fTint,
-                                        noise16, noise32, materials, n2, ctx, tintResolver);
-                                mat = (int) (selfMt >>> 32);
-                            }
-                            if (ctx.isEmptyFace(mat, f)) continue;
-                            if (nbId >= 0 && (nbF & TerrainRebaker.IdBakeTable.FLUID) != 0 && selfLayer == 2 && (nbLo & 3) == 2) {
-                                long nbMt = resolveWindowMat(nbId, true, nx, ny, nz, nbF, fKeys, fTint,
-                                        noise16, noise32, materials, n2, ctx, tintResolver);
-                                int nbMat = (int) (nbMt >>> 32);
-                                if (mat == nbMat && (mat != 0 || (0xff000000 | fColor[id]) == (0xff000000 | fColor[nbId]))) {
-                                    continue;
-                                }
-                            }
-                            int slice = f / 2 == 0 ? x : (f / 2 == 1 ? y : z);
-                            int u = f / 2 == 0 ? y : (f / 2 == 1 ? z : x);
-                            int v = f / 2 == 0 ? z : (f / 2 == 1 ? x : y);
-                            faces[f][slice * side + v] |= 1L << u;
-                            sm[f] |= 1 << slice;
-                        }
-                    }
+                    meshScalarFluidBits(fl, y, z, zWin, side, W, P, fluidSeams,
+                            window, flags, dLayerOcc, fColor, fTint, fLayerOcc, fKeys, fluidType,
+                            noise16, noise32, materials, n2, ctx, tintResolver, faces, sm);
                 }
             }
         }
@@ -595,7 +680,7 @@ final class BinaryIdMesher {
                         long mt = resolveWindowMat(id, true, x, y, z, flg, fKeys, fTint,
                                 noise16, noise32, materials, n2, ctx, tintResolver);
                         int mat = (int) (mt >>> 32), tint = (int) mt;
-                        if (singlePureFluidId >= 0 && ctx.isEmptyFace(mat, f)) {
+                        if (ctx.isEmptyFace(mat, f)) {
                             kept &= ~(1L << u);
                             continue;
                         }
@@ -612,6 +697,100 @@ final class BinaryIdMesher {
                     if (kept != 0L) vMask |= 1 << v;
                 }
                 if (vMask != 0) ctx.mergeSlice(side, f, slice, vMask, false);
+            }
+        }
+    }
+
+    private static long filterDomMixed(
+            int f, int domFluidId, int domFlg, int domMatConst, long mixed, int stepOff,
+            int y, int z, int zWin, int[] window, int[] flags, int[] fColor, int[] fTint, int[] fLayerOcc, String[] fKeys,
+            int[] noise16, int[][] noise32, int[] materials, int n2,
+            TileMesher.BinaryIdContext ctx, WindowTintResolver tintResolver) {
+        long keep = 0L;
+        int sx = stepX(f), sy = stepY(f), sz = stepZ(f), oppBit = 1 << (f ^ 1);
+        while (mixed != 0L) {
+            int x = Long.numberOfTrailingZeros(mixed);
+            mixed &= mixed - 1;
+            int nbId = window[zWin + x + stepOff] >>> 8;
+            int nbLo = fLayerOcc[nbId];
+            if (((nbLo >>> 8) & oppBit) != 0) continue;
+            if ((nbLo & 3) == 2) {
+                int domMat = domMatConst >= 0 ? domMatConst
+                        : (int) (resolveWindowMat(domFluidId, true, x, y, z, domFlg, fKeys, fTint,
+                                noise16, noise32, materials, n2, ctx, tintResolver) >>> 32);
+                if (ctx.isEmptyFace(domMat, f)) continue;
+                long nbMt = resolveWindowMat(nbId, true, x + sx, y + sy, z + sz, flags[nbId], fKeys, fTint,
+                        noise16, noise32, materials, n2, ctx, tintResolver);
+                int nbMat = (int) (nbMt >>> 32);
+                if (domMat == nbMat && (domMat != 0 || (0xff000000 | fColor[domFluidId]) == (0xff000000 | fColor[nbId]))) {
+                    continue;
+                }
+            }
+            keep |= 1L << x;
+        }
+        return keep;
+    }
+
+    private static void meshScalarFluidBits(
+            long fl, int y, int z, int zWin, int side, int W, int P, boolean fluidSeams,
+            int[] window, int[] flags, int[] dLayerOcc, int[] fColor, int[] fTint, int[] fLayerOcc,
+            String[] fKeys, int[] fluidType, int[] noise16, int[][] noise32, int[] materials, int n2,
+            TileMesher.BinaryIdContext ctx, WindowTintResolver tintResolver, long[][] faces, int[] sm) {
+        while (fl != 0L) {
+            int x = Long.numberOfTrailingZeros(fl);
+            fl &= fl - 1;
+            int at = zWin + x, cell = window[at], id = cell >>> 8, flg = flags[id];
+            int solidOcc = (flg & TerrainRebaker.IdBakeTable.SOLID) != 0 && (flg & TerrainRebaker.IdBakeTable.PROXY) == 0
+                    ? (dLayerOcc[id] >>> 8) & 63 : 0;
+            if (solidOcc == 63) continue;
+            int mat = -1;
+            int selfLayer = fLayerOcc[id] & 3;
+            for (int f = 0; f < 6; f++) {
+                if ((solidOcc & (1 << f)) != 0) continue;
+                int stepOff = stepOffset(f, W, P);
+                int nx = x + stepX(f), ny = y + stepY(f), nz = z + stepZ(f);
+                int nbId = -1, nbF = 0, nbLo = 0;
+                if ((nx | ny | nz) < 0 || nx >= side || ny >= side || nz >= side) {
+                    if (fluidSeams) {
+                        if (f != 3) continue;
+                        int uc = window[at + P];
+                        if (uc != UNKNOWN && (uc >>> 8) < fluidType.length && fluidType[uc >>> 8] == fluidType[id]) {
+                            continue;
+                        }
+                    }
+                } else {
+                    int nb = window[at + stepOff];
+                    if (nb != UNKNOWN) {
+                        nbId = nb >>> 8;
+                        if (nbId == id && (((fLayerOcc[id] >>> 8) & (1 << (f ^ 1))) != 0 || selfLayer == 2)) continue;
+                        nbF = flags[nbId];
+                        if ((nbF & TerrainRebaker.IdBakeTable.SOLID) != 0 && (nbF & TerrainRebaker.IdBakeTable.PROXY) == 0
+                                && (((dLayerOcc[nbId] >>> 8) & (1 << (f ^ 1))) != 0)) continue;
+                        if ((nbF & TerrainRebaker.IdBakeTable.FLUID) != 0) {
+                            nbLo = fLayerOcc[nbId];
+                            if (((nbLo >>> 8) & (1 << (f ^ 1))) != 0) continue;
+                        }
+                    }
+                }
+                if (mat < 0) {
+                    long selfMt = resolveWindowMat(id, true, x, y, z, flg, fKeys, fTint,
+                            noise16, noise32, materials, n2, ctx, tintResolver);
+                    mat = (int) (selfMt >>> 32);
+                }
+                if (ctx.isEmptyFace(mat, f)) continue;
+                if (nbId >= 0 && (nbF & TerrainRebaker.IdBakeTable.FLUID) != 0 && selfLayer == 2 && (nbLo & 3) == 2) {
+                    long nbMt = resolveWindowMat(nbId, true, nx, ny, nz, nbF, fKeys, fTint,
+                            noise16, noise32, materials, n2, ctx, tintResolver);
+                    int nbMat = (int) (nbMt >>> 32);
+                    if (mat == nbMat && (mat != 0 || (0xff000000 | fColor[id]) == (0xff000000 | fColor[nbId]))) {
+                        continue;
+                    }
+                }
+                int slice = f / 2 == 0 ? x : (f / 2 == 1 ? y : z);
+                int u = f / 2 == 0 ? y : (f / 2 == 1 ? z : x);
+                int v = f / 2 == 0 ? z : (f / 2 == 1 ? x : y);
+                faces[f][slice * side + v] |= 1L << u;
+                sm[f] |= 1 << slice;
             }
         }
     }

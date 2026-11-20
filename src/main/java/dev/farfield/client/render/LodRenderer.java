@@ -1460,14 +1460,14 @@ public final class LodRenderer implements AutoCloseable {
             }
             RenderTile tile = now.tile();
             boolean near = tile.key().distanceSquaredTo(centerX,centerZ) <= radius*radius;
-            int[] masks = new int[0]; int base = 0;
+            int[] masks = DescendantMasks.EMPTY_MASKS; int base = 0;
             if (near) {
                 nearMaskNodes.add(index);
                 masks = rawTileReadinessMasks.get(tile);
                 if (masks == null) { masks=readinessForTile(rawPages,tile); rawTileReadinessMasks.put(tile,masks); tileReadinessMisses++; }
                 else tileReadinessHits++;
             } else nearMaskNodes.remove(index);
-            masks = underlayMasks(tile,masks);
+            masks = underlayMasks(tile,masks,previous == null ? null : previous.sectionMasks());
             int area = masks.length/4;
             if (area != 0 && previous != null && previous.maskBase()!=0 && nodeMaskCapacity.getOrDefault(index,0)==area)
                 base = previous.maskBase();
@@ -1475,7 +1475,7 @@ public final class LodRenderer implements AutoCloseable {
                 releaseNodeMask(index,previous);
                 if (area != 0) { base=allocateMask(area); if (base!=0) nodeMaskCapacity.put(index,area); }
             }
-            if (base == 0) masks=new int[0];
+            if (base == 0) masks=DescendantMasks.EMPTY_MASKS;
             maskedUnderlayKeys=base!=0&&gpuUnderlayKeys.contains(tile.key())?maskedUnderlayKeys.with(tile.key()):maskedUnderlayKeys.without(tile.key());
             stableFrameNodes=stableFrameNodes.with(index,new FrameNode(now,tile.chunkX()*16,tile.minY(),tile.chunkZ()*16,masks,base,false));
             textured+=now.texturedQuads(); detail+=now.detailQuads(); cutout+=now.cutoutQuads(); translucent+=now.translucentQuads();
@@ -1818,7 +1818,7 @@ public final class LodRenderer implements AutoCloseable {
                     }
                     // Query after Sodium has processed mesh builds/uploads. A loaded chunk
                     // alone is insufficient, and underground sections need not be built.
-                    int[] sectionMasks = new int[0];
+                    int[] sectionMasks = DescendantMasks.EMPTY_MASKS;
                     int maskBase = 0;
                     int area = dev.farfield.lod.MeshGroups.maskSpan(key) * dev.farfield.lod.MeshGroups.maskSpan(key);
                     // Sodium uses a horizontal cylinder plus an independent Y bound;
@@ -1832,12 +1832,12 @@ public final class LodRenderer implements AutoCloseable {
                             tileReadinessMisses++;
                         } else tileReadinessHits++;
                     }
-                    sectionMasks = underlayMasks(tile, sectionMasks);
+                    sectionMasks = underlayMasks(tile, sectionMasks, null);
                     area=sectionMasks.length/4;
                     if (sectionMasks.length > 0 && maskTexels + area <= MAX_MASK_TEXELS) {
                         maskBase = maskTexels;
                         maskTexels += area;
-                    } else {sectionMasks = new int[0];if(gpuUnderlayKeys.contains(key))blockedUnderlays.add(key);}
+                    } else {sectionMasks = DescendantMasks.EMPTY_MASKS;if(gpuUnderlayKeys.contains(key))blockedUnderlays.add(key);}
                     texturedQuads += resident.texturedQuads();
                     detailQuads += resident.detailQuads();
                     cutoutQuads += resident.cutoutQuads();
@@ -3629,12 +3629,12 @@ public final class LodRenderer implements AutoCloseable {
                 }
             }
         }
-        return anyReady ? masks : new int[0];
+        return anyReady ? masks : DescendantMasks.EMPTY_MASKS;
     }
 
     /** Native clipping and progressive clipping have independent full-height planes. */
-    private int[] underlayMasks(RenderTile tile,int[] readiness){
-        return descendantMasks.compose(tile.key(),readiness,gpuUnderlayKeys.contains(tile.key()));
+    private int[] underlayMasks(RenderTile tile,int[] readiness,int[] previous){
+        return descendantMasks.compose(tile.key(),readiness,gpuUnderlayKeys.contains(tile.key()),previous);
     }
 
     private static LodNodeKey rootOf(LodNodeKey key) {

@@ -17,6 +17,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -77,6 +78,7 @@ public final class IdSectionStore implements AutoCloseable {
     private final CacheShard[] shards = new CacheShard[SHARDS];
     private final AtomicLong readTotalBytes = new AtomicLong(), writeTotalBytes = new AtomicLong();
     private final AtomicInteger readEvictCursor = new AtomicInteger(), writeEvictCursor = new AtomicInteger();
+    private final AtomicBoolean trimmingRead = new AtomicBoolean(), trimmingWrite = new AtomicBoolean();
     private int storedStates, storedBiomes;
     private volatile long generation = 1L;
     private static final byte[] GENERATION_KEY = new byte[]{'g'};
@@ -425,7 +427,8 @@ public final class IdSectionStore implements AutoCloseable {
         CacheShard shard = shardFor(packed);
         synchronized (shard) {
             if (packed != LodNodeKey.UNPACKED) {
-                Stored hit = promoteWrite ? shard.read.getAndMoveToLast(packed) : shard.read.get(packed);
+                boolean moveToLast = promoteWrite && readTotalBytes.get() >= (readBudget * 3L) / 4L;
+                Stored hit = moveToLast ? shard.read.getAndMoveToLast(packed) : shard.read.get(packed);
                 if (hit != null) return hit;
                 if (promoteWrite) {
                     Stored promoted = shard.write.remove(packed);
@@ -1155,49 +1158,60 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private void trimGlobalRead() {
-        for (int spins = 0; spins < SHARDS * 2 && readTotalBytes.get() > readBudget; spins++) {
-            CacheShard peer = shards[readEvictCursor.getAndIncrement() & SHARD_MASK];
-            synchronized (peer) {
-                for (int n = 0; n < 4 && !peer.read.isEmpty() && readTotalBytes.get() > readBudget; n++) {
-                    Stored evicted = peer.read.removeFirst();
-                    long eb = evicted.bytes();
-                    peer.readBytes -= eb;
-                    readTotalBytes.addAndGet(-eb);
-                }
-                if (peer.unpackedRead != null && !peer.unpackedRead.isEmpty() && readTotalBytes.get() > readBudget) {
-                    var it = peer.unpackedRead.values().iterator();
-                    while (it.hasNext() && readTotalBytes.get() > readBudget) {
-                        long eb = it.next().bytes();
-                        it.remove();
+        if (!trimmingRead.compareAndSet(false, true)) return;
+        try {
+            long target = readBudget - (readBudget >>> 4);
+            for (int spins = 0; spins < SHARDS * 2 && readTotalBytes.get() > target; spins++) {
+                CacheShard peer = shards[readEvictCursor.getAndIncrement() & SHARD_MASK];
+                synchronized (peer) {
+                    for (int n = 0; n < 8 && !peer.read.isEmpty() && readTotalBytes.get() > target; n++) {
+                        Stored evicted = peer.read.removeFirst();
+                        long eb = evicted.bytes();
                         peer.readBytes -= eb;
                         readTotalBytes.addAndGet(-eb);
                     }
+                    if (peer.unpackedRead != null && !peer.unpackedRead.isEmpty() && readTotalBytes.get() > target) {
+                        var it = peer.unpackedRead.values().iterator();
+                        while (it.hasNext() && readTotalBytes.get() > target) {
+                            long eb = it.next().bytes();
+                            it.remove();
+                            peer.readBytes -= eb;
+                            readTotalBytes.addAndGet(-eb);
+                        }
+                    }
                 }
             }
+        } finally {
+            trimmingRead.set(false);
         }
     }
 
     private void trimGlobalWrite() {
-        long target = writeBudget - (writeBudget >>> 4);
-        for (int spins = 0; spins < SHARDS * 2 && writeTotalBytes.get() > target; spins++) {
-            CacheShard peer = shards[writeEvictCursor.getAndIncrement() & SHARD_MASK];
-            synchronized (peer) {
-                for (int n = 0; n < 16 && !peer.write.isEmpty() && writeTotalBytes.get() > target; n++) {
-                    Stored evicted = peer.write.removeFirst();
-                    long eb = evicted.bytes();
-                    peer.writeBytes -= eb;
-                    writeTotalBytes.addAndGet(-eb);
-                }
-                if (peer.unpackedWrite != null && !peer.unpackedWrite.isEmpty() && writeTotalBytes.get() > target) {
-                    var it = peer.unpackedWrite.values().iterator();
-                    while (it.hasNext() && writeTotalBytes.get() > target) {
-                        long eb = it.next().bytes();
-                        it.remove();
+        if (!trimmingWrite.compareAndSet(false, true)) return;
+        try {
+            long target = writeBudget - (writeBudget >>> 4);
+            for (int spins = 0; spins < SHARDS * 2 && writeTotalBytes.get() > target; spins++) {
+                CacheShard peer = shards[writeEvictCursor.getAndIncrement() & SHARD_MASK];
+                synchronized (peer) {
+                    for (int n = 0; n < 16 && !peer.write.isEmpty() && writeTotalBytes.get() > target; n++) {
+                        Stored evicted = peer.write.removeFirst();
+                        long eb = evicted.bytes();
                         peer.writeBytes -= eb;
                         writeTotalBytes.addAndGet(-eb);
                     }
+                    if (peer.unpackedWrite != null && !peer.unpackedWrite.isEmpty() && writeTotalBytes.get() > target) {
+                        var it = peer.unpackedWrite.values().iterator();
+                        while (it.hasNext() && writeTotalBytes.get() > target) {
+                            long eb = it.next().bytes();
+                            it.remove();
+                            peer.writeBytes -= eb;
+                            writeTotalBytes.addAndGet(-eb);
+                        }
+                    }
                 }
             }
+        } finally {
+            trimmingWrite.set(false);
         }
     }
 

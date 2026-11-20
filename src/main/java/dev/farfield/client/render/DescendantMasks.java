@@ -93,7 +93,10 @@ final class DescendantMasks {
         void clear(){ready=SceneSet.empty();readyPacked.clear();if(readyOverflow!=null)readyOverflow.clear();emptyReady=PersistentEmptyMap.EMPTY;}
     }
 
+    static final int[] EMPTY_MASKS=new int[0];
+
     private final boolean ownerOnlyL0;
+    private int[] scratchMasks=EMPTY_MASKS;
     private Set<LodNodeKey> ready=Set.of();
     private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
     private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
@@ -176,10 +179,24 @@ final class DescendantMasks {
         if(emptyOverflow!=null)emptyOverflow.clear();
     }
 
+    private int[] acquireScratch(int needed){
+        if(scratchMasks.length<needed)scratchMasks=new int[needed];
+        else Arrays.fill(scratchMasks,0,needed,0);
+        return scratchMasks;
+    }
+
     int[] compose(LodNodeKey key,int[] nativeMask,boolean underlay){
-        int span=dev.farfield.lod.MeshGroups.maskSpan(key),area=span*span;
-        final int[][] result={nativeMask.length==0?null:new int[area*8]};
-        if(result[0]!=null)for(int i=0;i<area;i++)System.arraycopy(nativeMask,i*4,result[0],i*8,4);
+        return compose(key,nativeMask,underlay,null);
+    }
+
+    int[] compose(LodNodeKey key,int[] nativeMask,boolean underlay,int[] previous){
+        int span=dev.farfield.lod.MeshGroups.maskSpan(key),area=span*span,needed=area*8;
+        final int[][] result={null};
+        if(nativeMask.length!=0){
+            int[] buf=acquireScratch(needed);
+            for(int i=0;i<area;i++)System.arraycopy(nativeMask,i*4,buf,i*8,4);
+            result[0]=buf;
+        }
         if(underlay){
             index.frontierBelow(key,(below,ignored)->fillDescendantBits(key,span,area,below,result));
             if(!emptyReady.isEmpty()){
@@ -199,7 +216,10 @@ final class DescendantMasks {
                 }
             }
         }
-        return result[0]==null?new int[0]:result[0];
+        int[] written=result[0];
+        if(written==null)return EMPTY_MASKS;
+        if(previous!=null&&previous.length==needed&&Arrays.equals(previous,0,needed,written,0,needed))return previous;
+        return Arrays.copyOf(written,needed);
     }
 
     private void composeEmptyPacked(long packed,int level,int kx,int ky,int kz,
@@ -235,10 +255,10 @@ final class DescendantMasks {
                 bLevel,bx,by,bz,result);
     }
 
-    private static void fillPackedBits(int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,
-                                       int bLevel,int bx,int by,int bz,int[][] result){
+    private void fillPackedBits(int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,
+                                int bLevel,int bx,int by,int bz,int[][] result){
         int[] arr=result[0];
-        if(arr==null){arr=new int[area*8];result[0]=arr;}
+        if(arr==null){arr=acquireScratch(area*8);result[0]=arr;}
         int bSpan=1<<bLevel;
         int x0=(bx<<bLevel)-rootChunkX,z0=(bz<<bLevel)-rootChunkZ;
         int first=(by<<bLevel)-rootSecY,last=first+bSpan-1;

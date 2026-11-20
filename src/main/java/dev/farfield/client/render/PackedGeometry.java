@@ -182,8 +182,9 @@ public final class PackedGeometry {
 
     public static PackedGeometry pack(QuadMesh mesh) {
         if(!PagedGeometryCodec.ENABLED){int[] words=mesh.words();return pack(mesh,words,GeometryPlanCache.plan(words,GeometryMode.COMPACT));}
-        var view=new QuadView(mesh,null,null);var prep=PagedGeometryCodec.planPrepared(view,GeometryMode.COMPACT.pageBytes);
-        return pack(view,prep.plan(),prep.hints());
+        var view=new QuadView(mesh,null,null);var prep=PagedGeometryCodec.planPreparedScratch(view,GeometryMode.COMPACT.pageBytes);
+        try { return pack(view,prep.plan(),prep.hints()); }
+        finally { PagedGeometryCodec.trimPlanScratch(); }
     }
     /** Current resource layers overlay immutable source metadata without cloning its geometry. */
     public static PackedGeometry packWithLayers(QuadMesh mesh,int[] layers) {
@@ -192,8 +193,9 @@ public final class PackedGeometry {
             for(int at=6;at<words.length;at+=8){int token=((words[at]&65535)<<3)|((words[at]>>>24)&7);if((words[at]&65535)!=0)words[at]=(words[at]&~(3<<27))|(layers[token]<<27);}
             return pack(mesh,words,GeometryPlanCache.plan(words,GeometryMode.COMPACT));
         }
-        var view=new QuadView(mesh,null,layers);var prep=PagedGeometryCodec.planPrepared(view,GeometryMode.COMPACT.pageBytes);
-        return pack(view,prep.plan(),prep.hints());
+        var view=new QuadView(mesh,null,layers);var prep=PagedGeometryCodec.planPreparedScratch(view,GeometryMode.COMPACT.pageBytes);
+        try { return pack(view,prep.plan(),prep.hints()); }
+        finally { PagedGeometryCodec.trimPlanScratch(); }
     }
     public static boolean backgroundEnabled(){return "compact".equals(System.getProperty("farfield.geometry","compact"));}
     static PackedGeometry pack(QuadMesh mesh,int[] words,GeometryPlanCache.Plan plan){return pack(new QuadView(mesh,words,null),plan,null);}

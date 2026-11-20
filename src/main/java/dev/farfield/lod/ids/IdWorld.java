@@ -130,11 +130,19 @@ public final class IdWorld {
 
     private final class Channel {
         private static final class HotSlot {
-            final int[] cells;
+            int[] cells;
             volatile IdNode compact;
             volatile int version;
+            volatile boolean shared;
             int unknownHint;
             HotSlot(int[] cells){this.cells=cells;}
+            int[] writableCells(){
+                if(shared){
+                    cells=cells.clone();
+                    shared=false;
+                }
+                return cells;
+            }
             IdNode compact(){
                 IdNode c=compact;
                 if(c!=null)return c;
@@ -147,7 +155,8 @@ public final class IdWorld {
             Object snapshot(){
                 IdNode c=compact;
                 if(c!=null)return c;
-                return new HotSnapshot(this,cells.clone(),version);
+                shared=true;
+                return new HotSnapshot(this,cells,version);
             }
             void cacheCompact(IdNode c,int expectedVersion){
                 if(version==expectedVersion&&compact==null){
@@ -158,14 +167,15 @@ public final class IdWorld {
             }
             void invalidate(){
                 synchronized(this){
-                    version++;
                     compact=null;
+                    version++;
                 }
             }
             void reset(IdNode initialCompact){
                 synchronized(this){
+                    compact=null;
                     version++;
-                    compact=initialCompact;
+                    if(initialCompact!=null)compact=initialCompact;
                 }
             }
         }
@@ -264,16 +274,16 @@ public final class IdWorld {
         int[] hotCells(LodNodeKey key,long packed,Channel solidInit){
             if(packed==LodNodeKey.UNPACKED)return hotCellsUnpacked(key,solidInit);
             HotSlot existing=hot.size()<hotLimit?hot.get(packed):hot.getAndMoveToLast(packed);
-            if(existing!=null)return existing.cells;
+            if(existing!=null)return existing.writableCells();
             long started=System.nanoTime();
-            // Evict first and reuse the evicted slot/array: writers run under writeLock and readers cannot touch cells concurrently.
+            // Evict first and reuse non-shared evicted arrays: off-lock HotSnapshot readers may still reference shared arrays.
             HotSlot reuse=null;
             while(hot.size()>=hotLimit){
                 long ek=hot.firstLongKey();HotSlot ev=hot.removeFirst();
                 if(!ancestors.containsKey(ek)&&!cold.containsKey(ek)){
                     putWarm(ek,ev.compact());
                 }
-                reuse=ev;
+                if(!ev.shared)reuse=ev;
             }
             HotSlot slot=reuse!=null?reuse:new HotSlot(new int[IdNode.CELLS]);
             slot.unknownHint=0;
@@ -291,7 +301,7 @@ public final class IdWorld {
         }
         private int[] hotCellsUnpacked(LodNodeKey key,Channel solidInit){
             if(unpackedHot==null)unpackedHot=new LinkedHashMap<>(16,0.75f,true);
-            HotSlot existing=unpackedHot.get(key);if(existing!=null)return existing.cells;
+            HotSlot existing=unpackedHot.get(key);if(existing!=null)return existing.writableCells();
             long started=System.nanoTime();
             HotSlot reuse=null;
             while(unpackedHot.size()>=hotLimit){
@@ -300,7 +310,7 @@ public final class IdWorld {
                 if(!unpackedAncestors.containsKey(ek)&&(unpackedCold==null||!unpackedCold.containsKey(ek))){
                     IdNode packedNode=ev.compact();unpackedAncestors.put(ek,packedNode);ancestorBytes+=packedNode.bytes();
                 }
-                reuse=ev;
+                if(!ev.shared)reuse=ev;
             }
             HotSlot slot=reuse!=null?reuse:new HotSlot(new int[IdNode.CELLS]);
             slot.unknownHint=0;
@@ -1607,6 +1617,8 @@ public final class IdWorld {
         if(raw instanceof IdNode n)return n;
         if(raw instanceof byte[] blob)return IdNode.decodeCold(blob);
         if(raw instanceof HotSnapshot snap){
+            IdNode existing=snap.slot.compact;
+            if(existing!=null&&snap.slot.version==snap.version)return existing;
             IdNode c=IdNode.of(snap.cells);
             snap.slot.cacheCompact(c,snap.version);
             return c;

@@ -93,25 +93,23 @@ public final class NativeCaptureBuffer {
             // Only persisted candidates are visited; rotate blocked neighbors for fair reclamation.
             int checked=0;
             if(!clean.isEmpty()){
-                long[] rotate=new long[Math.min(128,clean.size())];int rotLen=0;
-                var it=clean.iterator();
-                while(it.hasNext()&&checked++<128){
-                    long pk=it.nextLong();var e=entries.get(pk);it.remove();
-                    if(e.flight||pk==corePk||neededByDirty(e.key)){rotate[rotLen++]=pk;continue;}
+                int limit=Math.min(128,clean.size());
+                for(int i=0;i<limit&&!clean.isEmpty();i++){
+                    checked++;
+                    long pk=clean.removeFirstLong();var e=entries.get(pk);
+                    if(e.flight||pk==corePk||neededByDirty(e.key)){clean.add(pk);continue;}
                     entries.remove(pk);e.owned.release();
                     if(budget.tryAcquire(bytes)){bytes=0;break;}
                 }
-                for(int i=0;i<rotLen;i++)clean.add(rotate[i]);
             }
             if(bytes!=0&&unpackedClean!=null&&!unpackedClean.isEmpty()){
-                var rotate=new ArrayList<LodNodeKey>();var it=unpackedClean.iterator();
-                while(it.hasNext()&&checked++<128){
-                    var key=it.next();var e=unpackedEntries.get(key);it.remove();
-                    if(e.flight||key.equals(coreKey)||neededByDirty(key)){rotate.add(key);continue;}
+                int limit=Math.min(128-checked,unpackedClean.size());
+                for(int i=0;i<limit&&!unpackedClean.isEmpty();i++){
+                    var key=unpackedClean.removeFirst();var e=unpackedEntries.get(key);
+                    if(e.flight||key.equals(coreKey)||neededByDirty(key)){unpackedClean.add(key);continue;}
                     unpackedEntries.remove(key);e.owned.release();
                     if(budget.tryAcquire(bytes)){bytes=0;break;}
                 }
-                unpackedClean.addAll(rotate);
             }
             if(bytes!=0)return Offer.FULL;
         }
