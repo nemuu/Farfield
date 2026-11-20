@@ -1754,7 +1754,7 @@ final class TerrainCache {
                     if(session==current){
                         for(var k:resident.keySet())nodeStates.clearBit(k,dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_RESIDENT);
                         emptyResidents.forEachKey(k->nodeStates.clearBit(k,dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_EMPTY_RESIDENT));
-                        resident.clear();emptyResidents.clear();gpuOnlyResidentKeys.clear();activeL0WatchedKeys.clear();activeL0WatchColumns.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();canonicalRoots.clear();dirtyRenderNodes.clear();clearDirtyEmptyNodes();refreshingResidents.clear();residentBytes=0;residentNonEmpty=0;residentIndex=null;
+                        resident.clear();emptyResidents.clear();gpuOnlyResidentKeys.clear();activeL0WatchedKeys.clear();activeL0WatchColumns.clear();current.directGroupEmptyBits.clear();if(current.directGroupEmptyOverflow!=null)current.directGroupEmptyOverflow.clear();residentPayloads.clear();checkpointIndex.clear();residentBudget.clear();renderRoots.clear();canonicalRoots.clear();dirtyRenderNodes.clear();clearDirtyEmptyNodes();refreshingResidents.clear();residentBytes=0;residentNonEmpty=0;residentIndex=null;
                         diskKeys.clear();diskBounds.clear();diskBoundsValid=true;if(diskPriority!=null)diskPriority.clear();diskPriorityDirty=false;windowCatchUp&=~(CATCH_UP_DISK|CATCH_UP_PRIORITY);staleDiskScanning=false;staleDiskScanCursor=staleDiskScanEnd=staleDiskCleanupStep=0;diskChanged();preloadService.clear();preloadCursor.clear();preloadAppliedRevision=0;
                         selectedKeys=desiredKeys=streamingKeys=Set.of();desiredResidency.clear();gpuRequests.clear();renderer.clear();resetRenderPublication();
                     }
@@ -1795,6 +1795,8 @@ final class TerrainCache {
         windowCatchUp=CATCH_UP_PENDING|CATCH_UP_DISK|CATCH_UP_PRIORITY|CATCH_UP_FACTS;windowCatchUpAfter=ticks;
         resetPendingCleanup();staleDiskScanning=false;staleDiskScanCursor=staleDiskScanEnd=staleDiskCleanupStep=0;factsReordering=false;
         loadRetries.retain(next::includes);
+        session.directGroupEmptyBits.long2ByteEntrySet().removeIf(e->!next.includes(LodNodeKey.unpack(e.getLongKey())));
+        if(session.directGroupEmptyOverflow!=null)session.directGroupEmptyOverflow.keySet().removeIf(k->!next.includes(k));
         pass=windowPass(5,pass);
         // Keep resident coarse coverage while the new window is indexed; only evict truly out-of-view geometry.
         var view=view(mc);
@@ -2187,13 +2189,20 @@ final class TerrainCache {
         var admitted=HotTerrainSnapshot.residentView(restored,Math.max(0,cpuBudget()-gpuOnlyStateBytes()),config.residentNodeLimit(),Integer.MAX_VALUE,current.materialGeneration);
         if(admitted.tiles().size()!=restored.tiles().size())preparedTopology=null;
         restored=admitted;
-        addDiskKeys(restored.known());
+        if(OWNER_ONLY_L0){
+            var normalizedKnown=new ArrayList<LodNodeKey>(restored.known().size());
+            for(var k:restored.known())normalizedKnown.add(k.level()==0?dev.farfield.lod.MeshGroups.owner(k):k);
+            addDiskKeys(normalizedKnown);
+        }else{
+            addDiskKeys(restored.known());
+        }
         residentIndex=null;
         residentBytes=0;residentNonEmpty=0;residentPayloads.clear();
         var nonEmptyTiles=new HashMap<LodNodeKey,RenderTile>();
         var restoredEmpty=new dev.farfield.client.render.PersistentEmptyMap.Mutable();
         for(var tile:restored.tiles().values()){
             var key=tile.key();
+            if(OWNER_ONLY_L0&&key.level()==0&&!dev.farfield.lod.MeshGroups.isOwner(key))continue;
             if(tile.knownEmpty()){
                 var stamp=tile.cacheStamp();
                 long src=stamp==null?-1L:stamp.source();
@@ -2336,7 +2345,7 @@ final class TerrainCache {
         resetRenderPublication();
         lastResidentCutIndex = null; lastResidentCutView = null; lastResidentCutRevision = -1;
         residentCut = new ResidentCut(Set.of());
-        renderer.clear();resetRenderPublication();
+        renderer.clear();SodiumBridge.clearBuilt();resetRenderPublication();
         if(!retiredSessions.isEmpty())submit(()->{});
     }
 
@@ -2643,6 +2652,7 @@ final class TerrainCache {
             int removed=current.idWorld.retain(window::includes);current.idEvicted+=removed;
             current.idFill.removeIf(key->!window.includes(key));
             current.idAdvertised.removeIf(key->!window.includes(key));
+            current.idFillAdvertised.removeIf(key->!window.includes(key));
             current.idDirty.keySet().removeIf(key->!window.includes(key));
         }
         if(current.idFill.isEmpty()){
@@ -2659,10 +2669,26 @@ final class TerrainCache {
                 batch.add(key);
             }
             if(batch.isEmpty())break;
+            List<Map.Entry<LodNodeKey,dev.farfield.lod.facts.CoreSectionSource>> preloaded=null;
+            if(!dev.farfield.lod.ids.IdSource.ENABLED){
+                preloaded=new ArrayList<>(batch.size());
+                for(var key:batch){
+                    if(current.cancelled)break;
+                    try{
+                        var core=current.facts.loadCore(key);
+                        if(core.isPresent())preloaded.add(Map.entry(key,core.get()));
+                    }catch(IOException|RuntimeException error){
+                        current.idFillFailures++;
+                    }
+                }
+                if(current.cancelled)break;
+                if(preloaded.isEmpty())continue;
+            }
             int batchSize=batch.size();
+            var cores=preloaded;
             current.idFillInFlight.addAndGet(batchSize);
             current.inFlight.incrementAndGet();
-            ID_PREP_POOL.execute(()->processIdFillBatch(current,batch,batchSize,palette));
+            ID_PREP_POOL.execute(()->processIdFillBatch(current,batch,cores,batchSize,palette));
         }
     }
 
@@ -2678,7 +2704,7 @@ final class TerrainCache {
         }
     }
 
-    private void processIdFillBatch(Session current,List<LodNodeKey> batch,int batchSize,dev.farfield.lod.ids.IdPalette palette){
+    private void processIdFillBatch(Session current,List<LodNodeKey> batch,List<Map.Entry<LodNodeKey,dev.farfield.lod.facts.CoreSectionSource>> preloaded,int batchSize,dev.farfield.lod.ids.IdPalette palette){
         var filledKeys=new ArrayList<LodNodeKey>(batchSize);
         var entries=new ArrayList<dev.farfield.lod.ids.IdWorld.BatchEntry>();
         var noiseKeys=new ArrayList<LodNodeKey>();
@@ -2721,11 +2747,11 @@ final class TerrainCache {
                             }
                         }
                     }
-                }else{
-                    for(var key:batch){
+                }else if(preloaded!=null){
+                    for(var entry:preloaded){
                         if(current.cancelled)break;
-                        var core=current.facts.loadCore(key);if(core.isEmpty())continue;
-                        var source=core.get();
+                        var key=entry.getKey();
+                        var source=entry.getValue();
                         if(!current.idSeedKnown){current.idSeed=source.biomeSeed();current.idSeedKnown=true;}
                         var prepared=source.toPreparedNode(palette);var node=prepared.node();
                         int[] cells=prepared.cells();
@@ -2745,6 +2771,7 @@ final class TerrainCache {
                         long failCount=failures;
                         current.idInsertQueue.add(new IdInsertBatch(null,null,entries,true,()->finishIdFillBatch(current,filledKeys,batchSize,failCount)));
                         scheduleIdDrain(current);
+                        if(current.cancelled)drainCancelledIdInsertQueue(current);
                     }else{
                         current.idWorld.insertBatch(entries,true);
                     }
@@ -2989,7 +3016,7 @@ final class TerrainCache {
                     unchanged.add(core);
                 }
             }
-            if(!unchanged.isEmpty())ID_STORE_LANE.execute(()->{if(!current.cancelled)storeAbsentSections(current,unchanged);});
+            if(!unchanged.isEmpty())synchronized(current.idPrepLock){current.idStoreTail=current.idStoreTail.thenRunAsync(()->{if(!current.cancelled)storeAbsentSections(current,unchanged);},ID_STORE_LANE);}
         }
         for(var core:cores){
             // The core store compared each core with the stored one; only changed sections update the pyramid.
@@ -3037,8 +3064,7 @@ final class TerrainCache {
     private static void storeWritten(Session current,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> batch){
         if(ID_STORE)for(var core:batch)current.idStorePending.computeIfPresent(core.key(),(k,n)->n>1?n-1:null);
     }
-    private static final boolean OWNER_ONLY_L0=dev.farfield.lod.MeshGroups.ENABLED
-            &&dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.client.ExecutionDefaults.GPU_DRIVEN;
+    private static final boolean OWNER_ONLY_L0=dev.farfield.client.render.LodRenderer.ownerOnlyL0();
     private void publishGpuDrivenIdWrites(Session current,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> batch){
         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN||current.cancelled||current.idStoreFailed||batch.isEmpty())return;
         boolean skipMemberAirDisk=dev.farfield.lod.ids.IdSource.DIRECT_L0&&dev.farfield.lod.MeshGroups.ENABLED;
@@ -3055,7 +3081,7 @@ final class TerrainCache {
                 diskAdd.add(k);
             }
             if(!air){solid.add(k);watchKeys.add(k);}
-            else if(!core.source().hasDefaultAirLight(current.nativeSky))watchKeys.add(k);
+            else if(OWNER_ONLY_L0||!core.source().hasDefaultAirLight(current.nativeSky))watchKeys.add(k);
         }
         complete(()->{if(session==current){if(!diskAdd.isEmpty())addDiskKeys(diskAdd);if(!watchKeys.isEmpty()||!solid.isEmpty())refreshGpuDrivenNeighbors(watchKeys,solid);}});
     }
@@ -3104,6 +3130,13 @@ final class TerrainCache {
                             int nextBits=curBits&~(1<<dev.farfield.lod.MeshGroups.octant(key));
                             if(nextBits==0)session.directGroupEmptyBits.remove(op);
                             else session.directGroupEmptyBits.put(op,(byte)nextBits);
+                        }
+                    }else if(session.directGroupEmptyOverflow!=null){
+                        Byte prev=session.directGroupEmptyOverflow.get(owner);
+                        if(prev!=null){
+                            int nextBits=(prev&0xff)&~(1<<dev.farfield.lod.MeshGroups.octant(key));
+                            if(nextBits==0)session.directGroupEmptyOverflow.remove(owner);
+                            else session.directGroupEmptyOverflow.put(owner,(byte)nextBits);
                         }
                     }
                 }
@@ -3248,15 +3281,16 @@ final class TerrainCache {
                 finally{current.idLanePending.addAndGet(-count);}
             }
         }finally{
-            if(current.cancelled){
-                IdInsertBatch leftover;
-                while((leftover=current.idInsertQueue.poll())!=null){
-                    if(leftover.fillEntries()!=null){if(leftover.onDone()!=null)leftover.onDone().run();}
-                    else current.idLanePending.addAndGet(-leftover.count());
-                }
-            }
+            if(current.cancelled)drainCancelledIdInsertQueue(current);
             current.idInsertActive.set(false);
             if(!current.cancelled&&!current.idInsertQueue.isEmpty())scheduleIdDrain(current);
+        }
+    }
+    private static void drainCancelledIdInsertQueue(Session current){
+        IdInsertBatch leftover;
+        while((leftover=current.idInsertQueue.poll())!=null){
+            if(leftover.fillEntries()!=null){if(leftover.onDone()!=null)leftover.onDone().run();}
+            else current.idLanePending.addAndGet(-leftover.count());
         }
     }
     private void storeAbsentSections(Session current,List<dev.farfield.lod.facts.CoreSourceCodec.Encoded> cores){
@@ -3265,16 +3299,24 @@ final class TerrainCache {
             var probeKeys=new ArrayList<LodNodeKey>(cores.size());
             for(var core:cores)probeKeys.add(core.key());
             store.prefetchContains(probeKeys);
-            var puts=new ArrayList<dev.farfield.lod.ids.IdSectionStore.PreparedPut>();var solid=new ArrayList<LodNodeKey>();var palette=current.idWorld.palette();
+            var puts=new ArrayList<dev.farfield.lod.ids.IdSectionStore.PreparedPut>();var solid=new ArrayList<LodNodeKey>();var diskAdd=new ArrayList<LodNodeKey>();var palette=current.idWorld.palette();
             for(var core:cores)if(!store.contains(core.key())){
-                var source=core.source();puts.add(dev.farfield.lod.ids.IdSectionStore.prepare(core.key(),source,palette));
-                if(!source.hasKnownAirCore())solid.add(core.key());
+                var key=core.key();
+                var source=core.source();puts.add(dev.farfield.lod.ids.IdSectionStore.prepare(key,source,palette));
+                boolean air=source.hasKnownAirCore();
+                if(!air)solid.add(key);
+                if(OWNER_ONLY_L0&&key.level()==0){
+                    var owner=dev.farfield.lod.MeshGroups.owner(key);
+                    if(!air||owner.equals(key))diskAdd.add(owner);
+                }else{
+                    diskAdd.add(key);
+                }
             }
             if(!puts.isEmpty()){
                 store.putPrepared(puts);current.idStoreBackfilled+=puts.size();
                 if(dev.farfield.client.ExecutionDefaults.GPU_DRIVEN){
-                    var keys=new ArrayList<LodNodeKey>(puts.size());for(var put:puts)keys.add(put.key());
-                    complete(()->{if(session==current){addDiskKeys(keys);refreshGpuDrivenNeighbors(keys,solid);}});
+                    var watchKeys=new ArrayList<LodNodeKey>(puts.size());for(var put:puts)watchKeys.add(put.key());
+                    complete(()->{if(session==current){if(!diskAdd.isEmpty())addDiskKeys(diskAdd);refreshGpuDrivenNeighbors(watchKeys,solid);}});
                 }
             }
         }catch(IOException|RuntimeException failure){FarField.LOGGER.debug("ID store backfill failed",failure);}
@@ -3366,8 +3408,13 @@ final class TerrainCache {
     private static void saveIdWorldWarm(Session current,boolean force){
         if(!ID_COARSE_DIRECT||current.idWorld==null||current.idStore==null||current.idStoreFailed)return;
         if(force){
-            current.idWarmLoadFuture.join();
-            current.idWarmSaveTail.join();
+            java.util.concurrent.CompletableFuture<Void> loadFuture,saveTail;
+            synchronized(current.idWarmLock){
+                loadFuture=current.idWarmLoadFuture;
+                saveTail=current.idWarmSaveTail;
+            }
+            if(loadFuture!=null)loadFuture.join();
+            if(saveTail!=null)saveTail.join();
             writeIdWorldWarmNow(current,true);
             return;
         }
@@ -4399,7 +4446,12 @@ final class TerrainCache {
                                     current.idAdvertised.addAll(warmCoarse);current.idFillRepaired+=warmCoarse.size();pendingWarmDiskKeys.addAll(warmCoarse);
                                     for(var k:emptyCoarseSet)if(wanted(current,k)&&!emptyResidentContains(k)){putEmptyResidentNow(k,0L,drvVer);emptyMeshPublications++;}
                                 }
-                                if(!delta.isEmpty()){pendingWarmSourceKeys.addAll(delta);pendingWarmDiskKeys.addAll(delta);current.idFill.addAll(delta);}
+                                if(!delta.isEmpty()){
+                                    pendingWarmSourceKeys.addAll(delta);
+                                    if(OWNER_ONLY_L0){for(var k:delta)pendingWarmDiskKeys.add(k.level()==0?dev.farfield.lod.MeshGroups.owner(k):k);}
+                                    else pendingWarmDiskKeys.addAll(delta);
+                                    current.idFill.addAll(delta);
+                                }
                                 if(!warmL0.isEmpty()){
                                     pendingWarmSourceKeys.addAll(warmL0);
                                     if(OWNER_ONLY_L0){
@@ -4450,7 +4502,10 @@ final class TerrainCache {
                         if(!CACHE_REPLAY&&!cached)missing.add(key);
                         // Broad geometry discovery shells deliberately omit some fine records.
                         // Source metadata may reveal them even after their parent's gap closes.
-                        if(cached&&screen!=null&&screen.visible(key)&&screen.refine(key.parent()))existing.add(key);
+                        if(cached&&screen!=null&&screen.visible(key)&&screen.refine(key.parent())){
+                            if(!OWNER_ONLY_L0||key.level()!=0)existing.add(key);
+                            else if(!current.facts.hasInMemoryKnownAirProof(key)||dev.farfield.lod.MeshGroups.isOwner(key))existing.add(dev.farfield.lod.MeshGroups.owner(key));
+                        }
                         surfacesChanged|=current.surfaceIndex.update(key,!current.facts.hasKnownAirProof(key));
                     }
                 }while(!done&&scanned<1024&&System.nanoTime()-scanStarted<2_000_000L);
@@ -6684,26 +6739,36 @@ final class TerrainCache {
         boolean ownerEmpty=emptyResidentContains(owner);
         if(OWNER_ONLY_L0){
             if(ownerHasMesh||ownerEmpty)return;
+            int bit=1<<dev.farfield.lod.MeshGroups.octant(key);
             long op=owner.packed();
+            int mask;
             if(op!=LodNodeKey.UNPACKED){
-                int mask=(current.directGroupEmptyBits.get(op)&0xff)|(1<<dev.farfield.lod.MeshGroups.octant(key));
+                mask=(current.directGroupEmptyBits.get(op)&0xff)|bit;
                 current.directGroupEmptyBits.put(op,(byte)mask);
-                if(mask!=0xff){
-                    int oy=owner.y(),minSecY=current.minY>>4,maxSecY=(current.minY+current.height)>>4;
-                    int extMask=0;
-                    if(oy<minSecY||oy>=maxSecY)extMask|=0x33; // octants with (o & 2) == 0 -> y = oy (0,1,4,5)
-                    if(oy+1<minSecY||oy+1>=maxSecY)extMask|=0xCC; // octants with (o & 2) != 0 -> y = oy + 1 (2,3,6,7)
-                    if(((mask|extMask)&0xff)!=0xff)return;
-                }
-                if(!key.equals(owner)&&!current.facts.hasInMemoryKnownAirProof(owner)&&!current.storage.exterior(owner))return;
-                if(hasNativePending(owner)||current.idStorePending.containsKey(owner))return;
-                if(wanted(current,owner)){
-                    if(!current.storage.exterior(owner))addDiskKey(owner);
-                    putEmptyResidentNow(owner,sourceStamp,derivedVersion);
-                    failedLoads.remove(owner);
-                }
-                return;
+            }else{
+                if(current.directGroupEmptyOverflow==null)current.directGroupEmptyOverflow=new HashMap<>();
+                mask=(current.directGroupEmptyOverflow.getOrDefault(owner,(byte)0)&0xff)|bit;
+                current.directGroupEmptyOverflow.put(owner,(byte)mask);
             }
+            int oy=owner.y(),minSecY=current.minY>>4,maxSecY=(current.minY+current.height)>>4;
+            if(mask!=0xff){
+                int extMask=0;
+                if(oy<minSecY||oy>=maxSecY)extMask|=0x33; // octants with (o & 2) == 0 -> y = oy (0,1,4,5)
+                if(oy+1<minSecY||oy+1>=maxSecY)extMask|=0xCC; // octants with (o & 2) != 0 -> y = oy + 1 (2,3,6,7)
+                if(((mask|extMask)&0xff)!=0xff)return;
+            }
+            int ox=owner.x(),oz=owner.z();
+            for(int o=0;o<8;o++){
+                var m=o==0?owner:new LodNodeKey(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+                if(hasNativePending(m)||current.idStorePending.containsKey(m))return;
+            }
+            if(wanted(current,owner)){
+                boolean anyInterior=(oy>=minSecY&&oy<maxSecY)||(oy+1>=minSecY&&oy+1<maxSecY);
+                if(anyInterior)addDiskKey(owner);
+                putEmptyResidentNow(owner,sourceStamp,derivedVersion);
+                failedLoads.remove(owner);
+            }
+            return;
         }
         if(!key.equals(owner)){
             putEmptyResidentNow(key,sourceStamp,derivedVersion);
@@ -7872,6 +7937,7 @@ final class TerrainCache {
     private void closeRetiredSessions(){
         int remaining=retiredSessions.size();Session retired;
         while(remaining-->0&&(retired=retiredSessions.poll())!=null){
+            drainCancelledIdInsertQueue(retired);
             // CPU work and queued main-thread completions still own this database generation.
             if(!retired.nativeCheckpointed&&retired.nativeJobs.get()==0&&!retired.nativeRestoring){
                 try{
@@ -7900,10 +7966,14 @@ final class TerrainCache {
                 finally{
                     try{retired.facts.close();}catch(IOException error){FarField.LOGGER.warn("Cannot close world database",error);}
                     if(ID_STORE){
-                        var closing=retired;closing.idInsertQueue.clear();
+                        var closing=retired;drainCancelledIdInsertQueue(closing);
+                        java.util.concurrent.CompletableFuture<Void> closeFuture;
                         synchronized(closing.idPrepLock){
-                            closing.idStoreTail=closing.idStoreTail.whenCompleteAsync((ignored,err)->{var store=closing.idStore;closing.idStore=null;closing.idStoreFailed=true;if(store!=null)store.close();},ID_STORE_LANE);
+                            closeFuture=closing.idStoreTail=closing.idStoreTail.whenCompleteAsync((ignored,err)->{var store=closing.idStore;closing.idStore=null;closing.idStoreFailed=true;if(store!=null)store.close();},ID_STORE_LANE);
                         }
+                        try{closeFuture.get(15,TimeUnit.SECONDS);}
+                        catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+                        catch(java.util.concurrent.ExecutionException|java.util.concurrent.TimeoutException error){FarField.LOGGER.warn("Timed out closing retired ID section store",error);}
                     }
                     try{retired.lease.close();}catch(IOException error){FarField.LOGGER.warn("Cannot release cache writer",error);}
                     try{retired.worldLease.touch();}catch(IOException error){FarField.LOGGER.warn("Cannot touch world facts access marker",error);}
@@ -8016,7 +8086,10 @@ final class TerrainCache {
             long remaining=Math.max(0,deadline-System.nanoTime());
             if(!worker.awaitTermination(remaining,TimeUnit.NANOSECONDS)||retiringSessions.get()!=0)
                 FarField.LOGGER.warn("FarField shutdown timed out; unsaved accepted snapshots need recapture");
+            ID_WARM_IO.awaitTermination(Math.max(0,deadline-System.nanoTime()),TimeUnit.NANOSECONDS);
         }catch(InterruptedException interrupted){Thread.currentThread().interrupt();TerrainWorkExecutor.shutdown();worker.shutdown();ID_WARM_IO.shutdown();}
+        try{renderer.close();}
+        catch(RuntimeException error){FarField.LOGGER.warn("Cannot close FarField renderer on shutdown",error);}
         MaterialResolver.clear();
         retentionWorker.shutdownNow();
     }
@@ -8364,9 +8437,11 @@ final class TerrainCache {
         volatile long idSeed;volatile boolean idSeedKnown;
         /** Owner, farfield.idCoarseDirect: changed ancestors by the time they last changed, oldest first; one build batch at a time. */
         final LinkedHashMap<LodNodeKey,long[]> idDirty=new LinkedHashMap<>();
-        final HashSet<LodNodeKey> idAdvertised=new HashSet<>(),idFillAdvertised=new HashSet<>();
+        final Set<LodNodeKey> idAdvertised=ConcurrentHashMap.newKeySet();
+        final HashSet<LodNodeKey> idFillAdvertised=new HashSet<>();
         /** Client thread, OWNER_ONLY_L0: 8-bit known-empty octant mask per 32³ group owner packed key. */
         final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap directGroupEmptyBits=new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap();
+        Map<LodNodeKey,Byte> directGroupEmptyOverflow;
         int idCoarseBuilding;long idCoarseBatches,idCoarseStored,idCoarseIncomplete,idCoarseLogged,coalescedLogged,idFilled,idFillFailures,idEvicted,idCoarseOnDemandAds,idCoarseOnDemandSkipped,idCoarseStamps;
         /** Owner, farfield.idCoarseDirect: stored sections waiting to enter the ID world; the window last retained against. */
         final java.util.ArrayDeque<LodNodeKey> idFill=new java.util.ArrayDeque<>();StreamingWindow idRetainedWindow;
@@ -8461,7 +8536,7 @@ final class TerrainCache {
                 if(noise==null)return -1;
                 return noise.length==1?noise[0]:noise[(qx&3)+(qz&3)*4+(qy&3)*16];
             }
-            void end(){stamp=0;boundSession=null;}
+            void end(){stamp=0;boundSession=null;world=null;Arrays.fill(arrays,null);variedScratch[0]=null;}
         }
         private static final ThreadLocal<QuartBiomeCache> ID_QUART_CACHE=ThreadLocal.withInitial(QuartBiomeCache::new);
         /** Zoomed biomes of the ID world, with the uniform-quart shortcut. */

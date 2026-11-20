@@ -615,8 +615,17 @@ public final class GenerationService implements AutoCloseable {
     private void cancelLive(){
         requireOwner(); cancelled += queue.cancel().size();
         foregroundStarts=0;
-        for (Job job : jobs.values()) { job.cancelled = true; releaseTicket(job); }
-        jobs.clear(); completions.clear(); ahead.clear(); aheadDraining=0; parked=0;
+        for (Job job : jobs.values()) {
+            job.cancelled = true;
+            if (job.result != null) {
+                LocalColumnBridge.release(job.result.data().hash());
+                job.result = null;
+            }
+            releaseTicket(job);
+        }
+        jobs.clear();
+        for (Runnable c; (c = completions.poll()) != null;) c.run();
+        ahead.clear(); aheadDraining=0; parked=0;
         for(var key:lingering.clear())releaseLinger(key);
         requests.cancelAll();
     }
@@ -693,7 +702,7 @@ public final class GenerationService implements AutoCloseable {
     @Override public void close() {
         requireOwner(); if (closed) return;
         if(!manualRecoveryBlocked)try{checkpointManual(true);}catch(IllegalArgumentException failure){FarFieldServer.LOGGER.error("Preserving previous manual checkpoint on shutdown",failure);}
-        closed = true; directCapture.clear(); for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();cancelLive(); io.shutdown();encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
+        closed = true; directCapture.clear(); for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();cancelLive(); io.shutdown();try{io.awaitTermination(2,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
         FarFieldServer.LOGGER.info("FarField server stopped: {}", status());
     }
     private void requireOwner() { if (!server.isSameThread()) throw new IllegalStateException("Server thread required"); }

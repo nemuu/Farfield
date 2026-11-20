@@ -35,7 +35,7 @@ final class GeometryCachePlan {
                 .thenComparing(Comparator.comparingInt((Group g)->g.key().level()).reversed())
                 .thenComparingInt(g->g.key().x()).thenComparingInt(g->g.key().y()).thenComparingInt(g->g.key().z()));
         var cached=new ObjectOpenHashSet<LodNodeKey>();long bytes=0;
-        var keptCoverage=new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
+        var keptCoverage=new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL,0,coverage.ownerOnlyL0());
         for(var key:active)if(ready.contains(key)&&costs.containsKey(key))keptCoverage.set(key,true);
         var additions=new ArrayList<LodNodeKey>();
         for(var group:groups) {
@@ -43,9 +43,14 @@ final class GeometryCachePlan {
             long credit=cached.contains(parent)?costs.get(parent):0;
             long remaining=budget-activeBytes-bytes+credit;
             long added=0;boolean complete=true;
-            for(var child:parent.children()) {
-                long cost=collect(child,ready,costs,coverage,keptCoverage,additions,remaining-added);
-                if(cost<0){complete=false;break;}added+=cost;
+            if(coverage.ownerOnlyL0()&&parent.level()==1){
+                long cost=collect(new LodNodeKey(0,parent.x()<<1,parent.y()<<1,parent.z()<<1),ready,costs,coverage,keptCoverage,additions,remaining);
+                if(cost<0)complete=false;else added+=cost;
+            }else{
+                for(var child:parent.children()) {
+                    long cost=collect(child,ready,costs,coverage,keptCoverage,additions,remaining-added);
+                    if(cost<0){complete=false;break;}added+=cost;
+                }
             }
             if(!complete)continue;
             // An optional intermediate copy can go only after its entire
@@ -102,6 +107,9 @@ final class GeometryCachePlan {
             additions.add(key);return bytes;
         }
         if(!coverage.descendantsCover(key))return -1;
+        if(coverage.ownerOnlyL0()&&key.level()==1){
+            return collect(new LodNodeKey(0,key.x()<<1,key.y()<<1,key.z()<<1),ready,costs,coverage,keptCoverage,additions,remaining);
+        }
         long total=0;
         for(var child:key.children()){
             long cost=collect(child,ready,costs,coverage,keptCoverage,additions,remaining-total);

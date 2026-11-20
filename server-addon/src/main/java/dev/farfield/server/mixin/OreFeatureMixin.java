@@ -53,7 +53,20 @@ abstract class OreFeatureMixin {
             found = false;
             if (FeatureFastPaths.VERIFY) FeatureFastPaths.probeChecked(FeatureFastPaths.anyColumnReaches(level, xStart, zStart, sizeXZ, yStart));
         } else found = FeatureFastPaths.anyColumnReaches(level, xStart, zStart, sizeXZ, yStart);
-        info.setReturnValue(found && this.doPlace(level, random, x0, x1, z0, z1, y0, y1, xStart, yStart, zStart, sizeXZ, sizeY));
+        if (!found) {
+            info.setReturnValue(false);
+            return;
+        }
+        try {
+            info.setReturnValue(this.doPlace(level, random, x0, x1, z0, z1, y0, y1, xStart, yStart, zStart, sizeXZ, sizeY));
+        } finally {
+            FeatureFastPaths.clearSection();
+        }
+    }
+
+    @Inject(method = "doPlace", at = @At("RETURN"))
+    private void farfield$endDoPlace(CallbackInfoReturnable<Boolean> info) {
+        if (farfield$fast()) FeatureFastPaths.clearSection();
     }
 
     @Redirect(method = "doPlace", at = @At(value = "INVOKE", target =

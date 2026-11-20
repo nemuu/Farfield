@@ -153,7 +153,10 @@ public final class SeedPreviewService implements AutoCloseable {
             var encoded=CoarseCodec.encode(job.build.result());if(encoded.wireBytes()>2*1024*1024)throw new IOException("Preview transfer too large");
             var value=new VersionedColumn(generation.revisionClock().next(),encoded);
             completions.add(()->finish(job,value,null));
-        }catch(Exception error){if(!closed&&!job.cancelled)completions.add(()->finish(job,null,error));}
+        }catch(Throwable error){
+            if(!closed&&!job.cancelled)completions.add(()->finish(job,null,error));
+            if(error instanceof Error fatal)throw fatal;
+        }
     }
     private void finish(Job job,VersionedColumn value,Throwable error){
         if(closed||jobs.get(job.key)!=job)return;jobs.remove(job.key);

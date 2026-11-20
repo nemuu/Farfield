@@ -262,6 +262,7 @@ public final class ServerStreams {
             var t=sending.get(Math.floorMod(index+s.sendCursor,sending.size()));
             if(tick-t.started>1200||outside(s,t.key,t.detail)){
                 s.retry.put(t.key,tick+100);if(s.sent.containsKey(t.key))s.refresh.add(t.key);s.active.remove(t.id);s.activeByKey.remove(t.key,t);t.lease.close();
+                LocalColumnBridge.release(t.column.data().hash());
                 if(s.v2)send(s,new Packets.Retire(s.nonce,t.id,false));
             }else if(t.requested)for(int fragment=0;fragment<(s.v2?1:4)&&fragments<(s.local?LOCAL_FRAGMENTS_PER_TICK:FRAGMENTS_PER_TICK)&&t.offset<t.column.data().wireBytes();fragment++){
                 int length=Math.min(ColumnCodec.FRAGMENT_BYTES,t.column.data().wireBytes()-t.offset);long now=System.nanoTime();
@@ -285,12 +286,16 @@ public final class ServerStreams {
                 if(!p.detail&&s.sent.getOrDefault(p.key,0L)==column.revision()){s.refresh.remove(p.key);p.lease.close();LocalColumnBridge.release(column.data().hash());unchangedRefreshes++;continue;}
                 if(!s.local&&isLocalToken){
                     NativeColumn raw=LocalColumnBridge.get(column.data().hash());
+                    VersionedColumn encodedColumn=null;
                     if(raw!=null)try{
                         var encoded=ColumnCodec.encode(raw);
                         var nextLease=s.window.acquire(encoded.wireBytes());
                         if(nextLease==null){p.lease.close();LocalColumnBridge.release(column.data().hash());s.retry.put(p.key,tick+2);if(p.refresh)s.refresh.add(p.key);continue;}
-                        p.lease.close();p.lease=nextLease;LocalColumnBridge.release(column.data().hash());column=new VersionedColumn(column.revision(),encoded);
+                        p.lease.close();p.lease=nextLease;encodedColumn=new VersionedColumn(column.revision(),encoded);
                     }catch(java.io.IOException ignored){}
+                    LocalColumnBridge.release(column.data().hash());
+                    if(encodedColumn==null){p.lease.close();s.retry.put(p.key,tick+20);if(p.refresh)s.refresh.add(p.key);continue;}
+                    column=encodedColumn;
                     isLocalToken=false;
                 }
                 if(!isLocalToken)wireActive++;

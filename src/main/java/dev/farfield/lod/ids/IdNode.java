@@ -678,15 +678,49 @@ public final class IdNode {
     private static void lightTo(java.nio.ByteBuffer out,byte[] nibbles,byte constant){
         if(nibbles==null){out.put((byte)(constant&15));}else{out.put((byte)0x80);out.put(nibbles);}
     }
+    public static final int MIN_ENCODED_BYTES=4+4+1+2;
+    public static final int MAX_ENCODED_BYTES=4+CELLS*4+1+((CELLS*12+63)/64)*8+2*(1+CELLS/2);
     public static IdNode read(java.nio.ByteBuffer in){
+        if(in.remaining()<MIN_ENCODED_BYTES)throw new IllegalArgumentException("Truncated ID node");
         int size=in.getInt();if(size<1||size>CELLS)throw new IllegalArgumentException("Bad ID node palette");
+        if(in.remaining()<size*4L+1L)throw new IllegalArgumentException("Truncated ID node palette");
         int[] palette=new int[size];for(int i=0;i<size;i++)palette[i]=in.getInt();
-        int bits=in.get();if(bits<0||bits>12||(bits==0)!=(size==1))throw new IllegalArgumentException("Bad ID node bits");
-        long[] packed=new long[bits==0?0:(CELLS*bits+63)/64];for(int i=0;i<packed.length;i++)packed[i]=in.getLong();
+        int bits=in.get();if(bits<0||bits>12||(bits==0)!=(size==1)||(bits>0&&size>(1<<bits)))throw new IllegalArgumentException("Bad ID node bits");
+        int packedLen=bits==0?0:(CELLS*bits+63)/64;
+        if(in.remaining()<packedLen*8L+2L)throw new IllegalArgumentException("Truncated ID node packed data");
+        long[] packed=packedLen==0?EMPTY_PACKED:new long[packedLen];for(int i=0;i<packed.length;i++)packed[i]=in.getLong();
+        if(bits>0&&size<(1<<bits)){
+            long mask=(1L<<bits)-1L;
+            if((bits&(bits-1))==0){
+                int per=64/bits;
+                for(int w=0;w<packed.length;w++){
+                    long word=packed[w];
+                    for(int k=0;k<per;k++){
+                        if((int)(word&mask)>=size)throw new IllegalArgumentException("ID node palette index out of range");
+                        word>>>=bits;
+                    }
+                }
+            }else{
+                long word=packed[0];int avail=64,wIdx=1;
+                for(int i=0;i<CELLS;i++){
+                    int idx;
+                    if(avail>=bits){idx=(int)(word&mask);word>>>=bits;avail-=bits;}
+                    else{long next=wIdx<packed.length?packed[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bits-avail);avail+=64-bits;}
+                    if(idx>=size)throw new IllegalArgumentException("ID node palette index out of range");
+                }
+            }
+        }
+        if(in.remaining()<2)throw new IllegalArgumentException("Truncated ID node light headers");
         int blockFlag=in.get()&255;byte[] block=null;byte constantBlock=0;
-        if(blockFlag==0x80){block=new byte[CELLS/2];in.get(block);}else constantBlock=(byte)blockFlag;
+        if(blockFlag==0x80){if(in.remaining()<CELLS/2+1)throw new IllegalArgumentException("Truncated ID node block light");block=new byte[CELLS/2];in.get(block);}
+        else if((blockFlag&~15)!=0)throw new IllegalArgumentException("Bad ID node block light flag");
+        else constantBlock=(byte)blockFlag;
+        if(in.remaining()<1)throw new IllegalArgumentException("Truncated ID node sky light header");
         int skyFlag=in.get()&255;byte[] sky=null;byte constantSky=0;
-        if(skyFlag==0x80){sky=new byte[CELLS/2];in.get(sky);}else constantSky=(byte)skyFlag;
+        if(skyFlag==0x80){if(in.remaining()<CELLS/2)throw new IllegalArgumentException("Truncated ID node sky light");sky=new byte[CELLS/2];in.get(sky);}
+        else if((skyFlag&~15)!=0)throw new IllegalArgumentException("Bad ID node sky light flag");
+        else constantSky=(byte)skyFlag;
+        if(in.hasRemaining())throw new IllegalArgumentException("Trailing bytes in ID node");
         return new IdNode(palette,packed,bits,block,constantBlock,sky,constantSky);
     }
     private static final int COLD_HAS_UNKNOWN=1,COLD_ONLY_EMPTY_OR_UNKNOWN=2,COLD_UNIFORM=4,COLD_RAW=8;
@@ -741,13 +775,20 @@ public final class IdNode {
     public static boolean coldOnlyEmptyOrUnknown(byte[] blob){return (blob[0]&COLD_ONLY_EMPTY_OR_UNKNOWN)!=0;}
 
     public static IdNode decodeCold(byte[] blob){
+        if(blob==null||blob.length<1)throw new IllegalArgumentException("Empty cold IdNode payload");
         int flags=blob[0]&255;
         if((flags&COLD_UNIFORM)!=0){
+            if(blob.length!=7||(blob[5]&~15)!=0||(blob[6]&~15)!=0)throw new IllegalArgumentException("Invalid uniform cold IdNode payload");
             int st=((blob[1]&255)<<24)|((blob[2]&255)<<16)|((blob[3]&255)<<8)|(blob[4]&255);
             return new IdNode(new int[]{st},EMPTY_PACKED,0,null,blob[5],null,blob[6]);
         }
-        if((flags&COLD_RAW)!=0)return read(java.nio.ByteBuffer.wrap(blob,1,blob.length-1));
+        if((flags&COLD_RAW)!=0){
+            if(blob.length<1+MIN_ENCODED_BYTES||blob.length>1+MAX_ENCODED_BYTES)throw new IllegalArgumentException("Invalid raw cold IdNode length");
+            return read(java.nio.ByteBuffer.wrap(blob,1,blob.length-1));
+        }
+        if(blob.length<6)throw new IllegalArgumentException("Truncated compressed cold IdNode payload");
         int rawLen=((blob[1]&255)<<24)|((blob[2]&255)<<16)|((blob[3]&255)<<8)|(blob[4]&255);
+        if(rawLen<MIN_ENCODED_BYTES||rawLen>MAX_ENCODED_BYTES)throw new IllegalArgumentException("Invalid cold IdNode decoded length: "+rawLen);
         byte[] raw=rawLen<=MAX_ENCODED_SCRATCH?COLD_RAW_SCRATCH.get():new byte[rawLen];
         long got=com.github.luben.zstd.Zstd.decompressByteArray(raw,0,rawLen,blob,5,blob.length-5);
         if(com.github.luben.zstd.Zstd.isError(got)||got!=rawLen)

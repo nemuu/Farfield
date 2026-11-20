@@ -900,7 +900,7 @@ public final class TerrainRebaker {
         final java.util.concurrent.ConcurrentHashMap<Long,MaterialResolver.CaptureMaterial> tinted=new java.util.concurrent.ConcurrentHashMap<>();
         /** Lock-free primitive per-thread tint lookup cache; avoids Long boxing and ConcurrentHashMap probes. */
         static final class LocalTintCache {
-            IdBakeTable owner;Resources seen;
+            java.lang.ref.WeakReference<IdBakeTable> owner;java.lang.ref.WeakReference<Resources> seen;
             final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<MaterialResolver.CaptureMaterial> map=new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(256);
         }
         static final ThreadLocal<LocalTintCache> LOCAL_TINT=ThreadLocal.withInitial(LocalTintCache::new);
@@ -949,7 +949,7 @@ public final class TerrainRebaker {
         }
         synchronized View ensurePalette(Resources r){
             if(r!=seen){
-                seen=r;filledUpTo=0;cleanUpTo=0;
+                filledUpTo=0;cleanUpTo=0;
                 for(int id=0;id<flags.length;id++)if((flags[id]&MISSING)!=0)publish(id,0);
             }
             int n=palette.flagsSnapshot().length;
@@ -961,10 +961,15 @@ public final class TerrainRebaker {
             }
             filledUpTo=n;
             cleanUpTo=clean;
+            seen=r;
             return view;
         }
         synchronized void refreshMissing(Resources r){
-            if(r!=seen){seen=r;filledUpTo=0;cleanUpTo=0;for(int id=0;id<flags.length;id++)if((flags[id]&MISSING)!=0)publish(id,0);}
+            if(r!=seen){
+                filledUpTo=0;cleanUpTo=0;
+                for(int id=0;id<flags.length;id++)if((flags[id]&MISSING)!=0)publish(id,0);
+                seen=r;
+            }
         }
         synchronized boolean ensure(int[] window,Resources r){return ensure(window,r,16);}
         synchronized boolean ensure(int[] window,Resources r,int side){
@@ -1249,7 +1254,11 @@ public final class TerrainRebaker {
     private MaterialResolver.CaptureMaterial idTinted(IdBakeTable t,Resources r,dev.farfield.lod.ids.IdPalette palette,int id,int biome,boolean fluid,dev.farfield.lod.hierarchy.LodNodeKey key){
         long cacheKey=(long)id<<33|(biome&0xffffffffL)<<1|(fluid?1:0);
         var local=IdBakeTable.LOCAL_TINT.get();
-        if(local.owner!=t||local.seen!=r){local.owner=t;local.seen=r;local.map.clear();}
+        if(local.owner==null||local.owner.get()!=t||local.seen==null||local.seen.get()!=r){
+            local.owner=new java.lang.ref.WeakReference<>(t);
+            local.seen=new java.lang.ref.WeakReference<>(r);
+            local.map.clear();
+        }
         else if(local.map.size()>16384)local.map.clear();
         var fast=local.map.get(cacheKey);
         if(fast!=null)return fast;

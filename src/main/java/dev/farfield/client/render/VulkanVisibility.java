@@ -234,6 +234,7 @@ final class VulkanVisibility implements AutoCloseable {
             for(Slot slot:slots) if(slot!=null) slot.fullUpload=true;
             image.invalidate();
             for(int i=0;i<slots.length;i++) if(slots[i]!=null && slots[i].fence==null) {
+                if(quadIndexing!=null){quadIndexing.remove(slots[i]);quadIndexing.remove(slots[i].lateKey);}
                 slots[i].close(); slots[i]=null;
             }
             FarField.LOGGER.warn("FarField GPU table unavailable for this scene; retaining CPU coverage: {}",preparationFailure);
@@ -976,7 +977,8 @@ final class VulkanVisibility implements AutoCloseable {
         long pixels=0; int mw=w,mh=h; levels=0;
         do { pixels=Math.addExact(pixels,(long)mw*mh); levels++; if(mw==1 && mh==1) break; mw=(mw+1)/2;mh=(mh+1)/2; } while(true);
         if(pixels*4>128L*1024*1024) throw new IllegalArgumentException("HiZ exceeds 128 MiB safety limit");
-        if(pyramid!=null) pyramid.close();
+        if(pyramid!=null){pyramid.close();pyramid=null;}
+        width=0;height=0;
         pyramid=NativeBuffer.create(device,pixels*4,GpuBuffer.USAGE_COPY_DST,false); width=w;height=h;
     }
     static void bufferDescriptor(VkWriteDescriptorSet write,int binding,VulkanGpuBuffer buffer,long offset,long size,int type,MemoryStack stack) {
@@ -1056,23 +1058,24 @@ final class VulkanVisibility implements AutoCloseable {
             transitions=NativeBuffer.create(device,(long)partCapacity*LodRenderer.TRANSITION_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_VERTEX,false);
         }
         void ensureOrderedSource(){
-            long bytes=partCapacity*16L;if(ordered.size()>=bytes)return;
-            ordered.close();ordered=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            long bytes=partCapacity*16L;if(ordered!=null&&ordered.size()>=bytes)return;
+            if(ordered!=null){ordered.close();ordered=null;}
+            ordered=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
             orderedCache.clear();
         }
         void ensureSorted(int count,boolean indexed){
             long capacity=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1);
             long bytes=capacity*(indexed?20L:16L);
-            if(sorted.size()<bytes){sorted.close();sorted=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);orderedCache.clear();}
-            if(sortedIndices.size()<capacity*4){sortedIndices.close();sortedIndices=NativeBuffer.create(device,capacity*4,GpuBuffer.USAGE_MAP_WRITE,true);submittedOrder=null;orderedCache.clear();}
+            if(sorted==null||sorted.size()<bytes){if(sorted!=null){sorted.close();sorted=null;}sorted=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);orderedCache.clear();}
+            if(sortedIndices==null||sortedIndices.size()<capacity*4){if(sortedIndices!=null){sortedIndices.close();sortedIndices=null;}sortedIndices=NativeBuffer.create(device,capacity*4,GpuBuffer.USAGE_MAP_WRITE,true);submittedOrder=null;orderedCache.clear();}
         }
         /** Host range table and device counts/bases/group sums for compact_ordered.comp. */
         void ensureCompaction(int rangeCount,int count){
             long rangeBytes=Math.max(64,Long.highestOneBit(Math.max(1,rangeCount*8L-1))<<1);
-            if(ranges==null||ranges.size()<rangeBytes){if(ranges!=null)ranges.close();ranges=NativeBuffer.create(device,rangeBytes,GpuBuffer.USAGE_MAP_WRITE,true);orderedCache.clear();}
+            if(ranges==null||ranges.size()<rangeBytes){if(ranges!=null){ranges.close();ranges=null;}ranges=NativeBuffer.create(device,rangeBytes,GpuBuffer.USAGE_MAP_WRITE,true);orderedCache.clear();}
             long words=2L*rangeCount+(count+255)/256;
             long bytes=Math.max(64,Long.highestOneBit(Math.max(1,words*4-1))<<1);
-            if(compaction==null||compaction.size()<bytes){if(compaction!=null)compaction.close();
+            if(compaction==null||compaction.size()<bytes){if(compaction!=null){compaction.close();compaction=null;}
                 compaction=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);orderedCache.clear();}
         }
         /** Copies this slot's dirty ranges from the shared image; records are serialized there once per change. */
@@ -1122,8 +1125,9 @@ final class VulkanVisibility implements AutoCloseable {
             orderedCache.clear();
             if(submission!=null){submission.close();submission=null;}
             for(NativeBuffer b:new NativeBuffer[]{nodes,candidates,parts,queue,control,commands,lateCommands,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
-            lateCommands=null;lateValid=false;
-            ranges=compaction=null;
+            nodes=candidates=parts=queue=control=commands=lateCommands=ordered=sorted=sortedIndices=stats=requests=transitions=ranges=compaction=null;
+            lateValid=false;
+            nodeCapacity=partCapacity=partIndexCapacity=batchCapacity=rootCount=0;
         }
         @Override public void close(){if(fence!=null){fence.close();fence=null;}closeBuffers();}
     }

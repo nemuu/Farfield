@@ -22,8 +22,19 @@ final class CoverageResolver {
         private ScreenSpaceView detailView;
         private long detailRevision;
         private Set<LodNodeKey> partialReady;
-        private final SubtreeCoverage coverage = new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
+        private final boolean ownerOnlyL0;
+        private final SubtreeCoverage coverage;
         private final SceneNodeIndex<Boolean> readyIndex = new SceneNodeIndex<>();
+
+        ReadyFallbackCache() {
+            this(GpuHierarchy.OWNER_ONLY_L0);
+        }
+
+        ReadyFallbackCache(boolean ownerOnlyL0) {
+            this.ownerOnlyL0 = ownerOnlyL0;
+            this.coverage = new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL, dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES, ownerOnlyL0);
+        }
+
         /** Refine the safe source-distance cut with the same pixel demand as GPU traversal. */
         Set<LodNodeKey> resolve(Set<LodNodeKey> desired, Set<LodNodeKey> ready, Set<LodNodeKey> active,
                                ScreenSpaceView view,
@@ -60,7 +71,13 @@ final class CoverageResolver {
             if(present&&(!split||!coverage.descendantsCover(key))){out.add(key);return;}
             // Missing intermediate backups can be crossed only by a proven
             // complete child volume. Never make unknown octants into empty air.
-            if(coverage.descendantsCover(key))for(var child:key.children())refine(child,ready,view,codes,out,wanted);
+            if(coverage.descendantsCover(key)){
+                if(ownerOnlyL0&&key.level()==1){
+                    refine(new LodNodeKey(0,key.x()<<1,key.y()<<1,key.z()<<1),ready,view,codes,out,wanted);
+                }else{
+                    for(var child:key.children())refine(child,ready,view,codes,out,wanted);
+                }
+            }
         }
         Set<LodNodeKey> resolvedCut(Set<LodNodeKey> fallback){return detailResult==null?fallback:detailResult;}
         Set<LodNodeKey> resolve(Set<LodNodeKey> desired, Set<LodNodeKey> ready, Set<LodNodeKey> active) {
@@ -70,7 +87,7 @@ final class CoverageResolver {
                     next.changesFrom(previous,this::setReady);
                 else {
                     coverage.replace(ready);readyIndex.clear();
-                    for(var key:ready)readyIndex.put(key,Boolean.TRUE);
+                    for(var key:ready)if(!nonOwnerL0(key))readyIndex.put(key,Boolean.TRUE);
                 }
             }
             var fallbacks=new HashSet<LodNodeKey>();
@@ -99,14 +116,22 @@ final class CoverageResolver {
             }
             this.desired=desired;this.ready=ready;this.active=active;return result;
         }
-        private static void frontier(LodNodeKey key,Set<LodNodeKey> ready,Set<LodNodeKey> result) {
+        private void frontier(LodNodeKey key,Set<LodNodeKey> ready,Set<LodNodeKey> result) {
             if(ready.contains(key)){result.add(key);return;}
             // Called only after the complete-volume proof, never for unknown air.
+            if(ownerOnlyL0&&key.level()==1){
+                frontier(new LodNodeKey(0,key.x()<<1,key.y()<<1,key.z()<<1),ready,result);
+                return;
+            }
             for(var child:key.children())frontier(child,ready,result);
+        }
+        private boolean nonOwnerL0(LodNodeKey key) {
+            return ownerOnlyL0 && key.level() == 0 && ((key.x() | key.y() | key.z()) & 1) != 0;
         }
         private void setReady(LodNodeKey key,boolean present) {
             coverage.set(key,present);
-            if(present)readyIndex.put(key,Boolean.TRUE);else readyIndex.remove(key);
+            if(present){if(!nonOwnerL0(key))readyIndex.put(key,Boolean.TRUE);}
+            else readyIndex.remove(key);
         }
         void clear() {
             desired=ready=active=result=detailBase=detailReady=detailResult=partialReady=null;detailView=null;wantedSplits=Set.of();coverage.clear();readyIndex.clear();

@@ -64,7 +64,8 @@ public final class VulkanBakeKernel implements AutoCloseable {
         if(!active||!failure.isEmpty())drainFailed();
     }
     private static void drainFailed(){
-        for(Work work;(work=WORK.poll())!=null;){WORK_IN_FLIGHT.decrementAndGet();FALLBACKS.increment();work.done(false);}
+        for(Work work;(work=WORK.poll())!=null;){WORK_IN_FLIGHT.decrementAndGet();FALLBACKS.increment();try{work.done(false);}catch(RuntimeException ignored){}}
+        while(CHECKS.poll()!=null)CHECKS_QUEUED.decrementAndGet();
     }
     public static boolean sample(){return CHECK_EVERY>0&&SEQUENCE.incrementAndGet()%CHECK_EVERY==0&&CHECKS_QUEUED.get()<CHECK_QUEUE_LIMIT&&failure.isEmpty();}
     public static void offer(Job job){
@@ -100,11 +101,21 @@ public final class VulkanBakeKernel implements AutoCloseable {
         this.device=device;encoder=device.createCommandEncoder();
         pipeline=new VulkanVisibility.ComputePipeline(device,"bake_cells.comp",
                 new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},8);
-        for(int i=0;i<SLOTS;i++){
-            var slot=new Slot();
-            slot.windows=VulkanVisibility.NativeBuffer.create(device,(long)BATCH*WINDOW*8,GpuBuffer.USAGE_MAP_WRITE,true);
-            slot.cells=VulkanVisibility.NativeBuffer.create(device,(long)BATCH*CELLS*WORDS*4,GpuBuffer.USAGE_MAP_READ,true);
-            slots[i]=slot;
+        try{
+            for(int i=0;i<SLOTS;i++){
+                var slot=new Slot();
+                slots[i]=slot;
+                slot.windows=VulkanVisibility.NativeBuffer.create(device,(long)BATCH*WINDOW*8,GpuBuffer.USAGE_MAP_WRITE,true);
+                slot.cells=VulkanVisibility.NativeBuffer.create(device,(long)BATCH*CELLS*WORDS*4,GpuBuffer.USAGE_MAP_READ,true);
+            }
+        }catch(RuntimeException|Error failure){
+            for(var slot:slots)if(slot!=null){
+                if(slot.windows!=null)slot.windows.close();
+                if(slot.cells!=null)slot.cells.close();
+                if(slot.entries!=null)slot.entries.close();
+            }
+            pipeline.destroy();
+            throw failure;
         }
     }
 
@@ -149,9 +160,10 @@ public final class VulkanBakeKernel implements AutoCloseable {
     private void submit(Slot slot,List<Object> batch){
         long started=System.nanoTime();int[] table=entries(batch.getFirst());
         if(slot.entries==null||slot.entryCapacity<table.length){
-            if(slot.entries!=null)slot.entries.close();
-            slot.entryCapacity=Math.max(1024,Integer.highestOneBit(Math.max(1,table.length))*2);
-            slot.entries=VulkanVisibility.NativeBuffer.create(device,slot.entryCapacity*4L,GpuBuffer.USAGE_MAP_WRITE,true);
+            if(slot.entries!=null){slot.entries.close();slot.entries=null;slot.entryCapacity=0;}
+            int nextCap=Math.max(1024,Integer.highestOneBit(Math.max(1,table.length))*2);
+            slot.entries=VulkanVisibility.NativeBuffer.create(device,nextCap*4L,GpuBuffer.USAGE_MAP_WRITE,true);
+            slot.entryCapacity=nextCap;
         }
         try(var mapped=slot.entries.map(0,Math.max(4,table.length*4L),false,true)){
             mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(table);
@@ -180,23 +192,32 @@ public final class VulkanBakeKernel implements AutoCloseable {
     private void finish(Slot slot){
         var batch=slot.batch;slot.batch=null;if(batch==null)return;
         long started=System.nanoTime();
+        RuntimeException callbackFailure=null;
         try(var mapped=slot.cells.map(0,(long)batch.size()*CELLS*WORDS*4,true,false)){
             var words=mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer();
             int[] row=new int[CELLS*WORDS];
             for(int j=0;j<batch.size();j++){
                 words.get(j*CELLS*WORDS,row);
                 if(batch.get(j) instanceof Work work){
-                    int[] kind=work.kind(),metadata=work.metadata();long[] appearance=work.appearance(),faces=work.faces();
-                    for(int i=0;i<CELLS;i++){
-                        int at=i*WORDS;kind[i]=row[at];
-                        if(row[at]!=1)continue;
-                        metadata[i]=row[at+1];appearance[i]=row[at+2]&0xffffffffL|(long)row[at+3]<<32;faces[i]=row[at+4]&0xffffffffL|(long)row[at+5]<<32;
+                    try{
+                        int[] kind=work.kind(),metadata=work.metadata();long[] appearance=work.appearance(),faces=work.faces();
+                        for(int i=0;i<CELLS;i++){
+                            int at=i*WORDS;kind[i]=row[at];
+                            if(row[at]!=1)continue;
+                            metadata[i]=row[at+1];appearance[i]=row[at+2]&0xffffffffL|(long)row[at+3]<<32;faces[i]=row[at+4]&0xffffffffL|(long)row[at+5]<<32;
+                        }
+                        COMPLETED.increment();
+                        work.done(true);
+                    }catch(RuntimeException err){
+                        if(callbackFailure==null)callbackFailure=err;else callbackFailure.addSuppressed(err);
+                    }finally{
+                        WORK_IN_FLIGHT.decrementAndGet();
                     }
-                    WORK_IN_FLIGHT.decrementAndGet();COMPLETED.increment();work.done(true);
                 }else compare((Job)batch.get(j),row);
             }
         }
         READBACK_NANOS.add(System.nanoTime()-started);
+        if(callbackFailure!=null)throw callbackFailure;
     }
     private static void compare(Job job,int[] row){
         long wrong=0;
@@ -225,8 +246,10 @@ public final class VulkanBakeKernel implements AutoCloseable {
         active=false;
         for(var slot:slots){
             abandon(slot);
-            slot.windows.close();slot.cells.close();if(slot.entries!=null)slot.entries.close();
+            if(slot.windows!=null){slot.windows.close();slot.windows=null;}
+            if(slot.cells!=null){slot.cells.close();slot.cells=null;}
+            if(slot.entries!=null){slot.entries.close();slot.entries=null;slot.entryCapacity=0;}
         }
-        drainFailed();pipeline.destroy();
+        drainFailed();encoder.queueForDestroy(pipeline::destroy);
     }
 }

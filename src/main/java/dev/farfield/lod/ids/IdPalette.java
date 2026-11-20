@@ -27,6 +27,35 @@ public final class IdPalette {
         return key.equals("minecraft:air")||key.equals("minecraft:cave_air")||key.equals("minecraft:void_air")?AIR:SOLID;
     }
 
+    public synchronized boolean bindOrdered(List<String> incomingStates, List<String> incomingBiomes) {
+        if (incomingStates.size() > MAX_STATES) return false;
+        int existingStates = stateNames.size();
+        for (int i = 0; i < Math.min(incomingStates.size(), existingStates); i++) {
+            if (!stateNames.get(i).equals(incomingStates.get(i))) return false;
+        }
+        int existingBiomes = biomeNames.size();
+        for (int i = 0; i < Math.min(incomingBiomes.size(), existingBiomes); i++) {
+            if (!biomeNames.get(i).equals(incomingBiomes.get(i))) return false;
+        }
+        if (incomingStates.size() > existingStates) {
+            var seenNew = new java.util.HashSet<String>(Math.min(incomingStates.size() - existingStates, 65_536));
+            for (int i = existingStates; i < incomingStates.size(); i++) {
+                String name = incomingStates.get(i);
+                if (states.containsKey(name) || !seenNew.add(name)) return false;
+            }
+        }
+        if (incomingBiomes.size() > existingBiomes) {
+            var seenNew = new java.util.HashSet<String>(Math.min(incomingBiomes.size() - existingBiomes, 65_536));
+            for (int i = existingBiomes; i < incomingBiomes.size(); i++) {
+                String name = incomingBiomes.get(i);
+                if (biomes.containsKey(name) || !seenNew.add(name)) return false;
+            }
+        }
+        for (int i = existingStates; i < incomingStates.size(); i++) state(incomingStates.get(i));
+        for (int i = existingBiomes; i < incomingBiomes.size(); i++) biome(incomingBiomes.get(i));
+        return true;
+    }
+
     public int state(String key){
         Integer id=states.get(key);if(id!=null)return id;
         synchronized(this){

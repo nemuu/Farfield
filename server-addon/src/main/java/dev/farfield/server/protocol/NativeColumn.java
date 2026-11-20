@@ -24,6 +24,7 @@ public final class NativeColumn {
         for(int slot=vertical.length-1,nearest=-1;slot>=0;slot--){skyAbove[slot]=nearest;if(vertical[slot]!=null&&vertical[slot].sun!=null)nearest=slot;}
     }
     public Map<Integer,Section> sections(){return sections;}
+    public long estimatedBytes(){long total=256L+vertical.length*8L+skyAbove.length*4L;for(Section s:sections.values())total+=s.bytes();return total;}
     /** A scheduling hint only; every section, including air, is still committed. */
     public int highestOccupiedSection(){
         int result=minY/16;

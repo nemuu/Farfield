@@ -33,7 +33,12 @@ public final class ColumnFiles {
         try(var paths=Files.walk(this.root)){
             var iterator=paths.iterator();
             while(iterator.hasNext()){
-                Path file=iterator.next();if(!file.toString().endsWith(".ffc")||!Files.isRegularFile(file))continue;
+                Path file=iterator.next();
+                if(file.toString().endsWith(".ffc.tmp")&&Files.isRegularFile(file)){
+                    try{Files.deleteIfExists(file);}catch(IOException ignored){}
+                    continue;
+                }
+                if(!file.toString().endsWith(".ffc")||!Files.isRegularFile(file))continue;
                 long modified=Files.getLastModifiedTime(file).toMillis();sequence=Math.max(sequence,modified);
                 remember(new Entry(file,Files.size(file),modified,++contentSequence));
                 if(index.size()>MAX_FILES)evict(oldest.first());
@@ -62,7 +67,7 @@ public final class ColumnFiles {
             byte[] data=in.readNBytes(length);if(data.length!=length||in.read()!=-1)throw new IOException("Truncated/trailing cache");
             var result=new VersionedColumn(revision,new ColumnCodec.Encoded(hash,raw,data));
             // A 3x3 neighborhood read refreshes all dependencies before assembly owns their bytes.
-            readBytes+=size;remember(new Entry(file,size,++sequence,++contentSequence));return result;
+            readBytes+=size;Entry existing=index.get(file);long stamp=existing!=null?existing.contentStamp:++contentSequence;remember(new Entry(file,size,++sequence,stamp));return result;
         }catch(IllegalArgumentException bad){throw new IOException("Invalid cached column",bad);}
     }
     /** Offline convenience. Runtime callers use beginWrite and yield between steps. */
@@ -134,7 +139,9 @@ public final class ColumnFiles {
         try{
             writeTemporary(tmp,content);
             if(FSYNC)try(var channel=FileChannel.open(tmp,StandardOpenOption.WRITE)){channel.force(true);}
-            Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);moved=true;
+            try{Files.move(tmp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);}
+            catch(AtomicMoveNotSupportedException fallback){Files.move(tmp,file,StandardCopyOption.REPLACE_EXISTING);}
+            moved=true;
         }finally{if(!moved)Files.deleteIfExists(tmp);}
     }
     public void discard(String dimension,int x,int z)throws IOException{Path file=path(dimension,x,z);Files.deleteIfExists(file);forget(file);}

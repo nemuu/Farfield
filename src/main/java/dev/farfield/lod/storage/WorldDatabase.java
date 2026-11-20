@@ -405,8 +405,17 @@ public final class WorldDatabase implements AutoCloseable {
     void abandonForTest()throws IOException{abandoned=true;if(writer!=null)writer.abandon();close();}
     @Override public void close()throws IOException{
         if(closed)return;IOException failure=null;
-        if(writer!=null&&!abandoned)try{writer.stop();}catch(IOException error){failure=error;}
+        boolean writerAlive=false;
+        if(writer!=null){
+            if(!abandoned)try{writer.stop();}catch(IOException error){failure=error;}
+            writerAlive=writer.isAlive();
+        }
         if(writer==null)try{flush();}catch(IOException error){failure=error;}
+        if(writerAlive){
+            IOException busy=new IOException("World database writer thread is still active after shutdown timeout; leaving native handles unclosed to avoid use-after-free");
+            if(failure==null)failure=busy;else failure.addSuppressed(busy);
+            throw failure;
+        }
         for(var batch:List.copyOf(batches))batch.close();closed=true;metadataReads.clear();
         handles.forEach(ColumnFamilyHandle::close);
         try{db.closeE();}catch(RocksDBException error){if(failure==null)failure=new IOException("Cannot close world database",error);else failure.addSuppressed(error);}
@@ -440,6 +449,7 @@ public final class WorldDatabase implements AutoCloseable {
             queue.addLast(queued);bytes+=queued.bytes();peakBytes=Math.max(peakBytes,bytes);notifyAll();
         }
         synchronized void requestSync(){syncRequested=true;notifyAll();}
+        boolean isAlive(){return thread.isAlive();}
         void abandon(){
             synchronized(this){stopping=true;for(var queued:queue)queued.batch().close();queue.clear();syncRequested=false;notifyAll();}
             try{thread.join(10_000);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
@@ -454,9 +464,12 @@ public final class WorldDatabase implements AutoCloseable {
         void stop()throws IOException{
             try{drain();}finally{
                 synchronized(this){stopping=true;notifyAll();}
-                try{thread.join(10_000);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+                try{
+                    thread.join(10_000);
+                    if(thread.isAlive()){thread.interrupt();thread.join(5_000);}
+                }catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
                 // A failed writer leaves its queued native batches behind.
-                synchronized(this){for(var queued:queue)queued.batch().close();queue.clear();}
+                if(!thread.isAlive())synchronized(this){for(var queued:queue)queued.batch().close();queue.clear();}
             }
         }
         private void run(){
@@ -474,11 +487,12 @@ public final class WorldDatabase implements AutoCloseable {
                 try(var writes=new WriteOptions().setDisableWAL(false).setSync(false)){
                     for(var queued:group)db.write(writes,queued.batch());
                     if(sync)db.flushWal(true);
-                }catch(RocksDBException|RuntimeException failure){
+                }catch(RocksDBException|RuntimeException|Error failure){
                     synchronized(this){
                         writeFailure=new IOException("Cannot commit world database batch; reopen required before further writes",failure);
                         for(var queued:group)queued.batch().close();inFlight=false;notifyAll();
                     }
+                    if(failure instanceof Error err)throw err;
                     return;
                 }
                 removals.writeLock().lock();

@@ -25,7 +25,15 @@ final class RefinementService implements AutoCloseable {
     private Set<LodNodeKey> recent=Set.of();
     private Set<LodNodeKey> uploadReady=Set.of();
     private Set<LodNodeKey> directlyDrawn=Set.of();
-    private final SubtreeCoverage readyCoverage=new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL);
+    private final SubtreeCoverage readyCoverage;
+
+    RefinementService() {
+        this(GpuHierarchy.OWNER_ONLY_L0);
+    }
+
+    RefinementService(boolean ownerOnlyL0) {
+        this.readyCoverage = new SubtreeCoverage(GpuHierarchy.ROOT_LEVEL, StreamingWindow.MAX_KNOWN_NODES, ownerOnlyL0);
+    }
     private final GeometryUseHistory geometryUse=new GeometryUseHistory();
     private final ReadyGeometryLedger readyGeometry=new ReadyGeometryLedger();
     private boolean retirementRequested;
@@ -250,7 +258,12 @@ final class RefinementService implements AutoCloseable {
         uploadObservedReady=nextReady;
         var ranks=new HashMap<LodNodeKey,Double>();
         java.util.function.ToDoubleFunction<LodNodeKey> rank=key->ranks.computeIfAbsent(key.level()<GpuHierarchy.ROOT_LEVEL?key.parent():key,parent->{
-            long bytes=0;for(var child:parent.children())bytes+=costs.getOrDefault(child,65536L);
+            long bytes=0;
+            if(readyCoverage.ownerOnlyL0()&&parent.level()==1){
+                bytes=costs.getOrDefault(new LodNodeKey(0,parent.x()<<1,parent.y()<<1,parent.z()<<1),65536L);
+            }else{
+                for(var child:parent.children())bytes+=costs.getOrDefault(child,65536L);
+            }
             return RecentDraws.retain(current.workPriority(parent,errors.getOrDefault(parent,0),bytes),used.contains(parent));
         });
         // The order is total (it ends in the key's level and coordinates), so the sorted result does not depend on the

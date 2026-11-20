@@ -20,11 +20,13 @@ public final class LocalColumnBridge {
     private static final Set<UUID> LOCAL_SESSIONS = ConcurrentHashMap.newKeySet();
     private static final Set<UUID> REMOTE_SESSIONS = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<String, Entry> COLUMNS = new ConcurrentHashMap<>();
+    private static final AtomicLong BYTES = new AtomicLong();
 
     private static final class Entry {
         final NativeColumn column;
+        final long bytes;
         final AtomicInteger refs = new AtomicInteger(1);
-        Entry(NativeColumn column) { this.column = column; }
+        Entry(NativeColumn column, long bytes) { this.column = column; this.bytes = bytes; }
     }
 
     private LocalColumnBridge() {}
@@ -43,7 +45,10 @@ public final class LocalColumnBridge {
         if (nonce == null) return;
         boolean removedLocal = LOCAL_SESSIONS.remove(nonce);
         REMOTE_SESSIONS.remove(nonce);
-        if (removedLocal && LOCAL_SESSIONS.isEmpty()) COLUMNS.clear();
+        if (removedLocal && LOCAL_SESSIONS.isEmpty()) {
+            COLUMNS.clear();
+            BYTES.set(0L);
+        }
     }
 
     public static boolean isLocalSession(UUID nonce) {
@@ -74,20 +79,33 @@ public final class LocalColumnBridge {
         for (int i = hex.length(); i < 16; i++) sb.append('0');
         sb.append(hex);
         String token = sb.toString();
-        COLUMNS.put(token, new Entry(column));
+        Entry added = new Entry(column, column.estimatedBytes());
+        COLUMNS.put(token, added);
+        BYTES.addAndGet(added.bytes);
         return new ColumnCodec.Encoded(token, 1, PLACEHOLDER_BYTES);
     }
 
     public static void retain(String hash) {
         if (!isLocalToken(hash)) return;
-        Entry entry = COLUMNS.get(hash);
-        if (entry != null) entry.refs.incrementAndGet();
+        COLUMNS.computeIfPresent(hash, (k, entry) -> {
+            entry.refs.incrementAndGet();
+            return entry;
+        });
     }
 
     public static void release(String hash) {
         if (!isLocalToken(hash)) return;
-        Entry entry = COLUMNS.get(hash);
-        if (entry != null && entry.refs.decrementAndGet() <= 0) COLUMNS.remove(hash, entry);
+        COLUMNS.computeIfPresent(hash, (k, entry) -> {
+            if (entry.refs.decrementAndGet() <= 0) {
+                BYTES.addAndGet(-entry.bytes);
+                return null;
+            }
+            return entry;
+        });
+    }
+
+    public static long bytes() {
+        return Math.max(0L, BYTES.get());
     }
 
     public static NativeColumn get(String hash) {

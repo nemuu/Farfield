@@ -25,6 +25,7 @@ public final class ColumnWriteback {
         writes.addLast(new Pending(store,store.beginWrite(dimension,x,z,column),charge,current,future));bytes+=charge;return future;
     }
     public void watch(ColumnFiles store){if(store.maintenanceNeeded())maintenance.add(store);}
+    public void unwatch(ColumnFiles store){maintenance.remove(store);}
     public boolean pending(){return !writes.isEmpty()||!maintenance.isEmpty();}
     public void step(){
         Pending head=writes.peekFirst();

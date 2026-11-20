@@ -37,6 +37,10 @@ public final class SubtreeCoverage {
         this.masksPacked.defaultReturnValue((byte) 0);
     }
 
+    public boolean ownerOnlyL0() {
+        return ownerOnlyL0;
+    }
+
     public boolean covers(LodNodeKey key) {
         long packed = key.packed();
         if (packed != LodNodeKey.UNPACKED) return coversPacked(packed);

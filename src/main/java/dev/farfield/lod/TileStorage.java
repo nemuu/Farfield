@@ -123,7 +123,7 @@ public final class TileStorage {
         if (com.github.luben.zstd.Zstd.isError(size)) throw new IOException("Zstd compression failed: " + com.github.luben.zstd.Zstd.getErrorName(size));
         return java.util.Arrays.copyOf(frame, (int) size);
     }
-    private static final int RETAINED_BUFFER_BYTES = 8 << 20, MAX_SINGLE_SHOT_BYTES = 256 << 20;
+    private static final int RETAINED_BUFFER_BYTES = 512 << 10, MAX_SINGLE_SHOT_BYTES = 256 << 20;
     private static final ThreadLocal<byte[]> FRAME_BUFFER = ThreadLocal.withInitial(() -> new byte[64 * 1024]);
     private static final ThreadLocal<byte[]> DECODE_BUFFER = ThreadLocal.withInitial(() -> new byte[64 * 1024]);
     private static final ThreadLocal<PlainBuffer> ENCODE_BUFFER = ThreadLocal.withInitial(() -> new PlainBuffer(64 * 1024));

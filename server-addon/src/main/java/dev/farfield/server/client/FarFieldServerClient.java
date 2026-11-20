@@ -30,6 +30,7 @@ public final class FarFieldServerClient {
                     FarFieldServer.LOGGER.warn("FarField Server requires remote API v3; update FarField to use remote terrain");return;
                 }
                 receiver=new ClientReceiver();NeoForge.EVENT_BUS.addListener(this::tick);NeoForge.EVENT_BUS.addListener(this::frame);
+                NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.client.event.lifecycle.ClientStoppingEvent event)->receiver.shutdown());
             }catch(ReflectiveOperationException|LinkageError incompatible){FarFieldServer.LOGGER.warn("FarField Server requires a FarField build with remote API v3; remote terrain disabled",incompatible);}
         }
     }

@@ -35,7 +35,7 @@ final class CoarseReceiver implements AutoCloseable {
     private final ConcurrentLinkedQueue<Runnable> completions=new ConcurrentLinkedQueue<>();
     private final net.minecraft.client.multiplayer.ClientLevel level;
     private final net.minecraft.client.multiplayer.ClientPacketListener connection;
-    private final Path previewRoot;private ColumnFiles previewFiles;private ColumnFiles files;private TerrainRebaker baker;private String resource;
+    private final Path previewRoot;private ColumnFiles previewFiles;private ColumnFiles files;private volatile TerrainRebaker baker;private String resource;
     private volatile boolean closed;private long newest,bytes,cacheHits,sections,unknown,errors,appliedNodes,fastColumns,fastFallbacks,warmed;
     private final LinkedHashMap<Long,Incoming> incomings=new LinkedHashMap<>();
     /** The one incoming whose sections are prepared on the client thread, which shares the baker's preparation state. */
@@ -102,15 +102,16 @@ final class CoarseReceiver implements AutoCloseable {
     /** Fast path: every section of the column in one background job, from the resources the client has published. */
     private void bakeColumn(Incoming in){
         in.busy=true;
+        var activeBaker=baker;
         submit(in,()->{
             var grid=in.column.grid();int scale=1<<in.offer.level();int lowest=grid.minY/16,highest=(grid.minY+grid.height)/16-1;
             var tiles=new ArrayList<Map.Entry<LodNodeKey,VoxelTile>>(highest-lowest+1);
             for(int section=highest;section>=lowest;section--){
                 if(closed||in.cancelled)return;
                 var facts=assemble(grid,section);
-                var prepared=baker.prepareOffThread(facts,scale);
+                var prepared=activeBaker.prepareOffThread(facts,scale);
                 if(prepared==null){
-                    var states=new HashSet<String>();var biomes=new HashSet<String>();baker.collectMissing(facts,states,biomes);
+                    var states=new HashSet<String>();var biomes=new HashSet<String>();activeBaker.collectMissing(facts,states,biomes);
                     complete(()->{if(!open(in))return;in.busy=false;
                         // Nothing to resolve: a state needs client-only preparation, so this column takes the client path.
                         if(states.isEmpty()&&biomes.isEmpty()){in.clientPath=true;fastFallbacks++;}

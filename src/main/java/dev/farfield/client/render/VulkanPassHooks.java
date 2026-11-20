@@ -30,6 +30,10 @@ public final class VulkanPassHooks {
         var action = AFTER_CLOSE.remove(pass);
         if (action != null && descriptor != null) action.accept(descriptor);
     }
+    static void clear() {
+        DESCRIPTORS.clear();
+        AFTER_CLOSE.clear();
+    }
 
     /** End the solid phase before native alpha, then hand alpha a fresh LOAD pass. */
     public static void beforeClassic(RenderPass solid,Consumer<RenderPass> draw) {

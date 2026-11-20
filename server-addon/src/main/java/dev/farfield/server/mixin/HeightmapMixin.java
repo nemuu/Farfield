@@ -18,12 +18,13 @@ abstract class HeightmapMixin implements HeightmapBound {
     @Shadow @Final private BitStorage data;
     @Shadow @Final private ChunkAccess chunk;
     /** Upper bound of the raw stored values, or -1 while unknown. */
-    @Unique private int farfield$maxStored = -1;
+    @Unique private volatile int farfield$maxStored = -1;
 
     @Inject(method = "setHeight", at = @At("TAIL"))
     private void farfield$raise(int x, int z, int height, CallbackInfo info) {
         int stored = height - chunk.getMinY();
-        if (farfield$maxStored >= 0 && stored > farfield$maxStored) farfield$maxStored = stored;
+        int prev = farfield$maxStored;
+        if (prev >= 0 && stored > prev) farfield$maxStored = stored;
     }
 
     @Inject(method = "setRawData", at = @At("TAIL"))
@@ -31,11 +32,12 @@ abstract class HeightmapMixin implements HeightmapBound {
 
     @Override
     public int farfield$maxFirstAvailable() {
-        if (farfield$maxStored < 0) {
-            int max = 0;
+        int max = farfield$maxStored;
+        if (max < 0) {
+            max = 0;
             for (int i = 0; i < 256; i++) max = Math.max(max, data.get(i));
             farfield$maxStored = max;
         }
-        return farfield$maxStored + chunk.getMinY();
+        return max + chunk.getMinY();
     }
 }

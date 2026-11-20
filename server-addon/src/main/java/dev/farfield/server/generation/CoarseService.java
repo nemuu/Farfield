@@ -199,7 +199,7 @@ public final class CoarseService implements AutoCloseable {
                 if(changed!=null)throw new CoarseBuild.RetryException("Source changed after coarse preflight");
                 if(job.estimate&&!savedColumn(x,z))return estimated(x,z);
                 var tag=chunks.read(new ChunkPos(x,z)).get(10,TimeUnit.SECONDS);check();
-                if(tag.isEmpty()||!tag.get().getStringOr("Status","").equals("minecraft:full")||!tag.get().getBooleanOr("isLightOn",false))return job.estimate?estimated(x,z):null;
+                if(tag.isEmpty()||!SavedColumnDecoder.currentSaved(tag.get(),x,z,net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version()))return job.estimate?estimated(x,z):null;
                 var value=SavedColumnDecoder.decode(tag.get(),minY,height,sky);
                 if(value.x!=x||value.z!=z)throw new IOException("Saved column coordinate mismatch");return value;
             }catch(InterruptedException e){Thread.currentThread().interrupt();throw new InterruptedIOException();}

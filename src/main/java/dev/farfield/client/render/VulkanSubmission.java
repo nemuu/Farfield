@@ -88,19 +88,41 @@ public final class VulkanSubmission implements AutoCloseable {
         boolean closed;
         long bytes(){return sortCapacity*80L+(sortCapacity==0?0:4)+shadowCapacity*80L+batchCapacity*4L;}
         void ensureSort(int count) {
-            if(count<=sortCapacity)return;
+            if(count<=sortCapacity&&centers!=null)return;
             for(var b:new NativeBuffer[]{centers,keyA,keyB,sorted,sortCount})if(b!=null)b.close();
-            allocatedBytes-=bytes();sortCapacity=capacity(count);centerVersion=null;allocatedBytes+=bytes();
-            centers=host(sortCapacity*32L);keyA=storage(sortCapacity*16L);keyB=storage(sortCapacity*16L);
-            sorted=storage(sortCapacity*16L);sortCount=storage(4);
+            centers=keyA=keyB=sorted=sortCount=null;
+            allocatedBytes-=sortCapacity*80L+(sortCapacity==0?0:4);
+            sortCapacity=0;centerVersion=null;
+            int nextCap=capacity(count);
+            try{
+                centers=host(nextCap*32L);keyA=storage(nextCap*16L);keyB=storage(nextCap*16L);
+                sorted=storage(nextCap*16L);sortCount=storage(4);
+                sortCapacity=nextCap;
+                allocatedBytes+=nextCap*80L+4;
+            }catch(RuntimeException|Error failure){
+                for(var b:new NativeBuffer[]{centers,keyA,keyB,sorted,sortCount})if(b!=null)b.close();
+                centers=keyA=keyB=sorted=sortCount=null;
+                throw failure;
+            }
         }
         void ensureShadow(int count,int batches) {
-            if(count<=shadowCapacity&&batches<=batchCapacity)return;
+            if(count<=shadowCapacity&&batches<=batchCapacity&&casters!=null)return;
             for(var b:new NativeBuffer[]{casters,shadowCommands,shadowCounts})if(b!=null)b.close();
-            allocatedBytes-=bytes();shadowCapacity=capacity(count);batchCapacity=capacity(batches);casterVersion=null;shadowBounds=null;allocatedBytes+=bytes();
-            casters=host(shadowCapacity*64L);shadowCommands=storage(shadowCapacity*16L);shadowCounts=storage(batchCapacity*4L);
+            casters=shadowCommands=shadowCounts=null;
+            allocatedBytes-=shadowCapacity*80L+batchCapacity*4L;
+            shadowCapacity=0;batchCapacity=0;casterVersion=null;shadowBounds=null;
+            int nextShadow=capacity(count),nextBatches=capacity(batches);
+            try{
+                casters=host(nextShadow*64L);shadowCommands=storage(nextShadow*16L);shadowCounts=storage(nextBatches*4L);
+                shadowCapacity=nextShadow;batchCapacity=nextBatches;
+                allocatedBytes+=nextShadow*80L+nextBatches*4L;
+            }catch(RuntimeException|Error failure){
+                for(var b:new NativeBuffer[]{casters,shadowCommands,shadowCounts})if(b!=null)b.close();
+                casters=shadowCommands=shadowCounts=null;
+                throw failure;
+            }
         }
-        @Override public void close(){if(closed)return;closed=true;allocatedBytes-=bytes();for(var b:new NativeBuffer[]{centers,keyA,keyB,sorted,sortCount,casters,shadowCommands,shadowCounts,readSource,readSorted,readCount})if(b!=null)b.close();}
+        @Override public void close(){if(closed)return;closed=true;allocatedBytes-=bytes();for(var b:new NativeBuffer[]{centers,keyA,keyB,sorted,sortCount,casters,shadowCommands,shadowCounts,readSource,readSorted,readCount})if(b!=null)b.close();centers=keyA=keyB=sorted=sortCount=casters=shadowCommands=shadowCounts=readSource=readSorted=readCount=null;sortCapacity=shadowCapacity=batchCapacity=0;}
     }
     private static int capacity(int n){return Math.max(256,Integer.highestOneBit(Math.max(1,n-1))<<1);}
     private NativeBuffer host(long bytes){return NativeBuffer.create(device,bytes,GpuBuffer.USAGE_MAP_WRITE,true);}

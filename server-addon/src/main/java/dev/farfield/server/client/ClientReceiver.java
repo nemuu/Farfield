@@ -332,7 +332,7 @@ public final class ClientReceiver {
             s.resumes.keySet().removeIf(k->outside(s,k));
             s.recoverySections.keySet().removeIf(k->outside(s,k));
             s.cachedNative.removeIf(k->outside(s,k));s.acceptedKeys.removeIf(k->outside(s,k));s.detailSections.keySet().removeIf(k->outside(s,k));
-            s.localColumns.keySet().removeIf(k->outside(s,k));
+            s.pruneLocalColumns(k->outside(s,k));
             s.sourceRepairs.removeIf(k->outside(s,k));
             s.cachedRestore.removeIf(k->outside(s,k));
             s.refreshWindow.removeIf(k->outside(s,k));
@@ -464,7 +464,7 @@ public final class ClientReceiver {
                 errors++;receipt(s,offer,2);return;
             }
             boolean existed=s.applied.containsKey(key)||s.cachedNative.contains(key);
-            if(!outsideCenter(s,key))s.localColumns.put(key,new LocalNative(offer.revision(),localDirect));
+            if(!outsideCenter(s,key))s.putLocalColumn(key,new LocalNative(offer.revision(),localDirect));
             receipt(s,offer,1);
             markAccepted(s,offer,false,!existed,existed,false,Set.of());
             return;
@@ -697,14 +697,14 @@ public final class ClientReceiver {
     }
     private void offerCores(State s,LinkedHashSet<Long> origin,long key,long epoch,long revision,List<dev.farfield.client.facts.NativeSectionSnapshot> cores){
         s.coreInFlight.remove(key);
-        if(outside(s,key)){s.localColumns.remove(key);return;}
+        if(outside(s,key)){s.removeLocalColumn(key);return;}
         if(!currentEpoch(s,key,epoch)){origin.add(key);s.retry.put(key,tick+5);return;}
         RemoteCommitResult.Status status;
         try{status=(RemoteCommitResult.Status)OFFER_CORES.invoke(null,s.token,ChunkPos.getX(key),ChunkPos.getZ(key),cores);}
         catch(ReflectiveOperationException error){throw new IllegalStateException("Remote core intake API failed",error);}
         switch(status){
             case COMMITTED -> {
-                s.localColumns.remove(key);
+                s.removeLocalColumn(key);
                 committedSections+=cores.size();s.finishedSections+=cores.size();s.finishedColumns++;s.coreColumns++;
                 if(TRACE){
                     long now=System.nanoTime();Long received=s.receivedAt.remove(key),started=s.startedAt.remove(key);
@@ -869,7 +869,9 @@ public final class ClientReceiver {
             return n==0?"n=0":String.format(java.util.Locale.ROOT,"n=%d mean=%.0fms p50=%.0fms p90=%.0fms p99=%.0fms",count,sum/1e6/count,values[n/2]/1e6,values[Math.min(n-1,n*9/10)]/1e6,values[Math.min(n-1,n*99/100)]/1e6);
         }
     }
-    private void close(){if(TRACE)logReceiveTrace();dev.farfield.client.monitor.SeedPreviewStatus.publish(dev.farfield.client.monitor.SeedPreviewStatus.State.UNAVAILABLE);var old=state;state=null;if(old!=null){old.closed=true;old.pages.close();for(var track:old.tracks)if(track.work!=null)track.work.window.close();for(var in:List.copyOf(old.incoming.values()))reject(old,in);old.earlyOffers.clear();old.localColumns.clear();if(old.coarse!=null)old.coarse.close();FarFieldRemoteAccess.close(old.token);}diagnostics="inactive";}
+    private static final long LOCAL_COLUMNS_MAX_BYTES=128L<<20;
+    private void close(){if(TRACE)logReceiveTrace();dev.farfield.client.monitor.SeedPreviewStatus.publish(dev.farfield.client.monitor.SeedPreviewStatus.State.UNAVAILABLE);var old=state;state=null;if(old!=null){old.closed=true;old.pages.close();for(var track:old.tracks)if(track.work!=null)track.work.window.close();for(var in:List.copyOf(old.incoming.values()))reject(old,in);old.earlyOffers.clear();old.clearLocalColumns();if(old.files!=null)try{worker.execute(()->cacheWrites.unwatch(old.files));}catch(RejectedExecutionException ignored){}if(old.coarse!=null)old.coarse.close();FarFieldRemoteAccess.close(old.token);}diagnostics="inactive";}
+    public void shutdown(){close();worker.shutdown();if(assembler!=null)assembler.shutdownNow();completions.clear();}
     private void complete(State s,Runnable r){complete(s,r,()->{});}
     private void complete(State s,Runnable r,Runnable discarded){completions.add(()->{var mc=Minecraft.getInstance();if(state==s&&!s.closed&&s.level==mc.level&&s.connection==mc.getConnection())r.run();else discarded.run();});}
     private void submit(State s,IoAction work,Runnable failure){
@@ -926,7 +928,33 @@ public final class ClientReceiver {
         long lastDemandTick=-100;dev.farfield.server.SourceDemand lastDemand;
         final Track[] tracks=Track.create();
         final Set<Long> coreInFlight=new HashSet<>();final HashMap<Long,Long> receivedAt=new HashMap<>(),startedAt=new HashMap<>();long coreColumns,coreRetries,coreTick=-1;int coreStarted;
-        final Map<Long,LocalNative> localColumns=new LinkedHashMap<>(1024,0.75f,true){@Override protected boolean removeEldestEntry(Map.Entry<Long,LocalNative> eldest){return size()>16384;}};
+        final Map<Long,LocalNative> localColumns=new LinkedHashMap<>(1024,0.75f,true);
+        long localColumnBytes;
+        void putLocalColumn(long key,LocalNative entry){
+            LocalNative prev=localColumns.put(key,entry);
+            if(prev!=null)localColumnBytes-=prev.bytes();
+            localColumnBytes+=entry.bytes();
+            if(localColumns.size()>16384||localColumnBytes>LOCAL_COLUMNS_MAX_BYTES){
+                var it=localColumns.entrySet().iterator();
+                while(it.hasNext()&&(localColumns.size()>16384||localColumnBytes>LOCAL_COLUMNS_MAX_BYTES)){
+                    var eldest=it.next();
+                    localColumnBytes-=eldest.getValue().bytes();
+                    it.remove();
+                }
+            }
+        }
+        void removeLocalColumn(long key){
+            LocalNative prev=localColumns.remove(key);
+            if(prev!=null)localColumnBytes-=prev.bytes();
+        }
+        void pruneLocalColumns(java.util.function.LongPredicate outside){
+            var it=localColumns.entrySet().iterator();
+            while(it.hasNext()){
+                var e=it.next();
+                if(outside.test(e.getKey())){localColumnBytes-=e.getValue().bytes();it.remove();}
+            }
+        }
+        void clearLocalColumns(){localColumns.clear();localColumnBytes=0;}
         final DecodedColumns decoded=new DecodedColumns(32L*1024*1024,512);
         final RemotePageCache pages=new RemotePageCache(dev.farfield.client.TerrainWorkExecutor.memoryBudget());
         final AssemblyBudget budget=new AssemblyBudget();
@@ -938,7 +966,7 @@ public final class ClientReceiver {
         volatile boolean closed;ColumnFiles files;ColumnReadCache reads;CoarseReceiver coarse;int x,z;long newestOffer;
         State(ClientLevel level,Packets.World world,RemoteSession token,int slots,boolean v2,TransferBudget.Pool pool){this.level=level;this.connection=Minecraft.getInstance().getConnection();this.world=world;this.token=token;this.slots=slots;window=new TransferBudget(pool,v2?slots:2,TransferBudget.PLAYER_BYTES);editEligible=key->!outside(this,key)&&!level.getChunkSource().hasChunk(ChunkPos.getX(key),ChunkPos.getZ(key));var p=Minecraft.getInstance().player;if(p!=null){x=p.chunkPosition().x();z=p.chunkPosition().z();}}
     }
-    private record LocalNative(long revision,NativeColumn column){}
+    private record LocalNative(long revision,NativeColumn column,long bytes){LocalNative(long revision,NativeColumn column){this(revision,column,column.estimatedBytes());}}
     private static final class Incoming {final Packets.Offer offer;final TransferBudget.Lease lease;byte[] bytes;int offset;volatile boolean cancelled;boolean refresh,terrainChanged,cacheHit,newCoverage;Set<Integer> changedSections=Set.of();Incoming(Packets.Offer offer,TransferBudget.Lease lease){this.offer=offer;this.lease=lease;}}
     private record Resume(long key,long version,AssemblyReuse.Proof proof,int[] order,int cursor,boolean missingOnly){}
     private static final class Work {

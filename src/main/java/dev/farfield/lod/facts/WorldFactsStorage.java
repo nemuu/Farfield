@@ -38,7 +38,7 @@ public final class WorldFactsStorage implements AutoCloseable {
     private final int minY,height;
     private final long initialDiskEpoch;
     private volatile long epoch,savedSections,skippedUnchanged,committedBatches,encodedBytes;
-    private boolean closed;
+    private volatile boolean closed;
     private final Set<WindowScan> scans=Collections.newSetFromMap(new IdentityHashMap<>());
     private final LinkedHashSet<LodNodeKey> rejectedKeys=new LinkedHashSet<>();
     private record SourceMeta(long revision,String hash,boolean core) {}
@@ -957,7 +957,7 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
     public Map<String,Long> storageStats(){var stats=new LinkedHashMap<String,Long>(Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes,"factPagesWritten",pagesWritten,"factPagesReused",pagesReused,"factPageReadHits",pageReadHits,"factPageCacheBytes",pageCacheBytes));stats.put("coresWritten",coresWritten);stats.put("coresReused",coresReused);stats.put("coreReadHits",coreReadHits);stats.put("corePrefetches",prefetchedCores);stats.put("coreCacheBytes",coreCacheBytes);stats.put("coreStoredSections",coreSections);stats.put("coreCompleteColumns",coreCompleteColumns);return stats;}
     public void flush()throws IOException{ensureOpen();database.flush();}
-    @Override public void close()throws IOException{if(closed)return;for(var scan:List.copyOf(scans))scan.close();closed=true;pageCache.clear();pageCacheBytes=0;coreCache.clear();coreCacheBytes=0;verifiedRevisions.clear();database.close();}
+    @Override public void close()throws IOException{if(closed)return;for(var scan:List.copyOf(scans))scan.close();closed=true;pageCache.clear();pageCacheBytes=0;coreCache.clear();coreCacheBytes=0;verifiedRevisions.clear();coreColumnBits.clear();database.close();}
     private void validateKey(LodNodeKey key){Objects.requireNonNull(key);if(key.level()!=0||key.originBlockY()<minY||(long)key.originBlockY()+16>(long)minY+height)throw new IllegalArgumentException("Facts key outside dimension");}
     private void ensureOpen(){if(closed)throw new IllegalStateException("Facts storage is closed");}
     private static byte[] ascii(String value){return value.getBytes(StandardCharsets.US_ASCII);}

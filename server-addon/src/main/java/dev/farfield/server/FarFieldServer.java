@@ -45,14 +45,20 @@ public final class FarFieldServer {
             LOGGER.info("FarField server ready: {}",service.settings());
         } catch (Exception error) { LOGGER.error("Cannot open FarField server source identity; generation disabled", error); }
     }
-    private void stop(ServerStoppingEvent event) { if(progress!=null){progress.close();progress=null;}if(streams!=null){LOGGER.info("FarField final streams: {}",streams.status());streams.close();streams=null;}if (service != null) { service.close(); service = null; } }
+    private void stop(ServerStoppingEvent event) {
+        if (progress != null) { progress.close(); progress = null; }
+        if (streams != null) { LOGGER.info("FarField final streams: {}", streams.status()); streams.close(); streams = null; }
+        if (service != null) { service.close(); service = null; }
+        dev.farfield.server.worldgen.FeatureFastPaths.clearAll();
+        dev.farfield.server.worldgen.SurfacePruning.clearAll();
+    }
     private void tick(ServerTickEvent.Post event) { if(streams!=null)streams.tick();if (service != null) service.tick(); }
     public static void changed(ServerLevel level,int x,int z){var owner=instance;if(owner!=null){var streams=owner.streams;if(streams!=null)streams.changed(level,x,z);}}
     /** Change notifications by source (light, block, untracked save), reported with farfield.server.trace. */
     public static final java.util.concurrent.atomic.AtomicLongArray CHANGES=new java.util.concurrent.atomic.AtomicLongArray(3);
     public static final int LIGHT=0,BLOCK=1,SAVE=2;
     public static void changed(ServerLevel level,int x,int z,int source){CHANGES.incrementAndGet(source);changed(level,x,z);}
-    public static void trackedSave(ServerLevel level,int x,int z){var owner=instance;if(owner!=null&&owner.streams!=null)owner.streams.trackedSave(level,x,z);}
+    public static void trackedSave(ServerLevel level,int x,int z){var owner=instance;if(owner!=null){var streams=owner.streams;if(streams!=null)streams.trackedSave(level,x,z);}}
     public static void saved(ServerLevel level,int x,int z){var owner=instance;if(owner!=null){var streams=owner.streams;if(streams!=null)streams.saved(level,x,z);}}
     private void payloads(RegisterPayloadHandlersEvent event){
         var registrar=event.registrar("1").optional();

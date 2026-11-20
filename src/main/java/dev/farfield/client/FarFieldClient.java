@@ -21,8 +21,8 @@ import net.neoforged.neoforge.common.NeoForge;
 @Mod(value = FarField.MOD_ID, dist = Dist.CLIENT)
 public final class FarFieldClient {
     static { dev.farfield.PipelineOptions.apply(); }
-    private static LodRenderer activeRenderer;
-    private static TerrainCache activeTerrain;
+    private static volatile LodRenderer activeRenderer;
+    private static volatile TerrainCache activeTerrain;
     private static FarFieldConfig startupConfig = FarFieldConfig.defaults();
     private static volatile boolean qualityTransparencyRequested = startupConfig.enabled() && startupConfig.preferOit();
 

@@ -1945,6 +1945,8 @@ public final class IdWorld {
         var solidRaw=new ArrayList<Map.Entry<LodNodeKey,int[]>>();
         var fluidRaw=new ArrayList<Map.Entry<LodNodeKey,int[]>>();
         long[] hashKeys;long[] hashVals;
+        List<NoiseEntry> noiseList;
+        PackedNoise packedNoise;
         readLock.lock();
         try{
             snapshotChannel(channels[SOLID],solidNodes,solidCold,solidRaw);
@@ -1954,6 +1956,8 @@ public final class IdWorld {
             int hc=levelZeroHashes.size();
             hashKeys=new long[hc];hashVals=new long[hc];int hi=0;
             for(var it=levelZeroHashes.long2LongEntrySet().fastIterator();it.hasNext();){var e=it.next();hashKeys[hi]=e.getLongKey();hashVals[hi++]=e.getLongValue();}
+            noiseList=decodeCold?noiseBiomes.snapshotLegacyList():List.<NoiseEntry>of();
+            packedNoise=decodeCold?PackedNoise.EMPTY:noiseBiomes.snapshotPacked();
         }finally{readLock.unlock();}
         var coldSolidNodes=decodeCold?List.<ColdEntry>of():new ArrayList<ColdEntry>(solidCold.size());
         var coldFluidNodes=decodeCold?List.<ColdEntry>of():new ArrayList<ColdEntry>(fluidCold.size());
@@ -1966,8 +1970,6 @@ public final class IdWorld {
         }
         for(var r:solidRaw)solidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
         for(var r:fluidRaw)fluidNodes.add(new NodeEntry(r.getKey(),IdNode.of(r.getValue())));
-        var noiseList=decodeCold?noiseBiomes.snapshotLegacyList():List.<NoiseEntry>of();
-        var packedNoise=decodeCold?PackedNoise.EMPTY:noiseBiomes.snapshotPacked();
         return new WarmData(noiseList,solidNodes,fluidNodes,fluidDrops,coldSolidNodes,coldFluidNodes,packedNoise,hashKeys,hashVals);
     }
     private static void splitWarmCold(List<NodeEntry> entries,int warmCap,List<NodeEntry> warmOut,List<Map.Entry<LodNodeKey,byte[]>> coldOut){

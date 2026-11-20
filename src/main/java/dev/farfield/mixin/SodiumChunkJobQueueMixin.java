@@ -27,7 +27,7 @@ abstract class SodiumChunkJobQueueMixin {
     @Shadow @Final private AtomicLong jobDurationSum;
     @Shadow @Final private Semaphore semaphore;
     @Shadow public abstract boolean isRunning();
-    @Unique private SodiumBorrowBridge.WaiterQueue farfield$waiters;
+    @Unique private volatile SodiumBorrowBridge.WaiterQueue farfield$waiters;
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void farfield$afterInit(CallbackInfo ci) {
@@ -48,11 +48,16 @@ abstract class SodiumChunkJobQueueMixin {
                 ChunkJob job = this.jobs.poll();
                 if (job != null) {
                     this.jobDurationSum.addAndGet(-job.getEstimatedDuration());
+                    cir.setReturnValue(job);
+                    return;
                 }
-                cir.setReturnValue(job);
-                return;
+                continue;
             }
             if (SodiumBorrowBridge.tryRunBorrowedJob()) {
+                if (Thread.interrupted() && !this.isRunning()) {
+                    cir.setReturnValue(null);
+                    return;
+                }
                 continue;
             }
             var node = waiters.push(Thread.currentThread());
@@ -65,9 +70,10 @@ abstract class SodiumChunkJobQueueMixin {
                     ChunkJob job = this.jobs.poll();
                     if (job != null) {
                         this.jobDurationSum.addAndGet(-job.getEstimatedDuration());
+                        cir.setReturnValue(job);
+                        return;
                     }
-                    cir.setReturnValue(job);
-                    return;
+                    continue;
                 }
                 if (SodiumBorrowBridge.hasBorrowableWork()) {
                     continue;
@@ -86,16 +92,17 @@ abstract class SodiumChunkJobQueueMixin {
 
     @Inject(method = "add", at = @At("RETURN"))
     private void farfield$afterAdd(ChunkJob job, boolean important, CallbackInfo ci) {
-        if (SodiumBorrowBridge.isBorrowEnabled() && this.farfield$waiters != null) {
-            this.farfield$waiters.wakeOne();
+        var waiters = this.farfield$waiters;
+        if (waiters != null) {
+            waiters.wakeOne();
         }
     }
 
     @Inject(method = "stealJob", at = @At("RETURN"))
     private void farfield$afterSteal(ChunkJob job, CallbackInfoReturnable<Boolean> cir) {
-        if (SodiumBorrowBridge.isBorrowEnabled() && this.farfield$waiters != null
-                && !cir.getReturnValueZ() && this.semaphore.availablePermits() > 0) {
-            this.farfield$waiters.wakeOne();
+        var waiters = this.farfield$waiters;
+        if (waiters != null && !cir.getReturnValueZ() && this.semaphore.availablePermits() > 0) {
+            waiters.wakeOne();
         }
     }
 

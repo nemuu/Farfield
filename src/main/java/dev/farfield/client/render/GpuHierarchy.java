@@ -17,6 +17,7 @@ import java.util.*;
 /** Camera-independent topology and stable-slot incremental node/part tables. */
 final class GpuHierarchy {
     static final int ROOT_LEVEL = dev.farfield.lod.hierarchy.HierarchyStorage.DEFAULT_MAX_LEVEL;
+    static final boolean OWNER_ONLY_L0 = Persistent.defaultOwnerOnlyL0();
     static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4, TERMINAL_EMPTY = 8, UNDERLAY = 16;
     /** farfield.meshGroups: this leaf draws its whole 32³ group; traversal culls it with the doubled box. */
     static final int GROUP_OWNER = 32;
@@ -174,6 +175,14 @@ final class GpuHierarchy {
             if (slotCachedNode != null) slotCachedNode = Arrays.copyOf(slotCachedNode, cap);
         }
 
+        private boolean ignoredNonOwnerL0Packed(long pk) {
+            return ownerOnlyL0 && LodNodeKey.unpackLevel(pk) == 0 && LodNodeKey.childOctantPacked(pk) != 0;
+        }
+
+        private boolean ignoredNonOwnerL0(LodNodeKey key) {
+            return ownerOnlyL0 && key.level() == 0 && ((key.x() | key.y() | key.z()) & 1) != 0;
+        }
+
         private long nextHistoryVersion() {
             if (historySequence == 0xffffffffffffL) throw new IllegalStateException("GPU history lifetime exhausted");
             return ++historySequence;
@@ -193,10 +202,12 @@ final class GpuHierarchy {
                 resident.changesFrom(SceneSet.copyOf(ready), (key, present) -> {
                     long pk = key.packed();
                     if (pk != LodNodeKey.UNPACKED) {
+                        if (ignoredNonOwnerL0Packed(pk)) return;
                         if (present) readyPacked.add(pk);
                         else readyPacked.remove(pk);
                         scratchChangedPacked.add(pk);
                     } else {
+                        if (ignoredNonOwnerL0(key)) return;
                         if (present) {
                             if (readyOverflow == null) readyOverflow = new ObjectOpenHashSet<>(4);
                             readyOverflow.add(key);
@@ -210,21 +221,25 @@ final class GpuHierarchy {
             if (empty != prevEmpty) {
                 empty.changesFrom(prevEmpty,
                         (pk, oldF, newF) -> {
+                            if (ignoredNonOwnerL0Packed(pk)) return;
                             if ((oldF == 0) != (newF == 0)) scratchChangedPacked.add(pk);
                             else scratchFlagUpdatedPacked.add(pk);
                         },
                         (key, oldF, newF) -> {
+                            if (ignoredNonOwnerL0(key)) return;
                             if ((oldF == 0) != (newF == 0)) markChangedOverflow(key);
                             else markFlagUpdatedOverflow(key);
                         });
             }
             if (diskSet != known) {
                 diskSet.changesFrom(known,
-                        (pk, present) -> scratchChangedPacked.add(pk),
-                        (key, present) -> markChangedOverflow(key));
+                        (pk, present) -> { if (!ignoredNonOwnerL0Packed(pk)) scratchChangedPacked.add(pk); },
+                        (key, present) -> { if (!ignoredNonOwnerL0(key)) markChangedOverflow(key); });
             }
             Map<LodNodeKey, List<Integer>> partChanges = new Object2ObjectOpenHashMap<>();
-            owners.changesFrom(sceneOwners, (key, value) -> partChanges.put(key, value == null ? List.of() : value));
+            owners.changesFrom(sceneOwners, (key, value) -> {
+                if (!ignoredNonOwnerL0(key)) partChanges.put(key, value == null ? List.of() : value);
+            });
             var result = apply(resident, empty, diskSet, partChanges);
             sceneOwners = owners;
             return result;
@@ -252,14 +267,15 @@ final class GpuHierarchy {
             }
             if (diskChanged) {
                 diskSet.changesFrom(known,
-                        (pk, present) -> scratchChangedPacked.add(pk),
-                        (key, present) -> markChangedOverflow(key));
+                        (pk, present) -> { if (!ignoredNonOwnerL0Packed(pk)) scratchChangedPacked.add(pk); },
+                        (key, present) -> { if (!ignoredNonOwnerL0(key)) markChangedOverflow(key); });
             }
             Map<LodNodeKey, List<Integer>> grouped = new Object2ObjectOpenHashMap<>();
             if (partsChanged) {
-                for (var owner : partOwners) grouped.put(owner, new ArrayList<>());
+                for (var owner : partOwners) if (!ignoredNonOwnerL0(owner)) grouped.put(owner, new ArrayList<>());
                 for (int i = 0; i < partNodes.size(); i++) {
                     var key = partNodes.get(i);
+                    if (ignoredNonOwnerL0(key)) continue;
                     if (!resident.contains(key)) throw new IllegalArgumentException("GPU geometry must belong to a ready node");
                     grouped.computeIfAbsent(key, unused -> new ArrayList<>()).add(i);
                 }
@@ -273,8 +289,9 @@ final class GpuHierarchy {
             if (readyOverflow != null) readyOverflow.clear();
             for (var key : next) {
                 long pk = key.packed();
-                if (pk != LodNodeKey.UNPACKED) readyPacked.add(pk);
-                else {
+                if (pk != LodNodeKey.UNPACKED) {
+                    if (!ignoredNonOwnerL0Packed(pk)) readyPacked.add(pk);
+                } else if (!ignoredNonOwnerL0(key)) {
                     if (readyOverflow == null) readyOverflow = new ObjectOpenHashSet<>(4);
                     readyOverflow.add(key);
                 }
@@ -283,8 +300,11 @@ final class GpuHierarchy {
 
         private void recordChangedKey(LodNodeKey key) {
             long pk = key.packed();
-            if (pk != LodNodeKey.UNPACKED) scratchChangedPacked.add(pk);
-            else markChangedOverflow(key);
+            if (pk != LodNodeKey.UNPACKED) {
+                if (!ignoredNonOwnerL0Packed(pk)) scratchChangedPacked.add(pk);
+            } else if (!ignoredNonOwnerL0(key)) {
+                markChangedOverflow(key);
+            }
         }
 
         private void clearScratch() {
@@ -354,6 +374,7 @@ final class GpuHierarchy {
                               Map<LodNodeKey, List<Integer>> grouped) {
             for (LongIterator it = scratchChangedPacked.iterator(); it.hasNext(); ) {
                 long pk = it.nextLong();
+                if (ignoredNonOwnerL0Packed(pk)) continue;
                 int id = idByPacked.get(pk);
                 boolean wasReady = id >= 0 && (slotMeta[id] & META_READY) != 0;
                 boolean wasOnDisk = id >= 0 && (slotMeta[id] & META_ON_DISK) != 0;
@@ -385,6 +406,7 @@ final class GpuHierarchy {
 
             if (scratchChangedOverflow != null && !scratchChangedOverflow.isEmpty()) {
                 for (var key : scratchChangedOverflow) {
+                    if (ignoredNonOwnerL0(key)) continue;
                     int id = idOverflow(key);
                     boolean wasReady = id >= 0 && (slotMeta[id] & META_READY) != 0;
                     boolean wasOnDisk = id >= 0 && (slotMeta[id] & META_ON_DISK) != 0;

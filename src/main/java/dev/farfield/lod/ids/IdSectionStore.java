@@ -65,11 +65,13 @@ public final class IdSectionStore implements AutoCloseable {
         long readBytes, writeBytes;
     }
 
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(IdSectionStore.class);
     private final RocksDB db;
     private final Options options;
     private final WriteOptions writes;
     private final ReadOptions reads;
     private final LRUCache blockCache;
+    private final BloomFilter bloomFilter;
     private final IdPalette palette;
     private final long readBudget, writeBudget;
     private final CacheShard[] shards = new CacheShard[SHARDS];
@@ -84,12 +86,13 @@ public final class IdSectionStore implements AutoCloseable {
             windows = new LongAdder(), windowNanos = new LongAdder(), windowMissing = new LongAdder(),
             absentHits = new LongAdder();
     private final Object writer = new Object();
-    /** Native handles live until close: reads and writes outside the store lock hold the read side. */
+    /** Lock order: writer -> life (writeLock only in close()) -> shard locks. */
     private final java.util.concurrent.locks.ReentrantReadWriteLock life = new java.util.concurrent.locks.ReentrantReadWriteLock();
+    private final java.util.concurrent.atomic.AtomicLong corruptLogCount = new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean closed;
     /** Incremented by every put and cache clear: a read before one never caches stale values or absence. */
     private final AtomicLong epoch = new AtomicLong();
-    private long resets;
+    private volatile long resets;
 
     public IdSectionStore(Path directory, IdPalette palette, long cacheBudget) throws IOException {
         this.palette = palette;
@@ -110,24 +113,39 @@ public final class IdSectionStore implements AutoCloseable {
         long dbBlockCacheBytes = cacheBudget > (16L << 20)
                 ? Math.max(16L, Integer.getInteger("farfield.idStoreBlockCacheMiB", 64)) << 20
                 : Math.max(1L << 20, Math.min(16L << 20, cacheBudget <= 128 ? 1L << 20 : cacheBudget * 4L));
-        blockCache = new LRUCache(dbBlockCacheBytes);
-        options = new Options().setCreateIfMissing(true).setWriteBufferSize(8L << 20).setMaxWriteBufferNumber(2).setMaxBackgroundJobs(1)
-                .setMaxOpenFiles(Integer.getInteger("farfield.idStoreMaxOpenFiles", -1)).setTableCacheNumshardbits(0)
-                .setCompressionType(CompressionType.NO_COMPRESSION)
-                .setTableFormatConfig(new BlockBasedTableConfig().setBlockCache(blockCache).setCacheIndexAndFilterBlocks(true).setFilterPolicy(new BloomFilter(10)));
-        writes = new WriteOptions();
-        reads = new ReadOptions();
+        LRUCache bc = null;
+        BloomFilter bf = null;
+        Options opts = null;
+        WriteOptions w = null;
+        ReadOptions r = null;
         RocksDB opened = null;
         try {
-            opened = RocksDB.open(options, directory.toString());
-            generation = readGeneration(opened);
+            bc = new LRUCache(dbBlockCacheBytes);
+            bf = new BloomFilter(10);
+            opts = new Options().setCreateIfMissing(true).setWriteBufferSize(8L << 20).setMaxWriteBufferNumber(2).setMaxBackgroundJobs(1)
+                    .setMaxOpenFiles(Integer.getInteger("farfield.idStoreMaxOpenFiles", -1)).setTableCacheNumshardbits(0)
+                    .setCompressionType(CompressionType.NO_COMPRESSION)
+                    .setParanoidChecks(true)
+                    .setWalRecoveryMode(org.rocksdb.WALRecoveryMode.TolerateCorruptedTailRecords)
+                    .setTableFormatConfig(new BlockBasedTableConfig().setBlockCache(bc).setCacheIndexAndFilterBlocks(true).setFilterPolicy(bf));
+            w = new WriteOptions();
+            r = new ReadOptions().setVerifyChecksums(true);
+            opened = RocksDB.open(opts, directory.toString());
+            blockCache = bc;
+            bloomFilter = bf;
+            options = opts;
+            writes = w;
+            reads = r;
             db = opened;
-        } catch (IOException | RocksDBException failure) {
-            if (opened != null) opened.close();
-            writes.close();
-            reads.close();
-            options.close();
-            blockCache.close();
+            generation = readGeneration(opened);
+        } catch (IOException | RocksDBException | RuntimeException failure) {
+            if (opened != null) try { opened.close(); } catch (RuntimeException ignored) {}
+            if (w != null) try { w.close(); } catch (RuntimeException ignored) {}
+            if (r != null) try { r.close(); } catch (RuntimeException ignored) {}
+            if (opts != null) try { opts.close(); } catch (RuntimeException ignored) {}
+            if (bf != null) try { bf.close(); } catch (RuntimeException ignored) {}
+            if (bc != null) try { bc.close(); } catch (RuntimeException ignored) {}
+            if (failure instanceof IOException io) throw io;
             throw new IOException("Cannot open ID section store", failure);
         }
     }
@@ -194,12 +212,12 @@ public final class IdSectionStore implements AutoCloseable {
     private void writePrepared(LodNodeKey[] keys, Stored[] nodes, byte[][] values, long encodeElapsed, long started) throws IOException {
         synchronized (writer) {
             try (var batch = new WriteBatch()) {
-                int states = palette.states();
-                for (; storedStates < states; storedStates++)
-                    batch.put(nameKey('p', storedStates), palette.stateName(storedStates).getBytes(StandardCharsets.UTF_8));
-                int biomes = palette.biomes();
-                for (; storedBiomes < biomes; storedBiomes++)
-                    batch.put(nameKey('b', storedBiomes), palette.biomeName(storedBiomes).getBytes(StandardCharsets.UTF_8));
+                int nextStates = palette.states();
+                for (int s = storedStates; s < nextStates; s++)
+                    batch.put(nameKey('p', s), palette.stateName(s).getBytes(StandardCharsets.UTF_8));
+                int nextBiomes = palette.biomes();
+                for (int b = storedBiomes; b < nextBiomes; b++)
+                    batch.put(nameKey('b', b), palette.biomeName(b).getBytes(StandardCharsets.UTF_8));
                 byte[] keyScratch = NODE_KEY_SCRATCH.get();
                 long bytes = 0;
                 for (int i = 0; i < nodes.length; i++) {
@@ -212,6 +230,8 @@ public final class IdSectionStore implements AutoCloseable {
                 try {
                     if (closed) throw new IOException("ID section store closed");
                     db.write(writes, batch);
+                    storedStates = nextStates;
+                    storedBiomes = nextBiomes;
                 } finally {
                     life.readLock().unlock();
                 }
@@ -306,8 +326,12 @@ public final class IdSectionStore implements AutoCloseable {
             return false;
         }
         if (warmOnHit && readBudget > 0) {
+            Stored decoded = decodeOrHeal(value, x, y, z);
+            if (decoded == null) {
+                recordExistence(packed, key, false, seen);
+                return false;
+            }
             if (loadedFromDb) loads.increment();
-            Stored decoded = decodeValue(value);
             putLoaded(packed, key, decoded, seen);
         } else {
             recordExistence(packed, key, true, seen);
@@ -459,7 +483,7 @@ public final class IdSectionStore implements AutoCloseable {
         } finally {
             life.readLock().unlock();
         }
-        Stored stored = value == null ? null : decodeValue(value);
+        Stored stored = value == null ? null : decodeOrHeal(value, x, y, z);
         loadNanos.add(System.nanoTime() - started);
         if (stored == null) {
             absent.increment();
@@ -492,9 +516,41 @@ public final class IdSectionStore implements AutoCloseable {
         }
     }
 
+    private Stored decodeOrHeal(byte[] value, int x, int y, int z) {
+        if (value == null) return null;
+        try {
+            return decodeValue(value);
+        } catch (RuntimeException corrupt) {
+            long count = corruptLogCount.incrementAndGet();
+            if (count <= 8 || (count & (count - 1)) == 0) {
+                LOGGER.warn("Discarding corrupt ID section ({}, {}, {}) (occurrence #{})", x, y, z, count, corrupt);
+            }
+            deleteCorruptKey(x, y, z);
+            return null;
+        }
+    }
+
+    private void deleteCorruptKey(int x, int y, int z) {
+        byte[] keyBuf = fillNodeKey(x, y, z, NODE_KEY_SCRATCH.get());
+        life.readLock().lock();
+        try {
+            if (!closed) db.delete(writes, keyBuf);
+        } catch (RocksDBException ignored) {
+        } finally {
+            life.readLock().unlock();
+        }
+    }
+
     private static Stored decodeValue(byte[] value) {
+        if (value == null || value.length < 1 + IdNode.MIN_ENCODED_BYTES) {
+            throw new IllegalArgumentException("Truncated ID section record: " + (value == null ? 0 : value.length));
+        }
         var in = ByteBuffer.wrap(value);
-        int[] noise = new int[in.get() & 255];
+        int noiseCount = in.get() & 255;
+        if (in.remaining() < noiseCount * 4 + IdNode.MIN_ENCODED_BYTES) {
+            throw new IllegalArgumentException("Truncated ID section noise table: count=" + noiseCount + ", remaining=" + in.remaining());
+        }
+        int[] noise = new int[noiseCount];
         for (int i = 0; i < noise.length; i++) noise[i] = in.getInt();
         return new Stored(IdNode.read(in), noise);
     }
@@ -659,8 +715,16 @@ public final class IdSectionStore implements AutoCloseable {
                     recordAbsent(np, nKey, seen);
                     nb = epoch.get() != seen ? lookupCachedOnly(np, nKey) : null;
                 } else {
-                    loadedCount++;
-                    nb = putLoaded(np, nKey, decodeValue(value), seen);
+                    int mBase = i * 3;
+                    Stored decoded = decodeOrHeal(value, missCoords[mBase], missCoords[mBase + 1], missCoords[mBase + 2]);
+                    if (decoded == null) {
+                        absentCount++;
+                        recordAbsent(np, nKey, seen);
+                        nb = epoch.get() != seen ? lookupCachedOnly(np, nKey) : null;
+                    } else {
+                        loadedCount++;
+                        nb = putLoaded(np, nKey, decoded, seen);
+                    }
                 }
                 out[idx] = nb;
                 if (nb == null) missing++;
@@ -790,8 +854,15 @@ public final class IdSectionStore implements AutoCloseable {
                     recordAbsent(np, nKey, seen);
                     nb = epoch.get() != seen ? lookupCachedOnly(np, nKey) : null;
                 } else {
-                    loadedCount++;
-                    nb = putLoaded(np, nKey, decodeValue(value), seen);
+                    Stored decoded = decodeOrHeal(value, nx, ny, nz);
+                    if (decoded == null) {
+                        absentCount++;
+                        recordAbsent(np, nKey, seen);
+                        nb = epoch.get() != seen ? lookupCachedOnly(np, nKey) : null;
+                    } else {
+                        loadedCount++;
+                        nb = putLoaded(np, nKey, decoded, seen);
+                    }
                 }
                 if (nb == null) missing++;
                 else copyNeighbourLayer(nb, nx - kx, ny - ky, nz - kz, out);
@@ -847,7 +918,8 @@ public final class IdSectionStore implements AutoCloseable {
             for (int i = from; i < to; i++) {
                 LodNodeKey key = missKeys.get(i);
                 byte[] raw = values.get(i - from);
-                if (raw == null) {
+                Stored decoded = raw == null ? null : decodeOrHeal(raw, key.x(), key.y(), key.z());
+                if (decoded == null) {
                     absentCount++;
                     recordAbsent(key.packed(), key, seen);
                     if (epoch.get() != seen) {
@@ -856,7 +928,7 @@ public final class IdSectionStore implements AutoCloseable {
                     }
                 } else {
                     loadedCount++;
-                    result.put(key, decodeValue(raw));
+                    result.put(key, decoded);
                 }
             }
             if (absentCount > 0) absent.add(absentCount);
@@ -1191,16 +1263,6 @@ public final class IdSectionStore implements AutoCloseable {
     /** Monotonic store generation, below {@code 1L << 62}, incremented when palette mismatch clears the store. */
     public long generation() { return generation; }
 
-    private long readGeneration() throws IOException {
-        life.readLock().lock();
-        try {
-            if (closed) throw new IOException("ID section store closed");
-            return readGeneration(db);
-        } finally {
-            life.readLock().unlock();
-        }
-    }
-
     private long readGeneration(RocksDB handle) throws IOException {
         byte[] raw;
         try {
@@ -1214,16 +1276,12 @@ public final class IdSectionStore implements AutoCloseable {
         return value > 0 && value < (1L << 62) ? value : 1L;
     }
 
-    private void writeGeneration(long value) throws IOException {
+    private void writeGenerationLocked(long value) throws IOException {
         byte[] bytes = ByteBuffer.allocate(8).putLong(value).array();
-        life.readLock().lock();
         try {
-            if (closed) throw new IOException("ID section store closed");
             db.put(writes, GENERATION_KEY, bytes);
         } catch (RocksDBException failure) {
             throw new IOException("Cannot persist ID section store generation", failure);
-        } finally {
-            life.readLock().unlock();
         }
     }
 
@@ -1232,36 +1290,44 @@ public final class IdSectionStore implements AutoCloseable {
      * Call before the palette assigns anything else. A palette that already names an ID differently (an ID assigned
      * before the store opened) makes the stored sections meaningless: they are deleted and false is returned.
      */
-    public synchronized boolean bindPalette() throws IOException {
-        long current = readGeneration();
-        var states = names('p');
-        var biomes = names('b');
-        boolean consistent = true;
-        for (int id = 0; id < states.size() && consistent; id++) consistent = palette.state(states.get(id)) == id;
-        for (int id = 0; id < biomes.size() && consistent; id++) consistent = palette.biome(biomes.get(id)) == id;
-        if (consistent) {
-            storedStates = states.size();
-            storedBiomes = biomes.size();
-            generation = current;
-            writeGeneration(current);
-            return true;
+    public boolean bindPalette() throws IOException {
+        synchronized (writer) {
+            life.readLock().lock();
+            try {
+                if (closed) throw new IOException("ID section store closed");
+                long current = readGeneration(db);
+                var states = namesLocked('p');
+                var biomes = namesLocked('b');
+                boolean consistent = true;
+                for (int id = 0; id < states.size() && consistent; id++) consistent = palette.state(states.get(id)) == id;
+                for (int id = 0; id < biomes.size() && consistent; id++) consistent = palette.biome(biomes.get(id)) == id;
+                if (consistent) {
+                    storedStates = states.size();
+                    storedBiomes = biomes.size();
+                    generation = current;
+                    writeGenerationLocked(current);
+                    return true;
+                }
+                try {
+                    db.deleteRange(new byte[]{0}, new byte[]{(byte) 0xff});
+                } catch (RocksDBException failure) {
+                    throw new IOException("Cannot clear ID section store", failure);
+                }
+                long next = current + 1L >= (1L << 62) ? 1L : current + 1L;
+                writeGenerationLocked(next);
+                generation = next;
+                clearCache();
+                storedStates = 0;
+                storedBiomes = 0;
+                resets++;
+                return false;
+            } finally {
+                life.readLock().unlock();
+            }
         }
-        try {
-            db.deleteRange(new byte[]{0}, new byte[]{(byte) 0xff});
-        } catch (RocksDBException failure) {
-            throw new IOException("Cannot clear ID section store", failure);
-        }
-        long next = current + 1L >= (1L << 62) ? 1L : current + 1L;
-        writeGeneration(next);
-        generation = next;
-        clearCache();
-        storedStates = 0;
-        storedBiomes = 0;
-        resets++;
-        return false;
     }
 
-    private java.util.List<String> names(char kind) {
+    private java.util.List<String> namesLocked(char kind) {
         var out = new java.util.ArrayList<String>();
         try (var iterator = db.newIterator(reads)) {
             for (iterator.seek(nameKey(kind, 0)); iterator.isValid(); iterator.next()) {
@@ -1275,18 +1341,24 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     /** Every stored section key (benches and tools). */
-    public synchronized java.util.List<LodNodeKey> keys() {
-        var out = new java.util.ArrayList<LodNodeKey>();
-        try (var iterator = db.newIterator(reads)) {
-            for (iterator.seek(new byte[]{'n'}); iterator.isValid(); iterator.next()) {
-                byte[] key = iterator.key();
-                if (key.length != 13 || key[0] != 'n') break;
-                var in = ByteBuffer.wrap(key, 1, 12);
-                int x = in.getInt() ^ Integer.MIN_VALUE, z = in.getInt() ^ Integer.MIN_VALUE, y = in.getInt() ^ Integer.MIN_VALUE;
-                out.add(new LodNodeKey(0, x, y, z));
+    public java.util.List<LodNodeKey> keys() {
+        life.readLock().lock();
+        try {
+            if (closed) return java.util.List.of();
+            var out = new java.util.ArrayList<LodNodeKey>();
+            try (var iterator = db.newIterator(reads)) {
+                for (iterator.seek(new byte[]{'n'}); iterator.isValid(); iterator.next()) {
+                    byte[] key = iterator.key();
+                    if (key.length != 13 || key[0] != 'n') break;
+                    var in = ByteBuffer.wrap(key, 1, 12);
+                    int x = in.getInt() ^ Integer.MIN_VALUE, z = in.getInt() ^ Integer.MIN_VALUE, y = in.getInt() ^ Integer.MIN_VALUE;
+                    out.add(new LodNodeKey(0, x, y, z));
+                }
             }
+            return out;
+        } finally {
+            life.readLock().unlock();
         }
-        return out;
     }
 
     /** Visits every persisted L0 section key sequentially without value decoding or building a key list. */
@@ -1313,6 +1385,8 @@ public final class IdSectionStore implements AutoCloseable {
         epoch.incrementAndGet();
         for (CacheShard shard : shards) {
             synchronized (shard) {
+                long rb = shard.readBytes;
+                long wb = shard.writeBytes;
                 shard.read.clear();
                 shard.write.clear();
                 shard.absent.clear();
@@ -1323,10 +1397,10 @@ public final class IdSectionStore implements AutoCloseable {
                 if (shard.unpackedPresent != null) shard.unpackedPresent.clear();
                 shard.readBytes = 0L;
                 shard.writeBytes = 0L;
+                if (rb != 0L) readTotalBytes.addAndGet(-rb);
+                if (wb != 0L) writeTotalBytes.addAndGet(-wb);
             }
         }
-        readTotalBytes.set(0L);
-        writeTotalBytes.set(0L);
     }
 
     private static int[] compact(int[] noise) {
@@ -1348,7 +1422,7 @@ public final class IdSectionStore implements AutoCloseable {
         }
     }
 
-    public synchronized Map<String, Long> stats() {
+    public Map<String, Long> stats() {
         long sections = 0L;
         long absents = 0L;
         for (CacheShard shard : shards) {
@@ -1373,14 +1447,20 @@ public final class IdSectionStore implements AutoCloseable {
         out.put("idStoreWindowNanos", windowNanos.sum());
         out.put("idStoreWindowMissing", windowMissing.sum());
         out.put("idStoreResets", resets);
+        out.put("idStoreCorruptDiscards", corruptLogCount.get());
         out.put("idStoreAbsentHits", absentHits.sum());
         out.put("idStoreAbsentKeys", absents);
         out.put("idStoreCacheSections", sections);
         out.put("idStoreCacheBytes", readTotalBytes.get() + writeTotalBytes.get());
-        if (!closed) try {
-            out.put("idStoreMemtableBytes", Long.parseLong(db.getProperty("rocksdb.cur-size-all-mem-tables")));
-            out.put("idStoreBlockCacheBytes", blockCache.getUsage());
+        life.readLock().lock();
+        try {
+            if (!closed) {
+                out.put("idStoreMemtableBytes", Long.parseLong(db.getProperty("rocksdb.cur-size-all-mem-tables")));
+                out.put("idStoreBlockCacheBytes", blockCache.getUsage());
+            }
         } catch (RocksDBException | NumberFormatException ignored) {
+        } finally {
+            life.readLock().unlock();
         }
         return out;
     }
@@ -1391,15 +1471,15 @@ public final class IdSectionStore implements AutoCloseable {
         try {
             if (closed) return;
             closed = true;
-            synchronized (this) {
-                db.close();
-                writes.close();
-                reads.close();
-                options.close();
-                blockCache.close();
-            }
+            db.close();
+            writes.close();
+            reads.close();
+            options.close();
+            bloomFilter.close();
+            blockCache.close();
         } finally {
             life.writeLock().unlock();
         }
+        clearCache();
     }
 }

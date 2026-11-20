@@ -40,12 +40,19 @@ public final class FeatureFastPaths {
     public static final boolean VERIFY = Boolean.getBoolean("farfield.server.verifyFeatures");
     private static final LongAdder PROBES = new LongAdder(), PROBES_SKIPPED = new LongAdder(), PROBE_MISMATCHES = new LongAdder(),
             AIR_FAST = new LongAdder(), AIR_EXACT = new LongAdder(), AIR_MISMATCHES = new LongAdder(), BIOME_MISMATCHES = new LongAdder();
-    private static final ThreadLocal<Current> CURRENT = ThreadLocal.withInitial(Current::new);
+    private static final java.util.Set<Current> ALL = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final ThreadLocal<Current> CURRENT = ThreadLocal.withInitial(() -> {
+        var current = new Current();
+        ALL.add(current);
+        return current;
+    });
+
+    private record BiomeCache(Object region, ZoomedBiomes<Holder<Biome>> biomes) {}
 
     /** Per-thread state: the section of the ore position being tested, and the biome cache of the region being decorated. */
     private static final class Current {
-        LevelChunkSection section; long sectionKey;
-        Object region; ZoomedBiomes<Holder<Biome>> biomes;
+        volatile LevelChunkSection section; long sectionKey;
+        volatile BiomeCache biomeCache;
     }
 
     private FeatureFastPaths() {}
@@ -113,16 +120,30 @@ public final class FeatureFastPaths {
         return air;
     }
 
+    /** Clears the per-thread section reference after an ore placement finishes. */
+    public static void clearSection() {
+        CURRENT.get().section = null;
+    }
+
+    /** Clears all thread-local references held for worldgen cleanup on server stop. */
+    public static void clearAll() {
+        for (var current : ALL) {
+            current.section = null;
+            current.biomeCache = null;
+        }
+    }
+
     /** BiomeFilter's biome lookup. */
     public static Holder<Biome> biome(WorldGenLevel level, BlockPos pos) {
         if (!(level instanceof WorldGenRegion region)) return level.getBiome(pos);
         var current = CURRENT.get();
-        if (current.region != region) {
+        var cache = current.biomeCache;
+        if (cache == null || cache.region() != region) {
             var manager = region.getBiomeManager(); var source = ((BiomeManagerAccess) (Object) manager).farfield$noiseBiomeSource(); var center = region.getCenter();
-            current.biomes = new ZoomedBiomes<>(source::getNoiseBiome, manager::getBiome, center.x(), center.z(), region.getMinY(), region.getMaxY());
-            current.region = region;
+            cache = new BiomeCache(region, new ZoomedBiomes<>(source::getNoiseBiome, manager::getBiome, center.x(), center.z(), region.getMinY(), region.getMaxY()));
+            current.biomeCache = cache;
         }
-        var biome = current.biomes.get(pos.getX(), pos.getY(), pos.getZ());
+        var biome = cache.biomes().get(pos.getX(), pos.getY(), pos.getZ());
         if (VERIFY && biome != level.getBiome(pos)) BIOME_MISMATCHES.increment();
         return biome;
     }

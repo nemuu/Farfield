@@ -37,12 +37,23 @@ public final class SurfacePruning {
     private static final java.lang.management.ThreadMXBean THREADS = java.lang.management.ManagementFactory.getThreadMXBean();
     private static final LongAdder CHUNKS = new LongAdder(), CHECKED = new LongAdder(), MISMATCHES = new LongAdder(),
             BIOME_FAST = new LongAdder(), BIOME_SLOW = new LongAdder(), BIOME_MISMATCHES = new LongAdder(), CPU_NANOS = new LongAdder(), TIMED = new LongAdder();
-    private static final ThreadLocal<Pass> PASS = new ThreadLocal<>();
+    private static final class PassHolder { volatile Pass pass; }
+    private static final Set<PassHolder> PASS_HOLDERS = ConcurrentHashMap.newKeySet();
+    private static final ThreadLocal<PassHolder> PASS = ThreadLocal.withInitial(() -> {
+        var holder = new PassHolder();
+        PASS_HOLDERS.add(holder);
+        return holder;
+    });
     /** Ore-vein guards depend only on y (see veinGuard), so they are shared by every chunk of the same height range. */
     private static final Map<VeinKey, YGuard> VEINS = new ConcurrentHashMap<>();
     private record VeinKey(DensityFunction density, int minY, int maxY) {}
 
     private SurfacePruning() {}
+
+    public static void clearAll() {
+        VEINS.clear();
+        for (var holder : PASS_HOLDERS) holder.pass = null;
+    }
 
     private static final class Pass {
         final BiomeManager biomes; final ChunkAccess chunk; final int minY, maxY;
@@ -56,20 +67,21 @@ public final class SurfacePruning {
 
     /** MaterialSystem.buildSurface start; the pass ends at {@link #end()}. */
     public static void begin(BiomeManager biomes, ChunkAccess chunk) {
-        if (ENABLED || TIMING) { PASS.set(new Pass(biomes, chunk)); CHUNKS.increment(); }
+        if (ENABLED || TIMING) { PASS.get().pass = new Pass(biomes, chunk); CHUNKS.increment(); }
     }
 
     public static void end() {
-        var pass = PASS.get();
+        var holder = PASS.get();
+        var pass = holder.pass;
         if (pass == null) return;
-        PASS.remove();
+        holder.pass = null;
         if (TIMING) { CPU_NANOS.add(THREADS.getCurrentThreadCpuTime() - pass.cpuStart); TIMED.increment(); }
         if (pass.zoomed != null) { BIOME_FAST.add(pass.zoomed.fast); BIOME_SLOW.add(pass.zoomed.slow); }
     }
 
     /** The biome getter the rule context uses. */
     public static Function<BlockPos, Holder<Biome>> biomes(Function<BlockPos, Holder<Biome>> original) {
-        var pass = PASS.get();
+        var pass = PASS.get().pass;
         if (pass == null || !ENABLED) return original;
         var manager = pass.biomes; var source = ((BiomeManagerAccess) (Object) manager).farfield$noiseBiomeSource(); var pos = pass.chunk.getPos();
         var zoomed = new ZoomedBiomes<Holder<Biome>>(source::getNoiseBiome, manager::getBiome, pos.x(), pos.z(), pass.minY, pass.maxY);
@@ -84,7 +96,7 @@ public final class SurfacePruning {
 
     /** Replaces the root rule's compile in MaterialSystem.buildSurface. */
     public static RuleEvaluator compile(MaterialRule rule, MaterialRuleContext context) {
-        var pass = PASS.get();
+        var pass = PASS.get().pass;
         if (pass == null || !ENABLED) return rule.compile(context);
         var compiler = new Compiler(context, pass);
         if (!VERIFY) return compiler.rule(rule);

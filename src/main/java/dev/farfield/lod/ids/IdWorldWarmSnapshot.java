@@ -84,7 +84,7 @@ public final class IdWorldWarmSnapshot {
                     readChannelFully(ch, warmBytes);
                     IdWorld.WarmData warm;
                     try (var zstd = new ZstdInputStream(new ByteArrayInputStream(warmBytes));
-                         var warmIn = new DataInputStream(new BufferedInputStream(zstd, 131072))) {
+                         var warmIn = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_WORLD_BYTES), 131072))) {
                         warm = version == VERSION_V6 ? readWorldDataV6(warmIn)
                                 : (version == VERSION_V5 ? readWorldDataV5(warmIn) : readWorldData(warmIn));
                     }
@@ -95,7 +95,7 @@ public final class IdWorldWarmSnapshot {
                             warm.fluidDrops(), coldSolid, coldFluid, warm.packedNoise(), warm.l0HashKeys(), warm.l0Hashes());
                 }
                 try (var zstd = new ZstdInputStream(new BufferedInputStream(Channels.newInputStream(ch), 262144));
-                     var in = new DataInputStream(new BufferedInputStream(zstd, 262144))) {
+                     var in = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_WORLD_BYTES), 262144))) {
                     return readWorldData(in);
                 }
             }
@@ -106,6 +106,47 @@ public final class IdWorldWarmSnapshot {
         ByteBuffer buf = ByteBuffer.wrap(dst);
         while (buf.hasRemaining()) {
             if (ch.read(buf) < 0) throw new IOException("Truncated FFW warm payload");
+        }
+    }
+
+    private static final long MAX_PREFIX_BYTES = 256L << 20;
+    private static final long MAX_WORLD_BYTES = 1024L << 20;
+    private static final int MAX_LONG_TABLE = 8_000_000;
+    private static final int MAX_NODE_COUNT = 2_000_000;
+
+    private static final class BoundedInputStream extends java.io.FilterInputStream {
+        private long remaining;
+
+        BoundedInputStream(java.io.InputStream in, long maxBytes) {
+            super(in);
+            this.remaining = maxBytes;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (remaining <= 0) throw new IOException("Warm snapshot compressed payload exceeds limit");
+            int b = in.read();
+            if (b >= 0) remaining--;
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) return 0;
+            if (remaining <= 0) throw new IOException("Warm snapshot compressed payload exceeds limit");
+            int allowed = (int) Math.min(len, remaining);
+            int n = in.read(b, off, allowed);
+            if (n > 0) remaining -= n;
+            return n;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            if (n <= 0) return 0;
+            if (remaining <= 0) throw new IOException("Warm snapshot compressed payload exceeds limit");
+            long skipped = in.skip(Math.min(n, remaining));
+            remaining -= skipped;
+            return skipped;
         }
     }
 
@@ -202,7 +243,7 @@ public final class IdWorldWarmSnapshot {
             byte[] prefixCompressed = raw.readNBytes(prefixLen);
             if (prefixCompressed.length != prefixLen) return null;
             try (var zstd = new ZstdInputStream(new ByteArrayInputStream(prefixCompressed));
-                 var in = new DataInputStream(new BufferedInputStream(zstd, 16384))) {
+                 var in = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_PREFIX_BYTES), 16384))) {
                 if (in.readInt() != MAGIC) return null;
                 int ver = in.readInt();
                 int expectedVer = switch (fileMagic) {
@@ -244,10 +285,12 @@ public final class IdWorldWarmSnapshot {
 
         int sc = in.readInt();
         if (sc < 0 || sc > 1_000_000) return null;
-        for (int i = 0; i < sc; i++) if (palette.state(readString(in)) != i) return null;
+        var stateNames = new ArrayList<String>(Math.min(sc, 65_536));
+        for (int i = 0; i < sc; i++) stateNames.add(readString(in));
         int bc = in.readInt();
         if (bc < 0 || bc > 100_000) return null;
-        for (int i = 0; i < bc; i++) if (palette.biome(readString(in)) != i) return null;
+        var biomeNames = new ArrayList<String>(Math.min(bc, 65_536));
+        for (int i = 0; i < bc; i++) biomeNames.add(readString(in));
 
         WorldFactsStorage.WarmState factsState = null;
         if (in.readBoolean()) {
@@ -259,15 +302,19 @@ public final class IdWorldWarmSnapshot {
             long[] air = readLongs(in);
             long[] stamps = readLongs(in);
             long[] hashes = readLongs(in);
+            if ((rev.length & 1) != 0 || (air.length & 1) != 0 || (stamps.length & 1) != 0 || (hashes.length & 1) != 0) {
+                return null;
+            }
             factsState = new WorldFactsStorage.WarmState(ep, diskEp, cs, cc, rev, air, stamps, hashes);
         }
+        if (!palette.bindOrdered(stateNames, biomeNames)) return null;
         return new HeaderPrefix(insertCount, factsState);
     }
 
     private static Loaded readLegacyV2(Path path, int minY, int height, long idStoreGeneration, long currentDiskEpoch,
             IdPalette palette) {
         try (var zstd = new ZstdInputStream(new BufferedInputStream(Files.newInputStream(path), 262144));
-             var in = new DataInputStream(new BufferedInputStream(zstd, 262144))) {
+             var in = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_WORLD_BYTES), 262144))) {
             if (in.readInt() != MAGIC || in.readInt() != VERSION_V2) return null;
             var header = readValidatedHeaderAndFacts(in, minY, height, idStoreGeneration, currentDiskEpoch, palette);
             if (header == null) return null;
@@ -386,8 +433,8 @@ public final class IdWorldWarmSnapshot {
 
     private static List<IdWorld.DropEntry> readDrops(DataInputStream in) throws IOException {
         int dc = in.readInt();
-        if (dc < 0) throw new IOException("Negative warm drop count");
-        var drops = new ArrayList<IdWorld.DropEntry>(dc);
+        if (dc < 0 || dc > MAX_NODE_COUNT) throw new IOException("Invalid warm drop count: " + dc);
+        var drops = new ArrayList<IdWorld.DropEntry>(Math.min(dc, 65_536));
         byte[] dhdr = new byte[17];
         ByteBuffer dhb = ByteBuffer.wrap(dhdr);
         for (int i = 0; i < dc; i++) {
@@ -409,8 +456,8 @@ public final class IdWorldWarmSnapshot {
         int[] inlineOrVaried = readInts(in);
         if (packedKeys.length != inlineOrVaried.length) throw new IOException("Mismatched FFW5 packed noise lengths");
         int vc = in.readInt();
-        if (vc < 0) throw new IOException("Negative varied noise count");
-        var varied = new ArrayList<int[]>(vc);
+        if (vc < 0 || vc > MAX_NODE_COUNT) throw new IOException("Invalid varied noise count: " + vc);
+        var varied = new ArrayList<int[]>(Math.min(vc, 65_536));
         byte[] vbuf = new byte[256];
         ByteBuffer vints = ByteBuffer.wrap(vbuf);
         var vintView = vints.asIntBuffer();
@@ -427,8 +474,8 @@ public final class IdWorldWarmSnapshot {
             if (v < 0 && (-1 - v < 0 || -1 - v >= vc)) throw new IOException("Invalid varied noise index: " + v);
         }
         int oc = in.readInt();
-        if (oc < 0) throw new IOException("Negative overflow noise count");
-        var overflow = new ArrayList<IdWorld.NoiseEntry>(oc);
+        if (oc < 0 || oc > MAX_NODE_COUNT) throw new IOException("Invalid overflow noise count: " + oc);
+        var overflow = new ArrayList<IdWorld.NoiseEntry>(Math.min(oc, 65_536));
         if (oc > 0) {
             byte[] nbuf = new byte[256];
             ByteBuffer nhdr = ByteBuffer.wrap(nbuf, 0, 13);
@@ -453,8 +500,8 @@ public final class IdWorldWarmSnapshot {
 
     private static IdWorld.WarmData readWorldData(DataInputStream in) throws IOException {
         int nc = in.readInt();
-        if (nc < 0) throw new IOException("Negative warm noise count");
-        var noise = new ArrayList<IdWorld.NoiseEntry>(nc);
+        if (nc < 0 || nc > MAX_NODE_COUNT) throw new IOException("Invalid warm noise count: " + nc);
+        var noise = new ArrayList<IdWorld.NoiseEntry>(Math.min(nc, 65_536));
         byte[] nbuf = new byte[256];
         ByteBuffer nhdr = ByteBuffer.wrap(nbuf, 0, 13);
         var nintView = ByteBuffer.wrap(nbuf, 0, 256).asIntBuffer();
@@ -485,8 +532,8 @@ public final class IdWorldWarmSnapshot {
 
     private static List<IdWorld.NodeEntry> readNodes(DataInputStream in) throws IOException {
         int count = in.readInt();
-        if (count < 0) throw new IOException("Negative warm node count");
-        var list = new ArrayList<IdWorld.NodeEntry>(count);
+        if (count < 0 || count > MAX_NODE_COUNT) throw new IOException("Invalid warm node count: " + count);
+        var list = new ArrayList<IdWorld.NodeEntry>(Math.min(count, 65_536));
         byte[] hdr = new byte[17];
         ByteBuffer hb = ByteBuffer.wrap(hdr);
         byte[] scratch = new byte[16384];
@@ -497,7 +544,9 @@ public final class IdWorldWarmSnapshot {
             int lvl = hb.get() & 255;
             int x = hb.getInt(), y = hb.getInt(), z = hb.getInt();
             int len = hb.getInt();
-            if (len < 8 || len > 1024 * 1024) throw new IOException("Invalid warm node byte length");
+            if (len < IdNode.MIN_ENCODED_BYTES || len > IdNode.MAX_ENCODED_BYTES + 64) {
+                throw new IOException("Invalid warm node byte length: " + len);
+            }
             if (len > scratch.length) {
                 scratch = new byte[len];
                 sb = ByteBuffer.wrap(scratch);
@@ -528,8 +577,8 @@ public final class IdWorldWarmSnapshot {
 
     private static List<IdWorld.ColdEntry> readColdNodes(DataInputStream in) throws IOException {
         int count = in.readInt();
-        if (count < 0) throw new IOException("Negative warm cold-node count");
-        var list = new ArrayList<IdWorld.ColdEntry>(count);
+        if (count < 0 || count > MAX_NODE_COUNT) throw new IOException("Invalid warm cold-node count: " + count);
+        var list = new ArrayList<IdWorld.ColdEntry>(Math.min(count, 65_536));
         byte[] hdr = new byte[17];
         ByteBuffer hb = ByteBuffer.wrap(hdr);
         for (int i = 0; i < count; i++) {
@@ -538,7 +587,9 @@ public final class IdWorldWarmSnapshot {
             int lvl = hb.get() & 255;
             int x = hb.getInt(), y = hb.getInt(), z = hb.getInt();
             int len = hb.getInt();
-            if (len < 1 || len > 1024 * 1024) throw new IOException("Invalid warm cold-node byte length: " + len);
+            if (len < 1 || len > IdNode.MAX_ENCODED_BYTES + 64) {
+                throw new IOException("Invalid warm cold-node byte length: " + len);
+            }
             byte[] blob = new byte[len];
             in.readFully(blob);
             list.add(new IdWorld.ColdEntry(new LodNodeKey(lvl, x, y, z), blob));
@@ -577,8 +628,9 @@ public final class IdWorldWarmSnapshot {
 
     private static long[] readLongs(DataInputStream in) throws IOException {
         int len = in.readInt();
-        if (len < 0) throw new IOException("Negative warm table");
-        long[] arr = new long[len];
+        if (len < 0 || len > MAX_LONG_TABLE) throw new IOException("Invalid warm table length: " + len);
+        if (len == 0) return new long[0];
+        long[] arr = new long[Math.min(len, 65_536)];
         byte[] chunk = new byte[Math.min(len, 8192) * 8];
         ByteBuffer buf = ByteBuffer.wrap(chunk);
         var lview = buf.asLongBuffer();
@@ -586,6 +638,9 @@ public final class IdWorldWarmSnapshot {
         while (off < len) {
             int batch = Math.min(8192, len - off);
             in.readFully(chunk, 0, batch * 8);
+            if (off + batch > arr.length) {
+                arr = java.util.Arrays.copyOf(arr, Math.min(len, Math.max(off + batch, arr.length * 2)));
+            }
             lview.position(0).limit(batch);
             lview.get(arr, off, batch);
             off += batch;
@@ -611,8 +666,9 @@ public final class IdWorldWarmSnapshot {
 
     private static int[] readInts(DataInputStream in) throws IOException {
         int len = in.readInt();
-        if (len < 0) throw new IOException("Negative warm int table");
-        int[] arr = new int[len];
+        if (len < 0 || len > MAX_LONG_TABLE) throw new IOException("Invalid warm int table length: " + len);
+        if (len == 0) return new int[0];
+        int[] arr = new int[Math.min(len, 65_536)];
         byte[] chunk = new byte[Math.min(len, 16384) * 4];
         ByteBuffer buf = ByteBuffer.wrap(chunk);
         var iview = buf.asIntBuffer();
@@ -620,6 +676,9 @@ public final class IdWorldWarmSnapshot {
         while (off < len) {
             int batch = Math.min(16384, len - off);
             in.readFully(chunk, 0, batch * 4);
+            if (off + batch > arr.length) {
+                arr = java.util.Arrays.copyOf(arr, Math.min(len, Math.max(off + batch, arr.length * 2)));
+            }
             iview.position(0).limit(batch);
             iview.get(arr, off, batch);
             off += batch;

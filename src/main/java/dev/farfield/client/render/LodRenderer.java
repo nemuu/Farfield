@@ -236,7 +236,9 @@ public final class LodRenderer implements AutoCloseable {
     private SceneSet<LodNodeKey> residentKeys = SceneSet.empty();
     private SceneSet<LodNodeKey> uploadReadyKeys = SceneSet.empty();
     private final SceneInputService sceneInputs = new SceneInputService();
-    private final RefinementService refinementService = new RefinementService();
+    public static boolean ownerOnlyL0() { return GpuHierarchy.OWNER_ONLY_L0; }
+
+    private final RefinementService refinementService = new RefinementService(GpuHierarchy.OWNER_ONLY_L0);
     /**
      * Last recorded geometry cost and the cost/code submitted to refinement, per node. One table instead of
      * three keyed alike: one lookup per update, and one resize instead of three in the same frame.
@@ -272,7 +274,7 @@ public final class LodRenderer implements AutoCloseable {
     private dev.farfield.lod.selection.RefinementPlanner.Status refinementStatus=dev.farfield.lod.selection.RefinementPlanner.Status.EMPTY;
     private Set<LodNodeKey> refinementSubmittedReady=Set.of();
     private record GeometryCost(Object identity,long bytes) {}
-    private final CoverageResolver.ReadyFallbackCache cpuReadyCoverage = new CoverageResolver.ReadyFallbackCache();
+    private final CoverageResolver.ReadyFallbackCache cpuReadyCoverage = new CoverageResolver.ReadyFallbackCache(GpuHierarchy.OWNER_ONLY_L0);
     private SceneInputService.State preparedScene = SceneInputService.State.empty(-1);
     private LinkedHashMap<LodNodeKey,RenderTile> pendingSceneUploads = new LinkedHashMap<>();
     private final Set<LodNodeKey> materialDeferredUploads = new HashSet<>();
@@ -439,8 +441,10 @@ public final class LodRenderer implements AutoCloseable {
     private ByteBuffer uploadScratch(int bytes) {
         if(uploadScratch==null||uploadScratch.capacity()<bytes) {
             int cap=Math.max(65536,bytes);
-            if(cap<1<<30)cap=Math.max(cap,Integer.highestOneBit(bytes-1)<<1);
-            uploadScratch=uploadScratch==null?MemoryUtil.memAlloc(cap):MemoryUtil.memRealloc(uploadScratch,cap);
+            if(cap<(1<<30))cap=Math.max(cap,Integer.highestOneBit(Math.max(1,bytes)-1)<<1);
+            ByteBuffer next=uploadScratch==null?MemoryUtil.memAlloc(cap):MemoryUtil.memRealloc(uploadScratch,cap);
+            if(next==null)throw new OutOfMemoryError("FarField upload scratch: "+cap);
+            uploadScratch=next;
         }
         return uploadScratch.slice(0,bytes).order(ByteOrder.LITTLE_ENDIAN);
     }
@@ -3441,6 +3445,7 @@ public final class LodRenderer implements AutoCloseable {
         }
         if (frameStream != null) {
             frameStream.close();
+            frameStream = null;
         }
         gpuFramePayloads.clear();
         shadowPlans.clear();
@@ -3452,7 +3457,10 @@ public final class LodRenderer implements AutoCloseable {
         if (readinessStream != null && readinessStream.size() >= requiredBytes) return;
         int capacity = 4096;
         while (capacity < requiredBytes) capacity *= 2;
-        if (readinessStream != null) readinessStream.close();
+        if (readinessStream != null) {
+            readinessStream.close();
+            readinessStream = null;
+        }
         gpuFramePayloads.clear();
         shadowPlans.clear();
         readinessStream = new MappableRingBuffer(() -> "FarField native section readiness",
@@ -3565,14 +3573,16 @@ public final class LodRenderer implements AutoCloseable {
         GpuFramePayload previous=payloadImageState;
         if(payloadImageBytes<instanceBytes){
             long bytes=Math.max(4096,Long.highestOneBit(Math.max(1,instanceBytes-1))<<1);
-            payloadImage=MemoryUtil.nmemRealloc(payloadImage,bytes);
-            if(payloadImage==0)throw new OutOfMemoryError("FarField payload mirror");
+            long next=MemoryUtil.nmemRealloc(payloadImage,bytes);
+            if(next==0)throw new OutOfMemoryError("FarField payload mirror");
+            payloadImage=next;
             MemoryUtil.memSet(payloadImage+payloadImageBytes,0,bytes-payloadImageBytes);payloadImageBytes=bytes;
         }
         if(maskImageBytes<maskTexels*16L){
             long bytes=Math.max(4096,Long.highestOneBit(Math.max(1,maskTexels*16L-1))<<1);
-            maskImage=MemoryUtil.nmemRealloc(maskImage,bytes);
-            if(maskImage==0)throw new OutOfMemoryError("FarField mask mirror");
+            long next=MemoryUtil.nmemRealloc(maskImage,bytes);
+            if(next==0)throw new OutOfMemoryError("FarField mask mirror");
+            maskImage=next;
             MemoryUtil.memSet(maskImage+maskImageBytes,0,bytes-maskImageBytes);maskImageBytes=bytes;
         }
         BitSet changedParts=payloadParts,changedMasks=payloadMasks;changedParts.clear();changedMasks.clear();
@@ -4412,7 +4422,12 @@ public final class LodRenderer implements AutoCloseable {
         shadowPlans.clear();
         cachedSodiumReadiness = null;
         geometryAddressIndex.clear();indexedAddressParts=SceneList.empty();
-        payloadImageState=null; // The mirror is rewritten against the new, empty scene.
+        freePayloadImage();
+        if (uploadScratch != null) {
+            MemoryUtil.memFree(uploadScratch);
+            uploadScratch = null;
+        }
+        VulkanPassHooks.clear();
         translucentPlan = null;
         alphaOrder=new SparseDepthOrder();indexedAlphaLayout=List.of();sparseAlphaValid=false;legacyAlphaLayout=null;legacyAlphaCut=null;
         previousTransparencyView = null;

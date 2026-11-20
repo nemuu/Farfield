@@ -61,6 +61,9 @@ public final class SodiumBridge {
     private static final AtomicLong VERIFY_MISMATCHES=new AtomicLong(),VERIFY_READS=new AtomicLong();
     public static long readinessVerifyMismatches(){return VERIFY_MISMATCHES.get();}
     public static long readinessVerifyReads(){return VERIFY_READS.get();}
+    /** Clears all cached Sodium built-section bits on session/world reset. */
+    public static void clearBuilt(){synchronized(BUILT){BUILT.clear();}}
+
     private static long column(int chunkX,int chunkZ){return ((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ);}
     private static void setBuilt(int chunkX,int sectionY,int chunkZ,boolean built){
         int bit=sectionY+128;if(bit<0||bit>=256)return;

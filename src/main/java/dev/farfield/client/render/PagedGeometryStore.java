@@ -39,7 +39,7 @@ final class PagedGeometryStore implements AutoCloseable {
         void uploadMappings(){
             SceneList<GeometryPageTable.Page> now=table.pages();int bytes=Math.max(16,now.size()*16);
             if(mappings==null||mappings.size()<bytes){
-                if(mappings!=null)mappings.close();int capacity=4096;while(capacity<bytes)capacity*=2;
+                if(mappings!=null){mappings.close();mappings=null;}int capacity=4096;while(capacity<bytes)capacity*=2;
                 mappings=new MappableRingBuffer(()->"FarField geometry page mapping",GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_MAP_WRITE,capacity);uploaded.clear();
             }
             GpuBuffer current=mappings.currentBuffer();var before=uploaded.get(current);
@@ -111,7 +111,8 @@ final class PagedGeometryStore implements AutoCloseable {
             return null;
         }
         Bank bank=new Bank(bankBytes,capacity.slabBytes(),affinity);var range=bank.table.allocate(bytes);if(range==null)return null;
-        banks.add(bank);reservedBankBytes+=bankBytes;tokens.put(bank.token(),bank);liveBytes+=bytes;return new Allocation(bank,range);
+        GpuBuffer token=bank.token();
+        banks.add(bank);reservedBankBytes+=bankBytes;tokens.put(token,bank);liveBytes+=bytes;return new Allocation(bank,range);
     }
     void write(Allocation allocation,ByteBuffer data){
         int slabBytes=allocation.bank.slabBytes;

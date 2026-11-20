@@ -48,10 +48,15 @@ final class VulkanQuadIndexing implements AutoCloseable {
         if(bytes>128L*1024*1024)throw new IllegalArgumentException("Indexed commands exceed storage range");
         var result=commands.get(slot);
         if(result==null||result.size()<bytes) {
+            if(result!=null){commands.remove(slot);result.close();}
             var next=VulkanVisibility.NativeBuffer.create(device,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
-            if(result!=null)result.close();commands.put(slot,next);result=next;
+            commands.put(slot,next);result=next;
         }
         return result;
+    }
+    void remove(Object slot) {
+        var existing=commands.remove(slot);
+        if(existing!=null)existing.close();
     }
     void convert(VkCommandBuffer command,VulkanVisibility.NativeBuffer source,
                  VulkanVisibility.NativeBuffer target,int count,VulkanVisibility.NativeBuffer counts,int batches,MemoryStack stack) {
