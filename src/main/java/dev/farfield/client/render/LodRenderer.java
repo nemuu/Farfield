@@ -3813,7 +3813,7 @@ public final class LodRenderer implements AutoCloseable {
         if (frameStream != null && frameStream.size() >= requiredBytes) {
             return;
         }
-        int capacity = 4096;
+        int capacity = 1024 * 1024;
         while (capacity < requiredBytes) {
             capacity *= 2;
         }
@@ -3830,7 +3830,7 @@ public final class LodRenderer implements AutoCloseable {
 
     private void ensureReadinessStream(int requiredBytes) {
         if (readinessStream != null && readinessStream.size() >= requiredBytes) return;
-        int capacity = 4096;
+        int capacity = 256 * 1024;
         while (capacity < requiredBytes) capacity *= 2;
         if (readinessStream != null) {
             readinessStream.close();

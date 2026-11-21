@@ -76,6 +76,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
     }
 
     public static final PersistentKeySet EMPTY = new PersistentKeySet(null, Set.of(), 0);
+    private static final Object STEP_OWNER = new Object();
 
     private final Node root;
     private final Set<LodNodeKey> overflow;
@@ -306,48 +307,39 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
 
     public PersistentKeySet stepToward(PersistentKeySet target, int limit) {
         if (target == this) return this;
-        Node[] nextRoot = {this.root};
-        int[] nextSize = {this.size};
-        Object stepOwner = new Object();
-        boolean[] changedOut = new boolean[1];
-        int[] left = {limit};
-
-        boolean complete = diffLimitedNodes(target.root, this.root, 0, (pk, present) -> {
-            changedOut[0] = false;
-            if (present) {
-                nextRoot[0] = addNode(nextRoot[0], pk, mix64(pk), 0, stepOwner, changedOut);
-                if (changedOut[0]) nextSize[0]++;
-            } else {
-                nextRoot[0] = removeNode(nextRoot[0], pk, mix64(pk), 0, stepOwner, changedOut);
-                if (changedOut[0]) nextSize[0]--;
-            }
-            return --left[0] > 0;
-        });
+        int[] left = {Math.max(1, limit)};
+        int[] sizeDelta = {0};
+        Node nextRoot = stepMerge(target.root, this.root, 0, left, sizeDelta);
+        int nextSize = this.size + sizeDelta[0];
+        boolean complete = (nextRoot == target.root);
 
         Set<LodNodeKey> nextOverflow = this.overflow;
         if (complete && (!this.overflow.isEmpty() || !target.overflow.isEmpty())) {
             HashSet<LodNodeKey> mutOverflow = null;
             for (var key : this.overflow) {
                 if (!target.overflow.contains(key)) {
-                    if (mutOverflow == null) mutOverflow = new HashSet<>(nextOverflow);
-                    mutOverflow.remove(key);
-                    nextSize[0]--;
-                    if (--left[0] <= 0) {
+                    if (left[0] <= 0) {
                         complete = false;
                         break;
                     }
+                    if (mutOverflow == null) mutOverflow = new HashSet<>(nextOverflow);
+                    mutOverflow.remove(key);
+                    nextSize--;
+                    left[0]--;
                 }
             }
             if (complete) {
                 for (var key : target.overflow) {
-                    if (mutOverflow == null ? !nextOverflow.contains(key) : !mutOverflow.contains(key)) {
-                        if (mutOverflow == null) mutOverflow = new HashSet<>(nextOverflow);
-                        mutOverflow.add(key);
-                        nextSize[0]++;
-                        if (--left[0] <= 0) {
+                    boolean present = mutOverflow == null ? nextOverflow.contains(key) : mutOverflow.contains(key);
+                    if (!present) {
+                        if (left[0] <= 0) {
                             complete = false;
                             break;
                         }
+                        if (mutOverflow == null) mutOverflow = new HashSet<>(nextOverflow);
+                        mutOverflow.add(key);
+                        nextSize++;
+                        left[0]--;
                     }
                 }
             }
@@ -357,9 +349,203 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
         }
 
         if (complete) return target;
-        if (nextSize[0] == 0) return EMPTY;
+        if (nextSize == 0) return EMPTY;
         VarHandle.releaseFence();
-        return new PersistentKeySet(nextRoot[0], nextOverflow, nextSize[0]);
+        return new PersistentKeySet(nextRoot, nextOverflow, nextSize);
+    }
+
+    private static int countKeysUpTo(Node node, int cap) {
+        if (node == null) return 0;
+        if (node instanceof Leaf leaf) return leaf.len;
+        Branch branch = (Branch) node;
+        int sum = 0;
+        for (Node child : branch.children) {
+            sum += countKeysUpTo(child, cap - sum);
+            if (sum > cap) return sum;
+        }
+        return sum;
+    }
+
+    private static Branch promoteLeaf(Leaf leaf, int shift) {
+        Node branch = new Branch(STEP_OWNER, 0, EMPTY_NODES);
+        Object owner = new Object();
+        for (int i = 0; i < leaf.len; i++) {
+            long ek = leaf.keys[i];
+            branch = addFresh(branch, ek, mix64(ek), shift, owner);
+        }
+        return (Branch) branch;
+    }
+
+    private static Node stepMerge(Node target, Node cur, int shift, int[] left, int[] sizeDelta) {
+        if (target == cur || left[0] <= 0) return cur;
+        if (cur == null) {
+            int cnt = countKeysUpTo(target, left[0]);
+            if (cnt <= left[0]) {
+                left[0] -= cnt;
+                sizeDelta[0] += cnt;
+                return target;
+            }
+            if (target instanceof Leaf lt) {
+                int take = left[0];
+                left[0] = 0;
+                sizeDelta[0] += take;
+                return new Leaf(STEP_OWNER, take, Arrays.copyOf(lt.keys, Leaf.nextCap(take)));
+            }
+            Branch bt = (Branch) target;
+            int outMap = 0, outCount = 0;
+            Node[] tmp = new Node[bt.children.length];
+            int bits = bt.nodeMap;
+            int idx = 0;
+            boolean matchesTarget = true;
+            while (bits != 0 && left[0] > 0) {
+                int bit = Integer.lowestOneBit(bits);
+                bits ^= bit;
+                Node ca = bt.children[idx++];
+                Node merged = stepMerge(ca, null, shift + SHIFT_STEP, left, sizeDelta);
+                if (merged != null) {
+                    outMap |= bit;
+                    tmp[outCount++] = merged;
+                }
+                if (merged != ca) matchesTarget = false;
+            }
+            if (bits != 0) matchesTarget = false;
+            if (matchesTarget) return bt;
+            if (outCount == 0) return null;
+            if (outCount == 1 && tmp[0] instanceof Leaf) return tmp[0];
+            return new Branch(STEP_OWNER, outMap, Arrays.copyOf(tmp, outCount));
+        }
+        if (target == null) {
+            int cnt = countKeysUpTo(cur, left[0]);
+            if (cnt <= left[0]) {
+                left[0] -= cnt;
+                sizeDelta[0] -= cnt;
+                return null;
+            }
+            if (cur instanceof Leaf lc) {
+                int drop = left[0];
+                left[0] = 0;
+                sizeDelta[0] -= drop;
+                int keep = lc.len - drop;
+                long[] nks = new long[Leaf.nextCap(keep)];
+                System.arraycopy(lc.keys, drop, nks, 0, keep);
+                return new Leaf(STEP_OWNER, keep, nks);
+            }
+            Branch bc = (Branch) cur;
+            int outMap = 0, outCount = 0;
+            Node[] tmp = new Node[bc.children.length];
+            int bits = bc.nodeMap;
+            int idx = 0;
+            boolean matchesCur = true;
+            while (bits != 0) {
+                int bit = Integer.lowestOneBit(bits);
+                bits ^= bit;
+                Node cb = bc.children[idx++];
+                Node merged = left[0] > 0 ? stepMerge(null, cb, shift + SHIFT_STEP, left, sizeDelta) : cb;
+                if (merged != null) {
+                    outMap |= bit;
+                    tmp[outCount++] = merged;
+                }
+                if (merged != cb) matchesCur = false;
+            }
+            if (matchesCur) return bc;
+            if (outCount == 0) return null;
+            if (outCount == 1 && tmp[0] instanceof Leaf) return tmp[0];
+            return new Branch(STEP_OWNER, outMap, Arrays.copyOf(tmp, outCount));
+        }
+        if (target instanceof Leaf lt && cur instanceof Leaf lc) {
+            long[] ka = lt.keys, kb = lc.keys;
+            int la = lt.len, lb = lc.len;
+            long[] merged = new long[la + lb];
+            int i = 0, j = 0, mLen = 0;
+            boolean changed = false;
+            while (i < la && j < lb) {
+                long va = ka[i], vb = kb[j];
+                if (va == vb) {
+                    merged[mLen++] = va;
+                    i++;
+                    j++;
+                } else if (va < vb) {
+                    if (left[0] <= 0) break;
+                    merged[mLen++] = va;
+                    i++;
+                    left[0]--;
+                    sizeDelta[0]++;
+                    changed = true;
+                } else {
+                    if (left[0] <= 0) break;
+                    j++;
+                    left[0]--;
+                    sizeDelta[0]--;
+                    changed = true;
+                }
+            }
+            if (left[0] > 0) {
+                while (i < la && left[0] > 0) {
+                    merged[mLen++] = ka[i++];
+                    left[0]--;
+                    sizeDelta[0]++;
+                    changed = true;
+                }
+                while (j < lb && left[0] > 0) {
+                    j++;
+                    left[0]--;
+                    sizeDelta[0]--;
+                    changed = true;
+                }
+            }
+            if ((la - i) == (lb - j) && Arrays.equals(ka, i, la, kb, j, lb)) {
+                return lt;
+            }
+            while (j < lb) merged[mLen++] = kb[j++];
+            if (!changed) return lc;
+            if (mLen == 0) return null;
+            if (mLen <= MAX_LEAF || shift > MAX_SHIFT) {
+                return new Leaf(STEP_OWNER, mLen, Arrays.copyOf(merged, Leaf.nextCap(mLen)));
+            }
+            Node split = new Branch(STEP_OWNER, 0, EMPTY_NODES);
+            Object splitOwner = new Object();
+            for (int p = 0; p < mLen; p++) {
+                long ek = merged[p];
+                split = addFresh(split, ek, mix64(ek), shift, splitOwner);
+            }
+            return split;
+        }
+        if (target instanceof Branch bt && cur instanceof Branch bc) {
+            int union = bt.nodeMap | bc.nodeMap;
+            int outMap = 0, outCount = 0;
+            Node[] tmp = new Node[Integer.bitCount(union)];
+            int ia = 0, ib = 0;
+            boolean matchesTarget = true, matchesCur = true;
+            while (union != 0) {
+                int bit = Integer.lowestOneBit(union);
+                union ^= bit;
+                Node ca = (bt.nodeMap & bit) != 0 ? bt.children[ia++] : null;
+                Node cb = (bc.nodeMap & bit) != 0 ? bc.children[ib++] : null;
+                Node merged = (ca == cb || left[0] <= 0) ? cb : stepMerge(ca, cb, shift + SHIFT_STEP, left, sizeDelta);
+                if (merged != null) {
+                    outMap |= bit;
+                    tmp[outCount++] = merged;
+                    if (merged != ca) matchesTarget = false;
+                    if (merged != cb) matchesCur = false;
+                } else {
+                    if (ca != null) matchesTarget = false;
+                    if (cb != null) matchesCur = false;
+                }
+            }
+            if (matchesTarget) return bt;
+            if (matchesCur) return bc;
+            if (outCount == 0) return null;
+            if (outCount == 1 && tmp[0] instanceof Leaf) return tmp[0];
+            return new Branch(STEP_OWNER, outMap, Arrays.copyOf(tmp, outCount));
+        }
+        if (target instanceof Branch bt && cur instanceof Leaf lc) {
+            return stepMerge(bt, promoteLeaf(lc, shift), shift, left, sizeDelta);
+        }
+        Leaf lt = (Leaf) target;
+        Branch bc = (Branch) cur;
+        Branch targetBranch = promoteLeaf(lt, shift);
+        Node merged = stepMerge(targetBranch, bc, shift, left, sizeDelta);
+        return merged == targetBranch ? lt : merged;
     }
 
     public void forEachPacked(java.util.function.LongConsumer packedAction, Consumer<LodNodeKey> overflowAction) {

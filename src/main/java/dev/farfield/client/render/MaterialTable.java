@@ -29,6 +29,8 @@ final class MaterialTable implements AutoCloseable {
     private static final int FULL_BOUNDS_VALUE = (16 << 10) | (16 << 15);
     static final int MAX_EXTRA_TEXELS = 65536;
     private static final int ATLAS_SIZE = 2048, MAX_BAKED_FACES = 8192;
+    static final int ATLAS_COLS = 64, MAX_BAKE_BAND_ROWS = 16;
+    record BakeBand(int startFace, int endFace, int col, int row, int cols, int rows) {}
     private record StateFace(String state, int face) {}
     private record DescriptorKey(MaterialResolver.FaceMaterial face, int stateId) {}
     private final Map<StateFace, Integer> keys = new HashMap<>();
@@ -357,6 +359,74 @@ final class MaterialTable implements AutoCloseable {
         return packBakeTintTexel(baseArgb, tintArgb);
     }
 
+    static List<BakeBand> planBakeBands(int start, int end) {
+        if (start >= end) return List.of();
+        var bands = new ArrayList<BakeBand>();
+        int cur = start;
+        while (cur < end) {
+            int row = cur / ATLAS_COLS, col = cur % ATLAS_COLS;
+            if (col != 0) {
+                int next = Math.min(end, (row + 1) * ATLAS_COLS);
+                bands.add(new BakeBand(cur, next, col, row, next - cur, 1));
+                cur = next;
+            } else if (end - cur >= ATLAS_COLS) {
+                int fullRows = Math.min(MAX_BAKE_BAND_ROWS, (end - cur) / ATLAS_COLS);
+                int next = cur + fullRows * ATLAS_COLS;
+                bands.add(new BakeBand(cur, next, 0, row, ATLAS_COLS, fullRows));
+                cur = next;
+            } else {
+                bands.add(new BakeBand(cur, end, 0, row, end - cur, 1));
+                cur = end;
+            }
+        }
+        return bands;
+    }
+
+    static int packBakeBand(List<ProjectedMipmaps.Level[]> mips, List<ProjectedModel.Face> faces,
+                            BakeBand band, int mip, ByteBuffer out) {
+        int size = 16 >> mip;
+        int bandW = band.cols() * size * 2;
+        int bandH = band.rows() * size;
+        int totalBytes = bandW * bandH * 4;
+        out.clear();
+        for (int i = band.startFace(); i < band.endFace(); i++) {
+            int rel = i - band.startFace();
+            int lr = band.rows() == 1 ? 0 : rel / ATLAS_COLS;
+            int lc = band.rows() == 1 ? rel : rel % ATLAS_COLS;
+            var levels = mips.get(i);
+            if (levels == null) {
+                levels = ProjectedMipmaps.create(faces.get(i).base(), faces.get(i).tint());
+                mips.set(i, levels);
+            }
+            var level = levels[mip];
+            int[] base = level.base(), tint = level.tint();
+            int dstX0 = lc * size * 2, dstY0 = lr * size;
+            for (int y = 0; y < size; y++) {
+                int rowByteOff = ((dstY0 + y) * bandW + dstX0) * 4;
+                int srcRow = y * size;
+                for (int x = 0; x < size; x++) {
+                    int color = base[srcRow + x];
+                    int off = rowByteOff + x * 4;
+                    out.put(off, (byte) (color >>> 16));
+                    out.put(off + 1, (byte) (color >>> 8));
+                    out.put(off + 2, (byte) color);
+                    out.put(off + 3, (byte) (color >>> 24));
+                }
+                for (int x = 0; x < size; x++) {
+                    int idx = srcRow + x;
+                    int color = packBakeTintTexel(base[idx], tint[idx]);
+                    int off = rowByteOff + (size + x) * 4;
+                    out.put(off, (byte) (color >>> 16));
+                    out.put(off + 1, (byte) (color >>> 8));
+                    out.put(off + 2, (byte) color);
+                    out.put(off + 3, (byte) (color >>> 24));
+                }
+            }
+        }
+        out.position(0).limit(totalBytes);
+        return totalBytes;
+    }
+
     private void uploadBakes() {
         var device=RenderSystem.getDevice();
         if(atlas==null) {
@@ -365,22 +435,19 @@ final class MaterialTable implements AutoCloseable {
             atlasView=device.createTextureView(atlas);
         }
         if(uploadedBakes==baked.size())return;
-        ByteBuffer data=MemoryUtil.memAlloc(32*16*4);
+        List<BakeBand> bands=planBakeBands(uploadedBakes,baked.size());
+        int maxBandBytes=0;
+        for(var band:bands)maxBandBytes=Math.max(maxBandBytes,band.cols()*32*band.rows()*16*4);
+        ByteBuffer data=MemoryUtil.memAlloc(maxBandBytes);
         try {
-            for(int i=uploadedBakes;i<baked.size();i++) {
-                var levels=bakedMips.get(i);
-                if(levels==null)levels=ProjectedMipmaps.create(baked.get(i).base(),baked.get(i).tint());
-                for(int mip=0;mip<levels.length;mip++) {
-                    var level=levels[mip];int size=level.size();data.clear();
-                    for(int y=0;y<size;y++)for(int x=0;x<size*2;x++) {
-                        int idx=(x<size?x:x-size)+y*size;
-                        int color=x<size?level.base()[idx]:packBakeTintTexel(level.base()[idx],level.tint()[idx]);
-                        data.put((byte)(color>>>16)).put((byte)(color>>>8)).put((byte)color).put((byte)(color>>>24));
-                    }
-                    data.flip();
-                    device.createCommandEncoder().writeToTexture(atlas,data,mip,0,(i%64)*size*2,(i/64)*size,size*2,size);
+            var encoder=device.createCommandEncoder();
+            for(var band:bands) {
+                for(int mip=0;mip<ProjectedMipmaps.LEVELS;mip++) {
+                    int size=16>>mip;
+                    packBakeBand(bakedMips,baked,band,mip,data);
+                    encoder.writeToTexture(atlas,data,mip,0,band.col()*size*2,band.row()*size,band.cols()*size*2,band.rows()*size);
                 }
-                bakedMips.set(i,null);
+                for(int i=band.startFace();i<band.endFace();i++)bakedMips.set(i,null);
             }
             uploadedBakes=baked.size();
         } finally {MemoryUtil.memFree(data);}

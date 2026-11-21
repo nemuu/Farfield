@@ -81,7 +81,7 @@ final class GpuHierarchy {
      */
     static final class Persistent {
         static final int NODE_ID_BITS = 21, MAX_NODES = 1 << NODE_ID_BITS, MAX_PARTS = 8_388_608;
-        private static final int INITIAL_SLOTS = 64;
+        private static final int INITIAL_SLOTS = 4096;
         private static final int META_OCCUPIED = 1;
         private static final int META_READY = 1 << 1;
         private static final int META_ON_DISK = 1 << 2;
@@ -101,7 +101,7 @@ final class GpuHierarchy {
             return Integer.compare(LodNodeKey.unpackZ(a), LodNodeKey.unpackZ(b));
         };
 
-        private final Long2IntOpenHashMap idByPacked = new Long2IntOpenHashMap(1024);
+        private final Long2IntOpenHashMap idByPacked = new Long2IntOpenHashMap(16384);
         private Object2IntOpenHashMap<LodNodeKey> idByUnpacked;
 
         private byte[] slotMeta = new byte[INITIAL_SLOTS];
@@ -129,11 +129,11 @@ final class GpuHierarchy {
         private final TreeMap<Integer, Integer> freeParts = new TreeMap<>();
         private final it.unimi.dsi.fastutil.ints.IntOpenHashSet[] freePartsByBucket = new it.unimi.dsi.fastutil.ints.IntOpenHashSet[24];
         private int freePartBucketMask;
-        private int[] parts = new int[64];
+        private int[] parts = new int[4096];
         private int partSpan;
 
         private Set<LodNodeKey> ready = SceneSet.empty();
-        private final LongOpenHashSet readyPacked = new LongOpenHashSet();
+        private final LongOpenHashSet readyPacked = new LongOpenHashSet(4096);
         private Set<LodNodeKey> readyOverflow;
         private PersistentEmptyMap emptyReady = PersistentEmptyMap.EMPTY;
         private PersistentKeySet known = PersistentKeySet.EMPTY;
@@ -148,14 +148,14 @@ final class GpuHierarchy {
         private long historySequence;
 
         // Single-owner scratch tables cleared after each apply() to eliminate per-frame hash map churn.
-        private final LongOpenHashSet scratchChangedPacked = new LongOpenHashSet(256);
+        private final LongOpenHashSet scratchChangedPacked = new LongOpenHashSet(1024);
         private final LongOpenHashSet scratchFlagUpdatedPacked = new LongOpenHashSet(256);
-        private final LongOpenHashSet scratchAffectedPacked = new LongOpenHashSet(256);
-        private final Long2IntOpenHashMap scratchRefsPacked = new Long2IntOpenHashMap(256);
-        private final Long2IntOpenHashMap scratchCoveragePacked = new Long2IntOpenHashMap(256);
+        private final LongOpenHashSet scratchAffectedPacked = new LongOpenHashSet(4096);
+        private final Long2IntOpenHashMap scratchRefsPacked = new Long2IntOpenHashMap(4096);
+        private final Long2IntOpenHashMap scratchCoveragePacked = new Long2IntOpenHashMap(2048);
         private final LongArrayList scratchCovAddedPacked = new LongArrayList(256);
         private final LongArrayList scratchCovRemovedPacked = new LongArrayList(256);
-        private final LongArrayList scratchToCreatePacked = new LongArrayList(256);
+        private final LongArrayList scratchToCreatePacked = new LongArrayList(1024);
         private Set<LodNodeKey> scratchChangedOverflow;
         private Set<LodNodeKey> scratchFlagUpdatedOverflow;
         private Set<LodNodeKey> scratchAffectedOverflow;
@@ -271,10 +271,15 @@ final class GpuHierarchy {
                         (pk, present) -> { if (!ignoredNonOwnerL0Packed(pk)) scratchChangedPacked.add(pk); },
                         (key, present) -> { if (!ignoredNonOwnerL0(key)) markChangedOverflow(key); });
             }
-            Map<LodNodeKey, List<Integer>> partChanges = new Object2ObjectOpenHashMap<>();
-            owners.changesFrom(sceneOwners, (key, value) -> {
-                if (!ignoredNonOwnerL0(key)) partChanges.put(key, value == null ? List.of() : value);
-            });
+            Map<LodNodeKey, List<Integer>> partChanges;
+            if (owners == sceneOwners) {
+                partChanges = Map.of();
+            } else {
+                partChanges = new Object2ObjectOpenHashMap<>();
+                owners.changesFrom(sceneOwners, (key, value) -> {
+                    if (!ignoredNonOwnerL0(key)) partChanges.put(key, value == null ? List.of() : value);
+                });
+            }
             var result = apply(resident, empty, diskSet, partChanges);
             sceneOwners = owners;
             return result;

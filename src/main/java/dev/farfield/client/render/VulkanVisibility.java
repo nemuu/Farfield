@@ -117,15 +117,24 @@ final class VulkanVisibility implements AutoCloseable {
     private NativeBuffer pendingOldNodes,pendingOldCandidates,pendingOldParts,pendingOldRoots;
     private int pendingS1,pendingS2,pendingS3,pendingSpanCount,pendingTotalWords;
     private void invalidateSharedTables(){
-        image.invalidate();gpuTableFull=true;gpuTableVersion=-1;
+        image.invalidate();gpuTableFull=true;gpuTableVersion=-1;adaptiveKnownStep=-1;
         gpuDirtyNodes.clear();gpuDirtyCandidates.clear();gpuDirtyParts.clear();gpuDirtyRoots.clear();
     }
     /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
-    private static int knownStep(){return Integer.getInteger("farfield.knownStep",dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?1024:(dev.farfield.PipelineOptions.enabledByDefault("farfield.server.localFastStream")?4096:512));}
-    /** A larger disk-membership gap is a catch-up (join, teleport, cache reopen) and is applied at once. */
+    private static int knownStep(){return Integer.getInteger("farfield.knownStep",dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?512:(dev.farfield.PipelineOptions.enabledByDefault("farfield.server.localFastStream")?4096:512));}
+    /** A larger disk-membership gap is a catch-up (join, teleport, cache reopen) and steps at up to 2x adaptive cap. */
     private static final int KNOWN_CATCH_UP=8192;
     private boolean knownLagging;
+    private int adaptiveKnownStep=-1;
     private long knownStepFrames;
+    static int nextAdaptiveKnownStep(int currentStep,int baseStep,long topologyNanos,boolean lagging){
+        if(baseStep<=0)return 0;
+        int cur=(currentStep<=0||currentStep>baseStep)?baseStep:currentStep;
+        if(!lagging)return cur;
+        if(topologyNanos>2_500_000L)return Math.max(128,cur/2);
+        if(topologyNanos<1_000_000L&&cur<baseStep)return Math.min(baseStep,cur+Math.max(64,cur/2));
+        return cur;
+    }
     /** Diagnostic: hierarchy updates over 5 ms and the node records they rewrote. */
     private long topologyUpdateMaxNanos,topologySlowUpdates,topologySlowNodes,topologySlowMaxNodes;
     private long drawFeedbackTotal,firstStageQuads,finalStageQuads,lateStageQuads,lateStages;
@@ -369,17 +378,21 @@ final class VulkanVisibility implements AutoCloseable {
             if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; invalidateSharedTables(); }
             long topologyStarted=System.nanoTime();
             var knownTarget=PersistentKeySet.copyOf(known);var knownStep=knownTarget;
-            // An index batch or window crossing changes thousands of disk keys at once, and the table update costs
-            // ~10 us per changed node. Disk-only flags may lag a few frames; ready membership never does.
-            int stepLimit=knownStep();
-            // Spread only the trickle of a moving scene (index batches, window crossings). A join or teleport
-            // catches up thousands of keys per tick, and the GPU requests nothing it has not learned yet.
-            if(!firstTopology&&stepLimit>0&&Math.abs(knownTarget.size()-topology.known().size())<=KNOWN_CATCH_UP)
-                knownStep=topology.known().stepToward(knownTarget,stepLimit);
+            // Adaptive budgeted stepping keeps disk-only known-key catch-up under ~2.5 ms/frame while ready geometry stays immediate.
+            int baseStep=knownStep();
+            if(baseStep>0){
+                if(adaptiveKnownStep<=0||adaptiveKnownStep>baseStep)adaptiveKnownStep=baseStep;
+                int gap=Math.abs(knownTarget.size()-topology.known().size());
+                int limit=(firstTopology||gap>KNOWN_CATCH_UP)?Math.min(adaptiveKnownStep*2,baseStep*2):adaptiveKnownStep;
+                if(knownTarget!=topology.known()){
+                    knownStep=topology.known().stepToward(knownTarget,limit);
+                }
+            }
             knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
             var changes=topology.update(SceneSet.copyOf(ready),emptyReady,knownStep,owners);
             cachedEmpty=emptyReady;
             long topologyNanos=System.nanoTime()-topologyStarted;topologyUpdateMaxNanos=Math.max(topologyUpdateMaxNanos,topologyNanos);
+            if(baseStep>0)adaptiveKnownStep=nextAdaptiveKnownStep(adaptiveKnownStep,baseStep,topologyNanos,knownLagging);
             if(topologyNanos>=5_000_000L){topologySlowUpdates++;topologySlowNodes+=changes.nodes().cardinality();
                 topologySlowMaxNodes=Math.max(topologySlowMaxNodes,changes.nodes().cardinality());}
             if(cachedTerminalEmpty!=terminalEmpty){topology.terminalEmpty(terminalEmpty,changes);cachedTerminalEmpty=terminalEmpty;}
@@ -1324,11 +1337,11 @@ final class VulkanVisibility implements AutoCloseable {
     private boolean uploadSharedTables(Slot slot) {
         if(pendingTableCopy)flushPendingTableUploadStandalone();
         int nextNodeCap=gpuNodes!=null&&gpuNodeCapacity>=image.nodeSpan?gpuNodeCapacity
-                :Math.max(64,Integer.highestOneBit(Math.max(1,image.nodeSpan-1))<<1);
+                :Math.max(4096,Integer.highestOneBit(Math.max(1,image.nodeSpan-1))<<1);
         int nextCandCap=gpuCandidates!=null&&gpuCandidateCapacity>=image.candidateCount?gpuCandidateCapacity
-                :Math.max(64,Integer.highestOneBit(Math.max(1,image.candidateCount-1))<<1);
+                :Math.max(4096,Integer.highestOneBit(Math.max(1,image.candidateCount-1))<<1);
         int nextPartCap=gpuParts!=null&&gpuPartCapacity>=image.partSpan?gpuPartCapacity
-                :Math.max(64,Integer.highestOneBit(Math.max(1,image.partSpan-1))<<1);
+                :Math.max(4096,Integer.highestOneBit(Math.max(1,image.partSpan-1))<<1);
         int nextRootCap=gpuRoots!=null&&gpuRootCapacity>=image.rootCount?gpuRootCapacity
                 :Math.max(64,Integer.highestOneBit(Math.max(1,image.rootCount-1))<<1);
         if((long)nextCandCap*32L>128L*1024*1024||(long)nextNodeCap*64L>128L*1024*1024
@@ -1422,8 +1435,8 @@ final class VulkanVisibility implements AutoCloseable {
         }
         void ensure(int count,int nodeCount,int batches) {
             if(fence!=null) throw new IllegalStateException("Cannot update an in-flight GPU table slot");
-            int nextNodeCap=Math.max(64,Integer.highestOneBit(Math.max(1,nodeCount-1))<<1);
-            int nextPartCap=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1);
+            int nextNodeCap=Math.max(4096,Integer.highestOneBit(Math.max(1,nodeCount-1))<<1);
+            int nextPartCap=Math.max(4096,Integer.highestOneBit(Math.max(1,count-1))<<1);
             int nextBatchCap=Math.max(16,Integer.highestOneBit(Math.max(1,batches-1))<<1);
             if(nextPartCap*32L>128L*1024*1024 || nextNodeCap*64L>128L*1024*1024)
                 throw new IllegalArgumentException("GPU table exceeds portable storage-buffer range");
