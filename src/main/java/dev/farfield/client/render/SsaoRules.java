@@ -2,18 +2,18 @@ package dev.farfield.client.render;
 
 /** Bounded SSAO sizing and contact sampling parameters, independent of a GPU. */
 final class SsaoRules {
-    static final int MAX_PIXELS = 2_097_152, SAMPLES = 12;
+    static final int HEADER_RECORDS = 5, MAX_PIXELS = 1_048_576, SAMPLES = 12;
     // Distant LOD geometry begins beyond native render distance, so scale contact radius smoothly with distance.
     static final float MIN_RADIUS = 2.0f, MAX_RADIUS = 24.0f, DISTANCE_SCALE = 0.018f, BIAS_SCALE = .025f;
     record Plan(int width, int height, int downsample) {
-        long bytesPerBuffer() { return ((long) width * height + 1) * 16; }
+        long bytesPerBuffer() { return ((long) width * height + HEADER_RECORDS) * 16; }
     }
     private SsaoRules() {}
 
     static Plan plan(int width, int height, long maxRecords) {
-        if (width < 1 || height < 1 || width > 32768 || height > 32768 || maxRecords < 2)
+        if (width < 1 || height < 1 || width > 32768 || height > 32768 || maxRecords < HEADER_RECORDS + 1)
             throw new IllegalArgumentException("Unsupported SSAO surface or texel-buffer limit");
-        long pixels = Math.min(MAX_PIXELS, maxRecords - 1);
+        long pixels = Math.min(MAX_PIXELS, maxRecords - HEADER_RECORDS);
         int scale = 1;
         while ((long) ceilDiv(width, scale) * ceilDiv(height, scale) > pixels) scale *= 2;
         return new Plan(ceilDiv(width, scale), ceilDiv(height, scale), scale);

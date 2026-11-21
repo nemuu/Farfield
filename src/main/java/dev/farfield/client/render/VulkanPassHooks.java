@@ -66,4 +66,14 @@ public final class VulkanPassHooks {
         if (original.depthAttachment() != null) builder.withDepthAttachment(original.depthAttachment().textureView());
         return builder.withRenderArea(original.renderArea()).build();
     }
+
+    /** Retain color attachments and viewport without binding depth so depth can be sampled in a fullscreen pass. */
+    public static RenderPassDescriptor colorOnly(RenderPassDescriptor original, String label) {
+        var builder = RenderPassDescriptor.builder(() -> label);
+        for (var attachment : original.colorAttachments()) {
+            if (attachment == null) builder.withUnusedColorAttachment();
+            else builder.withColorAttachment(attachment.textureView());
+        }
+        return builder.withRenderArea(original.renderArea()).build();
+    }
 }

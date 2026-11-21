@@ -20,7 +20,8 @@ final class VulkanGpuTimings implements AutoCloseable {
     enum Stage {
         INITIAL_HIZ("initialHiZ"), INITIAL_TRAVERSAL("initialTraversal"), PRE_DEPTH("preDepth"),
         FINAL_HIZ("finalHiZ"), FINAL_TRAVERSAL("finalTraversal"),
-        SSAO_SAMPLE("ssaoSample"), SSAO_FILTER("ssaoFilter"), OPAQUE("opaque"),
+        SSAO_NATIVE_COPY("ssaoNativeCopy"), SSAO_SAMPLE("ssaoSample"), SSAO_FILTER("ssaoFilter"),
+        OPAQUE("opaque"), SSAO_COMPOSITE("ssaoComposite"),
         CLASSIC_TRANSLUCENCY("classicTranslucency"), OIT_DEPTH_BOUNDS("oitDepthBounds"),
         OIT_TRANSMITTANCE("oitTransmittance"), OIT_ACCUMULATION("oitAccumulation"),
         TRANSLUCENT_SORT("translucentSort"), ORDERED_GATHER("orderedGather"),
@@ -114,6 +115,19 @@ final class VulkanGpuTimings implements AutoCloseable {
             if (!failure.isEmpty()) return;
             vkResetQueryPool(device.vkDevice(), handle, stage.end(), 1);
             vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, handle, stage.end());
+            used |= 1L << stage.ordinal();
+        }
+
+        void beginTransfer(VkCommandBuffer command, Stage stage) {
+            if (!failure.isEmpty()) return;
+            vkResetQueryPool(device.vkDevice(), handle, stage.start(), 1);
+            vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TRANSFER_BIT, handle, stage.start());
+        }
+
+        void endTransfer(VkCommandBuffer command, Stage stage) {
+            if (!failure.isEmpty()) return;
+            vkResetQueryPool(device.vkDevice(), handle, stage.end(), 1);
+            vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TRANSFER_BIT, handle, stage.end());
             used |= 1L << stage.ordinal();
         }
 

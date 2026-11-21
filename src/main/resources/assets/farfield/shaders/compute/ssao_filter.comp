@@ -17,8 +17,14 @@ vec3 octDecode(uint packed) {
 void main() {
     ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(xy,p.size.xy))) return;
-    uint index=1u+uint(xy.y*p.size.x+xy.x);
-    if(index==1u)filteredAo[0]=uvec4(p.size.xy,1,int(p.options.y));
+    uint index=5u+uint(xy.y*p.size.x+xy.x);
+    if(index==5u) {
+        filteredAo[0]=uvec4(p.size.xy,1,int(p.options.y));
+        filteredAo[1]=rawAo[1];
+        filteredAo[2]=rawAo[2];
+        filteredAo[3]=rawAo[3];
+        filteredAo[4]=rawAo[4];
+    }
     uvec4 center=rawAo[index];
     if(center.y==0u) { filteredAo[index]=uvec4(floatBitsToUint(1.0),0,0,0); return; }
     float viewDepth=uintBitsToFloat(center.z);
@@ -28,7 +34,7 @@ void main() {
     for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) {
         ivec2 q=xy+ivec2(x,y);
         if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,p.size.xy)))continue;
-        uvec4 neighbour=rawAo[1+q.y*p.size.x+q.x];
+        uvec4 neighbour=rawAo[5+q.y*p.size.x+q.x];
         if(neighbour.y==0u)continue;
         float depthWeight=exp(-abs(uintBitsToFloat(neighbour.z)-viewDepth)/max(worldRadius*.2,.05));
         // Integer exponent: three squarings avoid a general-purpose power.

@@ -3,12 +3,14 @@ layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0) uniform sampler2D SceneDepth;
 layout(std430,set=0,binding=1) buffer RawAo { uvec4 rawAo[]; };
 layout(std140,set=0,binding=3) uniform Projection { mat4 projection; };
+layout(set=0,binding=4) uniform sampler2D NativeDepth;
 layout(push_constant) uniform Params {
     ivec4 size; // AO width/height, depth width/height
     vec4 radius; // minimum, maximum, distance multiplier, bias fraction
-    vec4 options; // strength, integer downsample factor, reserved
+    vec4 options; // strength, integer downsample factor, hasNativeDepth, reserved
     ivec4 unused;
 } p;
+shared mat4 sInvProjection;
 
 vec3 position(ivec2 pixel,float depth,mat4 inverseProjection) {
     vec2 uv=(vec2(pixel)+.5)/vec2(p.size.zw);
@@ -27,15 +29,26 @@ vec2 octEncode(vec3 n) {
     return n.xy;
 }
 void main() {
+    if(gl_LocalInvocationIndex==0u) sInvProjection=inverse(projection);
+    barrier();
     ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(xy,p.size.xy))) return;
-    uint index=1u+uint(xy.y*p.size.x+xy.x);
+    uint index=5u+uint(xy.y*p.size.x+xy.x);
     int scale=int(p.options.y);
-    if(index==1u)rawAo[0]=uvec4(p.size.xy,1,scale);
+    if(index==5u) {
+        rawAo[0]=uvec4(p.size.xy,1,scale);
+        rawAo[1]=floatBitsToUint(sInvProjection[0]);
+        rawAo[2]=floatBitsToUint(sInvProjection[1]);
+        rawAo[3]=floatBitsToUint(sInvProjection[2]);
+        rawAo[4]=floatBitsToUint(sInvProjection[3]);
+    }
     ivec2 centerPixel=min(xy*scale+scale/2,p.size.zw-1);
     float centerDepth=depthAt(centerPixel);
-    if(centerDepth<=0.0) { rawAo[index]=uvec4(floatBitsToUint(0.0),0,0,0); return; }
-    mat4 inv=inverse(projection);
+    if(centerDepth<=0.0 || (p.options.z>0.5 && centerDepth<=texelFetch(NativeDepth,centerPixel,0).r)) {
+        rawAo[index]=uvec4(floatBitsToUint(0.0),0,0,0);
+        return;
+    }
+    mat4 inv=sInvProjection;
     vec3 center=position(centerPixel,centerDepth,inv);
     float distanceToEye=-center.z;
     if(distanceToEye<=0.0 || any(isnan(center)) || any(isinf(center))) {

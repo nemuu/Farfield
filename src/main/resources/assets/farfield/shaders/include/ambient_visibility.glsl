@@ -17,7 +17,7 @@ float ambientVisibility() {
     for (int i = 0; i < taps; i++) {
         ivec2 corner = ivec2(i & 1, i >> 1);
         ivec2 q = clamp(base + corner, ivec2(0), size - 1);
-        uvec4 value = texelFetch(LodAo, 1 + q.y * size.x + q.x);
+        uvec4 value = texelFetch(LodAo, 5 + q.y * size.x + q.x);
         float depth = uintBitsToFloat(value.y);
         // z/w in the header retain the enabled flag and downsample factor;
         // border tiles may have their center clamped to the last depth pixel.

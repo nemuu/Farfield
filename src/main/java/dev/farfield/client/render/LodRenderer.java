@@ -118,8 +118,13 @@ public final class LodRenderer implements AutoCloseable {
             .addAttribute("TransitionInfo", GpuFormat.R32_UINT)
             .addAttribute("FaceCounts", GpuFormat.RGB32_UINT).build();
     static final int TRANSITION_BYTES = 16;
+    private static final boolean LEGACY_INLINE_SSAO = Boolean.getBoolean("farfield.legacyInlineSsao");
     private static final BindGroupLayout AO_LAYOUT = BindGroupLayout.builder()
             .withUniform("LodAo", UniformType.TEXEL_BUFFER, GpuFormat.RGBA32_UINT).build();
+    private static final BindGroupLayout SSAO_COMPOSITE_LAYOUT = BindGroupLayout.builder()
+            .withUniform("LodAo", UniformType.TEXEL_BUFFER, GpuFormat.RGBA32_UINT)
+            .withUniform("SceneDepth", UniformType.COMBINED_IMAGE_SAMPLER)
+            .withUniform("NativeDepth", UniformType.COMBINED_IMAGE_SAMPLER).build();
     private static final BindGroupLayout DISTANT_FRAME_LAYOUT = BindGroupLayout.builder()
             .withUniform("DistantFrame", UniformType.UNIFORM_BUFFER).build();
     private static final boolean UNIFORM_CAMERA=!"false".equalsIgnoreCase(System.getProperty("farfield.uniformCamera"));
@@ -157,6 +162,18 @@ public final class LodRenderer implements AutoCloseable {
     private static final RenderPipeline INDEXED_SOLID_OPAQUE = pipeline(GeometryMode.COMPACT, SurfacePass.OPAQUE, true, false, true);
     private static final RenderPipeline INDEXED_SOLID_OPAQUE_NO_SSAO = pipeline(GeometryMode.COMPACT, SurfacePass.OPAQUE, true, true, true);
     private static final RenderPipeline INDEXED_SOLID_PRE_DEPTH = pipeline(GeometryMode.COMPACT, SurfacePass.PRE_DEPTH, true, true, true);
+    private static final RenderPipeline SSAO_COMPOSITE_PIPELINE = RenderPipeline.builder()
+            .withLocation(id("pipeline/lod_ssao_composite"))
+            .withVertexShader(id("core/lod_ssao_composite"))
+            .withFragmentShader(id("core/lod_ssao_composite"))
+            .withBindGroupLayout(BindGroupLayouts.DYNAMIC_TRANSFORMS)
+            .withBindGroupLayout(BindGroupLayouts.FOG)
+            .withBindGroupLayout(SSAO_COMPOSITE_LAYOUT)
+            .withColorTargetState(new ColorTargetState(java.util.Optional.of(BlendFunction.ENTITY_OUTLINE_BLIT),
+                    GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_COLOR))
+            .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+            .withCull(false)
+            .build();
 
     private static RenderPipeline[] pipelines(GeometryMode mode) {
         return pipelines(mode,false);
@@ -537,6 +554,7 @@ public final class LodRenderer implements AutoCloseable {
         event.registerPipeline(INDEXED_SOLID_OPAQUE);
         event.registerPipeline(INDEXED_SOLID_OPAQUE_NO_SSAO);
         event.registerPipeline(INDEXED_SOLID_PRE_DEPTH);
+        event.registerPipeline(SSAO_COMPOSITE_PIPELINE);
     }
 
     /** Register once on NeoForge.EVENT_BUS. */
@@ -2303,85 +2321,169 @@ public final class LodRenderer implements AutoCloseable {
                 TerrainWorkExecutor.projectionQueued(),pendingUploads);
     }
 
+    private void compositeSsao(RenderPassDescriptor descriptor, PreparedFrame frame) {
+        if (ssao == null || !ssao.isActive() || descriptor.depthAttachment() == null) return;
+        var nativeDepth = ssao.nativeDepthView();
+        if (nativeDepth == null) return;
+        var timing = frame.gpuFrame() == null ? null : frame.gpuFrame().timing();
+        var nearest = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
+        try (RenderPass composite = RenderSystem.getDevice().createCommandEncoder()
+                .createRenderPass(VulkanPassHooks.colorOnly(descriptor, "FarField SSAO composite"))) {
+            if (timing != null) timing.beginGraphics(composite, VulkanGpuTimings.Stage.SSAO_COMPOSITE);
+            try {
+                composite.setPipeline(RenderSystem.getCompiledPipeline(SSAO_COMPOSITE_PIPELINE));
+                RenderSystem.bindDefaultUniforms(composite);
+                composite.setUniform("DynamicTransforms", frame.transform());
+                composite.setUniform("LodAo", ssao.data());
+                composite.setUniform("SceneDepth", descriptor.depthAttachment().textureView(), nearest);
+                composite.setUniform("NativeDepth", nativeDepth, nearest);
+                composite.draw(3, 1, 0, 0);
+                ssao.recordComposite();
+            } finally {
+                if (timing != null) timing.endGraphics(composite, VulkanGpuTimings.Stage.SSAO_COMPOSITE);
+            }
+        }
+    }
+
     private void draw(RenderLevelStageEvent.AfterOpaqueBlocks event) {
         if (ShaderPackBridge.nativeWorldFrame()) return;
         PreparedFrame frame = event.getLevelRenderState().getRenderData(PREPARED);
         GpuBufferSlice projection = RenderSystem.getProjectionMatrixBuffer();
         boolean computeAo = ssaoEnabled && ssaoStrength > 0 && ssao != null;
+        boolean postSsao = computeAo && !LEGACY_INLINE_SSAO;
+        boolean legacyAo = computeAo && LEGACY_INLINE_SSAO;
         ssaoPath=!ssaoEnabled?"disabled":ssaoStrength==0?"zero-strength":ssao==null?"unavailable":"pending";
         if(frame!=null && projection!=null && staticReuseEnabled && secondPassOcclusionEnabled && frame.gpuFrame()!=null
                 && gpuVisibility!=null) {
             var depth=VulkanPassHooks.depth(event.getRenderPass());
-            if(depth!=null && gpuVisibility.canReuse(frame.gpuFrame(),depth) && (!computeAo||ssao.reuse(depth))) {
-                if(computeAo)ssaoPath="reused";
-                long start=System.nanoTime();
-                try {drawFrame(event.getLevelRenderState(),event.getRenderPass(),SurfacePass.OPAQUE);
-                    drawLateOpaque(event.getLevelRenderState(),event.getRenderPass(),frame);}
-                finally {drawNanosLastFrame+=System.nanoTime()-start;}
-                if(!frame.gpuFrame().finalStage)VulkanPassHooks.afterClose(event.getRenderPass(),descriptor->{
-                    long refineStart=System.nanoTime();
-                    // These very commands have already written this frame's color
-                    // and depth. Refine only their selected cut for subsequent frames.
-                    // Never change parent/child representation after drawing it.
-                    gpuVisibility.dispatchFinal(frame.gpuFrame(),descriptor.depthAttachment().textureView(),projection,frame.transform());
-                    if(computeAo)ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(),projection,ssaoStrength/100.0f,frame.gpuFrame().timing())?"refined":"dispatch-skipped";
-                    drawNanosLastFrame+=System.nanoTime()-refineStart;
-                });
-                return;
+            if(depth!=null && gpuVisibility.canReuse(frame.gpuFrame(),depth) && (!computeAo||ssao.reuse(depth,postSsao))) {
+                if(!postSsao) {
+                    if(legacyAo)ssaoPath="reused";
+                    long start=System.nanoTime();
+                    try {drawFrame(event.getLevelRenderState(),event.getRenderPass(),SurfacePass.OPAQUE);
+                        drawLateOpaque(event.getLevelRenderState(),event.getRenderPass(),frame);}
+                    finally {drawNanosLastFrame+=System.nanoTime()-start;}
+                    if(!frame.gpuFrame().finalStage)VulkanPassHooks.afterClose(event.getRenderPass(),descriptor->{
+                        long refineStart=System.nanoTime();
+                        // These very commands have already written this frame's color
+                        // and depth. Refine only their selected cut for subsequent frames.
+                        // Never change parent/child representation after drawing it.
+                        gpuVisibility.dispatchFinal(frame.gpuFrame(),descriptor.depthAttachment().textureView(),projection,frame.transform());
+                        if(legacyAo)ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(),projection,ssaoStrength/100.0f,frame.gpuFrame().timing(),false)?"refined":"dispatch-skipped";
+                        drawNanosLastFrame+=System.nanoTime()-refineStart;
+                    });
+                    return;
+                }
+                if(VulkanPassHooks.afterClose(event.getRenderPass(),descriptor->{
+                    if(closed||frame.generation()!=generation.get()||frame.revision()!=input.revision())return;
+                    long start=System.nanoTime();
+                    try {
+                        var passDepth=descriptor.depthAttachment().textureView();
+                        var timing=frame.gpuFrame().timing();
+                        boolean captured=ssao.captureNativeDepth(passDepth,timing);
+                        try(RenderPass color=RenderSystem.getDevice().createCommandEncoder()
+                                .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
+                            drawFrame(event.getLevelRenderState(),color,SurfacePass.OPAQUE);
+                            drawLateOpaque(event.getLevelRenderState(),color,frame);
+                        }
+                        if(!frame.gpuFrame().finalStage) {
+                            gpuVisibility.dispatchFinal(frame.gpuFrame(),passDepth,projection,frame.transform());
+                            if(captured&&ssao.dispatch(passDepth,projection,ssaoStrength/100.0f,timing,true)) {
+                                ssaoPath="refined-composite";
+                                compositeSsao(descriptor,frame);
+                            } else {
+                                ssaoPath="dispatch-skipped";
+                            }
+                        } else if(captured&&ssao.reuse(passDepth,true)) {
+                            ssaoPath="reused-composite";
+                            compositeSsao(descriptor,frame);
+                        } else {
+                            ssaoPath="dispatch-skipped";
+                        }
+                    } finally {
+                        drawNanosLastFrame+=System.nanoTime()-start;
+                    }
+                })) {
+                    ssaoPath="scheduled";
+                    return;
+                }
             }
         }
         if (frame != null && projection != null && (computeAo || frame.gpuFrame() != null && gpuVisibility != null)
                 && VulkanPassHooks.afterClose(event.getRenderPass(), descriptor -> {
                     if (closed || frame.generation() != generation.get() || frame.revision() != input.revision()) return;
                     long start = System.nanoTime();
-                    // A frame that misses the reuse cache (moving camera, changed scene) skips the depth
-                    // prepass and second cull, which cost more than the ~15% of parts that cull removes, and
-                    // draws its first-stage cut. SSAO needs this frame's depth before opaque, so with SSAO on
-                    // the prepass stays: AO computed from the previous frame's depth flickered while turning.
-                    boolean singleStage = !MOTION_PREPASS && !computeAo;
-                    if (frame.gpuFrame() != null) {
-                        frame.gpuFrame().singleStage = singleStage;
-                        frame.gpuFrame().temporal = !computeAo && (singleStage || frame.gpuFrame().progressiveRefresh)
-                                && gpuVisibility != null && gpuVisibility.temporalSupported() && temporalOcclusion();
-                    }
-                    boolean dispatched = frame.gpuFrame() != null && gpuVisibility != null
-                            && gpuVisibility.dispatch(frame.gpuFrame(), descriptor.depthAttachment().textureView(), projection, frame.transform());
-                    if(dispatched&&(singleStage||frame.gpuFrame().progressiveRefresh
-                            &&(!computeAo||ssao.reuse(descriptor.depthAttachment().textureView())))) {
-                        // The unchanged scene can first render its conservative
-                        // native-depth cut. Its next reuse refines that same cut
-                        // against the depth it actually wrote, without a second draw.
-                        try(RenderPass color=RenderSystem.getDevice().createCommandEncoder()
-                                .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
-                            drawFrame(event.getLevelRenderState(),color,SurfacePass.OPAQUE);
+                    try {
+                        var passDepth = descriptor.depthAttachment().textureView();
+                        var timing = frame.gpuFrame() == null ? null : frame.gpuFrame().timing();
+                        boolean captured = postSsao && ssao.captureNativeDepth(passDepth, timing);
+                        // A frame that misses the reuse cache (moving camera, changed scene) skips the depth
+                        // prepass and second cull, which cost more than the ~15% of parts that cull removes, and
+                        // draws its first-stage cut. Post-OPAQUE SSAO keeps singleStage + temporal active; legacy
+                        // inline SSAO retains PRE_DEPTH because AO computed from the previous frame flickered.
+                        boolean singleStage = !MOTION_PREPASS && !legacyAo;
+                        if (frame.gpuFrame() != null) {
+                            frame.gpuFrame().singleStage = singleStage;
+                            frame.gpuFrame().temporal = !legacyAo && (singleStage || frame.gpuFrame().progressiveRefresh)
+                                    && gpuVisibility != null && gpuVisibility.temporalSupported() && temporalOcclusion();
                         }
-                        // Temporal split: the first draws covered only last-visible nodes. Cull the rest of this
-                        // cut against the depth they and native terrain wrote, then draw what became visible.
-                        if(frame.gpuFrame().temporal&&gpuVisibility.dispatchLate(frame.gpuFrame(),descriptor.depthAttachment().textureView(),projection,frame.transform()))
-                            try(RenderPass late=RenderSystem.getDevice().createCommandEncoder()
+                        boolean dispatched = frame.gpuFrame() != null && gpuVisibility != null
+                                && gpuVisibility.dispatch(frame.gpuFrame(), passDepth, projection, frame.transform());
+                        if(dispatched&&(singleStage||frame.gpuFrame().progressiveRefresh
+                                &&(!legacyAo||ssao.reuse(passDepth,false)))) {
+                            // The unchanged scene can first render its conservative
+                            // native-depth cut. Its next reuse refines that same cut
+                            // against the depth it actually wrote, without a second draw.
+                            try(RenderPass color=RenderSystem.getDevice().createCommandEncoder()
                                     .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
-                                drawLateOpaque(event.getLevelRenderState(),late,frame);
+                                drawFrame(event.getLevelRenderState(),color,SurfacePass.OPAQUE);
                             }
-                        if(computeAo)ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(),projection,ssaoStrength/100.0f,frame.gpuFrame().timing())?"computed":"dispatch-skipped";
-                        drawNanosLastFrame+=System.nanoTime()-start;
-                        return;
-                    }
-                    if (computeAo || dispatched && secondPassOcclusionEnabled) {
-                        // The exact GPU-selected cut writes current-frame opaque/cutout depth.
-                        // Final compute may only cull that same cut, never switch parent/child geometry.
-                        try (RenderPass depthPass = RenderSystem.getDevice().createCommandEncoder()
-                                .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
-                            drawFrame(event.getLevelRenderState(), depthPass, SurfacePass.PRE_DEPTH);
+                            // Temporal split: the first draws covered only last-visible nodes. Cull the rest of this
+                            // cut against the depth they and native terrain wrote, then draw what became visible.
+                            if(frame.gpuFrame().temporal&&gpuVisibility.dispatchLate(frame.gpuFrame(),passDepth,projection,frame.transform()))
+                                try(RenderPass late=RenderSystem.getDevice().createCommandEncoder()
+                                        .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
+                                    drawLateOpaque(event.getLevelRenderState(),late,frame);
+                                }
+                            if(postSsao) {
+                                if(captured&&ssao.dispatch(passDepth,projection,ssaoStrength/100.0f,timing,true)) {
+                                    ssaoPath="post-composite";
+                                    compositeSsao(descriptor,frame);
+                                } else {
+                                    ssaoPath="dispatch-skipped";
+                                }
+                            } else if(legacyAo) {
+                                ssaoPath=ssao.dispatch(passDepth,projection,ssaoStrength/100.0f,timing,false)?"computed":"dispatch-skipped";
+                            }
+                            return;
                         }
-                        if (dispatched && secondPassOcclusionEnabled)
-                            gpuVisibility.dispatchFinal(frame.gpuFrame(), descriptor.depthAttachment().textureView(), projection, frame.transform());
-                        if (computeAo) ssaoPath=ssao.dispatch(descriptor.depthAttachment().textureView(), projection, ssaoStrength / 100.0f,
-                                frame.gpuFrame() == null ? null : frame.gpuFrame().timing())?"computed":"dispatch-skipped";
+                        if (legacyAo || dispatched && secondPassOcclusionEnabled) {
+                            // The exact GPU-selected cut writes current-frame opaque/cutout depth.
+                            // Final compute may only cull that same cut, never switch parent/child geometry.
+                            try (RenderPass depthPass = RenderSystem.getDevice().createCommandEncoder()
+                                    .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
+                                drawFrame(event.getLevelRenderState(), depthPass, SurfacePass.PRE_DEPTH);
+                            }
+                            if (dispatched && secondPassOcclusionEnabled)
+                                gpuVisibility.dispatchFinal(frame.gpuFrame(), passDepth, projection, frame.transform());
+                            if (legacyAo) ssaoPath=ssao.dispatch(passDepth, projection, ssaoStrength / 100.0f,
+                                    timing, false)?"computed":"dispatch-skipped";
+                        }
+                        try (RenderPass resumed = RenderSystem.getDevice().createCommandEncoder()
+                                .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
+                            drawFrame(event.getLevelRenderState(), resumed, SurfacePass.OPAQUE);
+                        }
+                        if (postSsao) {
+                            if (captured && ssao.dispatch(passDepth, projection, ssaoStrength / 100.0f, timing, true)) {
+                                ssaoPath = "post-composite";
+                                compositeSsao(descriptor, frame);
+                            } else {
+                                ssaoPath = "dispatch-skipped";
+                            }
+                        }
+                    } finally {
+                        drawNanosLastFrame += System.nanoTime() - start;
                     }
-                    try (RenderPass resumed = RenderSystem.getDevice().createCommandEncoder()
-                            .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
-                        drawFrame(event.getLevelRenderState(), resumed, SurfacePass.OPAQUE);
-                    } finally { drawNanosLastFrame += System.nanoTime() - start; }
                 })) {
             if(computeAo)ssaoPath="scheduled";
             return;
@@ -2849,7 +2951,7 @@ public final class LodRenderer implements AutoCloseable {
         boolean meshBound = false;
         pass.pushDebugGroup(() -> "FarField distant terrain " + surface);
         try {
-            boolean ssaoActive = ssao != null && surface == SurfacePass.OPAQUE && ssaoEnabled && ssao.isActive();
+            boolean ssaoActive = LEGACY_INLINE_SSAO && ssao != null && surface == SurfacePass.OPAQUE && ssaoEnabled && ssao.isActive();
             CompiledRenderPipeline pipeline = program == null ? RenderSystem.getCompiledPipeline(
                     surface == SurfacePass.OPAQUE && !ssaoActive
                             ? (indexedQuads ? INDEXED_OPAQUE_NO_SSAO
