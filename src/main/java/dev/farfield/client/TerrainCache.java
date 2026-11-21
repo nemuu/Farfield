@@ -76,6 +76,7 @@ final class TerrainCache {
     // captures arrive repeatedly rebuilds the cut and defeats the cache.
     private static final boolean CACHE_REPLAY = Boolean.getBoolean("farfield.cacheReplay");
     private static final boolean TRACE_FRAME_EVENTS = Boolean.getBoolean("farfield.traceFrameEvents");
+    private static boolean zoomAwareStreaming(){return !"false".equalsIgnoreCase(System.getProperty("farfield.zoomAwareStreaming"));}
     /** Rebuild live captures from committed cores held in memory instead of reading them back (default off). */
     static final boolean LIVE_REBUILD = dev.farfield.client.ExecutionDefaults.enabled("farfield.liveRebuild");
     // Cores held in memory for live rebuilds (farfield.liveWindowMiB). 64 MiB held ~20k sections, a few seconds of
@@ -879,6 +880,8 @@ final class TerrainCache {
             int detailQuota=gpuDrivenActive()?1024:requestLimit;
             var feedback=renderer.drainStreamingRequests(failedLoads,gpuRequests,Math.max(0,detailQuota-gpuRequests.size()));
             var currentView=feedback.isEmpty()?null:view(mc);
+            boolean doZoomPrefetch=zoomAwareStreaming()&&screen!=null&&screen.isZoomed();
+            int zoomPrefetchCount=0;final int zoomPrefetchLimit=24;
             for(var key:feedback) {
                 int flags=nodeStates.flags(key);
                 // A completed resident already satisfies this GPU request. Do
@@ -893,6 +896,10 @@ final class TerrainCache {
                         || gpuDrivenActive() && (flags&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_PENDING_JOB)!=0 || !inViewRoot(key,currentView)) continue;
                 debugAwaitingFeedback.remove(key);
                 if ((key.level() > 0 || gpuRequests.size() < requestLimit) && gpuRequests.add(key)) {gpuRequestsReceived++;dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_REQUESTED);}
+                if (doZoomPrefetch&&zoomPrefetchCount<zoomPrefetchLimit&&key.level()>=2
+                        &&screen.boxCrosshairDistanceSq(key)<=0.16&&screen.targetLevel(key)<key.level()-1) {
+                    zoomPrefetchCount+=prefetchZoomChildren(key,screen,currentView,requestLimit,zoomPrefetchLimit-zoomPrefetchCount);
+                }
             }
         }
         tickStep=tickWorkStep(5,tickStep);
@@ -5422,6 +5429,34 @@ final class TerrainCache {
     private static final int GPU_ROTATE_REJECT_MASK=dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_FAILED
             |dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_BUDGET_DEFERRED
             |dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_AWAITING_FEEDBACK;
+    private boolean shouldSkipL1ToL0(LodNodeKey key,HierarchySelector.View view){
+        if(key.distanceSquaredTo(view.x(),view.y(),view.z())<=256.0*256.0)return true;
+        if(!zoomAwareStreaming())return false;
+        var screen=renderer.residencyView();
+        return screen!=null&&screen.isZoomed()&&screen.visible(key)&&screen.demand(key,0)>1.0;
+    }
+    private int prefetchZoomChildren(LodNodeKey key,dev.farfield.lod.selection.ScreenSpaceView screen,
+            HierarchySelector.View currentView,int requestLimit,int remaining){
+        if(remaining<=0)return 0;
+        int added=0;
+        for(var child:key.children()){
+            if(added>=remaining)break;
+            if(!screen.visible(child)||!inViewRoot(child,currentView))continue;
+            if(session!=null&&session.window!=null&&!session.window.includes(child))continue;
+            boolean known=diskKeys.contains(child)||(session!=null&&session.idAdvertised.contains(child));
+            if(!known)continue;
+            int cf=nodeStates.flags(child);
+            if((cf&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_REFRESHING)==0&&cpuLoadSatisfied(child,cf))continue;
+            if((cf&(dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_FAILED|dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_BUDGET_DEFERRED))!=0
+                    ||gpuDrivenActive()&&(cf&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_PENDING_JOB)!=0)continue;
+            if((child.level()>0||gpuRequests.size()<requestLimit)&&gpuRequests.add(child)){
+                added++;
+                gpuRequestsReceived++;
+                dev.farfield.diagnostics.TargetTimeline.mark(child,dev.farfield.diagnostics.TargetTimeline.Event.GPU_REQUESTED);
+            }
+        }
+        return added;
+    }
     private int inspectGpuRequest(LodNodeKey key,int flags,HierarchySelector.View view,Collection<LodNodeKey> sink,int[] remainingRotate){
         boolean refreshing=(flags&dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_REFRESHING)!=0;
         if(!refreshing&&cpuLoadSatisfied(key,flags))
@@ -5443,7 +5478,7 @@ final class TerrainCache {
                 }
             }else if(key.level()==1&&!refreshing&&session.idAdvertised.contains(key)
                     &&!residentContains(key)&&!emptyResidentContains(key)&&!gpuOnlyResidentKeys.contains(key)
-                    &&key.distanceSquaredTo(view.x(),view.y(),view.z())<=256.0*256.0){
+                    &&shouldSkipL1ToL0(key,view)){
                 var owner=new LodNodeKey(0,key.x()<<1,key.y()<<1,key.z()<<1);
                 boolean ownerSettled=(residentContains(owner)||emptyResidentContains(owner)||gpuOnlyResidentKeys.contains(owner))
                         &&!refreshingResidents.contains(owner);

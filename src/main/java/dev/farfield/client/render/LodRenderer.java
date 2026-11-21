@@ -280,8 +280,12 @@ public final class LodRenderer implements AutoCloseable {
     private volatile long residencyViewEpoch;
     private double lastCameraX,lastCameraY,lastCameraZ;
     public boolean gpuDrivenMode(){return dev.farfield.client.ExecutionDefaults.GPU_DRIVEN&&gpuCullingEnabled&&(!gpuVisibilityAttempted||gpuVisibility!=null);}
+    private static final long ZOOM_RETENTION_MILLIS=12_000L;
+    private static final long ZOOM_RETENTION_NANOS=ZOOM_RETENTION_MILLIS*1_000_000L;
     private final dev.farfield.lod.selection.RecentDraws recentDraws=new dev.farfield.lod.selection.RecentDraws(GpuHierarchy.ROOT_LEVEL,65536,5000);
     private volatile Set<LodNodeKey> recentGeometry=Set.of();
+    private long lastZoomNanos;
+    private long recentRetentionMillis(long nowNanos){return lastZoomNanos!=0L&&nowNanos-lastZoomNanos<ZOOM_RETENTION_NANOS?ZOOM_RETENTION_MILLIS:5_000L;}
     private final Set<LodNodeKey> shadowUseSample=new HashSet<>();
     private long lastShadowUseSample;
     private boolean shadowUseChecked,sampleShadowUse;
@@ -1328,8 +1332,10 @@ public final class LodRenderer implements AutoCloseable {
             pagedGeometry = new PagedGeometryStore(maxArenaBytes, VulkanGeometryLimits.pageBytes(GeometryMode.COMPACT));
         }
         LodNodeKey owner = work.owner();
-        int opaqueCount = hdr.opaqueCount, rectCount = hdr.rectCount, transCount = hdr.transCount;
-        int totalQuads = opaqueCount + rectCount + transCount;
+        int opaqueCount = hdr.opaqueCount, rectCount = hdr.rectCount;
+        int decorCount = isCoarse ? 0 : hdr.decorCount;
+        int transCount = hdr.transCount;
+        int totalQuads = opaqueCount + rectCount + decorCount + transCount;
         if (totalQuads <= 0) return null;
 
         boolean oFaces = OpaqueFaceGroups.ENABLED && opaqueCount >= 24;
@@ -1342,8 +1348,13 @@ public final class LodRenderer implements AutoCloseable {
         int rRawBytes = isCoarse ? rectCount * 16 : (rectCount * 8 + 4 + hdr.opaqueTintCount * 4);
         int rAllocBytes = rectCount == 0 ? 0 : (rPrefix + rRawBytes + 63) & ~63;
 
+        boolean dFaces = OpaqueFaceGroups.ENABLED && decorCount >= 24;
+        int dPrefix = dFaces ? OpaqueFaceGroups.HEADER_BYTES : 0;
+        int dRawBytes = decorCount * 8 + 4 + hdr.opaqueTintCount * 4;
+        int dAllocBytes = decorCount == 0 ? 0 : (dPrefix + dRawBytes + 63) & ~63;
+
         int tAllocBytes = transCount == 0 ? 0 : (transCount * 16 + 63) & ~63;
-        long totalBytes = (long) oAllocBytes + rAllocBytes + tAllocBytes;
+        long totalBytes = (long) oAllocBytes + rAllocBytes + dAllocBytes + tAllocBytes;
         if (totalBytes > maxArenaBytes) {
             budgetDeferrals++;
             return null;
@@ -1370,8 +1381,8 @@ public final class LodRenderer implements AutoCloseable {
         long r1WordOffset = isCoarse ? VulkanIdMesher.COARSE_R1_WORD_OFFSET : VulkanIdMesher.R1_WORD_OFFSET;
         long r2WordOffset = isCoarse ? VulkanIdMesher.COARSE_R2_WORD_OFFSET : VulkanIdMesher.R2_WORD_OFFSET;
 
-        var parts = new ArrayList<MeshPart>(3);
-        long[] srcOffsets = new long[3];
+        var parts = new ArrayList<MeshPart>(4);
+        long[] srcOffsets = new long[4];
         int srcCount = 0;
         boolean complete = false;
         try {
@@ -1384,7 +1395,8 @@ public final class LodRenderer implements AutoCloseable {
                         ? GeometryInstanceHeader.encodeDirect8b(opaqueCount, hdr.opaqueTintCount, expBits)
                         : GeometryInstanceHeader.encodeDirect8bCell(opaqueCount, hdr.opaqueTintCount, expBits);
                 parts.add(new MeshPart(null, alloc.range().offset() + oPrefix, opaqueCount, oAllocBytes,
-                        true, false, 1, batch, centerX, centerY, centerZ, header, alloc, fg, !isCoarse));
+                        true, false, 1, batch, centerX, centerY, centerZ, header, alloc, fg,
+                        isCoarse ? VulkanVisibility.SOLID_DISCARD : VulkanVisibility.SOLID_ALWAYS));
                 srcOffsets[srcCount++] = jobByteOffset + (oFaces ? 0L : 16L);
             }
             if (rectCount > 0) {
@@ -1396,8 +1408,20 @@ public final class LodRenderer implements AutoCloseable {
                         ? PagedGeometryCodec.RECT
                         : GeometryInstanceHeader.encodeDirect8bCell(rectCount, hdr.opaqueTintCount, expBits);
                 parts.add(new MeshPart(null, alloc.range().offset() + rPrefix, rectCount, rAllocBytes,
-                        true, false, 1, batch, centerX, centerY, centerZ, rHeader, alloc, fg, false));
+                        true, false, 1, batch, centerX, centerY, centerZ, rHeader, alloc, fg,
+                        VulkanVisibility.SOLID_DISCARD));
                 srcOffsets[srcCount++] = jobByteOffset + r1WordOffset * 4L + (rFaces ? 0L : 16L);
+            }
+            if (decorCount > 0) {
+                var alloc = pagedGeometry.allocate(dAllocBytes, 1);
+                if (alloc == null) { budgetDeferrals++; return null; }
+                var batch = new BatchKey(null, alloc.bank().token(), 1);
+                OpaqueFaceGroups fg = dFaces ? new OpaqueFaceGroups(hdr.df0, hdr.df1, hdr.df2) : null;
+                int dHeader = GeometryInstanceHeader.encodeDirect8bCell(decorCount, hdr.opaqueTintCount, expBits);
+                parts.add(new MeshPart(null, alloc.range().offset() + dPrefix, decorCount, dAllocBytes,
+                        true, false, 1, batch, centerX, centerY, centerZ, dHeader, alloc, fg,
+                        VulkanVisibility.SOLID_DECOR_CULL));
+                srcOffsets[srcCount++] = jobByteOffset + VulkanIdMesher.R3_WORD_OFFSET * 4L + (dFaces ? 0L : 16L);
             }
             if (transCount > 0) {
                 var alloc = pagedGeometry.allocate(tAllocBytes, 2);
@@ -1576,7 +1600,7 @@ public final class LodRenderer implements AutoCloseable {
                 candidate = new VulkanVisibility.Candidate(
                         nodeKey, part.vertexCount(), part.firstVertex(), index, bucket, first, capacity,
                         resident.tile().lodCode(), resident.receipt(), part.part().faces(), packedBounds,
-                        part.part().discardFreeSolid());
+                        part.part().solidMode());
             }
             candidatesEd.set(index,candidate);
             if (description != null) {
@@ -2243,17 +2267,18 @@ public final class LodRenderer implements AutoCloseable {
         Matrix4f view = new Matrix4f(camera.viewRotationMatrix);
         GpuBufferSlice transform = RenderSystem.getDynamicUniforms()
                 .writeTransform(view);
+        float zoomFactor = useGpuCulling ? computeZoomFactor(camera) : 1.0f;
         event.getLevelRenderState().setRenderData(PREPARED, new PreparedFrame(snapshot.generation(), snapshot.revision(), stream,
                 commandBytes, instanceBytes, transform, readiness, materialBuffer, visibleCount, coarseCount, coveredChunks,
                 texturedQuads, detailQuads, cutoutQuads, translucentQuads, cornerAttributeTiles,
                 useGpuCulling?batches:List.copyOf(batches), layout, frameNodes, view, new Matrix4f(camera.projectionMatrix), frameCut,
                 camera.pos.x, camera.pos.y, camera.pos.z,
-                useGpuCulling ? gpuVisibility.prepare(gpuCandidates, preparedNodes, emptySnapshot, snapshot.knownDiskKeys(), maskedUnderlayKeys, batches.size(), stableSlots.owners(),
+                useGpuCulling ? gpuVisibility.prepare(gpuCandidates, preparedNodes, emptySnapshot, snapshot.knownDiskKeys(), SceneSet.empty(), maskedUnderlayKeys, batches.size(), stableSlots.owners(),
                         snapshot.revision(), residentRevision, camera.pos.x, camera.pos.y, camera.pos.z,
                         !Minecraft.getInstance().gameRenderer.useImprovedTransparency(),staticSceneEpoch,
                         Minecraft.getInstance().gameRenderer.mainRenderTarget().width,
                         Minecraft.getInstance().gameRenderer.mainRenderTarget().height,
-                        staticReuseEnabled&&secondPassOcclusionEnabled,renderDistanceBlocks,event.getOptionsRenderState().renderDistance) : null));
+                        staticReuseEnabled&&secondPassOcclusionEnabled,renderDistanceBlocks,event.getOptionsRenderState().renderDistance,zoomFactor) : null));
         slowPrepare.end();
         if(profileHot)FarField.LOGGER.info("FARFIELD_HOT_FRAME scanUpload={} ms bulkFlush={} ms coverage={} ms frameTail={} ms residentQuads={} residentTiles={} transferCalls={} packedTiles={} layerRemapTiles={} layerRemapQuads={} materialDeferrals={} pendingModels={} projectionActive={} projectionQueue={} pending={}",
                 (profileUploadEnd-profileStarted)/1e6,bulkFlushNanosLastFrame/1e6,
@@ -4201,23 +4226,29 @@ public final class LodRenderer implements AutoCloseable {
     /** farfield.gpuDriven: update screen view and recent-draw hint without invoking RefinementService. */
     private void updateGpuDrivenView(CameraRenderState camera) {
         long now=System.nanoTime();
+        float zoom=computeZoomFactor(camera);
+        if(zoom>1.5f)lastZoomNanos=now;
         var next=new dev.farfield.lod.selection.ScreenSpaceView(camera.pos.x,camera.pos.y,camera.pos.z,
                 camera.viewRotationMatrix,camera.projectionMatrix,Minecraft.getInstance().gameRenderer.mainRenderTarget().width,
-                Minecraft.getInstance().gameRenderer.mainRenderTarget().height,lodPixels*(float)Math.sqrt(LodHandoff.MERGE_AREA_FACTOR));
+                Minecraft.getInstance().gameRenderer.mainRenderTarget().height,lodPixels*(float)Math.sqrt(LodHandoff.MERGE_AREA_FACTOR),zoom);
         if(!next.similar(residencyView)){residencyView=next;residencyViewEpoch++;}
         if(now-lastUseSample>=250_000_000L){
             lastUseSample=now;
             var drawn=gpuCullingEnabled&&gpuVisibility!=null?gpuVisibility.recentlyDrawn():residentKeys;
             if(!drawn.equals(directlyDrawnGeometry))directlyDrawnGeometry=drawn;
-            recentGeometry=drawn;
+            long nowMs=now/1_000_000L;
+            recentDraws.observe(drawn,nowMs);
+            recentGeometry=recentDraws.snapshot(nowMs,recentRetentionMillis(now));
         }
     }
 
     private void planRefinements(CameraRenderState camera) {
         long now=System.nanoTime();
+        float zoom=computeZoomFactor(camera);
+        if(zoom>1.5f)lastZoomNanos=now;
         var next=new dev.farfield.lod.selection.ScreenSpaceView(camera.pos.x,camera.pos.y,camera.pos.z,
                 camera.viewRotationMatrix,camera.projectionMatrix,Minecraft.getInstance().gameRenderer.mainRenderTarget().width,
-                Minecraft.getInstance().gameRenderer.mainRenderTarget().height,lodPixels*(float)Math.sqrt(LodHandoff.MERGE_AREA_FACTOR));
+                Minecraft.getInstance().gameRenderer.mainRenderTarget().height,lodPixels*(float)Math.sqrt(LodHandoff.MERGE_AREA_FACTOR),zoom);
         if(now-lastUseSample>=250_000_000L){
             lastUseSample=now;
             {
@@ -4225,7 +4256,7 @@ public final class LodRenderer implements AutoCloseable {
                 recentDraws.observe(drawn,now/1_000_000L);
                 if(!drawn.equals(directlyDrawnGeometry)){directlyDrawnGeometry=drawn;refinementDirty=true;}
             }
-            var used=recentDraws.snapshot(now/1_000_000L);
+            var used=recentDraws.snapshot(now/1_000_000L,recentRetentionMillis(now));
             if(used!=recentGeometry){recentGeometry=used;refinementDirty=true;}
         }
         boolean viewChanged=!next.similar(residencyView);
@@ -4320,7 +4351,7 @@ public final class LodRenderer implements AutoCloseable {
                     var batch=new BatchKey(null,allocation.bank().token(),part.layerMask());
                     parts.add(new MeshPart(null,allocation.range().offset()+part.offset()-part.paged().range().offset(),part.quadCount(),part.bytes(),
                             part.rectangle(),part.detailAttributes(),part.layerMask(),batch,
-                            part.centerX(),part.centerY(),part.centerZ(),part.format(),allocation,part.faces(),part.discardFreeSolid()));
+                            part.centerX(),part.centerY(),part.centerZ(),part.format(),allocation,part.faces(),part.solidMode()));
                 }
                 if(parts.size()!=old.parts().size()){geometryMigrations.addLast(key);break;}
                 for(int i=0;i<parts.size();i++)pagedGeometry.copy(old.parts().get(i).paged(),parts.get(i).paged());
@@ -4743,7 +4774,7 @@ public final class LodRenderer implements AutoCloseable {
         geometryColdOrder=List.of();geometryRetirementNeeded=false;geometryRetainedActualBytes=geometryPressureRetiredBytes=0;
         pendingGroupRetirement=false;refinementApplyNanos=0;
         residencyView=null;residencyViewEpoch++;refinementGroups=refinementDeferredGroups=geometryBudgetWaiting=0;
-        recentDraws.clear();recentGeometry=Set.of();lastUseSample=0;
+        recentDraws.clear();recentGeometry=Set.of();lastUseSample=0;lastZoomNanos=0L;
         shadowUseSample.clear();lastShadowUseSample=0;shadowUseChecked=false;sampleShadowUse=false;
         refinementPlannedBytes=refinementPlanNanos=refinementCoverageBytes=0;
         refinementStatus=dev.farfield.lod.selection.RefinementPlanner.Status.EMPTY;
@@ -4986,24 +5017,33 @@ public final class LodRenderer implements AutoCloseable {
                     && view.equals(camera.viewRotationMatrix) && projection.equals(camera.projectionMatrix);
         }
     }
+    static float computeZoomFactor(CameraRenderState camera) {
+        if (camera == null || camera.projectionMatrix == null) return 1.0f;
+        int viewH = Math.max(1, Minecraft.getInstance().gameRenderer.mainRenderTarget().height);
+        int fovOpt = Math.clamp(Minecraft.getInstance().options.fov().get(), 30, 110);
+        float baseFocalPx = (float) (viewH * 0.5 / Math.tan(Math.toRadians(fovOpt) * 0.5));
+        float curFocalPx = Math.abs(camera.projectionMatrix.m11()) * viewH * 0.5f;
+        return baseFocalPx > 1.0f ? Math.clamp(curFocalPx / baseFocalPx, 1.0f, 64.0f) : 1.0f;
+    }
+
     private record LayoutPart(int nodeIndex, MeshPart part, int firstVertex, int vertexCount, int instanceFlags) {}
     private record LayoutBatch(BatchKey key, List<LayoutPart> parts) {}
     private record Allocation(GeometryArena arena, int offset) {}
     private record MeshPart(GeometryArena arena, int offset, int quadCount, int bytes,
                             boolean rectangle, boolean detailAttributes, int layerMask, BatchKey batchKey,
                             float centerX,float centerY,float centerZ,int format,PagedGeometryStore.Allocation paged,
-                            OpaqueFaceGroups faces,boolean discardFreeSolid) {
+                            OpaqueFaceGroups faces,int solidMode) {
         MeshPart(GeometryArena arena,int offset,int quadCount,int bytes,boolean rectangle,boolean detailAttributes,int layerMask,
                  BatchKey batchKey,float x,float y,float z,int format,PagedGeometryStore.Allocation paged,OpaqueFaceGroups faces){
-            this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,format,paged,faces,false);
+            this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,format,paged,faces,VulkanVisibility.SOLID_DISCARD);
         }
         MeshPart(GeometryArena arena,int offset,int quadCount,int bytes,boolean rectangle,boolean detailAttributes,int layerMask,
                  BatchKey batchKey,float x,float y,float z,int format,PagedGeometryStore.Allocation paged){
-            this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,format,paged,null,false);
+            this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,format,paged,null,VulkanVisibility.SOLID_DISCARD);
         }
         MeshPart(GeometryArena arena,int offset,int quadCount,int bytes,boolean rectangle,boolean detailAttributes,
                  int layerMask,BatchKey batchKey,float x,float y,float z) {
-            this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,rectangle?1:detailAttributes?3:0,null,null,false);
+            this(arena,offset,quadCount,bytes,rectangle,detailAttributes,layerMask,batchKey,x,y,z,rectangle?1:detailAttributes?3:0,null,null,VulkanVisibility.SOLID_DISCARD);
         }
     }
     private record UploadResult(ResidentMesh resident, boolean reused) {}

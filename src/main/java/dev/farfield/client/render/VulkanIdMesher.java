@@ -55,8 +55,9 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
     static final int JOB_OUT_WORDS = 65_536;
-    static final int R1_WORD_OFFSET = 40_960;
-    static final int R2_WORD_OFFSET = 61_440;
+    static final int R1_WORD_OFFSET = 34_304;
+    static final int R3_WORD_OFFSET = 42_752;
+    static final int R2_WORD_OFFSET = 63_232;
 
     static final int COARSE_BATCH = 32;
     static final int COARSE_SLOTS = 4;
@@ -76,8 +77,10 @@ public final class VulkanIdMesher implements AutoCloseable {
     static final int COARSE_FLAG_HAS_DROPS = 512;
     static final int COARSE_FLAG_SINGLE_BIOME = 1024;
 
-    private static final int HEADER_INTS = 16;
+    private static final int HEADER_INTS = 20;
     private static final int HEADER_BYTES = HEADER_INTS * 4;
+    private static final int COARSE_HEADER_INTS = 16;
+    private static final int COARSE_HEADER_BYTES = COARSE_HEADER_INTS * 4;
     private static final int ID_TABLE_WORDS = 16;
 
     static final int STATUS_OK = 0;
@@ -129,6 +132,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         boolean exposed;
         int opaqueCount, opaqueTintCount, of0, of1, of2;
         int rectCount, rf0, rf1, rf2;
+        int decorCount, df0, df1, df2;
         int transCount;
         int minX, minY, minZ, maxX, maxY, maxZ;
         int tMinX, tMinY, tMinZ, tMaxX, tMaxY, tMaxZ;
@@ -167,11 +171,19 @@ public final class VulkanIdMesher implements AutoCloseable {
             tMaxX = tbMax & 255;
             tMaxY = (tbMax >>> 8) & 255;
             tMaxZ = (tbMax >>> 16) & 255;
+            decorCount = h[base + 16];
+            df0 = h[base + 17];
+            df1 = h[base + 18];
+            df2 = h[base + 19];
         }
 
         void unpackCoarse(int[] h, int base) {
             exposed = (h[base] & 0x10000) != 0;
             unpackCommon(h, base);
+            decorCount = 0;
+            df0 = 0;
+            df1 = 0;
+            df2 = 0;
             int bMin = h[base + 11], bMax = h[base + 12];
             minX = bMin & 1023;
             minY = (bMin >>> 10) & 1023;
@@ -495,7 +507,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     private final VulkanVisibility.ComputePipeline coarsePipeline;
     private final Slot[] slots = new Slot[SLOTS];
     private final Slot[] coarseSlots = new Slot[COARSE_SLOTS];
-    private final int[] hostHeaders = new int[Math.max(BATCH, COARSE_BATCH) * HEADER_INTS];
+    private final int[] hostHeaders = new int[Math.max(BATCH * HEADER_INTS, COARSE_BATCH * COARSE_HEADER_INTS)];
     private final ResultHeader headerScratch = new ResultHeader();
     private final TerrainRebaker.GpuStateOut stateScratch = new TerrainRebaker.GpuStateOut();
 
@@ -615,10 +627,10 @@ public final class VulkanIdMesher implements AutoCloseable {
                 for (int i = 0; i < COARSE_SLOTS; i++) coarseSlots[i] = new Slot();
             }
             for (int i = 0; i < SLOTS; i++) {
-                initSlotBuffers(slots[i], BATCH, JOB_INPUT_WORDS, JOB_OUT_WORDS);
+                initSlotBuffers(slots[i], BATCH, JOB_INPUT_WORDS, JOB_OUT_WORDS, HEADER_BYTES);
             }
             for (int i = 0; i < COARSE_SLOTS; i++) {
-                initSlotBuffers(coarseSlots[i], COARSE_BATCH, COARSE_INPUT_WORDS, COARSE_OUT_WORDS);
+                initSlotBuffers(coarseSlots[i], COARSE_BATCH, COARSE_INPUT_WORDS, COARSE_OUT_WORDS, COARSE_HEADER_BYTES);
             }
             idTableBuf = VulkanVisibility.NativeBuffer.create(device, 64L * ID_TABLE_WORDS * 4L, GpuBuffer.USAGE_COPY_DST, false);
             idTableCap = 64;
@@ -642,7 +654,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                 asyncQueue, computeFamily, graphicsFamily, COARSE_ENABLED);
     }
 
-    private void initSlotBuffers(Slot slot, int maxBatch, int inputWords, int outWords) {
+    private void initSlotBuffers(Slot slot, int maxBatch, int inputWords, int outWords, int headerBytes) {
         slot.inputStaging = VulkanVisibility.NativeBuffer.create(
                 device, (long) maxBatch * inputWords * 4L, GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, true);
         slot.inputWindows = VulkanVisibility.NativeBuffer.create(
@@ -650,7 +662,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         slot.outputGeometries = VulkanVisibility.NativeBuffer.createConcurrent(
                 device, (long) maxBatch * outWords * 4L, GpuBuffer.USAGE_COPY_SRC, false, graphicsFamily, computeFamily);
         slot.outputHeaders = VulkanVisibility.NativeBuffer.create(
-                device, (long) maxBatch * HEADER_BYTES, GpuBuffer.USAGE_MAP_READ, true);
+                device, (long) maxBatch * headerBytes, GpuBuffer.USAGE_MAP_READ, true);
     }
 
     private void destroySlotRing(Slot[] ring) {
@@ -738,6 +750,8 @@ public final class VulkanIdMesher implements AutoCloseable {
             }
         }
         int outWords = coarse ? COARSE_OUT_WORDS : JOB_OUT_WORDS;
+        int headerInts = coarse ? COARSE_HEADER_INTS : HEADER_INTS;
+        int headerBytes = headerInts * 4;
         for (var slot : ring) {
             if (slot.state != SlotState.COMPUTING) continue;
             if (asyncQueue) {
@@ -751,8 +765,8 @@ public final class VulkanIdMesher implements AutoCloseable {
             slot.batch = null;
             boolean anyCopy = false;
             if (batch != null && !batch.isEmpty()) {
-                try (var mapped = slot.outputHeaders.map(0, (long) batch.size() * HEADER_BYTES, true, false)) {
-                    mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(hostHeaders, 0, batch.size() * HEADER_INTS);
+                try (var mapped = slot.outputHeaders.map(0, (long) batch.size() * headerBytes, true, false)) {
+                    mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(hostHeaders, 0, batch.size() * headerInts);
                 }
                 for (int j = 0; j < batch.size(); j++) {
                     BaseWork job = batch.get(j);
@@ -771,7 +785,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                         job.onGpuComplete(null, false);
                         continue;
                     }
-                    int hBase = j * HEADER_INTS;
+                    int hBase = j * headerInts;
                     int statusWord = hostHeaders[hBase];
                     int status = statusWord & 255;
                     if (status == STATUS_EMPTY) {
@@ -1371,6 +1385,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         int fFaceLayers = fLayer * 0x555;
         int sDiscardFree = sLayer == 0 ? 0x3f : 0;
         int fDiscardFree = fLayer == 0 ? 0x3f : 0;
+        boolean sMicroDecor = false;
         int[] matsTmp = new int[6];
 
         if (!unsupported && solid && !proxy && !stateScratch.solidKey.isEmpty()) {
@@ -1384,6 +1399,11 @@ public final class VulkanIdMesher implements AutoCloseable {
                 sMat45 = matsTmp[4] | (matsTmp[5] << 16);
                 sEmptyMask = MaterialTable.emptyFaceMask(stateScratch.solidKey);
                 sDiscardFree = discardFreeMask(materials, sFaceLayers, matsTmp);
+                if (sDiscardFree == 0) {
+                    int stateId = MaterialResolver.registryStateId(stateScratch.solidKey);
+                    var bs = stateId > 0 ? net.minecraft.world.level.block.Block.stateById(stateId) : null;
+                    sMicroDecor = isMicroDecorState(bs, (stateScratch.layerOcc >>> 8) & 63);
+                }
             }
         }
         if (!unsupported && fluid && !stateScratch.fluidKey.isEmpty()) {
@@ -1433,9 +1453,26 @@ public final class VulkanIdMesher implements AutoCloseable {
         cpuIdTable[base + 11] = fMat23;
         cpuIdTable[base + 12] = fMat45;
         cpuIdTable[base + 13] = (sFaceLayers & 0xfff) | ((fFaceLayers & 0xfff) << 12);
-        cpuIdTable[base + 14] = (sDiscardFree & 0x3f) | ((fDiscardFree & 0x3f) << 6);
+        cpuIdTable[base + 14] = (sDiscardFree & 0x3f) | ((fDiscardFree & 0x3f) << 6) | (sMicroDecor ? (1 << 12) : 0);
         cpuIdTable[base + 15] = 0;
         return true;
+    }
+
+    static boolean isMicroDecorState(net.minecraft.world.level.block.state.BlockState state, int occlusion) {
+        if (state == null || occlusion != 0 || state.getLightEmission() != 0) return false;
+        var block = state.getBlock();
+        if (block instanceof net.minecraft.world.level.block.SnowLayerBlock
+                || block instanceof net.minecraft.world.level.block.CropBlock
+                || block instanceof net.minecraft.world.level.block.SaplingBlock) {
+            return false;
+        }
+        if (state.canBeReplaced() && !state.isSolid()) return true;
+        return block instanceof net.minecraft.world.level.block.VegetationBlock
+                || block instanceof net.minecraft.world.level.block.KelpBlock
+                || block instanceof net.minecraft.world.level.block.KelpPlantBlock
+                || block instanceof net.minecraft.world.level.block.VineBlock
+                || block instanceof net.minecraft.world.level.block.MultifaceBlock
+                || block instanceof net.minecraft.world.level.block.HangingRootsBlock;
     }
 
     private static int discardFreeMask(MaterialTable materials, int faceLayers, int[] mats) {
@@ -1623,12 +1660,12 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     private static int[] extractGpuFaces(ResultHeader hdr) {
         return new int[]{
-                (hdr.of0 & 32767) + (hdr.rf0 & 32767),
-                ((hdr.of0 >>> 15) & 32767) + ((hdr.rf0 >>> 15) & 32767),
-                (hdr.of1 & 32767) + (hdr.rf1 & 32767),
-                ((hdr.of1 >>> 15) & 32767) + ((hdr.rf1 >>> 15) & 32767),
-                (hdr.of2 & 32767) + (hdr.rf2 & 32767),
-                ((hdr.of2 >>> 15) & 32767) + ((hdr.rf2 >>> 15) & 32767)
+                (hdr.of0 & 32767) + (hdr.rf0 & 32767) + (hdr.df0 & 32767),
+                ((hdr.of0 >>> 15) & 32767) + ((hdr.rf0 >>> 15) & 32767) + ((hdr.df0 >>> 15) & 32767),
+                (hdr.of1 & 32767) + (hdr.rf1 & 32767) + (hdr.df1 & 32767),
+                ((hdr.of1 >>> 15) & 32767) + ((hdr.rf1 >>> 15) & 32767) + ((hdr.df1 >>> 15) & 32767),
+                (hdr.of2 & 32767) + (hdr.rf2 & 32767) + (hdr.df2 & 32767),
+                ((hdr.of2 >>> 15) & 32767) + ((hdr.rf2 >>> 15) & 32767) + ((hdr.df2 >>> 15) & 32767)
         };
     }
 
@@ -1641,8 +1678,8 @@ public final class VulkanIdMesher implements AutoCloseable {
                 if (rawNoise[i] != null) noiseCopy[i] = rawNoise[i].clone();
             }
         }
-        int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.transCount;
-        int expectedOpaque = hdr.opaqueCount + hdr.rectCount;
+        int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.decorCount + hdr.transCount;
+        int expectedOpaque = hdr.opaqueCount + hdr.rectCount + hdr.decorCount;
         int expectedTrans = hdr.transCount;
         int[] gpuFaces = extractGpuFaces(hdr);
         float minX = hdr.minX, minY = hdr.minY, minZ = hdr.minZ;

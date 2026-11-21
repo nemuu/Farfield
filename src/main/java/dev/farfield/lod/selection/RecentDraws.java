@@ -51,7 +51,11 @@ public final class RecentDraws {
         }
     }
     public Set<LodNodeKey> snapshot(long now){
-        while(!times.isEmpty()&&now-times.getLong(times.firstKey())>=keepMillis)
+        return snapshot(now,keepMillis);
+    }
+    public Set<LodNodeKey> snapshot(long now,long retentionMillis){
+        long keep=Math.max(1L,retentionMillis);
+        while(!times.isEmpty()&&now-times.getLong(times.firstKey())>=keep)
             changed(pollFirst());
         if(!changed.isEmpty()){
             // Bulk copies allocate one hash table rather than a path of trie

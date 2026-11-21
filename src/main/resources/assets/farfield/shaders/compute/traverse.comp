@@ -37,7 +37,8 @@ layout(push_constant) uniform Params {
     // z: milliseconds; w: serial
     uvec4 options;
     vec4 handoff;     // split/merge area factors, fade milliseconds, request interval
-    vec4 range;       // visible radius in blocks, Hi-Z mip bias, late-stage draw counter base, reserved w
+    vec4 range;       // visible radius in blocks, Hi-Z mip bias, late-stage draw counter base, native safe radius
+    vec4 pixelPolicy; // decorCullPx, reserved, zoomFactor, distantFadeMaxMs
 } p;
 
 const uint NODE_MASK=2097151u,ACTIVE=256u,FINE=512u,FREEZE=1u<<31u;
@@ -58,6 +59,7 @@ void unpackTightBounds(Node n, vec3 base, float span, out vec3 lowOut, out vec3 
 shared mat4 sViewProjection;
 shared vec3 sAbsPlanes[6];
 shared uvec3 sMipInfo[16];
+shared float sFocalPixels;
 void diagnostic(uint index) { if((p.options.x&1u)!=0u) atomicAdd(stats[index],1u); }
 uint queued(uint id,uint blend) { return id|(blend<<21u); }
 History history(uint id) {
@@ -253,8 +255,10 @@ void emit(uint id,Node node,uint blend) {
     vec3 tMin=relative,tMax=relative+vec3(size);
     if((p.options.x&64u)==0u && nodeHasTightBounds(node)) unpackTightBounds(node,relative,size,tMin,tMax);
     vec3 boxCenter=(tMin+tMax)*0.5;
+    float dist=max(length(boxCenter),1.0);
+    float pxPerBlock=sFocalPixels/dist;
     uint sortBucket=lv==0
-            ?min(uint(length(boxCenter)*(1.0/64.0)),27u)
+            ?min(uint((dist/max(p.pixelPolicy.z,1.0))*(1.0/64.0)),27u)
             :min(28u+uint(lv-1),31u);
     bool nodeDiscardFree=p.range.w>=0.0
             &&(node.data.z&16u)==0u
@@ -270,6 +274,7 @@ void emit(uint id,Node node,uint blend) {
     for(uint j=0u;j<partCount;j++) {
         uint index=parts[node.data.x+j];
         Candidate c=candidates[index];
+        if((c.batch.x&0x40000000u)!=0u && p.pixelPolicy.x>0.0 && pxPerBlock<=p.pixelPolicy.x) continue;
         uvec4 draw=c.draw;uint transition=blend;uvec3 faceCounts=uvec3(0u);
         if((c.batch.w&0x80000000u)!=0u){
             uint mask=63u;
@@ -287,7 +292,7 @@ void emit(uint id,Node node,uint blend) {
             draw=uvec4(quads*6u,1u,0u,c.draw.w);
             if(mask!=63u){transition|=1024u|(mask<<11u);faceCounts=packedCounts;}
         }
-        uint batchIdx=c.batch.x&0x7fffffffu;
+        uint batchIdx=c.batch.x&0x3fffffffu;
         bool partSolid=nodeDiscardFree&&(c.batch.x&0x80000000u)!=0u;
         // The late stage counts into its own block; its dispatch binds the late command buffer at binding 5.
         uint late=p.options.y==2u?uint(p.range.z):0u;
@@ -347,6 +352,7 @@ void main() {
             mw=(mw+1u)>>1u;
             mh=(mh+1u)>>1u;
         }
+        sFocalPixels=abs(projection[1][1])*float(p.dimensions.z)*0.5;
     }
     barrier();
     uint lane=gl_GlobalInvocationID.x, level=uint(p.camera.w);
@@ -416,7 +422,11 @@ void main() {
     if(!complete)progress=0.0; // Incomplete/evicted children require immediate complete parent coverage.
     else if(!settling) {
         float target=split?1.0:0.0;
-        float step=p.handoff.z<=0.0||underlay?1.0:float(min(p.options.z-h.state.z,50u))/p.handoff.z;
+        float span=float((16<<lv)*((node.data.z&32u)!=0u?2:1));
+        vec3 nodeCenter=vec3(node.origin.xyz-p.camera.xyz)-p.fractional.xyz+vec3(span*0.5);
+        float nodePx=sFocalPixels/max(length(nodeCenter),1.0);
+        float fadeMs=p.handoff.z<=0.0?0.0:mix(max(p.pixelPolicy.w,p.handoff.z),p.handoff.z,clamp(nodePx*0.5,0.0,1.0));
+        float step=fadeMs<=0.0||underlay?1.0:float(min(p.options.z-h.state.z,50u))/fadeMs;
         progress=target>progress?min(target,progress+step):max(target,progress-step);
     }
     h.state.x=floatBitsToUint(progress);h.state.y=split?1u:0u;h.state.z=p.options.z;
