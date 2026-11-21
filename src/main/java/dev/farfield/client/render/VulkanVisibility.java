@@ -1214,6 +1214,13 @@ final class VulkanVisibility implements AutoCloseable {
             return create(device, size, usage, host, false);
         }
         static NativeBuffer create(VulkanDevice device, long size, int usage, boolean host, boolean deviceAddress) {
+            return createInternal(device, size, usage, host, deviceAddress, -1, -1);
+        }
+        static NativeBuffer createConcurrent(VulkanDevice device, long size, int usage, boolean host, int familyA, int familyB) {
+            return createInternal(device, size, usage, host, false, familyA, familyB);
+        }
+        private static NativeBuffer createInternal(VulkanDevice device, long size, int usage, boolean host,
+                                                   boolean deviceAddress, int familyA, int familyB) {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 int nativeUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
                 boolean withBda = deviceAddress && VulkanBda.isEnabled(device);
@@ -1223,7 +1230,12 @@ final class VulkanVisibility implements AutoCloseable {
                 if ((usage & GpuBuffer.USAGE_COPY_SRC) != 0) nativeUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
                 if ((usage & GpuBuffer.USAGE_VERTEX) != 0) nativeUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
                 if ((usage & GpuBuffer.USAGE_INDEX) != 0) nativeUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-                var info = VkBufferCreateInfo.calloc(stack).sType$Default().size(size).usage(nativeUsage).sharingMode(VK_SHARING_MODE_EXCLUSIVE);
+                var info = VkBufferCreateInfo.calloc(stack).sType$Default().size(size).usage(nativeUsage);
+                if (familyA >= 0 && familyB >= 0 && familyA != familyB) {
+                    info.sharingMode(VK_SHARING_MODE_CONCURRENT).pQueueFamilyIndices(stack.ints(familyA, familyB));
+                } else {
+                    info.sharingMode(VK_SHARING_MODE_EXCLUSIVE);
+                }
                 var alloc = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO);
                 if (host) alloc.requiredFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                         .flags((usage & GpuBuffer.USAGE_MAP_READ) != 0 ? Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);

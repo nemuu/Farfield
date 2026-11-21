@@ -126,6 +126,23 @@ final class PagedGeometryStore implements AutoCloseable {
             offset+=n;source+=n;left-=n;uploadedBytes+=n;uploadCalls++;
         }
     }
+    void copyFromBuffer(org.lwjgl.vulkan.VkCommandBuffer cmd,
+                        VulkanVisibility.NativeBuffer src,long srcOffset,Allocation dst,
+                        org.lwjgl.system.MemoryStack stack){
+        int left=dst.range.bytes(),offset=dst.range.offset(),slabBytes=dst.bank.slabBytes;
+        if(srcOffset<0||srcOffset+left>src.size())throw new IllegalArgumentException("GPU geometry copy out of bounds");
+        long copied = 0;
+        var region = org.lwjgl.vulkan.VkBufferCopy.calloc(1, stack);
+        while (left > 0) {
+            int page=offset/GeometryPageTable.PAGE_BYTES,inPage=offset%GeometryPageTable.PAGE_BYTES;
+            int n=Math.min(left,GeometryPageTable.PAGE_BYTES-inPage),physical=dst.bank.table.pages().get(page).physical();
+            int slab=physical/(slabBytes/GeometryPageTable.PAGE_BYTES),at=(physical%(slabBytes/GeometryPageTable.PAGE_BYTES))*GeometryPageTable.PAGE_BYTES+inPage;
+            var dstBuf=(com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer)dst.bank.buffer(slab);
+            region.get(0).srcOffset(srcOffset+copied).dstOffset(at).size(n);
+            org.lwjgl.vulkan.VK12.vkCmdCopyBuffer(cmd,src.vkBuffer(),dstBuf.vkBuffer(),region);
+            offset+=n;copied+=n;left-=n;uploadedBytes+=n;uploadCalls++;
+        }
+    }
     void retire(Allocation allocation){pending.add(allocation);liveBytes-=allocation.range.bytes();pendingBytes+=allocation.range.bytes();}
     void cancel(Allocation allocation){retire(allocation);}
     void prepare(){for(Bank bank:banks)bank.uploadMappings();}

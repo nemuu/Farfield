@@ -462,9 +462,11 @@ tasks.named('test') {
     systemProperty 'farfield.idFactsLite', 'false'
     systemProperty 'farfield.dbFastMeta', 'false'
     systemProperty 'farfield.direct8bGeometry', 'false'
+    systemProperty 'farfield.gpuIdMesh', 'false'
     exclude '**/PipelineOptionsTest.class'
     exclude '**/DefaultPipelineStackTest.class'
     exclude '**/Direct8bGeometryTest.class'
+    exclude '**/VulkanIdMesherEncodingTest.class'
     finalizedBy 'defaultStackTest'
 }
 
@@ -478,6 +480,8 @@ tasks.register('defaultStackTest', Test) {
     include '**/Direct8bGeometryTest.class'
     include '**/BdaArenaAllocatorTest.class'
     include '**/TraverseShaderCompileTest.class'
+    include '**/IdMeshShaderCompileTest.class'
+    include '**/VulkanIdMesherEncodingTest.class'
     shouldRunAfter tasks.named('test')
 }
 

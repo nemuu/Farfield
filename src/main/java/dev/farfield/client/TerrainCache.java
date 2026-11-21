@@ -6048,6 +6048,88 @@ final class TerrainCache {
                         else if(current.storage.exterior(m)){readyMask|=1<<o;}
                     }
                     java.util.function.BooleanSupplier cancelled=meshCancelSupplier(current,owner,version);
+                    if(dev.farfield.client.render.VulkanIdMesher.accepting()
+                            &&current.rebaker.hasCurrentResources()
+                            &&dev.farfield.lod.facts.FastAppearance.ENABLED){
+                        int[] gpuWin=dev.farfield.client.render.VulkanIdMesher.borrowWindow34();
+                        System.arraycopy(window34,0,gpuWin,0,dev.farfield.client.render.VulkanIdMesher.WINDOW34_INTS);
+                        int[] gpuBiomes=dev.farfield.client.render.VulkanIdMesher.borrowBiomes512();
+                        int[] tmpUnique=new int[dev.farfield.client.render.VulkanIdMesher.BIOME_QUARTS_INTS];
+                        int uniqueCount=dev.farfield.client.render.VulkanIdMesher.flattenBiomes(octantNoise,gpuBiomes,tmpUnique);
+                        int[] uniqueBiomes=java.util.Arrays.copyOf(tmpUnique,uniqueCount);
+                        int[][] noiseCopy=new int[8][];
+                        for(int o=0;o<8;o++)if(octantNoise[o]!=null)noiseCopy[o]=octantNoise[o].clone();
+                        int fDiskMask=diskMask,fReadyMask=readyMask;long fOwnerStamp=ownerStamp;
+                        var palette=current.idWorld.palette();
+                        var doneGuard=new java.util.concurrent.atomic.AtomicBoolean();
+                        lease.resize(192L*1024L);
+                        dev.farfield.client.render.VulkanIdMesher.submit(new dev.farfield.client.render.VulkanIdMesher.Work(){
+                            @Override public LodNodeKey owner(){return owner;}
+                            @Override public int[] window34(){return gpuWin;}
+                            @Override public int[][] octantNoise(){return noiseCopy;}
+                            @Override public int[] biomeQuarts512(){return gpuBiomes;}
+                            @Override public int[] uniqueBiomes(){return uniqueBiomes;}
+                            @Override public int uniqueBiomeCount(){return uniqueBiomes.length;}
+                            @Override public boolean sky(){return current.nativeSky;}
+                            @Override public long sourceStamp(){return fOwnerStamp;}
+                            @Override public long derivedVer(){return derivedVer;}
+                            @Override public dev.farfield.client.facts.TerrainRebaker rebaker(){return current.rebaker;}
+                            @Override public dev.farfield.lod.ids.IdPalette palette(){return palette;}
+                            @Override public boolean isStale(){
+                                return session!=current||current.cancelled||current.diagnosticPaused
+                                        ||!Objects.equals(current.versions.get(owner),version);
+                            }
+                            @Override public void onGpuComplete(RenderTile gpuTile,boolean gpuEmpty){
+                                if(!doneGuard.compareAndSet(false,true))return;
+                                if(gpuTile==null&&!gpuEmpty){
+                                    finishDirectGroup32Load(current,owner,fDiskMask,fReadyMask,version,speculative,lease,null,false,fOwnerStamp,derivedVer,false,false);
+                                    return;
+                                }
+                                current.meshJobs.incrementAndGet();
+                                if(gpuTile!=null)lease.resize(Math.max(1024L,meshBytes(gpuTile)+64L*1024));
+                                idDirectL0MissLoads.incrementAndGet();
+                                finishDirectGroup32Load(current,owner,fDiskMask,fReadyMask,version,speculative,lease,gpuTile,gpuEmpty,fOwnerStamp,derivedVer,false,false);
+                            }
+                            @Override public void onFallbackCpu(int[] w34,int[][] noiseFallback,Runnable releaseBuffers){
+                                if(!doneGuard.compareAndSet(false,true)){releaseBuffers.run();return;}
+                                if(session!=current||current.cancelled||current.diagnosticPaused||!Objects.equals(current.versions.get(owner),version)){
+                                    releaseBuffers.run();
+                                    finishDirectGroup32Load(current,owner,fDiskMask,fReadyMask,version,speculative,lease,null,false,fOwnerStamp,derivedVer,false,false);
+                                    return;
+                                }
+                                boolean reaccepted=TerrainWorkExecutor.tryExecuteMesh(priority,()->{
+                                    RenderTile fallbackTile=null;boolean fallbackEmpty=false,fallbackFailed=false;
+                                    try{
+                                        if(!wanted(current,owner)||!Objects.equals(current.versions.get(owner),version))throw new CancellationException();
+                                        var fallbackCancelled=meshCancelSupplier(current,owner,version);
+                                        long start=PerformanceMetrics.start();
+                                        dev.farfield.lod.QuadMesh mesh;
+                                        try{mesh=current.rebaker.meshGroup32Ids(owner,w34,palette,noiseFallback,current.nativeSky,fallbackCancelled);}
+                                        finally{PerformanceMetrics.end(PerformanceMetrics.Stage.MESH,start);}
+                                        if(mesh==null)fallbackFailed=true;
+                                        else if(mesh.quadCount()==0){
+                                            fallbackEmpty=true;current.meshJobs.incrementAndGet();idDirectL0MissLoads.incrementAndGet();
+                                        }else{
+                                            if(!lease.resize(Math.max(4L*1024*1024,mesh.byteSize()*3L+64L*1024))){current.meshDeferred.incrementAndGet();throw new CancellationException();}
+                                            fallbackTile=packRenderTile(current,owner,owner.originBlockY(),mesh,0f,version,submitted,
+                                                    current.sourceTimeline.receipt(owner,fOwnerStamp),fallbackCancelled).withCacheStamp(fOwnerStamp,derivedVer);
+                                            current.meshJobs.incrementAndGet();
+                                            lease.resize(Math.max(1024L,meshBytes(fallbackTile)+64L*1024));
+                                            idDirectL0MissLoads.incrementAndGet();
+                                        }
+                                    }catch(CancellationException stale){current.staleJobs.incrementAndGet();}
+                                    catch(RuntimeException err){fallbackFailed=true;FarField.LOGGER.debug("Fallback CPU group L0 load failed for {}",owner,err);}
+                                    finally{releaseBuffers.run();}
+                                    finishDirectGroup32Load(current,owner,fDiskMask,fReadyMask,version,speculative,lease,fallbackTile,fallbackEmpty,fOwnerStamp,derivedVer,false,fallbackFailed);
+                                });
+                                if(!reaccepted){
+                                    releaseBuffers.run();
+                                    finishDirectGroup32Load(current,owner,fDiskMask,fReadyMask,version,speculative,lease,null,false,fOwnerStamp,derivedVer,false,true);
+                                }
+                            }
+                        });
+                        return;
+                    }
                     long start=PerformanceMetrics.start();
                     dev.farfield.lod.QuadMesh mesh;
                     try{mesh=current.rebaker.meshGroup32Ids(owner,window34,current.idWorld.palette(),octantNoise,current.nativeSky,cancelled);}
@@ -6077,7 +6159,10 @@ final class TerrainCache {
             SnapshotLease lease,RenderTile ready,boolean emptyBuilt,long sourceStamp,long derivedVer,boolean missingSection,boolean loadFailed){
         completePriority(()->{
             try{
-                if(session!=current||current.cancelled)return;
+                if(session!=current||current.cancelled){
+                    if(ready!=null&&!ready.mesh().sourceAvailable())renderer.invalidateStaleGpuMesh(owner,ready.mesh());
+                    return;
+                }
                 if(missingSection){
                     missingDerived.add(owner);failedLoads.add(owner);refreshingResidents.remove(owner);
                     if(!gpuDrivenActive())renderer.streamingSourceAvailable(List.of(owner),false);
@@ -6111,6 +6196,8 @@ final class TerrainCache {
                             }
                         }
                     }
+                }else if(ready!=null&&!ready.mesh().sourceAvailable()){
+                    renderer.invalidateStaleGpuMesh(owner,ready.mesh());
                 }
             }finally{finishGeometryRead(current,owner,version);lease.close();current.inFlight.decrementAndGet();}
         });
@@ -7610,7 +7697,9 @@ final class TerrainCache {
                 if(TerrainRebaker.BAKE_CENSUS)result.put("bakeCensus",TerrainRebaker.bakeCensus());
                 if(Boolean.getBoolean("farfield.gpuTimestamps")){result.put("gpu",renderer.gpuTimingSnapshot());result.put("gpuVisibility",renderer.gpuVisibilityDiagnostics());if(com.mojang.blaze3d.systems.RenderSystem.isOnRenderThread())result.put("gpuCulling",renderer.debugGpuCulling());result.put("meshStats",dev.farfield.lod.TileMesher.meshStats());result.put("plantStats",plantStats());}
                 result.put("bakeExact",TerrainRebaker.bakeExactStats());
-                if(dev.farfield.client.render.VulkanBakeKernel.CHECK_EVERY>0||dev.farfield.client.render.VulkanBakeKernel.GPU_BAKE)result.put("gpuBake",dev.farfield.client.render.VulkanBakeKernel.stats());result.put("modelBaking",ModelBakeMode.name());result.put("compactCpuGeometry",Boolean.parseBoolean(System.getProperty("farfield.compactCpuGeometry","true")));
+                if(dev.farfield.client.render.VulkanBakeKernel.CHECK_EVERY>0||dev.farfield.client.render.VulkanBakeKernel.GPU_BAKE)result.put("gpuBake",dev.farfield.client.render.VulkanBakeKernel.stats());
+                if(dev.farfield.client.render.VulkanIdMesher.ENABLED)result.put("gpuIdMesh",dev.farfield.client.render.VulkanIdMesher.stats());
+                result.put("modelBaking",ModelBakeMode.name());result.put("compactCpuGeometry",Boolean.parseBoolean(System.getProperty("farfield.compactCpuGeometry","true")));
                 result.put("cpuRecordMeshes",QuadMesh.RECORD_MESHES.sum());result.put("cpuSourceExpansions",QuadMesh.SOURCE_EXPANSIONS.sum());result.put("sharedNumeric",Boolean.parseBoolean(System.getProperty("farfield.sharedNumeric","true")));result.put("sharedModelBakes",TerrainRebaker.SHARED_MODEL_BAKES.sum());}
             gate.put("directAir",directAir.get());gate.put("uniformSolid",dev.farfield.client.facts.TerrainRebaker.UNIFORM_SOLID_BAKES.get());
             {var steps=new LinkedHashMap<String,Long>();String[] names={"drain","publish","factsIndex","bakes","savedRebuilds"};

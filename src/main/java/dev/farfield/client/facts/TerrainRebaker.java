@@ -1035,6 +1035,85 @@ public final class TerrainRebaker {
             }catch(RuntimeException failure){publish(id,FILLED|MISSING);}
         }
     }
+    public static final int ID_FLAG_SKIP = IdBakeTable.SKIP,
+            ID_FLAG_SOLID = IdBakeTable.SOLID,
+            ID_FLAG_PROXY = IdBakeTable.PROXY,
+            ID_FLAG_FLUID = IdBakeTable.FLUID,
+            ID_FLAG_MISSING = IdBakeTable.MISSING,
+            ID_FLAG_SOLID_TINTED = IdBakeTable.SOLID_TINTED,
+            ID_FLAG_FLUID_TINTED = IdBakeTable.FLUID_TINTED,
+            ID_FLAG_FULL_OPAQUE = IdBakeTable.FULL_OPAQUE;
+
+    public static final class GpuStateOut {
+        public int rawFlags, layerOcc, light, cover, color, tint;
+        public String solidKey;
+        public boolean solidMultiTint;
+        public int fluidLayerOcc, fluidLight, fluidColor, fluidTint, fluidType;
+        public String fluidKey;
+        public boolean fluidMultiTint;
+    }
+
+    public long idBakeResourceGeneration() {
+        var r = resources;
+        return r == null ? -1L : r.generation;
+    }
+
+    public int ensureIdBakePalette(dev.farfield.lod.ids.IdPalette palette) {
+        var r = resources;
+        if (r == null || palette == null || r.generation != MaterialResolver.generation()) return 0;
+        var t = idBakeTable(r, palette);
+        if (t.needsPaletteFill(r)) t.ensurePalette(r);
+        return t.view.flags().length;
+    }
+
+    public boolean readGpuState(dev.farfield.lod.ids.IdPalette palette, int id, GpuStateOut out) {
+        var r = resources;
+        if (r == null || palette == null || r.generation != MaterialResolver.generation()) return false;
+        var t = idBakeTable(r, palette);
+        synchronized (t) {
+            var v = t.view;
+            int[] fl = v.flags();
+            if (id < 0 || id >= fl.length) return false;
+            int f = fl[id];
+            if (f == 0) return false;
+            out.rawFlags = f;
+            out.color = v.color()[id];
+            out.tint = v.tint()[id];
+            out.layerOcc = v.layerOcc()[id];
+            out.light = v.light()[id];
+            out.cover = v.cover()[id];
+            if ((f & IdBakeTable.SOLID_TINTED) != 0) {
+                var tpl = t.template[id];
+                out.solidKey = tpl == null ? null : tpl.key();
+                out.solidMultiTint = tpl != null && tpl.tintIndices().length > 1;
+            } else {
+                out.solidKey = v.key()[id];
+                out.solidMultiTint = false;
+            }
+            out.fluidColor = v.fColor()[id];
+            out.fluidTint = v.fTint()[id];
+            out.fluidLayerOcc = v.fLayerOcc()[id];
+            out.fluidLight = v.fLight()[id];
+            out.fluidType = v.fluidType()[id];
+            if ((f & IdBakeTable.FLUID_TINTED) != 0) {
+                var ftpl = t.fTemplate[id];
+                out.fluidKey = ftpl == null ? null : ftpl.key();
+                out.fluidMultiTint = ftpl != null && ftpl.tintIndices().length > 1;
+            } else {
+                out.fluidKey = v.fKey()[id];
+                out.fluidMultiTint = false;
+            }
+            return true;
+        }
+    }
+
+    public int resolveGpuTint(dev.farfield.lod.ids.IdPalette palette, int id, int biomeId, boolean fluid) {
+        var r = resources;
+        if (r == null || palette == null || r.generation != MaterialResolver.generation()) return -1;
+        var t = idBakeTable(r, palette);
+        return idTinted(t, r, palette, id, biomeId, fluid, new dev.farfield.lod.hierarchy.LodNodeKey(0, 0, 0, 0)).tint();
+    }
+
     private volatile IdBakeTable idBakeTable;
     private IdBakeTable idBakeTable(Resources r,dev.farfield.lod.ids.IdPalette palette){
         var table=idBakeTable;

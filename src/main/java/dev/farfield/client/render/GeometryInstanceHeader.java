@@ -7,15 +7,22 @@ final class GeometryInstanceHeader {
 
     private GeometryInstanceHeader() {}
 
+    static int encodeDirect8b(int quadCount, int tintCount, int exponent) {
+        if (!ENABLED) return PagedGeometryCodec.DIRECT_8B;
+        long tintWords = quadCount * 2L + 1L;
+        if (tintWords > 0xfffffL) return PagedGeometryCodec.DIRECT_8B;
+        return PagedGeometryCodec.DIRECT_8B
+                | (tintCount == 0 ? SINGLE_OPAQUE_TINT : 0)
+                | ((exponent & 15) << 8)
+                | ((int) tintWords << 12);
+    }
+
     static int encode(PackedGeometry.Part part) {
         int format = part.format();
         if (!ENABLED) return format;
         if (format == PagedGeometryCodec.DIRECT_8B) {
-            long tintWords = part.quadCount() * 2L + 1L;
-            if (tintWords > 0xfffffL) return format;
             int ctrl = part.readOnlyData().getInt(part.quadCount() * 8);
-            int tintCount = ctrl & 0x7ff, exponent = (ctrl >>> 16) & 15;
-            return format | (tintCount == 0 ? SINGLE_OPAQUE_TINT : 0) | (exponent << 8) | ((int) tintWords << 12);
+            return encodeDirect8b(part.quadCount(), ctrl & 0x7ff, (ctrl >>> 16) & 15);
         }
         if (format != PagedGeometryCodec.INLINE_TINT && format != PagedGeometryCodec.DICTIONARY)
             return format;

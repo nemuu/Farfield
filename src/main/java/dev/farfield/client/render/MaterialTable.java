@@ -206,6 +206,7 @@ final class MaterialTable implements AutoCloseable {
      */
     static final java.util.concurrent.ConcurrentHashMap<String,Integer> EMPTY_FACES=new java.util.concurrent.ConcurrentHashMap<>();
     static{dev.farfield.lod.TileMesher.emptyFaces(key->{Integer mask=EMPTY_FACES.get(key);return mask==null?0:mask;});}
+    static int emptyFaceMask(String stateKey){if(stateKey==null||stateKey.isEmpty())return 0;Integer mask=EMPTY_FACES.get(stateKey);return mask==null?0:mask;}
     /**
      * Descriptor flag 1<<21 on a projected model: its tint coefficients are zero at every mip level, so the fragment
      * shader's base + tint * colour equals base exactly and the tint sample is skipped (seagrass, kelp, flowers).

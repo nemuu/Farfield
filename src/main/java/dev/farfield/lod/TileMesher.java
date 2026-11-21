@@ -1052,6 +1052,7 @@ public final class TileMesher {
     private static volatile EmptyFaces emptyFaces;
     /** farfield.emptyFaceCulling (default on): skip faces a material draws nothing on. */
     static boolean emptyFaceCulling = !"false".equalsIgnoreCase(System.getProperty("farfield.emptyFaceCulling"));
+    public static boolean emptyFaceCullingEnabled(){return emptyFaceCulling;}
     public static void emptyFaces(EmptyFaces source) { emptyFaces = source; }
     /** Every material key a mesh of {@code tile} can use (both channels and their details); measurement dumps. */
     public static java.util.Set<String> meshKeys(VoxelTile tile) { var keys=new TreeSet<String>(); collectKeys(tile,keys); if(tile.hasFluid())collectKeys(tile.fluid(),keys); return keys; }

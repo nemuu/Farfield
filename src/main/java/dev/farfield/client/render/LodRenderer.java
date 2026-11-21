@@ -1142,6 +1142,7 @@ public final class LodRenderer implements AutoCloseable {
         result.put("completeParents", (int) counts.completeParents());
         result.put("fallbackReason", gpuFallbackReason);
         if (gpuVisibility != null) result.putAll(gpuVisibility.diagnostics());
+        if (VulkanIdMesher.ENABLED) result.put("gpuIdMesh", VulkanIdMesher.stats());
         return Map.copyOf(result);
     }
 
@@ -1181,7 +1182,19 @@ public final class LodRenderer implements AutoCloseable {
         }
         applyInvalidations();
         drainEncodedResults();
-        if(pagedGeometry!=null){pagedGeometry.poll();pagedGeometry.prepare();}
+        if(pagedGeometry!=null)pagedGeometry.poll();
+        drainStaleGpuInvalidations();
+        if (VulkanIdMesher.ENABLED && PAGED && PagedGeometryCodec.DIRECT_8B_ENABLED && GeometryInstanceHeader.ENABLED && !closed) {
+            if (!idMesherAttempted) {
+                idMesherAttempted = true;
+                idMesher = VulkanIdMesher.create();
+            }
+            if (idMesher != null) {
+                idMesher.pollFinished(this);
+                idMesher.submitPending(this);
+            }
+        }
+        if(pagedGeometry!=null)pagedGeometry.prepare();
         if(hotRestoreUploads&&!preparedScene.hasNodes())pumpTransitionUploads();
         else transitionUploads.clear();
         if (!closed) {
@@ -1252,6 +1265,147 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private VulkanBakeKernel bakeKernel;private boolean bakeKernelAttempted;
+    private VulkanIdMesher idMesher;private boolean idMesherAttempted;
+    private final ConcurrentLinkedQueue<Map.Entry<LodNodeKey,QuadMesh>> staleGpuInvalidations=new ConcurrentLinkedQueue<>();
+
+    public void invalidateStaleGpuMesh(LodNodeKey key, QuadMesh mesh) {
+        if (key != null && mesh != null) staleGpuInvalidations.add(Map.entry(key, mesh));
+    }
+
+    private void drainStaleGpuInvalidations() {
+        for (Map.Entry<LodNodeKey, QuadMesh> entry; (entry = staleGpuInvalidations.poll()) != null; ) {
+            LodNodeKey key = entry.getKey();
+            ResidentMesh cur = residents.get(key);
+            if (cur != null && cur.sameSource(entry.getValue())) {
+                ResidentMesh removed = removeResident(key);
+                if (removed != null) retire(removed);
+                updateUploadReady(key, false);
+            }
+        }
+    }
+
+    MaterialTable materialTable() { return materials; }
+
+    RenderTile installGpuResident(
+            java.util.function.Supplier<org.lwjgl.vulkan.VkCommandBuffer> copyCmdSupplier,
+            VulkanVisibility.NativeBuffer srcBuf,
+            long jobByteOffset,
+            VulkanIdMesher.ResultHeader hdr,
+            VulkanIdMesher.Work work,
+            long[] copiedOut) {
+        if (closed || !PAGED) return null;
+        if (pagedGeometry == null) {
+            pagedGeometry = new PagedGeometryStore(maxArenaBytes, VulkanGeometryLimits.pageBytes(GeometryMode.COMPACT));
+        }
+        LodNodeKey owner = work.owner();
+        int opaqueCount = hdr.opaqueCount, rectCount = hdr.rectCount, transCount = hdr.transCount;
+        int totalQuads = opaqueCount + rectCount + transCount;
+        if (totalQuads <= 0) return null;
+
+        boolean oFaces = OpaqueFaceGroups.ENABLED && opaqueCount >= 24;
+        int oPrefix = oFaces ? OpaqueFaceGroups.HEADER_BYTES : 0;
+        int oRawBytes = opaqueCount * 8 + 4 + hdr.opaqueTintCount * 4;
+        int oAllocBytes = opaqueCount == 0 ? 0 : (oPrefix + oRawBytes + 63) & ~63;
+
+        boolean rFaces = OpaqueFaceGroups.ENABLED && rectCount >= 24;
+        int rPrefix = rFaces ? OpaqueFaceGroups.HEADER_BYTES : 0;
+        int rRawBytes = rectCount * 16;
+        int rAllocBytes = rectCount == 0 ? 0 : (rPrefix + rRawBytes + 63) & ~63;
+
+        int tAllocBytes = transCount == 0 ? 0 : (transCount * 16 + 63) & ~63;
+        long totalBytes = (long) oAllocBytes + rAllocBytes + tAllocBytes;
+        if (totalBytes > maxArenaBytes) {
+            budgetDeferrals++;
+            return null;
+        }
+
+        ResidentMesh previous = residents.get(owner);
+        long oldBytes = previous == null ? 0L : previous.bytes();
+        long fillBudget = dev.farfield.lod.selection.ResidencyAdmission.fillLimit(residentBudgetBytes);
+        long admissionBudget = (pendingGroupRetirement || pagedGeometry.transitionBytes() > 0)
+                ? Math.max(residentBudgetBytes, maxArenaBytes * 31L / 32L)
+                : residentBudgetBytes;
+        if (residentBytes + totalBytes - oldBytes > admissionBudget) {
+            if (!reclaimGeometry(owner, residentBytes + totalBytes - oldBytes - fillBudget)
+                    || residentBytes + totalBytes - oldBytes > admissionBudget) {
+                budgetDeferrals++;
+                return null;
+            }
+        }
+
+        float centerX = (hdr.minX + hdr.maxX) * 0.5f;
+        float centerY = (hdr.minY + hdr.maxY) * 0.5f;
+        float centerZ = (hdr.minZ + hdr.maxZ) * 0.5f;
+
+        var parts = new ArrayList<MeshPart>(3);
+        long[] srcOffsets = new long[3];
+        int srcCount = 0;
+        boolean complete = false;
+        try {
+            if (opaqueCount > 0) {
+                var alloc = pagedGeometry.allocate(oAllocBytes, 1);
+                if (alloc == null) { budgetDeferrals++; return null; }
+                var batch = new BatchKey(null, alloc.bank().token(), 1);
+                OpaqueFaceGroups fg = oFaces ? new OpaqueFaceGroups(hdr.of0, hdr.of1, hdr.of2) : null;
+                int header = GeometryInstanceHeader.encodeDirect8b(opaqueCount, hdr.opaqueTintCount, 4);
+                parts.add(new MeshPart(null, alloc.range().offset() + oPrefix, opaqueCount, oAllocBytes,
+                        true, false, 1, batch, centerX, centerY, centerZ, header, alloc, fg));
+                srcOffsets[srcCount++] = jobByteOffset + (oFaces ? 0L : 16L);
+            }
+            if (rectCount > 0) {
+                var alloc = pagedGeometry.allocate(rAllocBytes, 1);
+                if (alloc == null) { budgetDeferrals++; return null; }
+                var batch = new BatchKey(null, alloc.bank().token(), 1);
+                OpaqueFaceGroups fg = rFaces ? new OpaqueFaceGroups(hdr.rf0, hdr.rf1, hdr.rf2) : null;
+                parts.add(new MeshPart(null, alloc.range().offset() + rPrefix, rectCount, rAllocBytes,
+                        true, false, 1, batch, centerX, centerY, centerZ, PagedGeometryCodec.RECT, alloc, fg));
+                srcOffsets[srcCount++] = jobByteOffset + (long) VulkanIdMesher.R1_WORD_OFFSET * 4L + (rFaces ? 0L : 16L);
+            }
+            if (transCount > 0) {
+                var alloc = pagedGeometry.allocate(tAllocBytes, 2);
+                if (alloc == null) { budgetDeferrals++; return null; }
+                var batch = new BatchKey(null, alloc.bank().token(), 2);
+                float tcx = (hdr.tMinX + hdr.tMaxX) * 0.5f;
+                float tcy = (hdr.tMinY + hdr.tMaxY) * 0.5f;
+                float tcz = (hdr.tMinZ + hdr.tMaxZ) * 0.5f;
+                parts.add(new MeshPart(null, alloc.range().offset(), transCount, tAllocBytes,
+                        true, false, 2, batch, tcx, tcy, tcz, PagedGeometryCodec.RECT, alloc, null));
+                srcOffsets[srcCount++] = jobByteOffset + (long) VulkanIdMesher.R2_WORD_OFFSET * 4L;
+            }
+
+            var cmd = copyCmdSupplier.get();
+            try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+                for (int i = 0; i < parts.size(); i++) {
+                    pagedGeometry.copyFromBuffer(cmd, srcBuf, srcOffsets[i], parts.get(i).paged(), stack);
+                    uploadCallsTotal++;
+                }
+            }
+
+            var bounds = new QuadMesh.Bounds(hdr.minX, hdr.minY, hdr.minZ, hdr.maxX, hdr.maxY, hdr.maxZ);
+            var mesh = QuadMesh.gpuProduced(totalQuads, bounds, work.sourceStamp());
+            var stamp = new RenderTile.CacheStamp(work.sourceStamp(), work.derivedVer());
+            var tile = new RenderTile(owner, owner.originBlockY(), mesh, null, 0f, stamp, false);
+
+            if (previous != null) retire(previous);
+            var resident = new ResidentMesh(tile, List.copyOf(parts),
+                    new AABB(bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ()),
+                    totalBytes, hdr.texturedQuads, 0, hdr.cutoutQuads, transCount);
+            putResident(owner, resident);
+            updateUploadReady(owner, true);
+            pendingSceneUploads.remove(owner);
+            materialDeferredUploads.remove(owner);
+            residentBytes += totalBytes;
+            residentQuads += totalQuads;
+            allocatedArenaBytes = pagedGeometry.allocatedBytes();
+            copiedOut[0] = totalBytes;
+            complete = true;
+            return tile;
+        } finally {
+            if (!complete) {
+                for (var part : parts) pagedGeometry.cancel(part.paged());
+            }
+        }
+    }
     private void endFrameWork(RenderFrameEvent.Post event) {
         if (gpuVisibility != null) gpuVisibility.endFrame();
         if ((VulkanBakeKernel.CHECK_EVERY > 0 || VulkanBakeKernel.GPU_BAKE) && !closed) {
@@ -1259,6 +1413,7 @@ public final class LodRenderer implements AutoCloseable {
             if (bakeKernel != null) bakeKernel.frame();
         }
         if(pagedGeometry!=null)pagedGeometry.endFrame();
+        if (idMesher != null) idMesher.endFrame();
         if (frameStreamUsed && frameStream != null) {
             // Vanilla's three-buffer ring supplies fences before CPU reuse.
             // Creating a fence here is safe: the opaque pass has been closed.
@@ -4358,6 +4513,9 @@ public final class LodRenderer implements AutoCloseable {
         gpuVisibilityAttempted = false;
         if (bakeKernel != null) { bakeKernel.close(); bakeKernel = null; }
         bakeKernelAttempted = false;
+        if (idMesher != null) { idMesher.close(); idMesher = null; }
+        idMesherAttempted = false;
+        staleGpuInvalidations.clear();
         if (ssao != null) { ssao.close(); ssao = null; }
         if (disabledAo != null) { disabledAo.close(); disabledAo = null; }
         if (distantFrameUniform != null) { distantFrameUniform.close(); distantFrameUniform = null; }

@@ -517,7 +517,7 @@ public final class VoxelTile {
     }
     SurfaceView surfaceView(){return new SurfaceView(cells,faceLights);}
     /** Measurement only (farfield.meshMergeIgnoreTint / IgnoreLight): greedy merging ignores tint or face light, so a merged quad takes its first cell's values. */
-    static final boolean MERGE_IGNORE_TINT=Boolean.getBoolean("farfield.meshMergeIgnoreTint"),MERGE_IGNORE_LIGHT=Boolean.getBoolean("farfield.meshMergeIgnoreLight");
+    public static final boolean MERGE_IGNORE_TINT=Boolean.getBoolean("farfield.meshMergeIgnoreTint"),MERGE_IGNORE_LIGHT=Boolean.getBoolean("farfield.meshMergeIgnoreLight");
     /** The packed cells themselves (package readers that scan every cell). */
     PackedVoxelCells packedCells() { return cells; }
     int colorAt(int index) { return cells.color(index); }

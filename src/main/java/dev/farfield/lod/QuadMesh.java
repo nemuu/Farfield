@@ -125,6 +125,17 @@ public final class QuadMesh {
         quadCount=source.quadCount;bounds=source.bounds;contentHash=source.contentHash;contentHashComputed=source.contentHashComputed;
         materialKeys=source.materialKeys;cornerWordCount=source.cornerWordCount;retainedEncodingBytes=0;
     }
+    private QuadMesh(int quadCount,Bounds bounds,long contentHash){
+        if(quadCount<=0||quadCount>MAX_QUADS)throw new IllegalArgumentException("Invalid GPU quad count: "+quadCount);
+        this.sourceIdentity=new Object();this.metadataOnly=true;this.words=null;this.cornerAttributes=null;
+        this.quadCount=quadCount;this.bounds=Objects.requireNonNull(bounds,"bounds");
+        this.contentHash=contentHash;this.contentHashComputed=true;
+        this.materialKeys=new String[]{""};this.cornerWordCount=0;this.retainedEncodingBytes=0;
+    }
+    /** Metadata-only mesh whose geometry was generated directly on the GPU without a CPU payload. */
+    public static QuadMesh gpuProduced(int quadCount,Bounds bounds,long contentHash){
+        return new QuadMesh(quadCount,bounds,contentHash);
+    }
     private void requireSource(){if(metadataOnly)throw new IllegalStateException("CPU geometry payload is not resident; reload it on the I/O worker before encoding");}
     public boolean sourceMaterialized(){return words!=null||decodedSource!=null;}
     /** Fixed conservative charge, including overlap if a CPU fallback later expands the source. */
