@@ -12,6 +12,12 @@ public final class LoadRetry {
         var previous=failures.get(key);int attempts=previous==null?1:Math.min(6,previous.attempts()+1);
         failures.put(key,new Failure(attempts,tick+Math.min(1200,100L<<(attempts-1))));
     }
+    public void failedAfter(LodNodeKey key,long tick,long delayTicks){
+        long delay=Math.max(1L,delayTicks);
+        var previous=failures.get(key);
+        int attempts=previous==null?0:previous.attempts();
+        failures.put(key,new Failure(attempts,tick+delay));
+    }
     public List<LodNodeKey> due(long tick){
         var ready=new ArrayList<LodNodeKey>();
         failures.replaceAll((key,value)->{

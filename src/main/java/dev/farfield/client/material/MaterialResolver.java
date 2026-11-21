@@ -102,6 +102,8 @@ public final class MaterialResolver {
 
     /** Publish a bounded number of completed pure CPU projections on the resource owner. */
     public static void pump() { pump(8, 1_000_000L); }
+    /** Publish a bounded warmup batch of completed projections without stalling frames. */
+    public static void pumpWarmup() { pump(32, 1_500_000L); }
     /** Publish larger completed projection batches during warmup bursts. */
     public static void pumpHot() { pump(64, 4_000_000L); }
     private static void pump(int maxPublished, long budgetNanos) {

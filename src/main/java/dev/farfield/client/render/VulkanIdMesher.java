@@ -11,7 +11,9 @@ import dev.farfield.lod.QuadMesh;
 import dev.farfield.lod.TileMesher;
 import dev.farfield.lod.VoxelTile;
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import dev.farfield.lod.ids.IdNode;
 import dev.farfield.lod.ids.IdPalette;
+import dev.farfield.lod.ids.IdWorld;
 import dev.farfield.mixin.FrontendDeviceAccessor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -31,14 +33,20 @@ import org.lwjgl.vulkan.*;
 import static org.lwjgl.vulkan.VK12.*;
 
 /**
- * Zero-readback async compute mesher (id_mesh.comp) for 32^3 L0 groups.
- * Produces DIRECT_8B (format 82) + boundary RECT (format 1) + translucent RECT (format 1)
+ * Zero-readback async compute mesher ({@code id_mesh.comp} for 32^3 L0 groups,
+ * {@code id_mesh_coarse.comp} for 16^3 L1..L5 coarse bricks).
+ * Produces DIRECT_8B (format 82) + drop/boundary RECT (format 1) + translucent RECT (format 1)
  * directly in device-local VRAM and installs via GPU-to-GPU copyFromBuffer into PagedGeometryStore.
  */
 public final class VulkanIdMesher implements AutoCloseable {
     public static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdMesh"));
     public static final int CHECK_EVERY = Integer.getInteger("farfield.gpuIdMeshCheck", 0);
     public static final int IN_FLIGHT_LIMIT = Math.max(16, Integer.getInteger("farfield.gpuIdMeshInFlight", 64));
+
+    public static final boolean COARSE_ENABLED = ENABLED
+            && !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdCoarseMesh"));
+    public static final int COARSE_CHECK_EVERY = Integer.getInteger("farfield.gpuIdCoarseMeshCheck", CHECK_EVERY);
+    public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 128));
 
     static final int BATCH = 16;
     static final int SLOTS = 4;
@@ -49,6 +57,25 @@ public final class VulkanIdMesher implements AutoCloseable {
     static final int JOB_OUT_WORDS = 65_536;
     static final int R1_WORD_OFFSET = 49_152;
     static final int R2_WORD_OFFSET = 61_440;
+
+    static final int COARSE_BATCH = 32;
+    static final int COARSE_SLOTS = 4;
+    static final long COARSE_COALESCE_NANOS = 1_000_000L;
+    public static final int COARSE_SOLID_OFF = 8;
+    public static final int COARSE_SOLID_AROUND_OFF = 4_104;
+    public static final int COARSE_FLUID_OFF = 5_640;
+    public static final int COARSE_FLUID_AROUND_OFF = 9_736;
+    public static final int COARSE_DROPS_OFF = 11_272;
+    public static final int COARSE_BIOMES_OFF = 12_296;
+    public static final int COARSE_INPUT_WORDS = 14_344;
+    static final int COARSE_OUT_WORDS = 24_576;
+    static final int COARSE_R1_WORD_OFFSET = 16_384;
+    static final int COARSE_R2_WORD_OFFSET = 22_528;
+    static final int COARSE_FLAG_HAS_SOLID = 128;
+    static final int COARSE_FLAG_HAS_FLUID = 256;
+    static final int COARSE_FLAG_HAS_DROPS = 512;
+    static final int COARSE_FLAG_SINGLE_BIOME = 1024;
+
     private static final int HEADER_INTS = 16;
     private static final int HEADER_BYTES = HEADER_INTS * 4;
     private static final int ID_TABLE_WORDS = 16;
@@ -68,25 +95,38 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     private static final int REASON_VRAM_BUDGET = 7;
 
-    /** Zero-readback GPU job submitted by TerrainCache on mesh workers and drained on the render thread. */
-    public interface Work {
+    /** Shared metadata and completion callbacks for async GPU ID mesh jobs (L0 and coarse). */
+    public interface BaseWork {
         LodNodeKey owner();
-        int[] window34();
-        int[][] octantNoise();
-        int[] biomeQuarts512();
         int[] uniqueBiomes();
         int uniqueBiomeCount();
-        boolean sky();
         long sourceStamp();
         long derivedVer();
         TerrainRebaker rebaker();
         IdPalette palette();
         boolean isStale();
         void onGpuComplete(RenderTile gpuTile, boolean emptyBuilt);
+    }
+
+    /** Zero-readback GPU L0 group job submitted by TerrainCache on mesh workers and drained on the render thread. */
+    public interface Work extends BaseWork {
+        int[] window34();
+        int[][] octantNoise();
+        int[] biomeQuarts512();
+        boolean sky();
         void onFallbackCpu(int[] window34, int[][] octantNoise, Runnable releaseBuffers);
     }
 
+    /** Zero-readback GPU L1..L5 coarse brick job submitted by TerrainCache on mesh workers. */
+    public interface CoarseWork extends BaseWork {
+        int[] inputWords();
+        IdWorld.CoarseInputs coarseInputs();
+        void onFallbackCpu(IdWorld.CoarseInputs inputs);
+        Supplier<TerrainRebaker.CoarseMeshResult> cpuCheckSupplier();
+    }
+
     static final class ResultHeader {
+        boolean exposed;
         int opaqueCount, opaqueTintCount, of0, of1, of2;
         int rectCount, rf0, rf1, rf2;
         int transCount;
@@ -94,7 +134,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         int tMinX, tMinY, tMinZ, tMaxX, tMaxY, tMaxZ;
         int cutoutQuads, texturedQuads;
 
-        void unpack(int[] h, int base) {
+        private void unpackCommon(int[] h, int base) {
             opaqueCount = h[base + 1];
             opaqueTintCount = h[base + 2];
             of0 = h[base + 3];
@@ -105,6 +145,14 @@ public final class VulkanIdMesher implements AutoCloseable {
             rf1 = h[base + 8];
             rf2 = h[base + 9];
             transCount = h[base + 10];
+            int packedCounts = h[base + 15];
+            cutoutQuads = packedCounts & 0xffff;
+            texturedQuads = packedCounts >>> 16;
+        }
+
+        void unpack(int[] h, int base) {
+            exposed = false;
+            unpackCommon(h, base);
             int bMin = h[base + 11], bMax = h[base + 12];
             minX = bMin & 255;
             minY = (bMin >>> 8) & 255;
@@ -119,9 +167,25 @@ public final class VulkanIdMesher implements AutoCloseable {
             tMaxX = tbMax & 255;
             tMaxY = (tbMax >>> 8) & 255;
             tMaxZ = (tbMax >>> 16) & 255;
-            int packedCounts = h[base + 15];
-            cutoutQuads = packedCounts & 0xffff;
-            texturedQuads = packedCounts >>> 16;
+        }
+
+        void unpackCoarse(int[] h, int base) {
+            exposed = (h[base] & 0x10000) != 0;
+            unpackCommon(h, base);
+            int bMin = h[base + 11], bMax = h[base + 12];
+            minX = bMin & 1023;
+            minY = (bMin >>> 10) & 1023;
+            minZ = (bMin >>> 20) & 1023;
+            maxX = bMax & 1023;
+            maxY = (bMax >>> 10) & 1023;
+            maxZ = (bMax >>> 20) & 1023;
+            int tbMin = h[base + 13], tbMax = h[base + 14];
+            tMinX = tbMin & 1023;
+            tMinY = (tbMin >>> 10) & 1023;
+            tMinZ = (tbMin >>> 20) & 1023;
+            tMaxX = tbMax & 1023;
+            tMaxY = (tbMax >>> 10) & 1023;
+            tMaxZ = (tbMax >>> 20) & 1023;
         }
     }
 
@@ -157,19 +221,24 @@ public final class VulkanIdMesher implements AutoCloseable {
         VulkanVisibility.NativeBuffer inputWindows;
         VulkanVisibility.NativeBuffer outputGeometries;
         VulkanVisibility.NativeBuffer outputHeaders;
-        List<Work> batch;
+        List<? extends BaseWork> batch;
         SharedFence fence;
         VkCommandBuffer computeCmd;
         long computeFence;
     }
 
     private static final ConcurrentLinkedQueue<Work> WORK = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<CoarseWork> COARSE_WORK = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<int[]> WINDOW_POOL = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<int[]> BIOME_POOL = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<int[]> COARSE_INPUT_POOL = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger WINDOW_POOL_COUNT = new AtomicInteger();
     private static final AtomicInteger BIOME_POOL_COUNT = new AtomicInteger();
+    private static final AtomicInteger COARSE_INPUT_POOL_COUNT = new AtomicInteger();
     private static final AtomicInteger WORK_IN_FLIGHT = new AtomicInteger();
+    private static final AtomicInteger COARSE_WORK_IN_FLIGHT = new AtomicInteger();
     private static final AtomicInteger CHECK_SEQUENCE = new AtomicInteger();
+    private static final AtomicInteger COARSE_CHECK_SEQUENCE = new AtomicInteger();
 
     private static final LongAdder SUBMITTED = new LongAdder();
     private static final LongAdder COMPLETED = new LongAdder();
@@ -184,8 +253,24 @@ public final class VulkanIdMesher implements AutoCloseable {
     private static final LongAdder CHECKED = new LongAdder();
     private static final LongAdder CHECK_MISMATCHED = new LongAdder();
     private static final LongAdder[] FALLBACK_REASONS = new LongAdder[16];
+
+    private static final LongAdder COARSE_SUBMITTED = new LongAdder();
+    private static final LongAdder COARSE_COMPLETED = new LongAdder();
+    private static final LongAdder COARSE_EMPTY = new LongAdder();
+    private static final LongAdder COARSE_CPU_FALLBACK = new LongAdder();
+    private static final LongAdder COARSE_STALE = new LongAdder();
+    private static final LongAdder COARSE_DISPATCHES = new LongAdder();
+    private static final LongAdder COARSE_DISPATCH_NANOS = new LongAdder();
+    private static final LongAdder COARSE_COPY_BYTES = new LongAdder();
+    private static final LongAdder COARSE_COPY_NANOS = new LongAdder();
+    private static final LongAdder COARSE_CHECKED = new LongAdder();
+    private static final LongAdder COARSE_CHECK_MISMATCHED = new LongAdder();
+    private static final LongAdder[] COARSE_FALLBACK_REASONS = new LongAdder[16];
     static {
-        for (int i = 0; i < FALLBACK_REASONS.length; i++) FALLBACK_REASONS[i] = new LongAdder();
+        for (int i = 0; i < FALLBACK_REASONS.length; i++) {
+            FALLBACK_REASONS[i] = new LongAdder();
+            COARSE_FALLBACK_REASONS[i] = new LongAdder();
+        }
     }
     private static volatile boolean active;
     private static volatile boolean asyncQueueActive;
@@ -195,6 +280,10 @@ public final class VulkanIdMesher implements AutoCloseable {
         return ENABLED && active && failure.isEmpty() && WORK_IN_FLIGHT.get() < IN_FLIGHT_LIMIT;
     }
 
+    public static boolean acceptingCoarse() {
+        return COARSE_ENABLED && active && failure.isEmpty() && COARSE_WORK_IN_FLIGHT.get() < COARSE_IN_FLIGHT_LIMIT;
+    }
+
     public static void submit(Work work) {
         WORK_IN_FLIGHT.incrementAndGet();
         SUBMITTED.increment();
@@ -202,10 +291,21 @@ public final class VulkanIdMesher implements AutoCloseable {
         if (!active || !failure.isEmpty()) drainFailed();
     }
 
+    public static void submitCoarse(CoarseWork work) {
+        COARSE_WORK_IN_FLIGHT.incrementAndGet();
+        COARSE_SUBMITTED.increment();
+        COARSE_WORK.add(work);
+        if (!active || !failure.isEmpty()) drainFailed();
+    }
+
     private static void drainFailed() {
         for (Work work; (work = WORK.poll()) != null; ) {
             WORK_IN_FLIGHT.decrementAndGet();
             fallbackWork(work, 0);
+        }
+        for (CoarseWork work; (work = COARSE_WORK.poll()) != null; ) {
+            COARSE_WORK_IN_FLIGHT.decrementAndGet();
+            fallbackCoarseWork(work, 0);
         }
     }
 
@@ -227,6 +327,15 @@ public final class VulkanIdMesher implements AutoCloseable {
         return new int[BIOME_QUARTS_INTS];
     }
 
+    public static int[] borrowCoarseInput() {
+        int[] pooled = COARSE_INPUT_POOL.poll();
+        if (pooled != null) {
+            COARSE_INPUT_POOL_COUNT.decrementAndGet();
+            return pooled;
+        }
+        return new int[COARSE_INPUT_WORDS];
+    }
+
     private static void releaseWindow34(int[] window34) {
         if (window34 != null && WINDOW_POOL_COUNT.get() < IN_FLIGHT_LIMIT + 16) {
             WINDOW_POOL_COUNT.incrementAndGet();
@@ -238,6 +347,13 @@ public final class VulkanIdMesher implements AutoCloseable {
         if (biomes512 != null && BIOME_POOL_COUNT.get() < IN_FLIGHT_LIMIT + 16) {
             BIOME_POOL_COUNT.incrementAndGet();
             BIOME_POOL.offer(biomes512);
+        }
+    }
+
+    public static void releaseCoarseInput(int[] input) {
+        if (input != null && input.length == COARSE_INPUT_WORDS && COARSE_INPUT_POOL_COUNT.get() < COARSE_IN_FLIGHT_LIMIT + 16) {
+            COARSE_INPUT_POOL_COUNT.incrementAndGet();
+            COARSE_INPUT_POOL.offer(input);
         }
     }
 
@@ -314,14 +430,35 @@ public final class VulkanIdMesher implements AutoCloseable {
             map.put("checked", CHECKED.sum());
             map.put("checkMismatched", CHECK_MISMATCHED.sum());
         }
-        var reasons = new LinkedHashMap<String, Long>();
         String[] names = {"other", "oobState", "unsupportedState", "opaqueOverflow",
                 "rectOverflow", "transOverflow", "tintOverflow", "vramBudget"};
+        var reasons = new LinkedHashMap<String, Long>();
         for (int i = 0; i < names.length; i++) {
             long count = FALLBACK_REASONS[i].sum();
             if (count > 0) reasons.put(names[i], count);
         }
         map.put("fallbackReasons", reasons);
+        map.put("coarseEnabled", COARSE_ENABLED);
+        map.put("coarseSubmitted", COARSE_SUBMITTED.sum());
+        map.put("coarseCompleted", COARSE_COMPLETED.sum());
+        map.put("coarseEmpty", COARSE_EMPTY.sum());
+        map.put("coarseCpuFallback", COARSE_CPU_FALLBACK.sum());
+        map.put("coarseStale", COARSE_STALE.sum());
+        map.put("coarseInFlight", (long) COARSE_WORK_IN_FLIGHT.get());
+        map.put("coarseDispatches", COARSE_DISPATCHES.sum());
+        map.put("coarseDispatchNanos", COARSE_DISPATCH_NANOS.sum());
+        map.put("coarseCopyBytes", COARSE_COPY_BYTES.sum());
+        map.put("coarseCopyNanos", COARSE_COPY_NANOS.sum());
+        if (COARSE_CHECK_EVERY > 0) {
+            map.put("coarseChecked", COARSE_CHECKED.sum());
+            map.put("coarseCheckMismatched", COARSE_CHECK_MISMATCHED.sum());
+        }
+        var coarseReasons = new LinkedHashMap<String, Long>();
+        for (int i = 0; i < names.length; i++) {
+            long count = COARSE_FALLBACK_REASONS[i].sum();
+            if (count > 0) coarseReasons.put(names[i], count);
+        }
+        map.put("coarseFallbackReasons", coarseReasons);
         map.put("failure", failure);
         return map;
     }
@@ -355,10 +492,40 @@ public final class VulkanIdMesher implements AutoCloseable {
     private final int graphicsFamily;
     private long computeCommandPool;
     private final VulkanVisibility.ComputePipeline pipeline;
+    private final VulkanVisibility.ComputePipeline coarsePipeline;
     private final Slot[] slots = new Slot[SLOTS];
-    private final int[] hostHeaders = new int[BATCH * HEADER_INTS];
+    private final Slot[] coarseSlots = new Slot[COARSE_SLOTS];
+    private final int[] hostHeaders = new int[Math.max(BATCH, COARSE_BATCH) * HEADER_INTS];
     private final ResultHeader headerScratch = new ResultHeader();
     private final TerrainRebaker.GpuStateOut stateScratch = new TerrainRebaker.GpuStateOut();
+
+    static final class TintSyncTracker {
+        private int[] colMaterializedRows = new int[256];
+
+        void reset() {
+            Arrays.fill(colMaterializedRows, 0);
+        }
+
+        int beginColumn(int col, int tintRowCount) {
+            if (col >= colMaterializedRows.length) {
+                int cap = Math.max(col + 1, colMaterializedRows.length * 2);
+                colMaterializedRows = Arrays.copyOf(colMaterializedRows, cap);
+            }
+            return Math.min(colMaterializedRows[col], tintRowCount);
+        }
+
+        void finishColumn(int col, int tintRowCount) {
+            if (col >= colMaterializedRows.length) {
+                int cap = Math.max(col + 1, colMaterializedRows.length * 2);
+                colMaterializedRows = Arrays.copyOf(colMaterializedRows, cap);
+            }
+            colMaterializedRows[col] = tintRowCount;
+        }
+
+        int colMaterializedRowCount(int col) {
+            return col >= 0 && col < colMaterializedRows.length ? colMaterializedRows[col] : 0;
+        }
+    }
 
     private IdPalette syncedPalette;
     private TerrainRebaker syncedRebaker;
@@ -371,8 +538,13 @@ public final class VulkanIdMesher implements AutoCloseable {
     private int tintRowCount;
     private int biomeStride = 64;
     private int[] cpuTintTable = new int[256 * 64];
-    private BitSet[] materializedRowCols = new BitSet[256];
+    private final TintSyncTracker tintSync = new TintSyncTracker();
+    private int[] batchUniqueBiomes = new int[64];
+    private int[] batchUniqueCols = new int[64];
+    private final BitSet batchSeenCols = new BitSet();
     private final BitSet pendingStates = new BitSet();
+    private int lastPendingResourcesVersion = -1;
+    private int pendingPauseFrames;
     private boolean needsFullTintUpload;
     private int idDirtyMin;
     private int idDirtyMax;
@@ -380,6 +552,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     private int[] dirtyTintCells = new int[256];
     private int dirtyTintCellCount;
     private long coalesceSinceNanos;
+    private long coarseCoalesceSinceNanos;
     private final ByteBuffer updateScratch = ByteBuffer.allocateDirect(65536).order(ByteOrder.nativeOrder());
     private VulkanVisibility.NativeBuffer idTableBuf;
     private VulkanVisibility.NativeBuffer tintTableBuf;
@@ -394,18 +567,17 @@ public final class VulkanIdMesher implements AutoCloseable {
         this.computeQueue = asyncQueue ? cmp : gfx;
         this.graphicsFamily = gfx.queueFamilyIndex();
         this.computeFamily = computeQueue.queueFamilyIndex();
-        this.pipeline = new VulkanVisibility.ComputePipeline(
-                device,
-                "id_mesh.comp",
-                new int[]{
-                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                },
-                16);
+        int[] bindings = new int[]{
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        };
+        this.pipeline = new VulkanVisibility.ComputePipeline(device, "id_mesh.comp", bindings, 16);
+        VulkanVisibility.ComputePipeline builtCoarse = null;
         try {
+            builtCoarse = new VulkanVisibility.ComputePipeline(device, "id_mesh_coarse.comp", bindings, 16);
             if (asyncQueue) {
                 try (MemoryStack stack = MemoryStack.stackPush()) {
                     var pLong = stack.mallocLong(1);
@@ -416,12 +588,13 @@ public final class VulkanIdMesher implements AutoCloseable {
                     VulkanVisibility.check(vkCreateCommandPool(device.vkDevice(), poolInfo, null, pLong), "create id_mesh compute pool");
                     computeCommandPool = pLong.get(0);
 
+                    int totalCmds = SLOTS + COARSE_SLOTS;
                     var allocInfo = VkCommandBufferAllocateInfo.calloc(stack)
                             .sType$Default()
                             .commandPool(computeCommandPool)
                             .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-                            .commandBufferCount(SLOTS);
-                    var cmds = stack.mallocPointer(SLOTS);
+                            .commandBufferCount(totalCmds);
+                    var cmds = stack.mallocPointer(totalCmds);
                     VulkanVisibility.check(vkAllocateCommandBuffers(device.vkDevice(), allocInfo, cmds), "allocate id_mesh compute cmds");
                     var fenceInfo = VkFenceCreateInfo.calloc(stack).sType$Default();
                     for (int i = 0; i < SLOTS; i++) {
@@ -430,60 +603,84 @@ public final class VulkanIdMesher implements AutoCloseable {
                         VulkanVisibility.check(vkCreateFence(device.vkDevice(), fenceInfo, null, pLong), "create id_mesh compute fence");
                         slots[i].computeFence = pLong.get(0);
                     }
+                    for (int i = 0; i < COARSE_SLOTS; i++) {
+                        coarseSlots[i] = new Slot();
+                        coarseSlots[i].computeCmd = new VkCommandBuffer(cmds.get(SLOTS + i), device.vkDevice());
+                        VulkanVisibility.check(vkCreateFence(device.vkDevice(), fenceInfo, null, pLong), "create id_mesh coarse compute fence");
+                        coarseSlots[i].computeFence = pLong.get(0);
+                    }
                 }
             } else {
-                for (int i = 0; i < SLOTS; i++) {
-                    slots[i] = new Slot();
-                }
+                for (int i = 0; i < SLOTS; i++) slots[i] = new Slot();
+                for (int i = 0; i < COARSE_SLOTS; i++) coarseSlots[i] = new Slot();
             }
             for (int i = 0; i < SLOTS; i++) {
-                var slot = slots[i];
-                slot.inputStaging = VulkanVisibility.NativeBuffer.create(
-                        device, (long) BATCH * JOB_INPUT_WORDS * 4L, GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, true);
-                slot.inputWindows = VulkanVisibility.NativeBuffer.create(
-                        device, (long) BATCH * JOB_INPUT_WORDS * 4L, GpuBuffer.USAGE_COPY_DST, false);
-                slot.outputGeometries = VulkanVisibility.NativeBuffer.createConcurrent(
-                        device, (long) BATCH * JOB_OUT_WORDS * 4L, GpuBuffer.USAGE_COPY_SRC, false, graphicsFamily, computeFamily);
-                slot.outputHeaders = VulkanVisibility.NativeBuffer.create(
-                        device, (long) BATCH * HEADER_BYTES, GpuBuffer.USAGE_MAP_READ, true);
+                initSlotBuffers(slots[i], BATCH, JOB_INPUT_WORDS, JOB_OUT_WORDS);
+            }
+            for (int i = 0; i < COARSE_SLOTS; i++) {
+                initSlotBuffers(coarseSlots[i], COARSE_BATCH, COARSE_INPUT_WORDS, COARSE_OUT_WORDS);
             }
             idTableBuf = VulkanVisibility.NativeBuffer.create(device, 64L * ID_TABLE_WORDS * 4L, GpuBuffer.USAGE_COPY_DST, false);
             idTableCap = 64;
             tintTableBuf = VulkanVisibility.NativeBuffer.create(device, 256L * biomeStride * 4L, GpuBuffer.USAGE_COPY_DST, false);
         } catch (RuntimeException | Error error) {
-            for (var slot : slots) {
-                if (slot != null) {
-                    if (slot.inputStaging != null) slot.inputStaging.close();
-                    if (slot.inputWindows != null) slot.inputWindows.close();
-                    if (slot.outputGeometries != null) slot.outputGeometries.close();
-                    if (slot.outputHeaders != null) slot.outputHeaders.close();
-                    if (slot.computeFence != 0L) {
-                        vkDestroyFence(device.vkDevice(), slot.computeFence, null);
-                        slot.computeFence = 0L;
-                    }
-                    slot.computeCmd = null;
-                }
-            }
+            destroySlotRing(slots);
+            destroySlotRing(coarseSlots);
             if (computeCommandPool != 0L) {
                 vkDestroyCommandPool(device.vkDevice(), computeCommandPool, null);
                 computeCommandPool = 0L;
             }
             if (idTableBuf != null) idTableBuf.close();
             if (tintTableBuf != null) tintTableBuf.close();
+            if (builtCoarse != null) builtCoarse.destroy();
             pipeline.destroy();
             throw error;
         }
+        this.coarsePipeline = builtCoarse;
         asyncQueueActive = asyncQueue;
-        FarField.LOGGER.info("FarField GPU ID mesher initialized: asyncComputeQueue={} (computeFamily={}, graphicsFamily={})",
-                asyncQueue, computeFamily, graphicsFamily);
+        FarField.LOGGER.info("FarField GPU ID mesher initialized: asyncComputeQueue={} (computeFamily={}, graphicsFamily={}), coarseEnabled={}",
+                asyncQueue, computeFamily, graphicsFamily, COARSE_ENABLED);
+    }
+
+    private void initSlotBuffers(Slot slot, int maxBatch, int inputWords, int outWords) {
+        slot.inputStaging = VulkanVisibility.NativeBuffer.create(
+                device, (long) maxBatch * inputWords * 4L, GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, true);
+        slot.inputWindows = VulkanVisibility.NativeBuffer.create(
+                device, (long) maxBatch * inputWords * 4L, GpuBuffer.USAGE_COPY_DST, false);
+        slot.outputGeometries = VulkanVisibility.NativeBuffer.createConcurrent(
+                device, (long) maxBatch * outWords * 4L, GpuBuffer.USAGE_COPY_SRC, false, graphicsFamily, computeFamily);
+        slot.outputHeaders = VulkanVisibility.NativeBuffer.create(
+                device, (long) maxBatch * HEADER_BYTES, GpuBuffer.USAGE_MAP_READ, true);
+    }
+
+    private void destroySlotRing(Slot[] ring) {
+        for (var slot : ring) {
+            if (slot != null) {
+                if (slot.inputStaging != null) { slot.inputStaging.close(); slot.inputStaging = null; }
+                if (slot.inputWindows != null) { slot.inputWindows.close(); slot.inputWindows = null; }
+                if (slot.outputGeometries != null) { slot.outputGeometries.close(); slot.outputGeometries = null; }
+                if (slot.outputHeaders != null) { slot.outputHeaders.close(); slot.outputHeaders = null; }
+                if (slot.computeFence != 0L) {
+                    vkDestroyFence(device.vkDevice(), slot.computeFence, null);
+                    slot.computeFence = 0L;
+                }
+                slot.computeCmd = null;
+            }
+        }
     }
 
     private void waitComputeIdle() {
         if (!asyncQueue) return;
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            var fences = stack.mallocLong(SLOTS);
+            var fences = stack.mallocLong(SLOTS + COARSE_SLOTS);
             int count = 0;
             for (var slot : slots) {
+                if (slot != null && slot.state == SlotState.COMPUTING && slot.computeFence != 0L) {
+                    fences.put(slot.computeFence);
+                    count++;
+                }
+            }
+            for (var slot : coarseSlots) {
                 if (slot != null && slot.state == SlotState.COMPUTING && slot.computeFence != 0L) {
                     fences.put(slot.computeFence);
                     count++;
@@ -498,115 +695,33 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     void pollFinished(LodRenderer renderer) {
         if (closed) return;
-        try {
-            for (var slot : slots) {
-                if (slot.state == SlotState.COPYING && slot.fence != null && slot.fence.isReady()) {
-                    slot.fence.release();
-                    slot.fence = null;
-                    slot.state = SlotState.FREE;
-                }
+        final VkCommandBuffer[] copyCmd = {null};
+        Supplier<VkCommandBuffer> copyCmdSupplier = () -> {
+            if (copyCmd[0] == null) {
+                copyCmd[0] = encoder.allocateAndBeginTransientCommandBuffer();
             }
-            for (var slot : slots) {
-                if (slot.state != SlotState.COMPUTING) continue;
-                if (asyncQueue) {
-                    if (vkGetFenceStatus(device.vkDevice(), slot.computeFence) != VK_SUCCESS) continue;
-                } else {
-                    if (slot.fence == null || !slot.fence.isReady()) continue;
-                    slot.fence.release();
-                    slot.fence = null;
+            return copyCmd[0];
+        };
+        try {
+            pollSlotRing(renderer, slots, false, copyCmdSupplier);
+            pollSlotRing(renderer, coarseSlots, true, copyCmdSupplier);
+            if (copyCmd[0] != null) {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    VulkanVisibility.barrier(
+                            copyCmd[0],
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                            stack);
                 }
-                var batch = slot.batch;
-                slot.batch = null;
-                boolean anyCopy = false;
-                if (batch != null && !batch.isEmpty()) {
-                    try (var mapped = slot.outputHeaders.map(0, (long) batch.size() * HEADER_BYTES, true, false)) {
-                        mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(hostHeaders, 0, batch.size() * HEADER_INTS);
-                    }
-                    final VkCommandBuffer[] copyCmd = {null};
-                    Supplier<VkCommandBuffer> copyCmdSupplier = () -> {
-                        if (copyCmd[0] == null) {
-                            copyCmd[0] = encoder.allocateAndBeginTransientCommandBuffer();
-                        }
-                        return copyCmd[0];
-                    };
-                    try {
-                        for (int j = 0; j < batch.size(); j++) {
-                            Work job = batch.get(j);
-                            WORK_IN_FLIGHT.decrementAndGet();
-                            if (job.isStale()) {
-                                STALE.increment();
-                                releaseBuffers(job.window34(), job.biomeQuarts512());
-                                job.onGpuComplete(null, false);
-                                continue;
-                            }
-                            int hBase = j * HEADER_INTS;
-                            int statusWord = hostHeaders[hBase];
-                            int status = statusWord & 255;
-                            if (status == STATUS_EMPTY) {
-                                EMPTY.increment();
-                                releaseBuffers(job.window34(), job.biomeQuarts512());
-                                job.onGpuComplete(null, true);
-                                continue;
-                            }
-                            if (status == STATUS_OK) {
-                                headerScratch.unpack(hostHeaders, hBase);
-                                long copyStart = System.nanoTime();
-                                long[] copiedOut = {0L};
-                                RenderTile tile = renderer.installGpuResident(
-                                        copyCmdSupplier,
-                                        slot.outputGeometries,
-                                        (long) j * JOB_OUT_WORDS * 4L,
-                                        headerScratch,
-                                        job,
-                                        copiedOut);
-                                if (tile != null) {
-                                    COPY_BYTES.add(copiedOut[0]);
-                                    COPY_NANOS.add(System.nanoTime() - copyStart);
-                                    COMPLETED.increment();
-                                    anyCopy = true;
-                                    if (CHECK_EVERY > 0 && CHECK_SEQUENCE.incrementAndGet() % CHECK_EVERY == 0) {
-                                        scheduleEquivalenceCheck(job, headerScratch);
-                                    }
-                                    releaseBuffers(job.window34(), job.biomeQuarts512());
-                                    job.onGpuComplete(tile, false);
-                                    continue;
-                                }
-                                FALLBACK_REASONS[REASON_VRAM_BUDGET].increment();
-                                fallbackWork(job, -1);
-                                continue;
-                            }
-                            int reason = (statusWord >>> 8) & 255;
-                            FALLBACK_REASONS[reason < FALLBACK_REASONS.length ? reason : 0].increment();
-                            fallbackWork(job, -1);
-                        }
-                        if (copyCmd[0] != null) {
-                            try (MemoryStack stack = MemoryStack.stackPush()) {
-                                VulkanVisibility.barrier(
-                                        copyCmd[0],
-                                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                                        stack);
-                            }
-                            VulkanVisibility.check(vkEndCommandBuffer(copyCmd[0]), "finish id_mesh geometry copy");
-                            encoder.execute(copyCmd[0]);
-                        }
-                    } catch (RuntimeException | Error error) {
-                        if (copyCmd[0] != null) {
-                            vkEndCommandBuffer(copyCmd[0]);
-                        }
-                        throw error;
-                    }
-                }
-                if (anyCopy) {
-                    slot.fence = null;
-                    slot.state = SlotState.COPYING;
-                } else {
-                    slot.state = SlotState.FREE;
-                }
+                VulkanVisibility.check(vkEndCommandBuffer(copyCmd[0]), "finish id_mesh geometry copy");
+                encoder.execute(copyCmd[0]);
             }
         } catch (RuntimeException | Error error) {
+            if (copyCmd[0] != null) {
+                vkEndCommandBuffer(copyCmd[0]);
+            }
             failure = error.toString();
             FarField.LOGGER.warn("FarField GPU ID mesher failed; remaining work uses CPU meshing", error);
             active = false;
@@ -614,65 +729,141 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
+    private void pollSlotRing(LodRenderer renderer, Slot[] ring, boolean coarse, Supplier<VkCommandBuffer> copyCmdSupplier) {
+        for (var slot : ring) {
+            if (slot.state == SlotState.COPYING && slot.fence != null && slot.fence.isReady()) {
+                slot.fence.release();
+                slot.fence = null;
+                slot.state = SlotState.FREE;
+            }
+        }
+        int outWords = coarse ? COARSE_OUT_WORDS : JOB_OUT_WORDS;
+        for (var slot : ring) {
+            if (slot.state != SlotState.COMPUTING) continue;
+            if (asyncQueue) {
+                if (vkGetFenceStatus(device.vkDevice(), slot.computeFence) != VK_SUCCESS) continue;
+            } else {
+                if (slot.fence == null || !slot.fence.isReady()) continue;
+                slot.fence.release();
+                slot.fence = null;
+            }
+            var batch = slot.batch;
+            slot.batch = null;
+            boolean anyCopy = false;
+            if (batch != null && !batch.isEmpty()) {
+                try (var mapped = slot.outputHeaders.map(0, (long) batch.size() * HEADER_BYTES, true, false)) {
+                    mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(hostHeaders, 0, batch.size() * HEADER_INTS);
+                }
+                for (int j = 0; j < batch.size(); j++) {
+                    BaseWork job = batch.get(j);
+                    if (coarse) COARSE_WORK_IN_FLIGHT.decrementAndGet();
+                    else WORK_IN_FLIGHT.decrementAndGet();
+
+                    if (job.isStale()) {
+                        if (coarse) {
+                            COARSE_STALE.increment();
+                            releaseCoarseInput(((CoarseWork) job).inputWords());
+                        } else {
+                            STALE.increment();
+                            Work lw = (Work) job;
+                            releaseBuffers(lw.window34(), lw.biomeQuarts512());
+                        }
+                        job.onGpuComplete(null, false);
+                        continue;
+                    }
+                    int hBase = j * HEADER_INTS;
+                    int statusWord = hostHeaders[hBase];
+                    int status = statusWord & 255;
+                    if (status == STATUS_EMPTY) {
+                        if (coarse) {
+                            COARSE_EMPTY.increment();
+                            releaseCoarseInput(((CoarseWork) job).inputWords());
+                        } else {
+                            EMPTY.increment();
+                            Work lw = (Work) job;
+                            releaseBuffers(lw.window34(), lw.biomeQuarts512());
+                        }
+                        job.onGpuComplete(null, true);
+                        continue;
+                    }
+                    if (status == STATUS_OK) {
+                        if (coarse) headerScratch.unpackCoarse(hostHeaders, hBase);
+                        else headerScratch.unpack(hostHeaders, hBase);
+                        long copyStart = System.nanoTime();
+                        long[] copiedOut = {0L};
+                        RenderTile tile = renderer.installGpuResident(
+                                copyCmdSupplier,
+                                slot.outputGeometries,
+                                (long) j * outWords * 4L,
+                                headerScratch,
+                                job,
+                                coarse,
+                                copiedOut);
+                        if (tile != null) {
+                            if (coarse) {
+                                COARSE_COPY_BYTES.add(copiedOut[0]);
+                                COARSE_COPY_NANOS.add(System.nanoTime() - copyStart);
+                                COARSE_COMPLETED.increment();
+                                anyCopy = true;
+                                CoarseWork cw = (CoarseWork) job;
+                                if (COARSE_CHECK_EVERY > 0 && COARSE_CHECK_SEQUENCE.incrementAndGet() % COARSE_CHECK_EVERY == 0) {
+                                    scheduleCoarseEquivalenceCheck(cw, headerScratch);
+                                }
+                                releaseCoarseInput(cw.inputWords());
+                            } else {
+                                COPY_BYTES.add(copiedOut[0]);
+                                COPY_NANOS.add(System.nanoTime() - copyStart);
+                                COMPLETED.increment();
+                                anyCopy = true;
+                                Work lw = (Work) job;
+                                if (CHECK_EVERY > 0 && CHECK_SEQUENCE.incrementAndGet() % CHECK_EVERY == 0) {
+                                    scheduleEquivalenceCheck(lw, headerScratch);
+                                }
+                                releaseBuffers(lw.window34(), lw.biomeQuarts512());
+                            }
+                            job.onGpuComplete(tile, false);
+                            continue;
+                        }
+                        if (coarse) {
+                            COARSE_FALLBACK_REASONS[REASON_VRAM_BUDGET].increment();
+                            fallbackCoarseWork((CoarseWork) job, -1);
+                        } else {
+                            FALLBACK_REASONS[REASON_VRAM_BUDGET].increment();
+                            fallbackWork((Work) job, -1);
+                        }
+                        continue;
+                    }
+                    int reason = (statusWord >>> 8) & 255;
+                    if (coarse) {
+                        COARSE_FALLBACK_REASONS[reason < COARSE_FALLBACK_REASONS.length ? reason : 0].increment();
+                        fallbackCoarseWork((CoarseWork) job, -1);
+                    } else {
+                        FALLBACK_REASONS[reason < FALLBACK_REASONS.length ? reason : 0].increment();
+                        fallbackWork((Work) job, -1);
+                    }
+                }
+            }
+            if (anyCopy) {
+                slot.fence = null;
+                slot.state = SlotState.COPYING;
+            } else {
+                slot.state = SlotState.FREE;
+            }
+        }
+    }
+
     void submitPending(LodRenderer renderer) {
         if (closed || !failure.isEmpty()) return;
         try {
-            if (WORK.isEmpty()) {
-                coalesceSinceNanos = 0L;
-                return;
-            }
-            Slot freeSlot = null;
-            for (var slot : slots) {
-                if (slot.state == SlotState.FREE) {
-                    freeSlot = slot;
-                    break;
-                }
-            }
-            if (freeSlot == null) return;
-
-            if (WORK.size() < BATCH) {
-                long now = System.nanoTime();
-                if (coalesceSinceNanos == 0L) {
-                    coalesceSinceNanos = now;
-                    return;
-                }
-                if (now - coalesceSinceNanos < COALESCE_NANOS) {
+            if (!pendingStates.isEmpty() && syncedRebaker != null && (!WORK.isEmpty() || !COARSE_WORK.isEmpty())) {
+                int rv = syncedRebaker.resourcesVersion();
+                if (rv != lastPendingResourcesVersion && anySlotComputing() && pendingPauseFrames < 4) {
+                    pendingPauseFrames++;
                     return;
                 }
             }
-            coalesceSinceNanos = 0L;
-
-            var batch = new ArrayList<Work>(BATCH);
-            var deferred = new ArrayList<Work>();
-            IdPalette targetPalette = null;
-            TerrainRebaker targetRebaker = null;
-            for (Work work; batch.size() < BATCH && (work = WORK.poll()) != null; ) {
-                if (work.isStale()) {
-                    WORK_IN_FLIGHT.decrementAndGet();
-                    STALE.increment();
-                    releaseBuffers(work.window34(), work.biomeQuarts512());
-                    work.onGpuComplete(null, false);
-                    continue;
-                }
-                if (!work.rebaker().hasCurrentResources()) {
-                    WORK_IN_FLIGHT.decrementAndGet();
-                    fallbackWork(work, 0);
-                    continue;
-                }
-                if (targetPalette == null) {
-                    targetPalette = work.palette();
-                    targetRebaker = work.rebaker();
-                }
-                if (work.palette() == targetPalette && work.rebaker() == targetRebaker) {
-                    batch.add(work);
-                } else {
-                    deferred.add(work);
-                }
-            }
-            if (!deferred.isEmpty()) WORK.addAll(deferred);
-            if (batch.isEmpty()) return;
-
-            dispatchBatch(renderer, freeSlot, batch, targetRebaker, targetPalette);
+            submitL0Pending(renderer);
+            submitCoarsePending(renderer);
         } catch (RuntimeException | Error error) {
             failure = error.toString();
             FarField.LOGGER.warn("FarField GPU ID mesher dispatch failed; remaining work uses CPU meshing", error);
@@ -681,21 +872,126 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
+    private Slot findFreeSlot(Slot[] ring) {
+        for (var slot : ring) {
+            if (slot.state == SlotState.FREE) return slot;
+        }
+        return null;
+    }
+
+    private void submitL0Pending(LodRenderer renderer) {
+        if (WORK.isEmpty()) {
+            coalesceSinceNanos = 0L;
+            return;
+        }
+        Slot freeSlot = findFreeSlot(slots);
+        if (freeSlot == null) return;
+        if (WORK.size() < BATCH) {
+            long now = System.nanoTime();
+            if (coalesceSinceNanos == 0L) {
+                coalesceSinceNanos = now;
+                return;
+            }
+            if (now - coalesceSinceNanos < COALESCE_NANOS) return;
+        }
+        coalesceSinceNanos = 0L;
+
+        var batch = new ArrayList<Work>(BATCH);
+        var deferred = new ArrayList<Work>();
+        IdPalette targetPalette = null;
+        TerrainRebaker targetRebaker = null;
+        for (Work work; batch.size() < BATCH && (work = WORK.poll()) != null; ) {
+            if (work.isStale()) {
+                WORK_IN_FLIGHT.decrementAndGet();
+                STALE.increment();
+                releaseBuffers(work.window34(), work.biomeQuarts512());
+                work.onGpuComplete(null, false);
+                continue;
+            }
+            if (!work.rebaker().hasCurrentResources()) {
+                WORK_IN_FLIGHT.decrementAndGet();
+                fallbackWork(work, 0);
+                continue;
+            }
+            if (targetPalette == null) {
+                targetPalette = work.palette();
+                targetRebaker = work.rebaker();
+            }
+            if (work.palette() == targetPalette && work.rebaker() == targetRebaker) {
+                batch.add(work);
+            } else {
+                deferred.add(work);
+            }
+        }
+        if (!deferred.isEmpty()) WORK.addAll(deferred);
+        if (batch.isEmpty()) return;
+
+        dispatchBatch(renderer, freeSlot, batch, targetRebaker, targetPalette);
+    }
+
+    private void submitCoarsePending(LodRenderer renderer) {
+        if (COARSE_WORK.isEmpty()) {
+            coarseCoalesceSinceNanos = 0L;
+            return;
+        }
+        Slot freeSlot = findFreeSlot(coarseSlots);
+        if (freeSlot == null) return;
+        if (COARSE_WORK.size() < COARSE_BATCH) {
+            long now = System.nanoTime();
+            if (coarseCoalesceSinceNanos == 0L) {
+                coarseCoalesceSinceNanos = now;
+                return;
+            }
+            if (now - coarseCoalesceSinceNanos < COARSE_COALESCE_NANOS) return;
+        }
+        coarseCoalesceSinceNanos = 0L;
+
+        var batch = new ArrayList<CoarseWork>(COARSE_BATCH);
+        var deferred = new ArrayList<CoarseWork>();
+        IdPalette targetPalette = null;
+        TerrainRebaker targetRebaker = null;
+        for (CoarseWork work; batch.size() < COARSE_BATCH && (work = COARSE_WORK.poll()) != null; ) {
+            if (work.isStale()) {
+                COARSE_WORK_IN_FLIGHT.decrementAndGet();
+                COARSE_STALE.increment();
+                releaseCoarseInput(work.inputWords());
+                work.onGpuComplete(null, false);
+                continue;
+            }
+            if (!work.rebaker().hasCurrentResources()) {
+                COARSE_WORK_IN_FLIGHT.decrementAndGet();
+                fallbackCoarseWork(work, 0);
+                continue;
+            }
+            if (targetPalette == null) {
+                targetPalette = work.palette();
+                targetRebaker = work.rebaker();
+            }
+            if (work.palette() == targetPalette && work.rebaker() == targetRebaker) {
+                batch.add(work);
+            } else {
+                deferred.add(work);
+            }
+        }
+        if (!deferred.isEmpty()) COARSE_WORK.addAll(deferred);
+        if (batch.isEmpty()) return;
+
+        dispatchCoarseBatch(renderer, freeSlot, batch, targetRebaker, targetPalette);
+    }
+
+    private boolean needsFrameFence(Slot slot) {
+        return slot.fence == null && (slot.state == SlotState.COPYING || (!asyncQueue && slot.state == SlotState.COMPUTING));
+    }
+
     void endFrame() {
         if (closed) return;
         int needFence = 0;
-        for (var slot : slots) {
-            if (slot.fence == null && (slot.state == SlotState.COPYING || (!asyncQueue && slot.state == SlotState.COMPUTING))) {
-                needFence++;
-            }
-        }
+        for (var slot : slots) if (needsFrameFence(slot)) needFence++;
+        for (var slot : coarseSlots) if (needsFrameFence(slot)) needFence++;
         if (needFence == 0) return;
         var shared = new SharedFence(RenderSystem.getDevice().createCommandEncoder().createFence(), needFence);
-        for (var slot : slots) {
-            if (slot.fence == null && (slot.state == SlotState.COPYING || (!asyncQueue && slot.state == SlotState.COMPUTING))) {
-                slot.fence = shared;
-            }
-        }
+        for (var slot : slots) if (needsFrameFence(slot)) slot.fence = shared;
+        for (var slot : coarseSlots) if (needsFrameFence(slot)) slot.fence = shared;
     }
 
     private void cmdUpdateInts(VkCommandBuffer cmd, long vkBuffer, long byteOffset, int[] src, int srcIntOffset, int intCount) {
@@ -725,7 +1021,8 @@ public final class VulkanIdMesher implements AutoCloseable {
                 VoxelTile.MERGE_IGNORE_TINT,
                 VoxelTile.MERGE_IGNORE_LIGHT);
 
-        try (var mapped = slot.inputStaging.map(0, (long) batch.size() * JOB_INPUT_WORDS * 4L, false, true)) {
+        long copyBytes = (long) batch.size() * JOB_INPUT_WORDS * 4L;
+        try (var mapped = slot.inputStaging.map(0, copyBytes, false, true)) {
             var ints = mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer();
             for (int j = 0; j < batch.size(); j++) {
                 Work job = batch.get(j);
@@ -741,6 +1038,32 @@ public final class VulkanIdMesher implements AutoCloseable {
             }
         }
 
+        recordAndSubmitCompute(slot, batch, copyBytes, pipeline);
+        DISPATCHES.increment();
+        DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
+    }
+
+    private void dispatchCoarseBatch(LodRenderer renderer, Slot slot, List<CoarseWork> batch, TerrainRebaker rebaker, IdPalette palette) {
+        long syncStart = System.nanoTime();
+        syncTables(renderer.materialTable(), rebaker, palette, batch);
+        TABLE_SYNC_NANOS.add(System.nanoTime() - syncStart);
+
+        long dispatchStart = System.nanoTime();
+        long copyBytes = (long) batch.size() * COARSE_INPUT_WORDS * 4L;
+        try (var mapped = slot.inputStaging.map(0, copyBytes, false, true)) {
+            var ints = mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer();
+            for (int j = 0; j < batch.size(); j++) {
+                ints.position(j * COARSE_INPUT_WORDS);
+                ints.put(batch.get(j).inputWords(), 0, COARSE_INPUT_WORDS);
+            }
+        }
+
+        recordAndSubmitCompute(slot, batch, copyBytes, coarsePipeline);
+        COARSE_DISPATCHES.increment();
+        COARSE_DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
+    }
+
+    private void recordAndSubmitCompute(Slot slot, List<? extends BaseWork> batch, long inputBytes, VulkanVisibility.ComputePipeline targetPipeline) {
         VkCommandBuffer command;
         if (asyncQueue) {
             VulkanVisibility.check(vkResetFences(device.vkDevice(), slot.computeFence), "reset id_mesh fence");
@@ -766,7 +1089,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             var copy = VkBufferCopy.calloc(1, stack)
                     .srcOffset(0L)
                     .dstOffset(0L)
-                    .size((long) batch.size() * JOB_INPUT_WORDS * 4L);
+                    .size(inputBytes);
             vkCmdCopyBuffer(command, slot.inputStaging.vkBuffer(), slot.inputWindows.vkBuffer(), copy);
             if (idDirtyMax >= idDirtyMin && syncedStates > 0) {
                 cmdUpdateInts(command, idTableBuf.vkBuffer(), (long) idDirtyMin * ID_TABLE_WORDS * 4L,
@@ -799,14 +1122,14 @@ public final class VulkanIdMesher implements AutoCloseable {
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_ACCESS_SHADER_READ_BIT,
                     stack);
-            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, targetPipeline.pipeline);
             var writes = VkWriteDescriptorSet.calloc(5, stack);
             VulkanVisibility.bufferDescriptor(writes.get(0), 0, slot.inputWindows, 0, slot.inputWindows.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
             VulkanVisibility.bufferDescriptor(writes.get(1), 1, idTableBuf, 0, idTableBuf.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
             VulkanVisibility.bufferDescriptor(writes.get(2), 2, tintTableBuf, 0, tintTableBuf.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
             VulkanVisibility.bufferDescriptor(writes.get(3), 3, slot.outputGeometries, 0, slot.outputGeometries.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
             VulkanVisibility.bufferDescriptor(writes.get(4), 4, slot.outputHeaders, 0, slot.outputHeaders.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
-            KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, writes);
+            KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command, VK_PIPELINE_BIND_POINT_COMPUTE, targetPipeline.layout, 0, writes);
 
             ByteBuffer push = stack.malloc(16).order(ByteOrder.nativeOrder());
             push.putInt(batch.size())
@@ -814,7 +1137,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                     .putInt(biomeStride)
                     .putInt(tintRowCount * biomeStride)
                     .flip();
-            vkCmdPushConstants(command, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
+            vkCmdPushConstants(command, targetPipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
             vkCmdDispatch(command, batch.size(), 1, 1);
             VulkanVisibility.barrier(
                     command,
@@ -838,18 +1161,19 @@ public final class VulkanIdMesher implements AutoCloseable {
         slot.batch = batch;
         slot.fence = null;
         slot.state = SlotState.COMPUTING;
-        DISPATCHES.increment();
-        DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
     }
 
     private boolean anySlotComputing() {
         for (var slot : slots) {
             if (slot.state == SlotState.COMPUTING) return true;
         }
+        for (var slot : coarseSlots) {
+            if (slot.state == SlotState.COMPUTING) return true;
+        }
         return false;
     }
 
-    private void syncTables(MaterialTable materials, TerrainRebaker rebaker, IdPalette palette, List<Work> batch) {
+    private void syncTables(MaterialTable materials, TerrainRebaker rebaker, IdPalette palette, List<? extends BaseWork> batch) {
         idDirtyMin = Integer.MAX_VALUE;
         idDirtyMax = -1;
         tintFullUploadPending = false;
@@ -863,10 +1187,10 @@ public final class VulkanIdMesher implements AutoCloseable {
             syncedStates = 0;
             tintRowCount = 0;
             Arrays.fill(tintRowByStateChan, -1);
-            for (int i = 0; i < materializedRowCols.length; i++) {
-                if (materializedRowCols[i] != null) materializedRowCols[i].clear();
-            }
+            tintSync.reset();
             pendingStates.clear();
+            lastPendingResourcesVersion = rebaker.resourcesVersion();
+            pendingPauseFrames = 0;
             waitComputeIdle();
             if (idTableBuf != null) {
                 idTableBuf.close();
@@ -880,14 +1204,28 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
 
         int totalStates = rebaker.ensureIdBakePalette(palette);
+        int uCount = 0;
         int maxBiomeCol = 0;
+        batchSeenCols.clear();
         for (int j = 0; j < batch.size(); j++) {
-            Work job = batch.get(j);
+            BaseWork job = batch.get(j);
             int[] u = job.uniqueBiomes();
             int n = job.uniqueBiomeCount();
             for (int i = 0; i < n; i++) {
-                int col = biomeCol(u[i]);
+                int biomeId = u[i];
+                int col = biomeCol(biomeId);
                 if (col > maxBiomeCol) maxBiomeCol = col;
+                if (!batchSeenCols.get(col)) {
+                    batchSeenCols.set(col);
+                    if (uCount == batchUniqueBiomes.length) {
+                        int nextLen = batchUniqueBiomes.length * 2;
+                        batchUniqueBiomes = Arrays.copyOf(batchUniqueBiomes, nextLen);
+                        batchUniqueCols = Arrays.copyOf(batchUniqueCols, nextLen);
+                    }
+                    batchUniqueBiomes[uCount] = biomeId;
+                    batchUniqueCols[uCount] = col;
+                    uCount++;
+                }
             }
         }
         if (maxBiomeCol >= biomeStride) {
@@ -908,11 +1246,15 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
 
         boolean canPatchExisting = !anySlotComputing();
-        if (canPatchExisting && !pendingStates.isEmpty()) {
-            for (int id = pendingStates.nextSetBit(0); id >= 0 && id < syncedStates; id = pendingStates.nextSetBit(id + 1)) {
-                if (syncOneState(materials, rebaker, palette, id)) {
-                    idDirtyMin = Math.min(idDirtyMin, id);
-                    idDirtyMax = Math.max(idDirtyMax, id);
+        if (canPatchExisting) {
+            lastPendingResourcesVersion = rebaker.resourcesVersion();
+            pendingPauseFrames = 0;
+            if (!pendingStates.isEmpty()) {
+                for (int id = pendingStates.nextSetBit(0); id >= 0 && id < syncedStates; id = pendingStates.nextSetBit(id + 1)) {
+                    if (syncOneState(materials, rebaker, palette, id)) {
+                        idDirtyMin = Math.min(idDirtyMin, id);
+                        idDirtyMax = Math.max(idDirtyMax, id);
+                    }
                 }
             }
         }
@@ -948,33 +1290,23 @@ public final class VulkanIdMesher implements AutoCloseable {
             idDirtyMax = syncedStates - 1;
         }
 
-        for (int row = 0; row < tintRowCount; row++) {
-            int sc = tintRowStateChan[row];
-            int id = sc >>> 1;
-            boolean fluid = (sc & 1) != 0;
-            BitSet cols = materializedRowCols[row];
-            if (cols == null) {
-                cols = new BitSet();
-                materializedRowCols[row] = cols;
-            }
-            for (int j = 0; j < batch.size(); j++) {
-                Work job = batch.get(j);
-                int[] u = job.uniqueBiomes();
-                int n = job.uniqueBiomeCount();
-                for (int i = 0; i < n; i++) {
-                    int biomeId = u[i];
-                    int col = biomeCol(biomeId);
-                    if (!cols.get(col)) {
-                        cols.set(col);
-                        int resolvedTint = rebaker.resolveGpuTint(palette, id, biomeId, fluid);
-                        int cellIdx = row * biomeStride + col;
-                        cpuTintTable[cellIdx] = resolvedTint;
-                        if (dirtyTintCellCount == dirtyTintCells.length) {
-                            dirtyTintCells = Arrays.copyOf(dirtyTintCells, dirtyTintCells.length * 2);
-                        }
-                        dirtyTintCells[dirtyTintCellCount++] = cellIdx;
+        if (tintRowCount > 0 && uCount > 0) {
+            for (int i = 0; i < uCount; i++) {
+                int col = batchUniqueCols[i];
+                int fromRow = tintSync.beginColumn(col, tintRowCount);
+                if (fromRow >= tintRowCount) continue;
+                int biomeId = batchUniqueBiomes[i];
+                for (int row = fromRow; row < tintRowCount; row++) {
+                    int sc = tintRowStateChan[row];
+                    int resolvedTint = rebaker.resolveGpuTint(palette, sc >>> 1, biomeId, (sc & 1) != 0);
+                    int cellIdx = row * biomeStride + col;
+                    cpuTintTable[cellIdx] = resolvedTint;
+                    if (dirtyTintCellCount == dirtyTintCells.length) {
+                        dirtyTintCells = Arrays.copyOf(dirtyTintCells, dirtyTintCells.length * 2);
                     }
+                    dirtyTintCells[dirtyTintCellCount++] = cellIdx;
                 }
+                tintSync.finishColumn(col, tintRowCount);
             }
         }
 
@@ -1125,7 +1457,6 @@ public final class VulkanIdMesher implements AutoCloseable {
         if (row >= tintRowStateChan.length) {
             int nextCap = tintRowStateChan.length * 2;
             tintRowStateChan = Arrays.copyOf(tintRowStateChan, nextCap);
-            materializedRowCols = Arrays.copyOf(materializedRowCols, nextCap);
             cpuTintTable = Arrays.copyOf(cpuTintTable, nextCap * biomeStride);
         }
         tintRowStateChan[row] = sc;
@@ -1146,6 +1477,79 @@ public final class VulkanIdMesher implements AutoCloseable {
                 | (opaqueFaceGroups ? 16 : 0)
                 | (mergeIgnoreTint ? 32 : 0)
                 | (mergeIgnoreLight ? 64 : 0);
+    }
+
+    public static int packCoarseJobFlags(int level, boolean hasSolid, boolean hasFluid, boolean hasDrops, boolean singleBiome) {
+        return packCoarseJobFlags(level, hasSolid, hasFluid, hasDrops, singleBiome,
+                TileMesher.fluidSeamsEnabled(), TileMesher.emptyFaceCullingEnabled(),
+                OpaqueFaceGroups.ENABLED, VoxelTile.MERGE_IGNORE_TINT, VoxelTile.MERGE_IGNORE_LIGHT);
+    }
+
+    static int packCoarseJobFlags(int level, boolean hasSolid, boolean hasFluid, boolean hasDrops,
+                                  boolean singleBiome, boolean fluidSeams, boolean emptyFaceCulling,
+                                  boolean opaqueFaceGroups, boolean mergeIgnoreTint, boolean mergeIgnoreLight) {
+        return (fluidSeams ? 4 : 0)
+                | (emptyFaceCulling ? 8 : 0)
+                | (opaqueFaceGroups ? 16 : 0)
+                | (mergeIgnoreTint ? 32 : 0)
+                | (mergeIgnoreLight ? 64 : 0)
+                | (hasSolid ? COARSE_FLAG_HAS_SOLID : 0)
+                | (hasFluid ? COARSE_FLAG_HAS_FLUID : 0)
+                | (hasDrops ? COARSE_FLAG_HAS_DROPS : 0)
+                | (singleBiome ? COARSE_FLAG_SINGLE_BIOME : 0)
+                | ((level & 15) << 16);
+    }
+
+    public static void packCoarseAroundFace(IdNode node, int face, int[] dst, int dstOffset) {
+        if (node == null) {
+            Arrays.fill(dst, dstOffset, dstOffset + 256, IdNode.UNKNOWN);
+            return;
+        }
+        if (node.uniformValue()) {
+            Arrays.fill(dst, dstOffset, dstOffset + 256, node.uniformCell());
+            return;
+        }
+        switch (face) {
+            case 0 -> {
+                for (int y = 0; y < 16; y++) {
+                    int yb = (y << 8) | 15, db = dstOffset + (y << 4);
+                    for (int z = 0; z < 16; z++) dst[db + z] = node.cell(yb | (z << 4));
+                }
+            }
+            case 1 -> {
+                for (int y = 0; y < 16; y++) {
+                    int yb = y << 8, db = dstOffset + (y << 4);
+                    for (int z = 0; z < 16; z++) dst[db + z] = node.cell(yb | (z << 4));
+                }
+            }
+            case 2 -> {
+                for (int zx = 0; zx < 256; zx++) dst[dstOffset + zx] = node.cell((15 << 8) | zx);
+            }
+            case 3 -> {
+                for (int zx = 0; zx < 256; zx++) dst[dstOffset + zx] = node.cell(zx);
+            }
+            case 4 -> {
+                for (int y = 0; y < 16; y++) {
+                    int yb = (y << 8) | (15 << 4), db = dstOffset + (y << 4);
+                    for (int x = 0; x < 16; x++) dst[db + x] = node.cell(yb | x);
+                }
+            }
+            default -> {
+                for (int y = 0; y < 16; y++) {
+                    int yb = y << 8, db = dstOffset + (y << 4);
+                    for (int x = 0; x < 16; x++) dst[db + x] = node.cell(yb | x);
+                }
+            }
+        }
+    }
+
+    public static void packCoarseDrops(byte[] drops, int[] dst, int dstOffset) {
+        for (int w = 0, i = 0; w < 1024; w++, i += 4) {
+            dst[dstOffset + w] = (drops[i] & 0xff)
+                    | ((drops[i + 1] & 0xff) << 8)
+                    | ((drops[i + 2] & 0xff) << 16)
+                    | ((drops[i + 3] & 0xff) << 24);
+        }
     }
 
     static int packIdFlags(int rawFlags, int emptySolidMask, int emptyFluidMask, int fluidType, boolean unsupported) {
@@ -1178,6 +1582,42 @@ public final class VulkanIdMesher implements AutoCloseable {
                 | ((tintRow & 0xfff) << 20);
     }
 
+    private static boolean matchesGpuSummary(
+            QuadMesh cpu, int expectedQuads, int expectedOpaque, int expectedTrans,
+            int[] gpuFaces, float minX, float minY, float minZ, float maxX, float maxY, float maxZ,
+            int[] outCpuOpaque, int[] outCpuTrans, int[] outCpuFaces) {
+        int cpuTrans = 0;
+        Arrays.fill(outCpuFaces, 0);
+        for (int q = 0; q < cpu.quadCount(); q++) {
+            if (cpu.layer(q) == 2) cpuTrans++;
+            else {
+                int f = cpu.face(q);
+                if (f < 6) outCpuFaces[f]++;
+            }
+        }
+        int cpuOpaque = cpu.quadCount() - cpuTrans;
+        outCpuOpaque[0] = cpuOpaque;
+        outCpuTrans[0] = cpuTrans;
+        var cb = cpu.bounds();
+        return cpu.quadCount() == expectedQuads
+                && cpuOpaque == expectedOpaque
+                && cpuTrans == expectedTrans
+                && Arrays.equals(gpuFaces, outCpuFaces)
+                && cb.minX() == minX && cb.minY() == minY && cb.minZ() == minZ
+                && cb.maxX() == maxX && cb.maxY() == maxY && cb.maxZ() == maxZ;
+    }
+
+    private static int[] extractGpuFaces(ResultHeader hdr) {
+        return new int[]{
+                (hdr.of0 & 32767) + (hdr.rf0 & 32767),
+                ((hdr.of0 >>> 15) & 32767) + ((hdr.rf0 >>> 15) & 32767),
+                (hdr.of1 & 32767) + (hdr.rf1 & 32767),
+                ((hdr.of1 >>> 15) & 32767) + ((hdr.rf1 >>> 15) & 32767),
+                (hdr.of2 & 32767) + (hdr.rf2 & 32767),
+                ((hdr.of2 >>> 15) & 32767) + ((hdr.rf2 >>> 15) & 32767)
+        };
+    }
+
     private void scheduleEquivalenceCheck(Work job, ResultHeader hdr) {
         int[] w34Copy = Arrays.copyOf(job.window34(), WINDOW34_INTS);
         int[][] rawNoise = job.octantNoise();
@@ -1190,14 +1630,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.transCount;
         int expectedOpaque = hdr.opaqueCount + hdr.rectCount;
         int expectedTrans = hdr.transCount;
-        int[] gpuFaces = {
-                (hdr.of0 & 32767) + (hdr.rf0 & 32767),
-                ((hdr.of0 >>> 15) & 32767) + ((hdr.rf0 >>> 15) & 32767),
-                (hdr.of1 & 32767) + (hdr.rf1 & 32767),
-                ((hdr.of1 >>> 15) & 32767) + ((hdr.rf1 >>> 15) & 32767),
-                (hdr.of2 & 32767) + (hdr.rf2 & 32767),
-                ((hdr.of2 >>> 15) & 32767) + ((hdr.rf2 >>> 15) & 32767)
-        };
+        int[] gpuFaces = extractGpuFaces(hdr);
         float minX = hdr.minX, minY = hdr.minY, minZ = hdr.minZ;
         float maxX = hdr.maxX, maxY = hdr.maxY, maxZ = hdr.maxZ;
         LodNodeKey owner = job.owner();
@@ -1209,29 +1642,46 @@ public final class VulkanIdMesher implements AutoCloseable {
             CHECKED.increment();
             QuadMesh cpu = rebaker.meshGroup32Ids(owner, w34Copy, palette, noiseCopy, sky, () -> false);
             if (cpu == null) return;
-            int cpuTrans = 0;
-            int[] cpuFaces = new int[6];
-            for (int q = 0; q < cpu.quadCount(); q++) {
-                if (cpu.layer(q) == 2) cpuTrans++;
-                else {
-                    int f = cpu.face(q);
-                    if (f < 6) cpuFaces[f]++;
-                }
-            }
-            int cpuOpaque = cpu.quadCount() - cpuTrans;
-            var cb = cpu.bounds();
-            boolean mismatch = cpu.quadCount() != expectedQuads
-                    || cpuOpaque != expectedOpaque
-                    || cpuTrans != expectedTrans
-                    || !Arrays.equals(gpuFaces, cpuFaces)
-                    || cb.minX() != minX || cb.minY() != minY || cb.minZ() != minZ
-                    || cb.maxX() != maxX || cb.maxY() != maxY || cb.maxZ() != maxZ;
-            if (mismatch) {
+            int[] cpuOpaque = {0}, cpuTrans = {0}, cpuFaces = new int[6];
+            if (!matchesGpuSummary(cpu, expectedQuads, expectedOpaque, expectedTrans, gpuFaces,
+                    minX, minY, minZ, maxX, maxY, maxZ, cpuOpaque, cpuTrans, cpuFaces)) {
                 CHECK_MISMATCHED.increment();
+                var cb = cpu.bounds();
                 FarField.LOGGER.warn(
                         "FarField gpuIdMesh equivalence mismatch at {}: GPU(total={}, opaque={}, trans={}, faces={}, bounds=[{},{},{}..{},{},{}]) vs CPU(total={}, opaque={}, trans={}, faces={}, bounds=[{},{},{}..{},{},{}])",
                         owner, expectedQuads, expectedOpaque, expectedTrans, Arrays.toString(gpuFaces), minX, minY, minZ, maxX, maxY, maxZ,
-                        cpu.quadCount(), cpuOpaque, cpuTrans, Arrays.toString(cpuFaces), cb.minX(), cb.minY(), cb.minZ(), cb.maxX(), cb.maxY(), cb.maxZ());
+                        cpu.quadCount(), cpuOpaque[0], cpuTrans[0], Arrays.toString(cpuFaces), cb.minX(), cb.minY(), cb.minZ(), cb.maxX(), cb.maxY(), cb.maxZ());
+            }
+        });
+    }
+
+    private void scheduleCoarseEquivalenceCheck(CoarseWork job, ResultHeader hdr) {
+        int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.transCount;
+        int expectedOpaque = hdr.opaqueCount + hdr.rectCount;
+        int expectedTrans = hdr.transCount;
+        int[] gpuFaces = extractGpuFaces(hdr);
+        float minX = hdr.minX, minY = hdr.minY, minZ = hdr.minZ;
+        float maxX = hdr.maxX, maxY = hdr.maxY, maxZ = hdr.maxZ;
+        LodNodeKey owner = job.owner();
+        float expectedError = hdr.exposed ? 1.733f * ((1 << owner.level()) - 1) : 0f;
+        Supplier<TerrainRebaker.CoarseMeshResult> checkSupplier = job.cpuCheckSupplier();
+
+        ForkJoinPool.commonPool().execute(() -> {
+            COARSE_CHECKED.increment();
+            TerrainRebaker.CoarseMeshResult built = checkSupplier.get();
+            if (built == null || built.mesh() == null) return;
+            QuadMesh cpu = built.mesh();
+            int[] cpuOpaque = {0}, cpuTrans = {0}, cpuFaces = new int[6];
+            boolean ok = matchesGpuSummary(cpu, expectedQuads, expectedOpaque, expectedTrans, gpuFaces,
+                    minX, minY, minZ, maxX, maxY, maxZ, cpuOpaque, cpuTrans, cpuFaces)
+                    && Float.compare(expectedError, built.lodError()) == 0;
+            if (!ok) {
+                COARSE_CHECK_MISMATCHED.increment();
+                var cb = cpu.bounds();
+                FarField.LOGGER.warn(
+                        "FarField gpuIdCoarseMesh equivalence mismatch at {}: GPU(total={}, opaque={}, trans={}, err={}, faces={}, bounds=[{},{},{}..{},{},{}]) vs CPU(total={}, opaque={}, trans={}, err={}, faces={}, bounds=[{},{},{}..{},{},{}])",
+                        owner, expectedQuads, expectedOpaque, expectedTrans, expectedError, Arrays.toString(gpuFaces), minX, minY, minZ, maxX, maxY, maxZ,
+                        cpu.quadCount(), cpuOpaque[0], cpuTrans[0], built.lodError(), Arrays.toString(cpuFaces), cb.minX(), cb.minY(), cb.minZ(), cb.maxX(), cb.maxY(), cb.maxZ());
             }
         });
     }
@@ -1244,6 +1694,15 @@ public final class VulkanIdMesher implements AutoCloseable {
         releaseBiomes512(work.biomeQuarts512());
         int[] w34 = work.window34();
         work.onFallbackCpu(w34, work.octantNoise(), () -> releaseWindow34(w34));
+    }
+
+    private static void fallbackCoarseWork(CoarseWork work, int reasonIdx) {
+        if (reasonIdx >= 0 && reasonIdx < COARSE_FALLBACK_REASONS.length) {
+            COARSE_FALLBACK_REASONS[reasonIdx].increment();
+        }
+        COARSE_CPU_FALLBACK.increment();
+        releaseCoarseInput(work.inputWords());
+        work.onFallbackCpu(work.coarseInputs());
     }
 
     private void abandonAll() {
@@ -1259,7 +1718,22 @@ public final class VulkanIdMesher implements AutoCloseable {
             if (batch != null) {
                 for (var work : batch) {
                     WORK_IN_FLIGHT.decrementAndGet();
-                    fallbackWork(work, -1);
+                    fallbackWork((Work) work, -1);
+                }
+            }
+        }
+        for (var slot : coarseSlots) {
+            if (slot.fence != null) {
+                slot.fence.release();
+                slot.fence = null;
+            }
+            var batch = slot.batch;
+            slot.batch = null;
+            slot.state = SlotState.FREE;
+            if (batch != null) {
+                for (var work : batch) {
+                    COARSE_WORK_IN_FLIGHT.decrementAndGet();
+                    fallbackCoarseWork((CoarseWork) work, -1);
                 }
             }
         }
@@ -1273,23 +1747,19 @@ public final class VulkanIdMesher implements AutoCloseable {
         active = false;
         asyncQueueActive = false;
         abandonAll();
-        for (var slot : slots) {
-            if (slot.inputStaging != null) { slot.inputStaging.close(); slot.inputStaging = null; }
-            if (slot.inputWindows != null) { slot.inputWindows.close(); slot.inputWindows = null; }
-            if (slot.outputGeometries != null) { slot.outputGeometries.close(); slot.outputGeometries = null; }
-            if (slot.outputHeaders != null) { slot.outputHeaders.close(); slot.outputHeaders = null; }
-            if (slot.computeFence != 0L) {
-                vkDestroyFence(device.vkDevice(), slot.computeFence, null);
-                slot.computeFence = 0L;
-            }
-            slot.computeCmd = null;
-        }
+        destroySlotRing(slots);
+        destroySlotRing(coarseSlots);
         if (computeCommandPool != 0L) {
             vkDestroyCommandPool(device.vkDevice(), computeCommandPool, null);
             computeCommandPool = 0L;
         }
         if (idTableBuf != null) { idTableBuf.close(); idTableBuf = null; }
         if (tintTableBuf != null) { tintTableBuf.close(); tintTableBuf = null; }
+        pendingStates.clear();
+        tintSync.reset();
+        lastPendingResourcesVersion = -1;
+        pendingPauseFrames = 0;
         encoder.queueForDestroy(pipeline::destroy);
+        encoder.queueForDestroy(coarsePipeline::destroy);
     }
 }

@@ -65,7 +65,9 @@ public final class TerrainRebaker {
     private record Resources(long generation,Function<BlockState,BlockStateModel> models,Map<String,KeyResolution> keys,
                              Map<BlockState,StateResources> states,Map<String,Biome> biomes) {}
     private volatile Resources resources;
+    private volatile int resourcesVersion;
     public boolean hasCurrentResources(){var r=resources;return r!=null&&r.generation==MaterialResolver.generation();}
+    public int resourcesVersion(){return resourcesVersion;}
     private BakeRegistry numericRegistry;
     private synchronized BakeRegistry numericRegistry(long generation){
         if(numericRegistry==null||numericRegistry.generation!=generation)numericRegistry=new BakeRegistry(generation);
@@ -503,14 +505,22 @@ public final class TerrainRebaker {
         }
         return idTile(r,key,solid,fluid,palette,biomes,neighbours,minY,height);
     }
+    /** Direct fallback path for callers that already ruled out the fast coarse table. */
+    public VoxelTile coarseFromIdsFallback(dev.farfield.lod.hierarchy.LodNodeKey key,dev.farfield.lod.ids.IdNode solid,dev.farfield.lod.ids.IdNode fluid,
+                                           dev.farfield.lod.ids.IdPalette palette,IdBiomes biomes,IdNeighbours neighbours,int minY,int height){
+        var r=resources;if(r==null||key.level()==0)return null;
+        if(solid==null||fluid==null||unknownInside(key,solid,minY,height)||unknownInside(key,fluid,minY,height)){ID_COARSE_FALLBACKS.increment();return null;}
+        if(biomes!=null)biomes=biomes.bindThread();
+        return idTile(r,key,solid,fluid,palette,biomes,neighbours,minY,height);
+    }
     /**
      * farfield.idCoarseFast (default on): with fast appearance, coarse ID bricks take each state's
      * appearance from the ID bake's table (one entry per palette ID) and tinted states one colour per (state, quart biome),
      * instead of resolving every cell through maps. Null (the general path runs) when a state is not in the table.
      */
-    static final boolean ID_COARSE_FAST=!"false".equalsIgnoreCase(System.getProperty("farfield.idCoarseFast"));
+    public static final boolean ID_COARSE_FAST=!"false".equalsIgnoreCase(System.getProperty("farfield.idCoarseFast"));
     /** Opt-in (default off, preserving exact-terrain-default): coarse bricks reuse one center-quart biome tint per block state. */
-    static final boolean ID_FAST_SINGLE_TINT=Boolean.getBoolean("farfield.idFastSingleTint");
+    public static final boolean ID_FAST_SINGLE_TINT=Boolean.getBoolean("farfield.idFastSingleTint");
     private static final java.util.concurrent.atomic.LongAdder ID_COARSE_FAST_TILES=new java.util.concurrent.atomic.LongAdder(),ID_COARSE_FAST_FALLBACKS=new java.util.concurrent.atomic.LongAdder();
     public static Map<String,Long> idCoarseFastStats(){return Map.of("idCoarseFastTiles",ID_COARSE_FAST_TILES.sum(),"idCoarseFastFallbacks",ID_COARSE_FAST_FALLBACKS.sum(),
             "probeSamples",ID_COARSE_PROBE_COUNTS[0].sum(),"probeSameHash",ID_COARSE_PROBE_COUNTS[1].sum(),"probeSameQuads",ID_COARSE_PROBE_COUNTS[2].sum(),
@@ -568,6 +578,53 @@ public final class TerrainRebaker {
             }
         }
         return true;
+    }
+    /** Palette readiness: 0 ready, 1 deferred only on unwarmed states, 2 permanently missing in fast table. */
+    private static int coarseReadiness(IdBakeTable t,Resources r,dev.farfield.lod.ids.IdNode node){
+        if(t.seen!=r)t.refreshMissing(r);
+        var v=t.view;int[] flags=v.flags();boolean filled=true,hasUnwarmed=false;
+        int palSize=node.paletteSize();
+        for(int k=0;k<palSize;k++){
+            int id=node.paletteState(k);
+            if(id==dev.farfield.lod.ids.IdNode.UNKNOWN||id==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
+            int f=id<flags.length?(int)IdBakeTable.FLAG.getAcquire(flags,id):0;
+            if(f==0){filled=false;break;}
+            if((f&IdBakeTable.MISSING)!=0){
+                if((f&IdBakeTable.UNWARMED)==0)return 2;
+                hasUnwarmed=true;
+            }
+        }
+        if(filled)return hasUnwarmed?1:0;
+        synchronized(t){
+            t.refreshMissing(r);
+            hasUnwarmed=false;
+            for(int k=0;k<palSize;k++){
+                int id=node.paletteState(k);
+                if(id==dev.farfield.lod.ids.IdNode.UNKNOWN||id==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
+                if(id>=t.flags.length)t.grow(Math.max(id+1,t.flags.length*2));
+                if(t.flags[id]==0)t.fill(id,r);
+                int f=t.flags[id];
+                if((f&IdBakeTable.MISSING)!=0){
+                    if((f&IdBakeTable.UNWARMED)==0)return 2;
+                    hasUnwarmed=true;
+                }
+            }
+        }
+        return hasUnwarmed?1:0;
+    }
+    private static void collectUnwarmedStates(IdBakeTable t,dev.farfield.lod.ids.IdNode node,List<String> out){
+        if(node==null||out.size()>=16)return;
+        int[] flags=t.view.flags();
+        int palSize=node.paletteSize();
+        for(int k=0;k<palSize&&out.size()<16;k++){
+            int id=node.paletteState(k);
+            if(id==dev.farfield.lod.ids.IdNode.UNKNOWN||id==dev.farfield.lod.ids.IdWorld.EMPTY_STATE)continue;
+            int f=id<flags.length?(int)IdBakeTable.FLAG.getAcquire(flags,id):0;
+            if((f&IdBakeTable.UNWARMED)!=0){
+                String name=t.palette.stateName(id);
+                if(name!=null&&!name.isEmpty()&&!name.equals("minecraft:air")&&!out.contains(name))out.add(name);
+            }
+        }
     }
     /** Every state in these cells has a table entry, none missing (unknown and empty cells aside); fills under the lock when needed. */
     private static boolean coarseReady(IdBakeTable t,Resources r,int[] cells){
@@ -890,7 +947,7 @@ public final class TerrainRebaker {
      * Filled lazily under its own lock; a bake reads the arrays it got back from {@link #ensure}.
      */
     static final class IdBakeTable {
-        static final int FILLED=1,SKIP=2,SOLID=4,PROXY=8,FLUID=16,MISSING=32,SOLID_TINTED=64,FLUID_TINTED=128,FULL_OPAQUE=256;
+        static final int FILLED=1,SKIP=2,SOLID=4,PROXY=8,FLUID=16,MISSING=32,SOLID_TINTED=64,FLUID_TINTED=128,FULL_OPAQUE=256,UNWARMED=512;
         final long generation;final dev.farfield.lod.ids.IdPalette palette;
         int[] flags=new int[0],color=new int[0],tint=new int[0],layerOcc=new int[0],light=new int[0],cover=new int[0],
                 fColor=new int[0],fTint=new int[0],fLayerOcc=new int[0],fLight=new int[0],fluidType=new int[0];
@@ -1002,7 +1059,7 @@ public final class TerrainRebaker {
             try{
                 if(palette.air(id)){publish(id,f|SKIP);return;}
                 var resolution=r.keys.get(palette.stateName(id));
-                if(resolution==null){publish(id,f|MISSING);return;}
+                if(resolution==null){publish(id,f|MISSING|UNWARMED);return;}
                 var s=resolution.state();
                 if(s==null||s.isAir()){publish(id,f|SKIP);return;}
                 boolean proxy=s.hasBlockEntity()&&s.getRenderShape()==RenderShape.INVISIBLE,visible=proxy||s.getRenderShape()!=RenderShape.INVISIBLE,hasFluid=!s.getFluidState().isEmpty();
@@ -1042,7 +1099,8 @@ public final class TerrainRebaker {
             ID_FLAG_MISSING = IdBakeTable.MISSING,
             ID_FLAG_SOLID_TINTED = IdBakeTable.SOLID_TINTED,
             ID_FLAG_FLUID_TINTED = IdBakeTable.FLUID_TINTED,
-            ID_FLAG_FULL_OPAQUE = IdBakeTable.FULL_OPAQUE;
+            ID_FLAG_FULL_OPAQUE = IdBakeTable.FULL_OPAQUE,
+            ID_FLAG_UNWARMED = IdBakeTable.UNWARMED;
 
     public static final class GpuStateOut {
         public int rawFlags, layerOcc, light, cover, color, tint;
@@ -1112,6 +1170,48 @@ public final class TerrainRebaker {
         if (r == null || palette == null || r.generation != MaterialResolver.generation()) return -1;
         var t = idBakeTable(r, palette);
         return idTinted(t, r, palette, id, biomeId, fluid, new dev.farfield.lod.hierarchy.LodNodeKey(0, 0, 0, 0)).tint();
+    }
+
+    public record CoarseGpuView(int[] flags, int[] fLayerOcc, boolean deferUnwarmed, List<String> unwarmedStates) {}
+
+    public CoarseGpuView prepareCoarseGpuView(
+            dev.farfield.lod.ids.IdPalette palette,
+            dev.farfield.lod.ids.IdNode solid,
+            dev.farfield.lod.ids.IdNode fluid,
+            boolean noSolid,
+            boolean noFluid) {
+        var r = resources;
+        if (r == null || palette == null || r.generation != MaterialResolver.generation()) return null;
+        var t = idBakeTable(r, palette);
+        int solidState = noSolid ? 0 : coarseReadiness(t, r, solid);
+        if (solidState == 2) {
+            ID_COARSE_FAST_FALLBACKS.increment();
+            return null;
+        }
+        int fluidState = noFluid ? 0 : coarseReadiness(t, r, fluid);
+        if (fluidState == 2) {
+            ID_COARSE_FAST_FALLBACKS.increment();
+            return null;
+        }
+        var v = t.view;
+        if (solidState == 1 || fluidState == 1) {
+            var unwarmed = new ArrayList<String>();
+            if (solidState == 1) collectUnwarmedStates(t, solid, unwarmed);
+            if (fluidState == 1) collectUnwarmedStates(t, fluid, unwarmed);
+            return new CoarseGpuView(v.flags(), v.fLayerOcc(), true, unwarmed);
+        }
+        return new CoarseGpuView(v.flags(), v.fLayerOcc(), false, List.of());
+    }
+
+    public static boolean nodeHasAnyFlag(dev.farfield.lod.ids.IdNode node, int[] flags, int mask) {
+        if (node == null || flags == null || mask == 0) return false;
+        int palSize = node.paletteSize();
+        for (int k = 0; k < palSize; k++) {
+            int id = node.paletteState(k);
+            if (id < 0 || id == dev.farfield.lod.ids.IdNode.UNKNOWN || id == dev.farfield.lod.ids.IdWorld.EMPTY_STATE) continue;
+            if (id < flags.length && (flags[id] & mask) != 0) return true;
+        }
+        return false;
     }
 
     private volatile IdBakeTable idBakeTable;
@@ -1475,6 +1575,7 @@ public final class TerrainRebaker {
         }
         Function<BlockState,BlockStateModel> models=current!=null?current.models:Minecraft.getInstance().getModelManager().getBlockStateModelSet()::get;
         resources=new Resources(generation,models,java.util.Collections.unmodifiableMap(keys),java.util.Collections.unmodifiableMap(states),java.util.Collections.unmodifiableMap(biomes));
+        resourcesVersion++;
     }
     /** Any thread: adds the block-state and biome keys of assembled facts that the published snapshot does not resolve yet. */
     public void collectMissing(WorldSectionFacts facts,java.util.Set<String> states,java.util.Set<String> biomes){
@@ -1500,7 +1601,8 @@ public final class TerrainRebaker {
      * only once every state it adds has its material template; the keys still waiting for a model projection are returned.
      */
     public java.util.Set<String> warmKeys(java.util.Collection<String> stateKeys,java.util.Collection<String> biomeKeys){
-        requireClientThread();MaterialResolver.pump();
+        requireClientThread();
+        if(stateKeys.size()>32||MaterialResolver.needsPump())MaterialResolver.pumpWarmup();else MaterialResolver.pump();
         if(stateKeys.isEmpty()&&biomeKeys.isEmpty())return java.util.Set.of();
         long generation=MaterialResolver.generation();
         var resolutions=new HashMap<String,KeyResolution>();var resolvedBiomes=new HashMap<String,Biome>();

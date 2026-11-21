@@ -7,7 +7,9 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.farfield.FarField;
 import dev.farfield.client.material.MaterialResolver;
+import dev.farfield.client.material.ProjectedMipmaps;
 import dev.farfield.client.material.ProjectedModel;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -42,6 +44,8 @@ final class MaterialTable implements AutoCloseable {
     private GpuTextureView atlasView;
     private final Map<ProjectedModel.Face,Integer> bakedIds = new HashMap<>();
     private final List<ProjectedModel.Face> baked = new ArrayList<>();
+    private final List<ProjectedMipmaps.Level[]> bakedMips = new ArrayList<>();
+    private final IntArrayList bakedFlags = new IntArrayList();
     private final List<Integer> faceBakes = new ArrayList<>();
     private int uploadedBakes;
     private int uploaded;
@@ -120,7 +124,25 @@ final class MaterialTable implements AutoCloseable {
         if(face==null)return 0;
         Integer previous=bakedIds.get(face);if(previous!=null)return previous;
         if(baked.size()>=MAX_BAKED_FACES){overflowFaces++;return 0;}
-        int id=baked.size()+1;baked.add(face);bakedIds.put(face,id);return id;
+        int id=baked.size()+1;
+        var mips=ProjectedMipmaps.create(face.base(),face.tint());
+        baked.add(face);
+        bakedMips.add(mips);
+        bakedFlags.add(computeBakeFlags(face,mips));
+        bakedIds.put(face,id);
+        return id;
+    }
+
+    static int computeBakeFlags(ProjectedModel.Face projection,ProjectedMipmaps.Level[] mips){
+        if(projection==null)return 0;
+        int flags=0;
+        boolean isUntinted=untinted(mips);
+        if(isUntinted)flags|=UNTINTED;
+        if(opaqueAlpha(projection)){
+            flags|=ALPHA_ONE;
+            if(!projection.geometryOnly()&&!isUntinted&&tintOnly(mips))flags|=TINT_ONLY;
+        }
+        return flags;
     }
 
     private void initialize() {
@@ -148,8 +170,11 @@ final class MaterialTable implements AutoCloseable {
         int bytes = (entries.size() - uploaded) * BYTES_PER_FACE;
         ByteBuffer data = MemoryUtil.memAlloc(bytes).order(ByteOrder.nativeOrder());
         try {
-            for (int i = uploaded; i < entries.size(); i++)
-                put(data, entries.get(i), faceBakes.get(i), extraStarts.get(i), stateIds.get(i));
+            for (int i = uploaded; i < entries.size(); i++) {
+                int bId = faceBakes.get(i);
+                int bFlags = bId != 0 ? bakedFlags.getInt(bId - 1) : 0;
+                put(data, entries.get(i), bId, extraStarts.get(i), stateIds.get(i), bFlags);
+            }
             data.flip();
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice((long) uploaded * BYTES_PER_FACE, bytes), data);
             uploaded = entries.size();
@@ -173,6 +198,9 @@ final class MaterialTable implements AutoCloseable {
         return flags;
     }
     static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId) {
+        put(out, material, bakeId, extraStart, stateId, -1);
+    }
+    private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId, int precomputedBakeFlags) {
         if (material == null) {
             for (int i = 0; i < BYTES_PER_FACE / 4; i++) out.putInt(0);
             return;
@@ -201,13 +229,9 @@ final class MaterialTable implements AutoCloseable {
                 flags|=HAS_INWARD_DEPTH;
                 if((sf&3)!=0)flags|=INWARD_UNIT_SCALE;
             }
-            var mips=dev.farfield.client.material.ProjectedMipmaps.create(projection.base(),projection.tint());
-            boolean isUntinted=untinted(mips);
-            if(isUntinted)flags|=UNTINTED;
-            if(opaqueAlpha(projection)) {
-                flags|=ALPHA_ONE;
-                if(!projection.geometryOnly()&&!isUntinted&&tintOnly(mips))flags|=TINT_ONLY;
-            }
+            flags|=precomputedBakeFlags>=0
+                    ?precomputedBakeFlags
+                    :computeBakeFlags(projection,ProjectedMipmaps.create(projection.base(),projection.tint()));
         }
         if(fast!=null)out.putInt(flags|FAST|fast[0]<<11|fast[1]<<16).putFloat(material.shade()).putInt(fast[2]).putInt(fast[3]);
         else out.putInt(flags).putFloat(material.shade()).putInt(packed).putFloat(depth);
@@ -324,7 +348,8 @@ final class MaterialTable implements AutoCloseable {
         ByteBuffer data=MemoryUtil.memAlloc(32*16*4);
         try {
             for(int i=uploadedBakes;i<baked.size();i++) {
-                var levels=dev.farfield.client.material.ProjectedMipmaps.create(baked.get(i).base(),baked.get(i).tint());
+                var levels=bakedMips.get(i);
+                if(levels==null)levels=ProjectedMipmaps.create(baked.get(i).base(),baked.get(i).tint());
                 for(int mip=0;mip<levels.length;mip++) {
                     var level=levels[mip];int size=level.size();data.clear();
                     for(int y=0;y<size;y++)for(int x=0;x<size*2;x++) {
@@ -334,6 +359,7 @@ final class MaterialTable implements AutoCloseable {
                     data.flip();
                     device.createCommandEncoder().writeToTexture(atlas,data,mip,0,(i%64)*size*2,(i/64)*size,size*2,size);
                 }
+                bakedMips.set(i,null);
             }
             uploadedBakes=baked.size();
         } finally {MemoryUtil.memFree(data);}
@@ -350,7 +376,7 @@ final class MaterialTable implements AutoCloseable {
         if (extraBuffer != null) extraBuffer.close();
         if(atlasView!=null)atlasView.close();
         if(atlas!=null)atlas.close();
-        atlasView=null;atlas=null;uploadedBakes=0;baked.clear();bakedIds.clear();faceBakes.clear();
+        atlasView=null;atlas=null;uploadedBakes=0;baked.clear();bakedMips.clear();bakedFlags.clear();bakedIds.clear();faceBakes.clear();
         buffer = null;
         extraBuffer = null;
         uploaded = 0;

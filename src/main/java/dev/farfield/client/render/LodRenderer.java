@@ -1308,7 +1308,8 @@ public final class LodRenderer implements AutoCloseable {
             VulkanVisibility.NativeBuffer srcBuf,
             long jobByteOffset,
             VulkanIdMesher.ResultHeader hdr,
-            VulkanIdMesher.Work work,
+            VulkanIdMesher.BaseWork work,
+            boolean isCoarse,
             long[] copiedOut) {
         if (closed || !PAGED) return null;
         if (pagedGeometry == null) {
@@ -1353,6 +1354,9 @@ public final class LodRenderer implements AutoCloseable {
         float centerX = (hdr.minX + hdr.maxX) * 0.5f;
         float centerY = (hdr.minY + hdr.maxY) * 0.5f;
         float centerZ = (hdr.minZ + hdr.maxZ) * 0.5f;
+        int expBits = 4 + owner.level();
+        long r1WordOffset = isCoarse ? VulkanIdMesher.COARSE_R1_WORD_OFFSET : VulkanIdMesher.R1_WORD_OFFSET;
+        long r2WordOffset = isCoarse ? VulkanIdMesher.COARSE_R2_WORD_OFFSET : VulkanIdMesher.R2_WORD_OFFSET;
 
         var parts = new ArrayList<MeshPart>(3);
         long[] srcOffsets = new long[3];
@@ -1364,7 +1368,7 @@ public final class LodRenderer implements AutoCloseable {
                 if (alloc == null) { budgetDeferrals++; return null; }
                 var batch = new BatchKey(null, alloc.bank().token(), 1);
                 OpaqueFaceGroups fg = oFaces ? new OpaqueFaceGroups(hdr.of0, hdr.of1, hdr.of2) : null;
-                int header = GeometryInstanceHeader.encodeDirect8b(opaqueCount, hdr.opaqueTintCount, 4);
+                int header = GeometryInstanceHeader.encodeDirect8b(opaqueCount, hdr.opaqueTintCount, expBits);
                 parts.add(new MeshPart(null, alloc.range().offset() + oPrefix, opaqueCount, oAllocBytes,
                         true, false, 1, batch, centerX, centerY, centerZ, header, alloc, fg));
                 srcOffsets[srcCount++] = jobByteOffset + (oFaces ? 0L : 16L);
@@ -1376,7 +1380,7 @@ public final class LodRenderer implements AutoCloseable {
                 OpaqueFaceGroups fg = rFaces ? new OpaqueFaceGroups(hdr.rf0, hdr.rf1, hdr.rf2) : null;
                 parts.add(new MeshPart(null, alloc.range().offset() + rPrefix, rectCount, rAllocBytes,
                         true, false, 1, batch, centerX, centerY, centerZ, PagedGeometryCodec.RECT, alloc, fg));
-                srcOffsets[srcCount++] = jobByteOffset + (long) VulkanIdMesher.R1_WORD_OFFSET * 4L + (rFaces ? 0L : 16L);
+                srcOffsets[srcCount++] = jobByteOffset + r1WordOffset * 4L + (rFaces ? 0L : 16L);
             }
             if (transCount > 0) {
                 var alloc = pagedGeometry.allocate(tAllocBytes, 2);
@@ -1387,7 +1391,7 @@ public final class LodRenderer implements AutoCloseable {
                 float tcz = (hdr.tMinZ + hdr.tMaxZ) * 0.5f;
                 parts.add(new MeshPart(null, alloc.range().offset(), transCount, tAllocBytes,
                         true, false, 2, batch, tcx, tcy, tcz, PagedGeometryCodec.RECT, alloc, null));
-                srcOffsets[srcCount++] = jobByteOffset + (long) VulkanIdMesher.R2_WORD_OFFSET * 4L;
+                srcOffsets[srcCount++] = jobByteOffset + r2WordOffset * 4L;
             }
 
             var cmd = copyCmdSupplier.get();
@@ -1401,7 +1405,8 @@ public final class LodRenderer implements AutoCloseable {
             var bounds = new QuadMesh.Bounds(hdr.minX, hdr.minY, hdr.minZ, hdr.maxX, hdr.maxY, hdr.maxZ);
             var mesh = QuadMesh.gpuProduced(totalQuads, bounds, work.sourceStamp());
             var stamp = new RenderTile.CacheStamp(work.sourceStamp(), work.derivedVer());
-            var tile = new RenderTile(owner, owner.originBlockY(), mesh, null, 0f, stamp, false);
+            float lodError = (isCoarse && hdr.exposed) ? 1.733f * ((1 << owner.level()) - 1) : 0f;
+            var tile = new RenderTile(owner, owner.originBlockY(), mesh, null, lodError, stamp, false);
 
             if (previous != null) retire(previous);
             var resident = new ResidentMesh(tile, List.copyOf(parts),
@@ -4012,9 +4017,12 @@ public final class LodRenderer implements AutoCloseable {
                 pendingSceneUploads.remove(tile.key());emptyAdoptions.add(tile);
             }else ordered.add(tile);
         }
-        ordered.sort(Comparator.comparingInt((RenderTile tile)->scene.desiredKeys().contains(tile.key())?0:1)
-                .thenComparing(Comparator.comparingInt((RenderTile tile)->tile.key().level()).reversed())
-                .thenComparingDouble(tile->tile.key().distanceSquaredTo(camera.pos.x,camera.pos.y,camera.pos.z)));
+        if (ordered.size() > 1) {
+            boolean hasDesired = !scene.desiredKeys().isEmpty();
+            ordered.sort(Comparator.comparingInt((RenderTile tile) -> hasDesired && scene.desiredKeys().contains(tile.key()) ? 0 : 1)
+                    .thenComparing(Comparator.comparingInt((RenderTile tile) -> tile.key().level()).reversed())
+                    .thenComparingDouble(tile -> tile.key().distanceSquaredTo(camera.pos.x, camera.pos.y, camera.pos.z)));
+        }
         for(var tile:ordered)pendingSceneUploads.put(tile.key(),tile);
         scene.roots().changesFrom(previous.roots(),(root,present)->{
             if(!present&&!VisibleDistance.intersects(root,camera.pos.x,camera.pos.y,camera.pos.z,renderDistanceBlocks))removeResidentRoot(root,false);

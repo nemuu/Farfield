@@ -13,6 +13,14 @@ public final class IdNode {
     public static final int CELLS=4096,UNKNOWN=-1;
     private static final int SLOTS=8192;
     private static final long[] EMPTY_PACKED=new long[0];
+    private static final java.lang.invoke.VarHandle BE_INT_ARRAY=java.lang.invoke.MethodHandles.byteArrayViewVarHandle(int[].class,java.nio.ByteOrder.BIG_ENDIAN);
+    private static final java.lang.invoke.VarHandle BE_LONG_ARRAY=java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class,java.nio.ByteOrder.BIG_ENDIAN);
+    private static final ThreadLocal<int[]> SPAL_SCRATCH=ThreadLocal.withInitial(()->new int[64]);
+    private static int[] spalScratch(int len){
+        int[] s=SPAL_SCRATCH.get();
+        if(s.length<len){s=new int[Math.max(len,s.length*2)];SPAL_SCRATCH.set(s);}
+        return s;
+    }
     private static final class PackScratch{
         final int[] slotKeys=new int[SLOTS],slotValues=new int[SLOTS],index=new int[CELLS],used=new int[CELLS];
         PackScratch(){Arrays.fill(slotKeys,Integer.MIN_VALUE);}
@@ -261,7 +269,7 @@ public final class IdNode {
         int bBits=this.bits,mask=(1<<bBits)-1;long[] pWords=this.packed;int[] pal=this.palette;
         byte[] bl=this.blockLight,sl=this.skyLight;
         int palLen=pal.length;
-        int[] spal=new int[palLen];
+        int[] spal=spalScratch(palLen);
         if(bl==null&&sl==null){
             for(int k=0;k<palLen;k++){int s=pal[k];spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|cl);}
             if((bBits&(bBits-1))==0){
@@ -400,7 +408,7 @@ public final class IdNode {
         }
         int bBits=this.bits,mask=(1<<bBits)-1;long[] pWords=this.packed;int[] pal=this.palette;
         int palLen=pal.length;
-        int[] spal=new int[palLen];
+        int[] spal=spalScratch(palLen);
         if(bl==null&&sl==null){
             for(int k=0;k<palLen;k++){int s=pal[k];spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|cl);}
             if(bBits==4){
@@ -612,6 +620,175 @@ public final class IdNode {
             }
         }
     }
+
+    private static int lightNibbleAt(int src,byte[] bl,byte[] sl){
+        int j=src>>>1;
+        int shift=(src&1)<<2;
+        int l=bl==null?0:((bl[j]>>>shift)&15);
+        if(sl!=null)l|=((sl[j]>>>shift)&15)<<4;
+        return l;
+    }
+
+    /**
+     * Unpacks one 16×16 boundary face of this node directly into a 3D padded window {@code out} at
+     * {@code (xOff, yOff, zOff)} with Z-stride {@code strideW} and Y-stride {@code strideP}.
+     * Face index: 0=-X neighbour (srcX=15), 1=+X neighbour (srcX=0), 2=-Y neighbour (srcY=15),
+     * 3=+Y neighbour (srcY=0), 4=-Z neighbour (srcZ=15), 5=+Z neighbour (srcZ=0).
+     */
+    public void copyFaceIntoWindow(int face,int[] out,int xOff,int yOff,int zOff,int strideW,int strideP){
+        if(uniformValue()){
+            int u=uniformCell();
+            switch(face){
+                case 0,1->{
+                    int at=yOff*strideP+zOff*strideW+xOff;
+                    for(int y=0;y<16;y++,at+=strideP)for(int z=0,p=at;z<16;z++,p+=strideW)out[p]=u;
+                }
+                case 2,3->{
+                    int row=yOff*strideP+zOff*strideW+xOff;
+                    for(int z=0;z<16;z++,row+=strideW)Arrays.fill(out,row,row+16,u);
+                }
+                default->{
+                    int row=yOff*strideP+zOff*strideW+xOff;
+                    for(int y=0;y<16;y++,row+=strideP)Arrays.fill(out,row,row+16,u);
+                }
+            }
+            return;
+        }
+        int cb=constantBlock&15,cs=constantSky&15;
+        byte[] bl=this.blockLight,sl=this.skyLight;
+        int[] pal=this.palette;
+        int palLen=pal.length;
+        int[] spal=spalScratch(palLen);
+        int baseLight=(bl==null?cb:0)|(sl==null?(cs<<4):0);
+        for(int k=0;k<palLen;k++){
+            int s=pal[k];
+            spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|baseLight);
+        }
+        int bBits=this.bits,mask=(1<<bBits)-1;
+        long[] pWords=this.packed;
+        switch(face){
+            case 0,1->{
+                int srcX=face==0?15:0;
+                int at=yOff*strideP+zOff*strideW+xOff;
+                if(bBits==0){
+                    int s0=spal[0];
+                    for(int y=0;y<16;y++,at+=strideP){
+                        int ySrc=(y<<8)|srcX;
+                        for(int z=0,p=at;z<16;z++,p+=strideW){
+                            out[p]=s0|lightNibbleAt(ySrc|(z<<4),bl,sl);
+                        }
+                    }
+                }else if(bBits==4){
+                    int shift=srcX<<2;
+                    for(int y=0;y<16;y++,at+=strideP){
+                        int ySrc=(y<<8)|srcX,wBase=y<<4;
+                        for(int z=0,p=at;z<16;z++,p+=strideW){
+                            int pIdx=(int)((pWords[wBase+z]>>>shift)&15);
+                            out[p]=spal[pIdx]|lightNibbleAt(ySrc|(z<<4),bl,sl);
+                        }
+                    }
+                }else{
+                    for(int y=0;y<16;y++,at+=strideP){
+                        int ySrc=(y<<8)|srcX;
+                        for(int z=0,p=at;z<16;z++,p+=strideW){
+                            int src=ySrc|(z<<4);
+                            long bitPos=(long)src*bBits;int wIdx=(int)(bitPos>>>6),off=(int)(bitPos&63);
+                            long val=pWords[wIdx]>>>off;
+                            if(off+bBits>64)val|=pWords[wIdx+1]<<(64-off);
+                            out[p]=spal[(int)(val&mask)]|lightNibbleAt(src,bl,sl);
+                        }
+                    }
+                }
+            }
+            case 2,3->{
+                int srcBase=(face==2?15:0)<<8;
+                int dstBase=yOff*strideP+zOff*strideW+xOff;
+                int j=srcBase>>>1;
+                if(bBits==0){
+                    int s0=spal[0];
+                    for(int z=0;z<16;z++,dstBase+=strideW){
+                        for(int x=0;x<16;x+=2,j++){
+                            int b=bl==null?0:(bl[j]&255),s=sl==null?0:(sl[j]&255);
+                            out[dstBase+x]=s0|(b&15)|((s&15)<<4);
+                            out[dstBase+x+1]=s0|(b>>>4)|(s&0xf0);
+                        }
+                    }
+                }else if(bBits==4){
+                    int wIdx=srcBase>>>4;
+                    for(int z=0;z<16;z++,dstBase+=strideW){
+                        long word=pWords[wIdx++];
+                        for(int x=0;x<16;x+=2,j++,word>>>=8){
+                            int p0=(int)(word&15),p1=(int)((word>>>4)&15);
+                            int b=bl==null?0:(bl[j]&255),s=sl==null?0:(sl[j]&255);
+                            out[dstBase+x]=spal[p0]|(b&15)|((s&15)<<4);
+                            out[dstBase+x+1]=spal[p1]|(b>>>4)|(s&0xf0);
+                        }
+                    }
+                }else{
+                    long bitPos=(long)srcBase*bBits;
+                    int wIdx=(int)(bitPos>>>6),off=(int)(bitPos&63);
+                    long word=pWords[wIdx++]>>>off;int avail=64-off;
+                    for(int z=0;z<16;z++,dstBase+=strideW){
+                        for(int x=0;x<16;x+=2,j++){
+                            int idx0,idx1;
+                            if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                            else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                            if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                            else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                            int b=bl==null?0:(bl[j]&255),s=sl==null?0:(sl[j]&255);
+                            out[dstBase+x]=spal[idx0]|(b&15)|((s&15)<<4);
+                            out[dstBase+x+1]=spal[idx1]|(b>>>4)|(s&0xf0);
+                        }
+                    }
+                }
+            }
+            default->{
+                int srcZ=(face==4?15:0)<<4;
+                int dstBase=yOff*strideP+zOff*strideW+xOff;
+                if(bBits==0){
+                    int s0=spal[0];
+                    for(int y=0;y<16;y++,dstBase+=strideP){
+                        int j=((y<<8)|srcZ)>>>1;
+                        for(int x=0;x<16;x+=2,j++){
+                            int b=bl==null?0:(bl[j]&255),s=sl==null?0:(sl[j]&255);
+                            out[dstBase+x]=s0|(b&15)|((s&15)<<4);
+                            out[dstBase+x+1]=s0|(b>>>4)|(s&0xf0);
+                        }
+                    }
+                }else if(bBits==4){
+                    for(int y=0;y<16;y++,dstBase+=strideP){
+                        int src=(y<<8)|srcZ;
+                        long word=pWords[src>>>4];
+                        int j=src>>>1;
+                        for(int x=0;x<16;x+=2,j++,word>>>=8){
+                            int p0=(int)(word&15),p1=(int)((word>>>4)&15);
+                            int b=bl==null?0:(bl[j]&255),s=sl==null?0:(sl[j]&255);
+                            out[dstBase+x]=spal[p0]|(b&15)|((s&15)<<4);
+                            out[dstBase+x+1]=spal[p1]|(b>>>4)|(s&0xf0);
+                        }
+                    }
+                }else{
+                    for(int y=0;y<16;y++,dstBase+=strideP){
+                        int src=(y<<8)|srcZ;
+                        long bitPos=(long)src*bBits;
+                        int wIdx=(int)(bitPos>>>6),off=(int)(bitPos&63);
+                        long word=pWords[wIdx++]>>>off;int avail=64-off;
+                        int j=src>>>1;
+                        for(int x=0;x<16;x+=2,j++){
+                            int idx0,idx1;
+                            if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                            else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                            if(avail>=bBits){idx1=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                            else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx1=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                            int b=bl==null?0:(bl[j]&255),s=sl==null?0:(sl[j]&255);
+                            out[dstBase+x]=spal[idx0]|(b&15)|((s&15)<<4);
+                            out[dstBase+x+1]=spal[idx1]|(b>>>4)|(s&0xf0);
+                        }
+                    }
+                }
+            }
+        }
+    }
     /** Number of distinct states in this node's palette. */
     public int paletteSize(){return palette.length;}
     /** State ID at palette index {@code i} (may be {@link #UNKNOWN}). */
@@ -671,6 +848,22 @@ public final class IdNode {
      * flag byte (0 constant with its value, 1 nibble array follows). Little work: no re-packing.
      */
     public void write(java.nio.ByteBuffer out){
+        if(out.hasArray()&&out.order()==java.nio.ByteOrder.BIG_ENDIAN){
+            int need=encodedBytes();
+            if(out.remaining()<need)throw new java.nio.BufferOverflowException();
+            byte[] dst=out.array();
+            int pos=out.arrayOffset()+out.position();
+            BE_INT_ARRAY.set(dst,pos,palette.length);pos+=4;
+            for(int state:palette){BE_INT_ARRAY.set(dst,pos,state);pos+=4;}
+            dst[pos++]=(byte)bits;
+            for(long word:packed){BE_LONG_ARRAY.set(dst,pos,word);pos+=8;}
+            if(blockLight==null)dst[pos++]=(byte)(constantBlock&15);
+            else{dst[pos++]=(byte)0x80;System.arraycopy(blockLight,0,dst,pos,blockLight.length);pos+=blockLight.length;}
+            if(skyLight==null)dst[pos++]=(byte)(constantSky&15);
+            else{dst[pos++]=(byte)0x80;System.arraycopy(skyLight,0,dst,pos,skyLight.length);pos+=skyLight.length;}
+            out.position(pos-out.arrayOffset());
+            return;
+        }
         out.putInt(palette.length);for(int state:palette)out.putInt(state);
         out.put((byte)bits);for(long word:packed)out.putLong(word);
         lightTo(out,blockLight,constantBlock);lightTo(out,skyLight,constantSky);
@@ -682,31 +875,67 @@ public final class IdNode {
     public static final int MAX_ENCODED_BYTES=4+CELLS*4+1+((CELLS*12+63)/64)*8+2*(1+CELLS/2);
     public static IdNode read(java.nio.ByteBuffer in){
         if(in.remaining()<MIN_ENCODED_BYTES)throw new IllegalArgumentException("Truncated ID node");
-        int size=in.getInt();if(size<1||size>CELLS)throw new IllegalArgumentException("Bad ID node palette");
-        if(in.remaining()<size*4L+1L)throw new IllegalArgumentException("Truncated ID node palette");
-        int[] palette=new int[size];for(int i=0;i<size;i++)palette[i]=in.getInt();
-        int bits=in.get();if(bits<0||bits>12||(bits==0)!=(size==1)||(bits>0&&size>(1<<bits)))throw new IllegalArgumentException("Bad ID node bits");
+        boolean arrayFast=in.hasArray()&&in.order()==java.nio.ByteOrder.BIG_ENDIAN;
+        byte[] src=arrayFast?in.array():null;
+        int pos=arrayFast?in.arrayOffset()+in.position():0;
+        int rem=in.remaining();
+        int size=arrayFast?(int)BE_INT_ARRAY.get(src,pos):in.getInt();
+        pos+=4;rem-=4;
+        if(size<1||size>CELLS)throw new IllegalArgumentException("Bad ID node palette");
+        if(rem<size*4L+1L)throw new IllegalArgumentException("Truncated ID node palette");
+        int[] palette=new int[size];
+        if(arrayFast){
+            for(int i=0;i<size;i++,pos+=4)palette[i]=(int)BE_INT_ARRAY.get(src,pos);
+        }else{
+            for(int i=0;i<size;i++)palette[i]=in.getInt();
+        }
+        int bits=arrayFast?src[pos++]:in.get();
+        rem-=size*4+1;
+        if(bits<0||bits>12||(bits==0)!=(size==1)||(bits>0&&size>(1<<bits)))throw new IllegalArgumentException("Bad ID node bits");
         int packedLen=bits==0?0:(CELLS*bits+63)/64;
-        if(in.remaining()<packedLen*8L+2L)throw new IllegalArgumentException("Truncated ID node packed data");
-        long[] packed=packedLen==0?EMPTY_PACKED:new long[packedLen];for(int i=0;i<packed.length;i++)packed[i]=in.getLong();
+        if(rem<packedLen*8L+2L)throw new IllegalArgumentException("Truncated ID node packed data");
+        long[] packed=packedLen==0?EMPTY_PACKED:new long[packedLen];
+        if(arrayFast){
+            for(int i=0;i<packedLen;i++,pos+=8)packed[i]=(long)BE_LONG_ARRAY.get(src,pos);
+            in.position(pos-in.arrayOffset());
+        }else{
+            for(int i=0;i<packedLen;i++)packed[i]=in.getLong();
+        }
         if(bits>0&&size<(1<<bits)){
-            long mask=(1L<<bits)-1L;
-            if((bits&(bits-1))==0){
-                int per=64/bits;
-                for(int w=0;w<packed.length;w++){
+            if(bits==2&&size==3){
+                for(int w=0;w<packedLen;w++){
                     long word=packed[w];
-                    for(int k=0;k<per;k++){
-                        if((int)(word&mask)>=size)throw new IllegalArgumentException("ID node palette index out of range");
-                        word>>>=bits;
+                    if(((word&(word>>>1))&0x5555555555555555L)!=0L)
+                        throw new IllegalArgumentException("ID node palette index out of range");
+                }
+            }else if(bits==4&&size>=8){
+                for(int w=0;w<packedLen;w++){
+                    long word=packed[w];
+                    if((word&0x8888888888888888L)==0L)continue;
+                    for(int k=0;k<16;k++){
+                        if((int)(word&15)>=size)throw new IllegalArgumentException("ID node palette index out of range");
+                        word>>>=4;
                     }
                 }
             }else{
-                long word=packed[0];int avail=64,wIdx=1;
-                for(int i=0;i<CELLS;i++){
-                    int idx;
-                    if(avail>=bits){idx=(int)(word&mask);word>>>=bits;avail-=bits;}
-                    else{long next=wIdx<packed.length?packed[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bits-avail);avail+=64-bits;}
-                    if(idx>=size)throw new IllegalArgumentException("ID node palette index out of range");
+                long mask=(1L<<bits)-1L;
+                if((bits&(bits-1))==0){
+                    int per=64/bits;
+                    for(int w=0;w<packed.length;w++){
+                        long word=packed[w];
+                        for(int k=0;k<per;k++){
+                            if((int)(word&mask)>=size)throw new IllegalArgumentException("ID node palette index out of range");
+                            word>>>=bits;
+                        }
+                    }
+                }else{
+                    long word=packed[0];int avail=64,wIdx=1;
+                    for(int i=0;i<CELLS;i++){
+                        int idx;
+                        if(avail>=bits){idx=(int)(word&mask);word>>>=bits;avail-=bits;}
+                        else{long next=wIdx<packed.length?packed[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bits-avail);avail+=64-bits;}
+                        if(idx>=size)throw new IllegalArgumentException("ID node palette index out of range");
+                    }
                 }
             }
         }

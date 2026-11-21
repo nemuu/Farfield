@@ -93,7 +93,7 @@ final class VulkanVisibility implements AutoCloseable {
         gpuDirtyNodes.clear();gpuDirtyCandidates.clear();gpuDirtyParts.clear();gpuDirtyRoots.clear();
     }
     /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
-    private static int knownStep(){return Integer.getInteger("farfield.knownStep",dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?0:(dev.farfield.PipelineOptions.enabledByDefault("farfield.server.localFastStream")?4096:512));}
+    private static int knownStep(){return Integer.getInteger("farfield.knownStep",dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?1024:(dev.farfield.PipelineOptions.enabledByDefault("farfield.server.localFastStream")?4096:512));}
     /** A larger disk-membership gap is a catch-up (join, teleport, cache reopen) and is applied at once. */
     private static final int KNOWN_CATCH_UP=8192;
     private boolean knownLagging;
@@ -149,6 +149,7 @@ final class VulkanVisibility implements AutoCloseable {
     private long lastFullDispatchNanos,cachedFrames,streamingActiveUntil,progressiveRefreshes,cachedCutRefinements;
     private long reuseMissSlot,reuseMissHandoff,reuseMissRefresh,reuseMissViewport;
     private long orderedCompactions, orderedGatherDispatches, orderedGatherCopyCalls, orderedIndexUploads, orderedIndexBytes,orderedGatherReuses;
+    private final int[] statScratch=new int[STAT_BYTES/4];
     private Counts counts=new Counts(0,0,0,0,0,0,0,0);
     private String preparationFailure="";
     private boolean failedNodeStructure;
@@ -502,9 +503,7 @@ final class VulkanVisibility implements AutoCloseable {
             // The immutable order is shared by the renderer and each fenced slot.
             // Visibility still comes from this frame's GPU-generated commands.
             if (compute) {
-                try (var mapped = frame.slot.sortedIndices.map(0, instances.length * 4L, false, true)) {
-                    mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(instances);
-                }
+                frame.slot.sortedIndices.putInts(0, instances, 0, instances.length);
                 frame.slot.submittedOrder = instances;
                 frame.slot.submittedOrderCount = frame.count;
                 orderedIndexUploads++;
@@ -540,9 +539,7 @@ final class VulkanVisibility implements AutoCloseable {
     }
     private boolean gatherOrderedCompacted(Frame frame,int count,boolean indexed,int[] ranges) {
         int rangeCount=ranges.length/2;
-        try(var mapped=frame.slot.ranges.map(0,ranges.length*4L,false,true)) {
-            mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(ranges);
-        }
+        frame.slot.ranges.putInts(0,ranges,0,ranges.length);
         VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
         try(MemoryStack stack=MemoryStack.stackPush()) {
             barrier(command,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
@@ -902,53 +899,67 @@ final class VulkanVisibility implements AutoCloseable {
             slot.fence.close(); slot.fence=null;
         }
     }
-    private void readFeedback(Slot slot) {
-        int requested,drawn;
-        try(var mapped=slot.stats.map(0,STAT_BYTES,true,false)) {
-            ByteBuffer b=mapped.data().order(ByteOrder.nativeOrder());
-            counts=new Counts(Integer.toUnsignedLong(b.getInt(0)),Integer.toUnsignedLong(b.getInt(4)),
-                    Integer.toUnsignedLong(b.getInt(8)),Integer.toUnsignedLong(b.getInt(12)),Integer.toUnsignedLong(b.getInt(16)),
-                    Integer.toUnsignedLong(b.getInt(20)),Integer.toUnsignedLong(b.getInt(24)),Integer.toUnsignedLong(b.getInt(28)));
-            visitedNodes=Integer.toUnsignedLong(b.getInt(32)); requested=Integer.min(REQUEST_CAPACITY,b.getInt(36));
-            if(slot.requestsReady)requestedNodes+=Integer.toUnsignedLong(b.getInt(36));
-            compactedCommands=Integer.toUnsignedLong(b.getInt(40));
-            lodHizRejected=Integer.toUnsignedLong(b.getInt(44));
-            activeHandoffs=Integer.toUnsignedLong(b.getInt(48));
-            if(slot.requestsReady){handoffsStarted+=Integer.toUnsignedLong(b.getInt(52));
-                hysteresisHolds=Integer.toUnsignedLong(b.getInt(56));throttledRequests+=Integer.toUnsignedLong(b.getInt(60));}
-            drawFeedbackTotal=Integer.toUnsignedLong(b.getInt(64));
-            if(diagnosticsEnabled){firstStageQuads=Integer.toUnsignedLong(b.getInt(68));finalStageQuads=Integer.toUnsignedLong(b.getInt(72));
-                lateStageQuads=Integer.toUnsignedLong(b.getInt(76));}
-            drawn=(int)Math.min(drawFeedbackTotal,slot.nodeCapacity);
+    private void recordRequestedId(Slot slot,int id) {
+        // The ID belongs to the submitted frame's snapshot, which is
+        // never mutated until this completed fence has been consumed.
+        var key=slot.submitted.key(id);
+        if(key!=null && feedback.add(key))readbackRequests++;
+    }
+    private void recordDrawnId(Slot slot,int id,Set<LodNodeKey> used) {
+        var key=slot.submitted.key(id);
+        if(key!=null){
+            used.add(key);
+            var receipt=slot.submitted.receipt(id);
+            if(receipt!=null){
+                long elapsed=receipt.select(slot.feedbackFrameStarted);
+                if(elapsed>=0)dev.farfield.diagnostics.PerformanceMetrics.elapsed(dev.farfield.diagnostics.PerformanceMetrics.Stage.FACTS_TO_GPU_SELECTION,elapsed);
+            }
         }
+    }
+    private void readFeedback(Slot slot) {
+        int[] st=statScratch;
+        long statsPtr=slot.stats.mappedAddress();
+        if(statsPtr!=0L) {
+            for(int i=0;i<st.length;i++)st[i]=MemoryUtil.memGetInt(statsPtr+i*4L);
+        } else try(var mapped=slot.stats.map(0,STAT_BYTES,true,false)) {
+            mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(st,0,st.length);
+        }
+        counts=new Counts(Integer.toUnsignedLong(st[0]),Integer.toUnsignedLong(st[1]),
+                Integer.toUnsignedLong(st[2]),Integer.toUnsignedLong(st[3]),Integer.toUnsignedLong(st[4]),
+                Integer.toUnsignedLong(st[5]),Integer.toUnsignedLong(st[6]),Integer.toUnsignedLong(st[7]));
+        visitedNodes=Integer.toUnsignedLong(st[8]);
+        int requested=Integer.min(REQUEST_CAPACITY,st[9]);
+        if(slot.requestsReady)requestedNodes+=Integer.toUnsignedLong(st[9]);
+        compactedCommands=Integer.toUnsignedLong(st[10]);
+        lodHizRejected=Integer.toUnsignedLong(st[11]);
+        activeHandoffs=Integer.toUnsignedLong(st[12]);
+        if(slot.requestsReady){handoffsStarted+=Integer.toUnsignedLong(st[13]);
+            hysteresisHolds=Integer.toUnsignedLong(st[14]);throttledRequests+=Integer.toUnsignedLong(st[15]);}
+        drawFeedbackTotal=Integer.toUnsignedLong(st[16]);
+        if(diagnosticsEnabled){firstStageQuads=Integer.toUnsignedLong(st[17]);finalStageQuads=Integer.toUnsignedLong(st[18]);
+            lateStageQuads=Integer.toUnsignedLong(st[19]);}
+        int drawn=(int)Math.min(drawFeedbackTotal,slot.nodeCapacity);
+        long reqPtr=slot.requests.mappedAddress();
         if(requested>0&&slot.requestsReady)streamingActiveUntil=System.nanoTime()+2_000_000_000L;
-        if(requested>0&&slot.requestsReady) try(var mapped=slot.requests.map(0,requested*4L,true,false)) {
-            ByteBuffer b=mapped.data().order(ByteOrder.nativeOrder());
-            for(int i=0;i<requested;i++) {
-                int id=b.getInt();
-                // The ID belongs to the submitted frame's snapshot, which is
-                // never mutated until this completed fence has been consumed.
-                var key=slot.submitted.key(id);
-                if(key!=null && feedback.add(key))readbackRequests++;
+        if(requested>0&&slot.requestsReady) {
+            if(reqPtr!=0L) {
+                for(int i=0;i<requested;i++)recordRequestedId(slot,MemoryUtil.memGetInt(reqPtr+(long)i*4L));
+            } else try(var mapped=slot.requests.map(0,requested*4L,true,false)) {
+                ByteBuffer b=mapped.data().order(ByteOrder.nativeOrder());
+                for(int i=0;i<requested;i++)recordRequestedId(slot,b.getInt());
             }
         }
         slot.requestsReady=false;
         long now=System.nanoTime();if(now-lastDrawFeedback<250_000_000L)return;lastDrawFeedback=now;
         // Sized up front: growing from the default capacity rehashed tens of thousands of keys every 250 ms.
         var used=new HashSet<LodNodeKey>(Math.max(16,(int)(drawn/0.75f)+1));
-        if(drawn>0)try(var mapped=slot.requests.map(REQUEST_CAPACITY*4L,drawn*4L,true,false)){
-            var data=mapped.data().order(ByteOrder.nativeOrder());
-            for(int i=0;i<drawn;i++){
-                int id=data.getInt();
-                var key=slot.submitted.key(id);
-                if(key!=null){
-                    used.add(key);
-                    var receipt=slot.submitted.receipt(id);
-                    if(receipt!=null){
-                        long elapsed=receipt.select(slot.feedbackFrameStarted);
-                        if(elapsed>=0)dev.farfield.diagnostics.PerformanceMetrics.elapsed(dev.farfield.diagnostics.PerformanceMetrics.Stage.FACTS_TO_GPU_SELECTION,elapsed);
-                    }
-                }
+        if(drawn>0) {
+            if(reqPtr!=0L) {
+                long basePtr=reqPtr+REQUEST_CAPACITY*4L;
+                for(int i=0;i<drawn;i++)recordDrawnId(slot,MemoryUtil.memGetInt(basePtr+(long)i*4L),used);
+            } else try(var mapped=slot.requests.map(REQUEST_CAPACITY*4L,drawn*4L,true,false)){
+                var data=mapped.data().order(ByteOrder.nativeOrder());
+                for(int i=0;i<drawn;i++)recordDrawnId(slot,data.getInt(),used);
             }
         }
         recentlyDrawn=Set.copyOf(used);

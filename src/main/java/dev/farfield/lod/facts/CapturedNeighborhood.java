@@ -566,6 +566,12 @@ public class CapturedNeighborhood {
         CoreSectionSource.PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids, LightSection blockLight, LightSection skyLight) {
             return toPreparedNode(ids, blockLight, skyLight, null);
         }
+        private static int[] fusedShiftScratch() {
+            int[] s = FUSED_SHIFT_SCRATCH.get();
+            return s;
+        }
+        private static final ThreadLocal<int[]> FUSED_SHIFT_SCRATCH = ThreadLocal.withInitial(() -> new int[64]);
+
         CoreSectionSource.PreparedNode toPreparedNode(dev.farfield.lod.ids.IdPalette ids, LightSection blockLight, LightSection skyLight, int[] scratchCells) {
             int[] stateIds = idStates(ids);
             int stateMask = 0;
@@ -585,6 +591,21 @@ public class CapturedNeighborhood {
                 var bByte = (byte) Math.max(0, bConst);
                 var sByte = (byte) Math.max(0, sConst);
                 int targetBits = 32 - Integer.numberOfLeadingZeros(stateIds.length - 1);
+                if (needCells && bits == 4 && storage.length == 256 && targetBits >= 1 && targetBits <= 4
+                        && !blockLight.column && !skyLight.column) {
+                    int[] out = scratchCells != null ? scratchCells : new int[4096];
+                    int[] shifted = fusedShiftScratch();
+                    if (shifted.length < stateIds.length) {
+                        shifted = new int[stateIds.length];
+                        FUSED_SHIFT_SCRATCH.set(shifted);
+                    }
+                    int constLight = (bLayer == null ? Math.max(0, bConst) : 0) | ((sLayer == null ? Math.max(0, sConst) : 0) << 4);
+                    for (int i = 0; i < stateIds.length; i++) shifted[i] = (stateIds[i] << 8) | constLight;
+                    long[] packed = targetBits == 4 ? storage.clone() : new long[(4096 * targetBits + 63) / 64];
+                    long contentHash = fusedUnpackRepackHash4(storage, shifted, stateIds.length, bLayer, sLayer, targetBits, packed, out);
+                    var node = dev.farfield.lod.ids.IdNode.ofDirect(stateIds.clone(), targetBits, packed, bLayer, bByte, sLayer, sByte);
+                    return new CoreSectionSource.PreparedNode(node, out, stateMask, lightSame, firstLight, scratchCells != null ? contentHash : 0L);
+                }
                 var node = ((bits == 1 || bits == 2 || bits == 4 || bits == 8) && targetBits == bits)
                         ? dev.farfield.lod.ids.IdNode.ofDirect(stateIds.clone(), bits, storage.clone(), bLayer, bByte, sLayer, sByte)
                         : dev.farfield.lod.ids.IdNode.repackLocal(stateIds.clone(), bits, storage, bLayer, bByte, sLayer, sByte);
@@ -594,6 +615,74 @@ public class CapturedNeighborhood {
             int[] cells = fillIdCellsInternal(ids, blockLight, skyLight, scratchCells != null ? scratchCells : new int[4096], hashOut);
             var node = dev.farfield.lod.ids.IdNode.of(cells);
             return new CoreSectionSource.PreparedNode(node, node.uniformValue() || !needCells ? null : cells, stateMask, lightSame, firstLight, hashOut != null ? hashOut[0] : 0L);
+        }
+
+        private static long fusedUnpackRepackHash4(
+                long[] storage, int[] shifted, int sLen, byte[] bv, byte[] sv, int targetBits, long[] packed, int[] out) {
+            long h0 = dev.farfield.lod.ids.IdWorld.HASH_K0, h1 = dev.farfield.lod.ids.IdWorld.HASH_K1,
+                    h2 = dev.farfield.lod.ids.IdWorld.HASH_K2, h3 = dev.farfield.lod.ids.IdWorld.HASH_K3;
+            long outAcc = 0L;
+            int outShift = 0, outWordIdx = 0;
+            int cell = 0;
+            for (int w = 0; w < 256; w++) {
+                long v = storage[w];
+                int j = w << 3;
+                for (int q = 0; q < 4; q++, cell += 4, j += 2) {
+                    int r0 = (int) (v & 15), r1 = (int) ((v >>> 4) & 15), r2 = (int) ((v >>> 8) & 15), r3 = (int) ((v >>> 12) & 15);
+                    if (r0 >= sLen || r1 >= sLen || r2 >= sLen || r3 >= sLen) {
+                        throw new IllegalArgumentException("Missing copied block palette entry");
+                    }
+                    int c0 = shifted[r0], c1 = shifted[r1], c2 = shifted[r2], c3 = shifted[r3];
+                    if (bv != null && sv != null) {
+                        int bb0 = bv[j] & 255, sb0 = sv[j] & 255;
+                        int bb1 = bv[j + 1] & 255, sb1 = sv[j + 1] & 255;
+                        c0 |= (bb0 & 15) | ((sb0 & 15) << 4);
+                        c1 |= (bb0 >>> 4) | (sb0 & 0xF0);
+                        c2 |= (bb1 & 15) | ((sb1 & 15) << 4);
+                        c3 |= (bb1 >>> 4) | (sb1 & 0xF0);
+                    } else if (bv != null) {
+                        int bb0 = bv[j] & 255, bb1 = bv[j + 1] & 255;
+                        c0 |= bb0 & 15;
+                        c1 |= bb0 >>> 4;
+                        c2 |= bb1 & 15;
+                        c3 |= bb1 >>> 4;
+                    } else if (sv != null) {
+                        int sb0 = sv[j] & 255, sb1 = sv[j + 1] & 255;
+                        c0 |= (sb0 & 15) << 4;
+                        c1 |= sb0 & 0xF0;
+                        c2 |= (sb1 & 15) << 4;
+                        c3 |= sb1 & 0xF0;
+                    }
+                    out[cell] = c0; out[cell + 1] = c1; out[cell + 2] = c2; out[cell + 3] = c3;
+                    h0 = (h0 ^ c0) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h1 = (h1 ^ c1) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h2 = (h2 ^ c2) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    h3 = (h3 ^ c3) * dev.farfield.lod.ids.IdWorld.HASH_K1;
+                    if (targetBits == 1) {
+                        int pack4 = r0 | (r1 << 1) | (r2 << 2) | (r3 << 3);
+                        outAcc |= ((long) pack4) << outShift;
+                        outShift += 4;
+                        if (outShift == 64) { packed[outWordIdx++] = outAcc; outAcc = 0L; outShift = 0; }
+                    } else if (targetBits == 2) {
+                        int pack8 = r0 | (r1 << 2) | (r2 << 4) | (r3 << 6);
+                        outAcc |= ((long) pack8) << outShift;
+                        outShift += 8;
+                        if (outShift == 64) { packed[outWordIdx++] = outAcc; outAcc = 0L; outShift = 0; }
+                    } else if (targetBits == 3) {
+                        long pack12 = r0 | (r1 << 3) | (r2 << 6) | (r3 << 9);
+                        outAcc |= pack12 << outShift;
+                        outShift += 12;
+                        if (outShift >= 64) {
+                            packed[outWordIdx++] = outAcc;
+                            outShift -= 64;
+                            outAcc = outShift == 0 ? 0L : (pack12 >>> (12 - outShift));
+                        }
+                    }
+                    v >>>= 16;
+                }
+            }
+            if (targetBits == 3 && outShift > 0) packed[outWordIdx] = outAcc;
+            return dev.farfield.lod.ids.IdWorld.finalizeEntryHash(h0, h1, h2, h3);
         }
         /** raw() of the 8 cells from {@code base} (same y and z, ascending x), one packed-word lookup in all. */
         void raw8(int base,int[] out){

@@ -95,6 +95,8 @@ final class GpuHierarchy {
         private final IntArrayList roots = new IntArrayList();
         private final Int2IntOpenHashMap rootPositions = new Int2IntOpenHashMap();
         private final TreeMap<Integer, Integer> freeParts = new TreeMap<>();
+        private final it.unimi.dsi.fastutil.ints.IntOpenHashSet[] freePartsByBucket = new it.unimi.dsi.fastutil.ints.IntOpenHashSet[24];
+        private int freePartBucketMask;
         private int[] parts = new int[64];
         private int partSpan;
 
@@ -936,15 +938,59 @@ final class GpuHierarchy {
             }
         }
 
+        private static int partBucket(int len) {
+            return Math.min(23, 31 - Integer.numberOfLeadingZeros(Math.max(1, len)));
+        }
+
+        private void addFreePartRange(int start, int len) {
+            freeParts.put(start, len);
+            int b = partBucket(len);
+            var set = freePartsByBucket[b];
+            if (set == null) {
+                set = new it.unimi.dsi.fastutil.ints.IntOpenHashSet(8);
+                freePartsByBucket[b] = set;
+            }
+            set.add(start);
+            freePartBucketMask |= 1 << b;
+        }
+
+        private void removeFreePartRange(int start, int len) {
+            freeParts.remove(start);
+            int b = partBucket(len);
+            var set = freePartsByBucket[b];
+            if (set != null && set.remove(start) && set.isEmpty()) {
+                freePartBucketMask &= ~(1 << b);
+            }
+        }
+
+        private int takeFreePartRange(int start, int available, int count) {
+            removeFreePartRange(start, available);
+            if (available > count) addFreePartRange(start + count, available - count);
+            return start;
+        }
+
         private int allocateParts(int count) {
             if (count == 0) return 0;
-            for (var range : freeParts.entrySet()) {
-                if (range.getValue() >= count) {
-                    int offset = range.getKey(), size = range.getValue();
-                    freeParts.remove(offset);
-                    if (size > count) freeParts.put(offset + count, size - count);
-                    return offset;
+            int b = partBucket(count);
+            if ((freePartBucketMask & (1 << b)) != 0) {
+                var set = freePartsByBucket[b];
+                if ((count & (count - 1)) == 0 && b < 23) {
+                    int start = set.iterator().nextInt();
+                    return takeFreePartRange(start, freeParts.get(start), count);
                 }
+                for (var it = set.iterator(); it.hasNext(); ) {
+                    int start = it.nextInt();
+                    int available = freeParts.get(start);
+                    if (available >= count) {
+                        return takeFreePartRange(start, available, count);
+                    }
+                }
+            }
+            int higherMask = b < 23 ? (freePartBucketMask & (~0 << (b + 1))) : 0;
+            if (higherMask != 0) {
+                int hb = Integer.numberOfTrailingZeros(higherMask);
+                int start = freePartsByBucket[hb].iterator().nextInt();
+                return takeFreePartRange(start, freeParts.get(start), count);
             }
             if ((long) partSpan + count > MAX_PARTS) throw new IllegalArgumentException("GPU part table exceeds safe capacity");
             int offset = partSpan;
@@ -957,17 +1003,21 @@ final class GpuHierarchy {
             if (count == 0) return;
             var lower = freeParts.lowerEntry(offset);
             if (lower != null && lower.getKey() + lower.getValue() == offset) {
-                offset = lower.getKey();
-                count += lower.getValue();
-                freeParts.remove(lower.getKey());
+                int lStart = lower.getKey();
+                int lLen = lower.getValue();
+                removeFreePartRange(lStart, lLen);
+                offset = lStart;
+                count += lLen;
             }
             var upper = freeParts.ceilingEntry(offset);
             if (upper != null && offset + count == upper.getKey()) {
-                count += upper.getValue();
-                freeParts.remove(upper.getKey());
+                int uStart = upper.getKey();
+                int uLen = upper.getValue();
+                removeFreePartRange(uStart, uLen);
+                count += uLen;
             }
             if (offset + count == partSpan) partSpan = offset;
-            else freeParts.put(offset, count);
+            else addFreePartRange(offset, count);
         }
 
         boolean writeTableNode(int id, int[] dstNodes, int at, SubmittedNodes submitted) {
