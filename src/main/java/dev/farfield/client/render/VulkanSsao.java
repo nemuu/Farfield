@@ -141,13 +141,17 @@ final class VulkanSsao implements AutoCloseable {
                 }
                 bindAndDispatch(command,filterPipeline,writes,push);
                 barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,stack);
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                |VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                                |VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT
+                                |VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
                 if(timing!=null)timing.endCompute(command,VulkanGpuTimings.Stage.SSAO_FILTER);
                 check(vkEndCommandBuffer(command),"finish SSAO command buffer");
             }
             encoder.execute(command);frames++;active=true;skipReason="";
-            if(frames==1)FarField.LOGGER.info("FARFIELD_SSAO active size={}x{} downsample={} samples={} radius={} strength={}",
-                    plan.width(),plan.height(),plan.downsample(),SsaoRules.SAMPLES,SsaoRules.MIN_RADIUS,strength);
+            if(frames==1)FarField.LOGGER.info("FARFIELD_SSAO active size={}x{} downsample={} samples={} radius={}..{} scale={} strength={}",
+                    plan.width(),plan.height(),plan.downsample(),SsaoRules.SAMPLES,SsaoRules.MIN_RADIUS,SsaoRules.MAX_RADIUS,SsaoRules.DISTANCE_SCALE,strength);
             return true;
         } catch(RuntimeException|LinkageError error) {
             failure=error.toString();skipReason="backend-failure";active=false;releaseBuffers();
@@ -182,6 +186,8 @@ final class VulkanSsao implements AutoCloseable {
         result.put("downsample",plan==null?0:plan.downsample());result.put("bytes",raw==null?0:raw.size()+filtered.size());
         result.put("maxTexelRecords",maxRecords);result.put("samples",SsaoRules.SAMPLES);
         result.put("contactRadius",SsaoRules.MIN_RADIUS);
+        result.put("maxRadius",SsaoRules.MAX_RADIUS);
+        result.put("distanceScale",SsaoRules.DISTANCE_SCALE);
         return Map.copyOf(result);
     }
     private static void bufferDescriptor(VkWriteDescriptorSet write,int binding,VulkanGpuBuffer buffer,long offset,long size,int type,MemoryStack stack) {

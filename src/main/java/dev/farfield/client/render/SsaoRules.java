@@ -3,8 +3,8 @@ package dev.farfield.client.render;
 /** Bounded SSAO sizing and contact sampling parameters, independent of a GPU. */
 final class SsaoRules {
     static final int MAX_PIXELS = 2_097_152, SAMPLES = 12;
-    // A contact radius in blocks, independent of camera distance.
-    static final float MIN_RADIUS = 1.5f, MAX_RADIUS = 1.5f, DISTANCE_SCALE = 0, BIAS_SCALE = .025f;
+    // Distant LOD geometry begins beyond native render distance, so scale contact radius smoothly with distance.
+    static final float MIN_RADIUS = 2.0f, MAX_RADIUS = 24.0f, DISTANCE_SCALE = 0.018f, BIAS_SCALE = .025f;
     record Plan(int width, int height, int downsample) {
         long bytesPerBuffer() { return ((long) width * height + 1) * 16; }
     }

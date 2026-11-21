@@ -497,7 +497,15 @@ void main() {
         uint slot = depthBaked - 1u;
         vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
         vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
-        depthProjectedAlpha = (depthMetadata.x & 4194304u) != 0u ? 1.0 : textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
+        if (depthBakedColor && (depthMetadata.x & 8388608u) != 0u && ((lodCameraOptions().w >> 24u) & 96u) == 0u) {
+            vec2 tintUv = (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0);
+            depthProjectedAlpha = (depthMetadata.x & 4194304u) != 0u ? 1.0
+                    : max(dot(dx, dx), dot(dy, dy)) < 0.0625
+                            ? textureLod(ModelBakeAtlas, tintUv, 0.0).a
+                            : textureGrad(ModelBakeAtlas, tintUv, dx * (1.0 / 128.0), dy * (1.0 / 128.0)).a;
+        } else {
+            depthProjectedAlpha = (depthMetadata.x & 4194304u) != 0u ? 1.0 : textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
+        }
         if (depthProjectedAlpha < .01) discard;
     }
     if (layer == 1u) {

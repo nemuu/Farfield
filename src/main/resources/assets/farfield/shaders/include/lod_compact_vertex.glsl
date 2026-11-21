@@ -5,6 +5,9 @@
 #include <minecraft:sample_lightmap.glsl>
 #endif
 #include <farfield:lod_varying_locations.glsl>
+#ifndef FARFIELD_ABI_LIBRARY
+invariant gl_Position;
+#endif
 
 layout(location = 0) in ivec3 TileOrigin;
 layout(location = 1) in uvec2 MaskInfo;

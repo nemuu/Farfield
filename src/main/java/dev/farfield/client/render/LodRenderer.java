@@ -2346,7 +2346,8 @@ public final class LodRenderer implements AutoCloseable {
                     }
                     boolean dispatched = frame.gpuFrame() != null && gpuVisibility != null
                             && gpuVisibility.dispatch(frame.gpuFrame(), descriptor.depthAttachment().textureView(), projection, frame.transform());
-                    if(dispatched&&(frame.gpuFrame().progressiveRefresh||singleStage)) {
+                    if(dispatched&&(singleStage||frame.gpuFrame().progressiveRefresh
+                            &&(!computeAo||ssao.reuse(descriptor.depthAttachment().textureView())))) {
                         // The unchanged scene can first render its conservative
                         // native-depth cut. Its next reuse refines that same cut
                         // against the depth it actually wrote, without a second draw.
