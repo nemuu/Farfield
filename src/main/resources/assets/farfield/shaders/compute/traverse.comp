@@ -28,6 +28,7 @@ layout(std430,set=0,binding=12) buffer Histories { History histories[]; };
 layout(std430,set=0,binding=13) writeonly buffer Transitions { uvec4 transitions[]; };
 // Per node slot: passed the last own-depth test (final or late stage). A stale or reused slot only costs efficiency.
 layout(std430,set=0,binding=14) buffer Visibility { uint visibleLast[]; };
+layout(std430,set=0,binding=15) writeonly buffer CommandKeys { uint commandKeys[]; };
 layout(push_constant) uniform Params {
     uvec4 dimensions; // node capacity, width, height, mip count
     ivec4 camera;     // floor(camera xyz), input queue level
@@ -42,6 +43,18 @@ layout(push_constant) uniform Params {
 const uint NODE_MASK=2097151u,ACTIVE=256u,FINE=512u,FREEZE=1u<<31u;
 // Without ACTIVE the alpha bits are unused: bit 0 marks an underlay drawn without its descendants, so unclipped.
 const uint WHOLE=1u;
+int nodeLevel(Node n) { return n.origin.w & 7; }
+uint nodePartCount(Node n) { return n.data.y & 0xffffu; }
+bool nodeHasTightBounds(Node n) { return (n.origin.w & 8) != 0; }
+void unpackTightBounds(Node n, vec3 base, float span, out vec3 lowOut, out vec3 highOut) {
+    float step = span * (1.0 / 32.0);
+    uint w = uint(n.origin.w);
+    uint dy = n.data.y;
+    vec3 qMin = vec3(float((w >> 4u) & 31u), float((w >> 9u) & 31u), float((w >> 14u) & 31u));
+    vec3 qMax = vec3(float((dy >> 16u) & 31u), float((dy >> 21u) & 31u), float((dy >> 26u) & 31u)) + 1.0;
+    lowOut = base + qMin * step;
+    highOut = base + qMax * step;
+}
 shared mat4 sViewProjection;
 shared vec3 sAbsPlanes[6];
 shared uvec3 sMipInfo[16];
@@ -50,8 +63,9 @@ uint queued(uint id,uint blend) { return id|(blend<<21u); }
 History history(uint id) {
     History h=histories[id];
     uvec2 lifetime=uvec2(nodes[id].data.z>>8u,(nodes[id].data.w>>8u)+1u);
-    if(any(notEqual(h.tracking.zw,lifetime)) || any(notEqual(h.identity,nodes[id].origin))) {
-        h.identity=nodes[id].origin;
+    ivec4 ident=ivec4(nodes[id].origin.xyz,nodes[id].origin.w&7);
+    if(any(notEqual(h.tracking.zw,lifetime)) || any(notEqual(h.identity,ident))) {
+        h.identity=ident;
         h.state=uvec4(floatBitsToUint(0.0),0u,p.options.z,p.options.z-uint(p.handoff.w));
         h.tracking=uvec4(0u,0u,lifetime);
     }
@@ -116,9 +130,21 @@ float triangleArea(vec2 a,vec2 b,vec2 c) {
 float faceArea(vec2 a,vec2 b,vec2 c,vec2 d) { return triangleArea(a,b,c)+triangleArea(a,c,d); }
 // Conservative current-frame test, shared by root traversal and final selected-cut pass.
 bool visible(Node n,out float screenArea) {
-    vec3 minimum=vec3(n.origin.xyz-p.camera.xyz)-p.fractional.xyz-vec3(1);
+    int lv=nodeLevel(n);
     // A mesh-group owner (farfield.meshGroups, flag 32) draws its whole 32³ group: cull with the doubled box.
-    vec3 maximum=minimum+vec3(float((16<<n.origin.w)*((n.data.z&32u)!=0u?2:1))+2.0);
+    float groupSpan=float((16<<lv)*((n.data.z&32u)!=0u?2:1));
+    vec3 base=vec3(n.origin.xyz-p.camera.xyz)-p.fractional.xyz;
+    bool tightEnabled=(p.options.x&64u)==0u;
+    vec3 minimum,maximum;
+    if(tightEnabled && nodeHasTightBounds(n) && (lv==0 || p.options.y!=0u)) {
+        unpackTightBounds(n,base,groupSpan,minimum,maximum);
+    } else if(tightEnabled && lv>0 && p.options.y==0u) {
+        minimum=base;
+        maximum=base+vec3(groupSpan);
+    } else {
+        minimum=base-vec3(1.0);
+        maximum=minimum+vec3(groupSpan+2.0);
+    }
     vec3 nearestPoint=max(max(minimum,-maximum),vec3(0));
     if(dot(nearestPoint.xz,nearestPoint.xz)>p.range.x*p.range.x || nearestPoint.y>p.range.x) {
         diagnostic(1u); return false;
@@ -173,8 +199,9 @@ bool visible(Node n,out float screenArea) {
         diagnostic(1u); return false;
     }
     if(crossesEye) return true;
-    low=clamp(low-2.0/extent,vec2(0),vec2(1));
-    high=clamp(high+2.0/extent,vec2(0),vec2(1));
+    float uvPad=tightEnabled?(p.options.y!=0u?0.5:1.0):2.0;
+    low=clamp(low-uvPad/extent,vec2(0),vec2(1));
+    high=clamp(high+uvPad/extent,vec2(0),vec2(1));
     float span=max((high.x-low.x)*extent.x,(high.y-low.y)*extent.y);
     // A finer mip reads more texels but each covers less ground behind the node; still every covered texel.
     uint level=min(uint(max(ceil(log2(max(span,1.0)))-p.range.y,0.0)),p.dimensions.w-1u);
@@ -185,14 +212,15 @@ bool visible(Node n,out float screenArea) {
     uvec2 b=min(uvec2(floor(high*extent/blockSize)),uvec2(w-1u,h-1u));
     float farthest=1;
     for(uint y=a.y;y<=b.y;y++) for(uint x=a.x;x<=b.x;x++) farthest=min(farthest,depths[offset+y*w+x]);
-    if(nearest+.00001<farthest) {
+    float biasedNearest=(p.options.x&128u)!=0u?(nearest+0.00001):(nearest*1.0005+1.0e-8);
+    if(biasedNearest<farthest) {
         diagnostic(2u);
         if(p.options.y!=0u) diagnostic(11u);
         return false;
     }
     // Match ScreenSpaceView for every node, regardless of cached reduction loss.
     // Normalized projected node area is compared with pixels^2 / viewport area.
-    if(n.origin.w>0 && p.options.y==0u)
+    if(lv>0 && p.options.y==0u)
         screenArea=(faceArea(corners[0],corners[1],corners[3],corners[2])
                    +faceArea(corners[4],corners[5],corners[7],corners[6])
                    +faceArea(corners[0],corners[1],corners[5],corners[4])
@@ -203,7 +231,8 @@ bool visible(Node n,out float screenArea) {
 }
 void emit(uint id,Node node,uint blend) {
     // Reuse the fence-protected submitted ID map. Overflow only drops a cache hint.
-    bool hasParts=node.data.y>0u;
+    uint partCount=nodePartCount(node);
+    bool hasParts=partCount>0u;
 #ifdef FARFIELD_SUBGROUP_BALLOT
     uvec4 usedMask=subgroupBallot(hasParts);
     uint totalUsed=subgroupBallotBitCount(usedMask);
@@ -218,20 +247,38 @@ void emit(uint id,Node node,uint blend) {
     if(hasParts){uint used=atomicAdd(stats[16],1u);if(used<p.dimensions.x)requests[16384u+used]=id;}
 #endif
     if(hasParts) diagnostic(3u);
-    for(uint j=0u;j<node.data.y;j++) {
+    int lv=nodeLevel(node);
+    vec3 relative=vec3(node.origin.xyz-p.camera.xyz)-p.fractional.xyz;
+    float size=float((16<<lv)*((node.data.z&32u)!=0u?2:1)),margin=max(2.0,float(1<<lv));
+    vec3 tMin=relative,tMax=relative+vec3(size);
+    if((p.options.x&64u)==0u && nodeHasTightBounds(node)) unpackTightBounds(node,relative,size,tMin,tMax);
+    vec3 boxCenter=(tMin+tMax)*0.5;
+    uint sortBucket=lv==0
+            ?min(uint(length(boxCenter)*(1.0/64.0)),27u)
+            :min(28u+uint(lv-1),31u);
+    bool nodeDiscardFree=p.range.w>=0.0
+            &&(node.data.z&16u)==0u
+            &&(blend&ACTIVE)==0u;
+    if(nodeDiscardFree) {
+        vec3 fullMax=relative+vec3(size);
+        vec2 nearH=max(max(relative.xz,-fullMax.xz),vec2(0.0));
+        if(dot(nearH,nearH)<=p.range.w*p.range.w) nodeDiscardFree=false;
+        vec3 farP=max(abs(relative),abs(fullMax));
+        float safeVis=max(p.range.x-2.0,0.0);
+        if(dot(farP.xz,farP.xz)>=safeVis*safeVis || farP.y>=safeVis) nodeDiscardFree=false;
+    }
+    for(uint j=0u;j<partCount;j++) {
         uint index=parts[node.data.x+j];
         Candidate c=candidates[index];
         uvec4 draw=c.draw;uint transition=blend;uvec3 faceCounts=uvec3(0u);
         if((c.batch.w&0x80000000u)!=0u){
-            vec3 relative=vec3(node.origin.xyz-p.camera.xyz)-p.fractional.xyz;
-            float size=float((16<<node.origin.w)*((node.data.z&32u)!=0u?2:1)),margin=max(2.0,float(1<<node.origin.w));
             uint mask=63u;
-            if(relative.x+size < -margin)mask&=~1u;
-            if(relative.x > margin)mask&=~2u;
-            if(relative.y+size < -margin)mask&=~4u;
-            if(relative.y > margin)mask&=~8u;
-            if(relative.z+size < -margin)mask&=~16u;
-            if(relative.z > margin)mask&=~32u;
+            if(tMax.x < -margin)mask&=~1u;
+            if(tMin.x > margin)mask&=~2u;
+            if(tMax.y < -margin)mask&=~4u;
+            if(tMin.y > margin)mask&=~8u;
+            if(tMax.z < -margin)mask&=~16u;
+            if(tMin.z > margin)mask&=~32u;
             if((p.options.x&4u)!=0u)mask=63u;
             uvec3 packedCounts=uvec3(c.draw.yz,c.batch.w);uint quads=0u;
             for(uint face=0u;face<6u;face++)if((mask&(1u<<face))!=0u)
@@ -240,11 +287,16 @@ void emit(uint id,Node node,uint blend) {
             draw=uvec4(quads*6u,1u,0u,c.draw.w);
             if(mask!=63u){transition|=1024u|(mask<<11u);faceCounts=packedCounts;}
         }
+        uint batchIdx=c.batch.x&0x7fffffffu;
+        bool partSolid=nodeDiscardFree&&(c.batch.x&0x80000000u)!=0u;
         // The late stage counts into its own block; its dispatch binds the late command buffer at binding 5.
         uint late=p.options.y==2u?uint(p.range.z):0u;
-        uint local=atomicAdd(control[(p.options.x>>8u)*4u+late+c.batch.x],1u);
+        uint local=atomicAdd(control[(p.options.x>>8u)*4u+late+batchIdx],1u);
         // Each part is emitted at most once per stage; batch capacity is exact.
-        if(local<c.batch.z) commands[c.batch.y+local]=draw;
+        if(local<c.batch.z) {
+            commands[c.batch.y+local]=draw;
+            commandKeys[c.batch.y+local]=sortBucket|(partSolid?32u:0u);
+        }
         // Diagnostic submitted quads per stage (first, final, late).
         if((p.options.x&1u)!=0u) atomicAdd(stats[17u+min(p.options.y,2u)],draw.x/6u);
         if((p.options.x&2u)!=0u) ordered[index]=draw;
@@ -255,14 +307,14 @@ void emit(uint id,Node node,uint blend) {
 void selectNode(uint id,Node node,uint blend) {
     appendSelectedQueue(queued(id,blend));
     diagnostic(4u);
-    if(node.origin.w>0) diagnostic(5u);
+    if(nodeLevel(node)>0) diagnostic(5u);
     // Temporal split: only nodes that passed their last own-depth test draw now; the late
     // stage tests the rest of this queued cut against the depth those draws wrote.
     if((p.options.x&16u)!=0u && visibleLast[id]==0u) return;
     emit(id,node,blend);
 }
 bool childrenBusy(Node node) {
-    if(node.origin.w==0) return false;
+    if(nodeLevel(node)==0) return false;
     for(uint i=0u;i<8u;i++) {
         uint next=child(node,i);if(next==0xffffffffu)continue;
         History h=history(next);
@@ -338,14 +390,15 @@ void main() {
         else visitChildren(node,level,blend,true);
         return;
     }
+    int lv=nodeLevel(node);
     bool freeze=(entry&FREEZE)!=0u;
-    bool split=node.origin.w>0 && area>p.fractional.w*(h.state.y!=0u?p.handoff.y:p.handoff.x);
+    bool split=lv>0 && area>p.fractional.w*(h.state.y!=0u?p.handoff.y:p.handoff.x);
 #ifdef FARFIELD_FORCE_LOD
-    split=node.origin.w>FARFIELD_FORCE_LOD;
+    split=lv>FARFIELD_FORCE_LOD;
 #endif
     if(freeze)split=h.state.y!=0u;
-    else if(node.origin.w>0 && (area>p.fractional.w)!=split)diagnostic(14u);
-    uint requestMask=((p.options.x&32u)!=0u&&(suppressRequest||(node.origin.w>0&&!split)))?FINE:0u;
+    else if(lv>0 && (area>p.fractional.w)!=split)diagnostic(14u);
+    uint requestMask=((p.options.x&32u)!=0u&&(suppressRequest||(lv>0&&!split)))?FINE:0u;
     if(complete) diagnostic(7u);
     if(!ready) {
         // A missing ancestor never implies empty coverage. Existing descendants

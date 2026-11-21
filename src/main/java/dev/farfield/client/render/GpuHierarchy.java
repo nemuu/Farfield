@@ -21,7 +21,38 @@ final class GpuHierarchy {
     static final int READY = 1, ON_DISK = 2, HAS_READY_DESCENDANT = 4, TERMINAL_EMPTY = 8, UNDERLAY = 16;
     /** farfield.meshGroups: this leaf draws its whole 32³ group; traversal culls it with the doubled box. */
     static final int GROUP_OWNER = 32;
+    static final int BOUNDS_VALID_BIT = 1 << 30;
     private static final List<Integer> LEAF_CHILDREN = List.of(-1, -1, -1, -1, -1, -1, -1, -1);
+
+    /**
+     * Quantizes local mesh bounds [min..max] relative to node origin into 31 bits:
+     * bit 30 = valid, bits 0..14 = qMin(X,Y,Z) (5 bits each), bits 15..29 = qMax(X,Y,Z) (5 bits each).
+     * Reconstructed box is [qMin * (span/32), (qMax + 1) * (span/32)], conservatively enclosing [min..max].
+     * Returns 0 if bounds are non-finite, empty, or extend outside [0, span] (e.g. overhanging DETAIL models).
+     */
+    static int packTightBounds(LodNodeKey key, double minX, double minY, double minZ,
+                               double maxX, double maxY, double maxZ) {
+        return packTightBounds(key, dev.farfield.lod.MeshGroups.isOwner(key),
+                minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    static int packTightBounds(LodNodeKey key, boolean groupOwner, double minX, double minY, double minZ,
+                               double maxX, double maxY, double maxZ) {
+        if (!Double.isFinite(minX) || !Double.isFinite(minY) || !Double.isFinite(minZ)
+                || !Double.isFinite(maxX) || !Double.isFinite(maxY) || !Double.isFinite(maxZ)) return 0;
+        if (maxX < minX || maxY < minY || maxZ < minZ) return 0;
+        int span = (16 << key.level()) * (groupOwner ? 2 : 1);
+        if (minX < 0.0 || minY < 0.0 || minZ < 0.0 || maxX > span || maxY > span || maxZ > span) return 0;
+        double invStep = 32.0 / span;
+        int qMinX = Math.clamp((int) Math.floor(minX * invStep), 0, 31);
+        int qMinY = Math.clamp((int) Math.floor(minY * invStep), 0, 31);
+        int qMinZ = Math.clamp((int) Math.floor(minZ * invStep), 0, 31);
+        int qMaxX = Math.clamp(Math.max(qMinX, (int) Math.ceil(maxX * invStep) - 1), 0, 31);
+        int qMaxY = Math.clamp(Math.max(qMinY, (int) Math.ceil(maxY * invStep) - 1), 0, 31);
+        int qMaxZ = Math.clamp(Math.max(qMinZ, (int) Math.ceil(maxZ * invStep) - 1), 0, 31);
+        return BOUNDS_VALID_BIT | qMinX | (qMinY << 5) | (qMinZ << 10)
+                | (qMaxX << 15) | (qMaxY << 20) | (qMaxZ << 25);
+    }
 
     record Node(LodNodeKey key, List<Integer> children, int firstPart, int partCount,
                 int flags, int childrenReady, long historyVersion) {
@@ -83,6 +114,7 @@ final class GpuHierarchy {
         private int[] slotPartCount = new int[INITIAL_SLOTS];
         private int[] slotPartCap = new int[INITIAL_SLOTS];
         private int[] slotError = new int[INITIAL_SLOTS];
+        private int[] slotBounds = new int[INITIAL_SLOTS];
         private int[] slotOutFlags = new int[INITIAL_SLOTS];
         private byte[] slotOutMask = new byte[INITIAL_SLOTS];
         private int[] slotOutFirstPart = new int[INITIAL_SLOTS];
@@ -169,6 +201,7 @@ final class GpuHierarchy {
             slotPartCount = Arrays.copyOf(slotPartCount, cap);
             slotPartCap = Arrays.copyOf(slotPartCap, cap);
             slotError = Arrays.copyOf(slotError, cap);
+            slotBounds = Arrays.copyOf(slotBounds, cap);
             slotOutFlags = Arrays.copyOf(slotOutFlags, cap);
             slotOutMask = Arrays.copyOf(slotOutMask, cap);
             slotOutFirstPart = Arrays.copyOf(slotOutFirstPart, cap);
@@ -655,6 +688,7 @@ final class GpuHierarchy {
                     parts[position] = value;
                 }
                 slotPartCount[id] = nextCount;
+                if (nextCount == 0) slotBounds[id] = 0;
             }
 
             this.ready = nextReady instanceof SceneSet<?> ? nextReady : Set.copyOf(nextReady);
@@ -692,6 +726,7 @@ final class GpuHierarchy {
             slotPartCount[id] = 0;
             slotPartCap[id] = 0;
             slotError[id] = 0;
+            slotBounds[id] = 0;
             slotOutFlags[id] = 0;
             slotOutMask[id] = 0;
             slotOutFirstPart[id] = 0;
@@ -846,6 +881,13 @@ final class GpuHierarchy {
             slotError[id] = code;
             slotOutFlags[id] = (slotOutFlags[id] & 255) | (code << 8);
             if (slotCachedNode != null) slotCachedNode[id] = null;
+            changes.nodes().set(id);
+        }
+
+        void tightBounds(LodNodeKey key, int packedBounds, Changes changes) {
+            int id = id(key);
+            if (id < 0 || slotBounds[id] == packedBounds) return;
+            slotBounds[id] = packedBounds;
             changes.nodes().set(id);
         }
 
@@ -1033,25 +1075,30 @@ final class GpuHierarchy {
             int pc = slotOutPartCount[id];
             if (pc == 0) submitted.receipt(id, null);
 
+            int tb = slotBounds[id];
+            boolean hasBounds = (tb & BOUNDS_VALID_BIT) != 0 && pc > 0 && pc <= 0xffff;
+            int boundsLow = hasBounds ? (8 | ((tb & 0x7fff) << 4)) : 0;
+            int boundsHigh = hasBounds ? (((tb >>> 15) & 0x7fff) << 16) : 0;
+
             if (pk != LodNodeKey.UNPACKED) {
                 int level = LodNodeKey.unpackLevel(pk);
                 int shift = level + 4;
                 dstNodes[at] = LodNodeKey.unpackX(pk) << shift;
                 dstNodes[at + 1] = LodNodeKey.unpackY(pk) << shift;
                 dstNodes[at + 2] = LodNodeKey.unpackZ(pk) << shift;
-                dstNodes[at + 3] = level;
+                dstNodes[at + 3] = level | boundsLow;
             } else {
                 dstNodes[at] = fallback.originChunkX() * 16;
                 dstNodes[at + 1] = fallback.originBlockY();
                 dstNodes[at + 2] = fallback.originChunkZ() * 16;
-                dstNodes[at + 3] = fallback.level();
+                dstNodes[at + 3] = fallback.level() | boundsLow;
             }
             System.arraycopy(slotChildren, id * 8, dstNodes, at + 4, 8);
             int flags = slotOutFlags[id];
             int mask = slotOutMask[id] & 255;
             long history = slotOutHistory[id];
             dstNodes[at + 12] = slotOutFirstPart[id];
-            dstNodes[at + 13] = pc;
+            dstNodes[at + 13] = pc | boundsHigh;
             dstNodes[at + 14] = (flags & 255) | ((int) history << 8);
             dstNodes[at + 15] = mask | ((int) (history >>> 24) << 8);
             return true;

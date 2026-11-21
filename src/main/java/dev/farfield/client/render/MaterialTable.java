@@ -138,11 +138,22 @@ final class MaterialTable implements AutoCloseable {
         int flags=0;
         boolean isUntinted=untinted(mips);
         if(isUntinted)flags|=UNTINTED;
-        if(opaqueAlpha(projection)){
-            flags|=ALPHA_ONE;
-            if(!projection.geometryOnly()&&!isUntinted&&tintOnly(mips))flags|=TINT_ONLY;
-        }
+        if(opaqueAlpha(projection))flags|=ALPHA_ONE;
+        if(!projection.geometryOnly()&&!isUntinted&&tintOnly(mips))flags|=TINT_ONLY;
         return flags;
+    }
+
+    /** True if a resolved solid face can never discard a fragment (opaque full-square or plain/untinted block texture). */
+    boolean isDiscardFreeSolid(int id) {
+        int index = id & ID_MASK;
+        if (index == 0) return true;
+        var mat = entries.get(index);
+        if (mat == null || mat.layer() != 0) return false;
+        int bakeId = faceBakes.get(index);
+        if (bakeId == 0) return true;
+        var proj = mat.projection();
+        if (proj == null || proj.empty() || proj.geometryOnly() || proj.bounds() != FULL_BOUNDS_VALUE) return false;
+        return (bakedFlags.getInt(bakeId - 1) & ALPHA_ONE) != 0;
     }
 
     private void initialize() {
@@ -337,6 +348,15 @@ final class MaterialTable implements AutoCloseable {
         } finally {MemoryUtil.memFree(data);}
     }
 
+    private static int packBakeTintTexel(int baseArgb, int tintArgb) {
+        return (tintArgb & 0xffffff) | (baseArgb & 0xff000000);
+    }
+
+    /** Packs base alpha into tint's alpha byte so TINT_ONLY fragments read alpha and tint in one fetch. */
+    static int packBakeTintTexelForTest(int baseArgb, int tintArgb) {
+        return packBakeTintTexel(baseArgb, tintArgb);
+    }
+
     private void uploadBakes() {
         var device=RenderSystem.getDevice();
         if(atlas==null) {
@@ -353,7 +373,8 @@ final class MaterialTable implements AutoCloseable {
                 for(int mip=0;mip<levels.length;mip++) {
                     var level=levels[mip];int size=level.size();data.clear();
                     for(int y=0;y<size;y++)for(int x=0;x<size*2;x++) {
-                        int color=x<size?level.base()[x+y*size]:level.tint()[x-size+y*size];
+                        int idx=(x<size?x:x-size)+y*size;
+                        int color=x<size?level.base()[idx]:packBakeTintTexel(level.base()[idx],level.tint()[idx]);
                         data.put((byte)(color>>>16)).put((byte)(color>>>8)).put((byte)color).put((byte)(color>>>24));
                     }
                     data.flip();

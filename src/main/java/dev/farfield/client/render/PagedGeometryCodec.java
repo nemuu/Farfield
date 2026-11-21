@@ -10,7 +10,7 @@ final class PagedGeometryCodec {
     static final int ABI = 5, FULL = 0, RECT = 1, GRID = 2, LEGACY_DETAIL = 3;
     static final int COLORS = 4, LIGHTS = 8, COLORS_RGB = 32;
     static final boolean COLOR_PACKING = !Boolean.getBoolean("farfield.disableColorPacking");
-    static final int DICTIONARY = 18, INLINE_TINT = 66, DIRECT_8B = 82;
+    static final int DICTIONARY = 18, INLINE_TINT = 66, DIRECT_8B = 82, DIRECT_8B_CELL = 114;
     static final boolean DIRECT_8B_ENABLED = !"false".equalsIgnoreCase(System.getProperty("farfield.direct8bGeometry"));
     static final boolean INLINE_TINT_ENABLED=Boolean.parseBoolean(System.getProperty("farfield.inlineTintGeometry","true"));
     static final boolean DICTIONARY_ENABLED = Boolean.parseBoolean(System.getProperty("farfield.geometryDictionary","true"));
@@ -19,7 +19,7 @@ final class PagedGeometryCodec {
     private PagedGeometryCodec() {}
 
     static int stride(int format) {
-        if(format==DICTIONARY||format==INLINE_TINT||format==DIRECT_8B)return 8;
+        if(format==DICTIONARY||format==INLINE_TINT||format==DIRECT_8B||format==DIRECT_8B_CELL)return 8;
         if (format < 0 || (format & ~47)!=0 || (format & 3) == 3 && format != LEGACY_DETAIL
                 || (format & COLORS_RGB)!=0 && (format & COLORS)==0)
             throw new IllegalArgumentException("Invalid geometry format: " + format);
@@ -327,7 +327,7 @@ final class PagedGeometryCodec {
 
     static void write(ByteBuffer out,QuadMesh mesh,int[] words,int quad,int format) {write(out,new QuadView(mesh,words,null),quad,format);}
     static void write(ByteBuffer out,QuadView view,int quad,int format) {
-        if(format==DICTIONARY||format==INLINE_TINT||format==DIRECT_8B)throw new IllegalArgumentException("Palette geometry requires a complete part");
+        if(format==DICTIONARY||format==INLINE_TINT||format==DIRECT_8B||format==DIRECT_8B_CELL)throw new IllegalArgumentException("Palette geometry requires a complete part");
         int base=quad*8,kind=format&3;
         if(kind==LEGACY_DETAIL){
             for(int w=0;w<8;w++)out.putInt(view.word(quad,w));

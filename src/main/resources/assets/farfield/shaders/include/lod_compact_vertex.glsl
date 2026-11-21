@@ -130,6 +130,12 @@ vec3 gridPosition(uint packed, uint face, int corner) {
     return rectangleVertex(vec3(packed&31u,(packed>>5u)&31u,(packed>>10u)&31u),
         float(((packed>>15u)&31u)+1u),float(((packed>>20u)&31u)+1u),float(1u<<((packed>>25u)&15u))/16.0,face,corner);
 }
+vec3 gridCellPosition(uint packed, uint face, int corner) {
+    vec3 base = vec3(packed&31u,(packed>>5u)&31u,(packed>>10u)&31u);
+    base[int(face>>1u)] += float(face&1u);
+    return rectangleVertex(base,
+        float(((packed>>15u)&31u)+1u),float(((packed>>20u)&31u)+1u),float(1u<<((packed>>25u)&15u))/16.0,face,corner);
+}
 
 #if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW)
 // Early rejection (farfield.earlyReject, DistantFrame.w): pack fragment programs discard, so a quad whose every
@@ -218,7 +224,7 @@ void main() {
     quadIndex=lodOriginalQuad(quadIndex);
     uint format=GeometryInfo.y&127u;
 #if !defined(LOD_SHADER_PACK) && !defined(FARFIELD_ABI_LIBRARY)
-    if(format==82u){
+    if(format==82u||format==114u){
         uint address=GeometryInfo.x+uint(quadIndex)*2u;
         uvec2 record=geometryPair(address);
         uint expBits=(GeometryInfo.y>>8u)&15u;
@@ -226,7 +232,7 @@ void main() {
         uint metadata=record.y&0x1fffffffu;
         uint face=(metadata>>24u)&7u;
         uint matId=metadata&16383u;
-        vec3 position=gridPosition(grid,face,corner);
+        vec3 position=format==114u?gridCellPosition(grid,face,corner):gridPosition(grid,face,corner);
         if((metadata&16384u)!=0u){
             uvec4 model=texelFetch(MaterialFaces,int(matId)*7+4);
             if((model.x&33554432u)!=0u){
@@ -264,7 +270,7 @@ void main() {
     uint kind=format&3u;
     uint baseWords=kind==1u?4u:kind==2u?3u:kind==3u?16u:8u;
     uint colorWords=(format&4u)==0u?0u:(format&32u)!=0u?3u:4u;
-    uint stride=(format==18u||format==66u||format==82u)?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
+    uint stride=(format==18u||format==66u||format==82u||format==114u)?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
     uint address=GeometryInfo.x+uint(quadIndex)*stride;
     uvec4 first;
     if(format==66u){
@@ -275,7 +281,7 @@ void main() {
         uvec2 record=geometryPair(address+4u);
         uint attributes=lodGeometryPaletteBase()+record.y*2u;
         first=uvec4(record.x,geometryPair(attributes),0u);
-    }else if(format==82u){
+    }else if(format==82u||format==114u){
         uvec2 record=geometryPair(address);
         uint expBits=(GeometryInfo.y>>8u)&15u;
         uint grid=(record.x&0x1ffffffu)|(expBits<<25u);
@@ -302,7 +308,7 @@ void main() {
     uint metadata = second.z;
     vec3 position;
 #ifdef LOD_PAGED_GEOMETRY
-    if(kind==2u)position=gridPosition(gridGeometry,(metadata>>24u)&7u,corner);else
+    if(kind==2u)position=format==114u?gridCellPosition(gridGeometry,(metadata>>24u)&7u,corner):gridPosition(gridGeometry,(metadata>>24u)&7u,corner);else
 #endif
     position=rectangle?rectanglePosition(first,(metadata>>24u)&7u,corner):(metadata&(1u<<29u))!=0u
         ?precisePosition(first,second,corner):normalPosition(first,second,corner);
@@ -326,7 +332,7 @@ void main() {
             if (other == corner) continue;
             vec3 point;
 #ifdef LOD_PAGED_GEOMETRY
-            if(kind==2u)point=gridPosition(gridGeometry,(metadata>>24u)&7u,other);else
+            if(kind==2u)point=format==114u?gridCellPosition(gridGeometry,(metadata>>24u)&7u,other):gridPosition(gridGeometry,(metadata>>24u)&7u,other);else
 #endif
             point=rectangle?rectanglePosition(first,(metadata>>24u)&7u,other):(metadata&(1u<<29u))!=0u
                 ?precisePosition(first,second,other):normalPosition(first,second,other);

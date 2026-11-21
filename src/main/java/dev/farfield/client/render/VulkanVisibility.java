@@ -29,9 +29,24 @@ import static org.lwjgl.vulkan.VK12.*;
 /** Pinned adapter using the game's device, graphics queue, submission ordering and fences. */
 final class VulkanVisibility implements AutoCloseable {
     record Candidate(LodNodeKey key, int vertexCount, int firstVertex, int instance,
-                     int batch, int batchFirst, int batchCapacity,int errorCode,dev.farfield.diagnostics.SourceTimeline.Receipt sourceReceipt,OpaqueFaceGroups faces) {
-        Candidate(LodNodeKey key,int vertices,int first,int instance,int batch,int batchFirst,int capacity,int error,dev.farfield.diagnostics.SourceTimeline.Receipt receipt){this(key,vertices,first,instance,batch,batchFirst,capacity,error,receipt,null);}
-        Candidate(LodNodeKey key,int vertices,int first,int instance,int batch,int batchFirst,int capacity){this(key,vertices,first,instance,batch,batchFirst,capacity,0,null);}
+                     int batch, int batchFirst, int batchCapacity, int errorCode,
+                     dev.farfield.diagnostics.SourceTimeline.Receipt sourceReceipt,
+                     OpaqueFaceGroups faces, int packedBounds, boolean discardFreeSolid) {
+        Candidate(LodNodeKey key, int vertices, int first, int instance, int batch, int batchFirst, int capacity,
+                  int error, dev.farfield.diagnostics.SourceTimeline.Receipt receipt, OpaqueFaceGroups faces, int packedBounds) {
+            this(key, vertices, first, instance, batch, batchFirst, capacity, error, receipt, faces, packedBounds, false);
+        }
+        Candidate(LodNodeKey key, int vertices, int first, int instance, int batch, int batchFirst, int capacity,
+                  int error, dev.farfield.diagnostics.SourceTimeline.Receipt receipt, OpaqueFaceGroups faces) {
+            this(key, vertices, first, instance, batch, batchFirst, capacity, error, receipt, faces, 0, false);
+        }
+        Candidate(LodNodeKey key, int vertices, int first, int instance, int batch, int batchFirst, int capacity,
+                  int error, dev.farfield.diagnostics.SourceTimeline.Receipt receipt) {
+            this(key, vertices, first, instance, batch, batchFirst, capacity, error, receipt, null, 0, false);
+        }
+        Candidate(LodNodeKey key, int vertices, int first, int instance, int batch, int batchFirst, int capacity) {
+            this(key, vertices, first, instance, batch, batchFirst, capacity, 0, null, null, 0, false);
+        }
     }
     record Counts(long tested, long frustumRejected, long occlusionRejected, long visible,
                   long selectedNodes, long selectedCoarse, long hierarchyRejected, long completeParents) {}
@@ -39,7 +54,7 @@ final class VulkanVisibility implements AutoCloseable {
         final Slot slot;
         final int count, nodeCount, batches;
         final double cameraX, cameraY, cameraZ;
-        final int visibleDistanceBlocks;
+        final int visibleDistanceBlocks, nativeRenderDistanceChunks;
         final boolean transitionsEnabled, orderedCommandsRequired;
         final int serial,timeMillis;
         final long sceneEpoch;
@@ -53,13 +68,15 @@ final class VulkanVisibility implements AutoCloseable {
          * to draw (also on reuse of such a frame); drawLate routes drawCount to them while the renderer draws that set.
          */
         boolean temporal,lateDrawn,drawLate;
-        NativeBuffer indexedCommands,indexedLate;
+        NativeBuffer indexedCommands,indexedLate,indexedDiscard,indexedDiscardLate,indexedSplitCounts;
+        boolean splitIndexed;
         Frame(Slot slot, int count, int nodeCount, int batches, double x, double y, double z,
               boolean transitionsEnabled,boolean orderedCommandsRequired,int serial,int timeMillis,
-              long sceneEpoch,boolean cached,int visibleDistanceBlocks) {
+              long sceneEpoch,boolean cached,int visibleDistanceBlocks,int nativeRenderDistanceChunks) {
             this.slot=slot; this.count=count; this.nodeCount=nodeCount; this.batches=batches;
             cameraX=x; cameraY=y; cameraZ=z;
             this.visibleDistanceBlocks=visibleDistanceBlocks;
+            this.nativeRenderDistanceChunks=nativeRenderDistanceChunks;
             this.transitionsEnabled=transitionsEnabled;this.orderedCommandsRequired=orderedCommandsRequired;
             this.serial=serial;this.timeMillis=timeMillis;
             this.sceneEpoch=sceneEpoch;this.cached=cached;
@@ -190,8 +207,8 @@ final class VulkanVisibility implements AutoCloseable {
         long createdSampler=0;
         try {
             hi=new ComputePipeline(device,fusedHiZ?"hiz_fused.comp":"hiz.comp",new int[]{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},32);
-            // Bindings 0-14 of traverse.comp; 14 is the per-node visible-last flags.
-            int[] types=new int[15]; Arrays.fill(types,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            // Bindings 0-15 of traverse.comp; 14 is per-node visible-last flags, 15 is draw sort keys.
+            int[] types=new int[16]; Arrays.fill(types,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             types[10]=types[11]=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             traverse=subgroupBallot
                     ?new ComputePipeline(device,"traverse.comp",types,96,"FARFIELD_SUBGROUP_BALLOT")
@@ -240,7 +257,7 @@ final class VulkanVisibility implements AutoCloseable {
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
                    boolean allowReuse,int visibleDistanceBlocks) {
         return prepare(candidates,ready,PersistentEmptyMap.EMPTY,known,terminalEmpty,underlay,batches,owners,inputRevision,residentRevision,
-                cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks);
+                cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks,-1);
     }
     Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,
                    SceneSet<LodNodeKey> underlay,int batches,SceneMap<LodNodeKey,List<Integer>> owners,
@@ -248,18 +265,26 @@ final class VulkanVisibility implements AutoCloseable {
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
                    boolean allowReuse,int visibleDistanceBlocks) {
         return prepare(candidates,ready,emptyReady,known,SceneSet.empty(),underlay,batches,owners,inputRevision,residentRevision,
-                cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks);
+                cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks,-1);
     }
-    private Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
+    Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,
+                   SceneSet<LodNodeKey> underlay,int batches,SceneMap<LodNodeKey,List<Integer>> owners,
+                   long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
+                   boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
+                   boolean allowReuse,int visibleDistanceBlocks,int nativeRenderDistanceChunks) {
+        return prepare(candidates,ready,emptyReady,known,SceneSet.empty(),underlay,batches,owners,inputRevision,residentRevision,
+                cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks,nativeRenderDistanceChunks);
+    }
+    Frame prepare(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
                    SceneMap<LodNodeKey,List<Integer>> owners,
                    long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
-                   boolean allowReuse,int visibleDistanceBlocks) {
+                   boolean allowReuse,int visibleDistanceBlocks,int nativeRenderDistanceChunks) {
         if(!preparationFailure.isEmpty() && failedReady.equals(ready) && failedEmpty==emptyReady && failedKnown.equals(known)
                 && (failedNodeStructure || failedCandidates.equals(candidates))) return null;
         try {
             Frame frame=prepareInternal(candidates,ready,emptyReady,known,terminalEmpty,underlay,batches,owners,inputRevision,residentRevision,
-                    cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks);
+                    cameraX,cameraY,cameraZ,orderedCommandsRequired,sceneEpoch,targetWidth,targetHeight,allowReuse,visibleDistanceBlocks,nativeRenderDistanceChunks);
             if(frame!=null) preparationFailure="";
             return frame;
         } catch(RuntimeException failure) {
@@ -304,7 +329,7 @@ final class VulkanVisibility implements AutoCloseable {
                    SceneMap<LodNodeKey,List<Integer>> owners,
                    long inputRevision,long residentRevision,double cameraX,double cameraY,double cameraZ,
                    boolean orderedCommandsRequired,long sceneEpoch,int targetWidth,int targetHeight,
-                   boolean allowReuse,int visibleDistanceBlocks) {
+                   boolean allowReuse,int visibleDistanceBlocks,int nativeRenderDistanceChunks) {
         if(closed || candidates.isEmpty()) return null;
         if(currentFrame!=null) { reentrantFallbacks++; return null; }
         long now=System.nanoTime();
@@ -345,7 +370,10 @@ final class VulkanVisibility implements AutoCloseable {
                     if(i>=cachedCandidates.size() || !java.util.Objects.equals(candidates.get(i),cachedCandidates.get(i))) changedCandidates.set(i);
                 for(int i=changedCandidates.nextSetBit(0);i>=0;i=changedCandidates.nextSetBit(i+1)){
                     Candidate c=i<candidates.size()?candidates.get(i):null;
-                    if(c!=null)topology.error(c.key(),c.errorCode(),changes);
+                    if(c!=null) {
+                        topology.error(c.key(),c.errorCode(),changes);
+                        topology.tightBounds(c.key(),c.packedBounds(),changes);
+                    }
                 }
             }
             if(!changes.empty() || !changedCandidates.isEmpty()) {
@@ -383,7 +411,7 @@ final class VulkanVisibility implements AutoCloseable {
         }
         ensureHistory(topology.nodeSpan());
         slot.timing=timings==null?null:timings.beginFrame(slotIndex);
-        NativeBuffer indexed=null,indexedLate=null;
+        NativeBuffer indexed=null,indexedLate=null,indexedDiscard=null,indexedDiscardLate=null,indexedSplitCounts=null;
         if(quadIndexingEnabled&&indirectCount&&!quadIndexingFailed) {
             indexableCandidates=indexEligibility.update(cachedCandidates,
                     candidate->VulkanQuadIndexing.supported(candidate.vertexCount,candidate.firstVertex));
@@ -391,6 +419,9 @@ final class VulkanVisibility implements AutoCloseable {
                 if(quadIndexing==null)quadIndexing=new VulkanQuadIndexing(device);
                 indexed=quadIndexing.storage(slot,candidates.size());
                 indexedLate=quadIndexing.storage(slot.lateKey,candidates.size());
+                indexedDiscard=quadIndexing.storageDiscard(slot,candidates.size());
+                indexedDiscardLate=quadIndexing.storageDiscard(slot.lateKey,candidates.size());
+                indexedSplitCounts=quadIndexing.splitCounts(slot,slot.batchCapacity);
             } catch(RuntimeException|LinkageError failure) {
                 quadIndexingFailed=true;
                 FarField.LOGGER.warn("FarField indexed quad adapter unavailable; retaining triangle commands",failure);
@@ -413,9 +444,14 @@ final class VulkanVisibility implements AutoCloseable {
         }
         currentFrame=new Frame(slot,candidates.size(),topology.nodeSpan(),batches,cameraX,cameraY,cameraZ,
                 transitionsEnabled,orderedCommandsRequired,++frameSerial,(int)((now-clockOrigin)/1_000_000L),
-                sceneEpoch,cached,visibleDistanceBlocks);
+                sceneEpoch,cached,visibleDistanceBlocks,nativeRenderDistanceChunks);
         currentFrame.tableUploaded=tableUploaded;
         currentFrame.indexedCommands=indexed;currentFrame.indexedLate=indexed==null?null:indexedLate;
+        currentFrame.indexedDiscard=indexed==null?null:indexedDiscard;
+        currentFrame.indexedDiscardLate=indexed==null?null:indexedDiscardLate;
+        currentFrame.indexedSplitCounts=indexed==null?null:indexedSplitCounts;
+        currentFrame.splitIndexed=indexed!=null&&batches>0&&batches<=65535&&candidates.size()%batches==0
+                &&!Boolean.getBoolean("farfield.fullCommandConversion");
         currentFrame.progressiveRefresh=progressive;
         slot.feedbackFrameStarted=now;
         if(currentFrame.timing()!=null) {
@@ -524,7 +560,7 @@ final class VulkanVisibility implements AutoCloseable {
      * offline replay of two real views culled 33% of drawn quads at 0 and 48-51% at 2. In game (still camera, paired):
      * final quads 2.46M -> 2.00M, opaque GPU p50 0.743 -> 0.631 ms, traversal unchanged. Read per dispatch for A/B.
      */
-    static float hizBias(){return Math.clamp(Integer.getInteger("farfield.hizBias",2),0,4);}
+    static float hizBias(){return Math.clamp(Integer.getInteger("farfield.hizBias",4),0,4);}
     private long singleStageFrames;
     private static final boolean DISABLE_COMPACTION=Boolean.getBoolean("farfield.disableOrderedCompaction");
     /** Ranges are first,end pairs: non-empty, contiguous and covering [0,count). Anything else is gathered uncompacted. */
@@ -712,7 +748,7 @@ final class VulkanVisibility implements AutoCloseable {
                 timing.beginCompute(command,treeStage);
             }
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,traversalPipeline.pipeline);
-            var writes=VkWriteDescriptorSet.calloc(15,stack);
+            var writes=VkWriteDescriptorSet.calloc(16,stack);
             NativeBuffer[] buffers={gpuNodes,gpuCandidates,gpuParts,frame.slot.queue,
                     frame.slot.control,late?frame.slot.lateCommands:frame.slot.commands,frame.slot.ordered,frame.slot.stats,frame.slot.requests,pyramid};
             for(int i=0;i<10;i++) bufferDescriptor(writes.get(i),i,buffers[i],0,buffers[i].size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
@@ -721,6 +757,8 @@ final class VulkanVisibility implements AutoCloseable {
             bufferDescriptor(writes.get(12),12,history,0,history.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
             bufferDescriptor(writes.get(13),13,frame.slot.transitions,0,frame.slot.transitions.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
             bufferDescriptor(writes.get(14),14,visibility,0,visibility.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+            NativeBuffer keysBuf=late?frame.slot.lateCommandKeys:frame.slot.commandKeys;
+            bufferDescriptor(writes.get(15),15,keysBuf,0,keysBuf.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
             KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,traversalPipeline.layout,0,writes);
             int first=second?GpuHierarchy.ROOT_LEVEL+1:0,last=second?first:GpuHierarchy.ROOT_LEVEL;
             for(int level=first;level<=last;level++) {
@@ -733,22 +771,29 @@ final class VulkanVisibility implements AutoCloseable {
                         .putInt((diagnosticsEnabled?1:0)|(frame.orderedCommandsRequired?2:0)
                                 |(Boolean.getBoolean("farfield.disableOpaqueFacing")?4:0)|(ALWAYS_DESCEND_UNDERLAY?8:0)
                                 |(frame.temporal&&stage==FIRST_STAGE?16:0)
-                                |(dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?32:0)|(QUEUE_LEVELS<<8))
+                                |(dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?32:0)
+                                |(Boolean.getBoolean("farfield.disableTightBounds")?64:0)
+                                |(Boolean.getBoolean("farfield.legacyHizEpsilon")?128:0)|(QUEUE_LEVELS<<8))
                         .putInt(stage).putInt(frame.timeMillis).putInt(frame.serial)
                         .putFloat(frame.transitionsEnabled?LodHandoff.SPLIT_AREA_FACTOR:1)
                         .putFloat(frame.transitionsEnabled?LodHandoff.MERGE_AREA_FACTOR:1)
                         .putFloat(frame.transitionsEnabled?LodHandoff.DURATION_MILLIS:0)
                         .putFloat(LodHandoff.REQUEST_INTERVAL_MILLIS)
-                        .putFloat(frame.visibleDistanceBlocks).putFloat(hizBias()).putFloat(frame.slot.batchCapacity).putFloat(0).flip();
+                        .putFloat(frame.visibleDistanceBlocks).putFloat(hizBias()).putFloat(frame.slot.batchCapacity)
+                        .putFloat((frame.nativeRenderDistanceChunks<0||Boolean.getBoolean("farfield.disableEarlyZSolid"))
+                                ?-1.0f:(frame.nativeRenderDistanceChunks+3)*16.0f+64.0f).flip();
                 vkCmdPushConstants(command,traversalPipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,push);
                 vkCmdDispatchIndirect(command,frame.slot.control.vkBuffer(),level*16L);
                 barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                         VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
             }
-            if(late){if(frame.indexedLate!=null)quadIndexing.convert(command,frame.slot.lateCommands,frame.indexedLate,frame.count,frame.slot.control,
-                    frame.batches,(int)(lateCountOffset(frame.slot,0)/4),stack);}
-            else if(frame.indexedCommands!=null)quadIndexing.convert(command,frame.slot.commands,frame.indexedCommands,frame.count,frame.slot.control,frame.batches,stack);
+            if(late){if(frame.indexedLate!=null)quadIndexing.convert(command,frame.slot.lateCommands,frame.slot.lateCommandKeys,
+                    frame.indexedLate,frame.indexedDiscardLate,frame.indexedSplitCounts,
+                    frame.count,frame.slot.control,frame.batches,(int)(lateCountOffset(frame.slot,0)/4),frame.slot.batchCapacity,stack);}
+            else if(frame.indexedCommands!=null)quadIndexing.convert(command,frame.slot.commands,frame.slot.commandKeys,
+                    frame.indexedCommands,frame.indexedDiscard,frame.indexedSplitCounts,
+                    frame.count,frame.slot.control,frame.batches,(int)(drawCountOffset(0)/4),0,stack);
             if(meshShader!=null&&meshShader.isActive()) {
                 if(meshShader.usesTaskShader()) {
                     if(frame.slot.meshIndirect!=null) {
@@ -841,12 +886,29 @@ final class VulkanVisibility implements AutoCloseable {
     boolean drawCount(Frame frame,RenderPass pass,int batch,int first,int maximum) {
         return drawCount(frame,pass,batch,first,maximum,false);
     }
+    boolean drawIndexedSplit(Frame frame,RenderPass pass,int batch,int first,int maximum,boolean solid) {
+        if(!indirectCount||maximum>maxDrawsPerBatch||!frame.splitIndexed||frame.indexedSplitCounts==null)return false;
+        boolean late=frame.drawLate;
+        if(late&&!frame.lateDrawn)throw new IllegalStateException("No late commands for this frame");
+        NativeBuffer commands=solid?(late?frame.indexedLate:frame.indexedCommands):(late?frame.indexedDiscardLate:frame.indexedDiscard);
+        if(commands==null)throw new IllegalStateException("Missing indexed commands");
+        long splitWord=(late?(long)frame.slot.batchCapacity:0L)+batch;
+        long counter=(splitWord*2L+(solid?0L:1L))*4L;
+        VulkanIndirectCount.drawIndexed(pass,commands.slice(first*20L,maximum*20L),maximum,frame.indexedSplitCounts,counter);
+        indexedDraws++;indirectCountDraws++;
+        return true;
+    }
     boolean drawCount(Frame frame,RenderPass pass,int batch,int first,int maximum,boolean indexed) {
         if(!indirectCount || maximum>maxDrawsPerBatch) return false;
         boolean late=frame.drawLate;
         if(late&&!frame.lateDrawn)throw new IllegalStateException("No late commands for this frame");
         long counter=late?lateCountOffset(frame.slot,batch):drawCountOffset(batch);
         if(indexed) {
+            if(frame.splitIndexed&&frame.indexedSplitCounts!=null) {
+                drawIndexedSplit(frame,pass,batch,first,maximum,true);
+                drawIndexedSplit(frame,pass,batch,first,maximum,false);
+                return true;
+            }
             NativeBuffer commands=late?frame.indexedLate:frame.indexedCommands;
             if(commands==null)throw new IllegalStateException("Missing indexed commands");
             VulkanIndirectCount.drawIndexed(pass,commands.slice(first*20L,maximum*20L),maximum,frame.slot.control,counter);indexedDraws++;
@@ -1283,7 +1345,7 @@ final class VulkanVisibility implements AutoCloseable {
     }
     private final class Slot implements AutoCloseable {
         VulkanSubmission.Slot submission;
-        NativeBuffer uploadStaging,queue,control,commands,lateCommands,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction;
+        NativeBuffer uploadStaging,queue,control,commands,lateCommands,commandKeys,lateCommandKeys,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction;
         /** Identity of this slot's late indexed command storage in the shared quad-index adapter. */
         final Object lateKey=new Object();
         /** The cut last published from this slot also has late commands (a temporal frame not yet refined). */
@@ -1330,6 +1392,8 @@ final class VulkanVisibility implements AutoCloseable {
             if(commands==null || partCapacity<count) {
                 if(commands!=null){commands.close();commands=null;}
                 if(lateCommands!=null){lateCommands.close();lateCommands=null;}
+                if(commandKeys!=null){commandKeys.close();commandKeys=null;}
+                if(lateCommandKeys!=null){lateCommandKeys.close();lateCommandKeys=null;}
                 if(transitions!=null){transitions.close();transitions=null;}
                 if(meshShader!=null&&!meshShader.usesTaskShader()) {
                     if(meshIndirect!=null){meshIndirect.close();meshIndirect=null;}
@@ -1340,6 +1404,8 @@ final class VulkanVisibility implements AutoCloseable {
                 lateValid=false;cachedSceneEpoch=-1;orderedCache.clear();
                 commands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
                 lateCommands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+                commandKeys=NativeBuffer.create(device,partCapacity*4L,GpuBuffer.USAGE_COPY_DST,false);
+                lateCommandKeys=NativeBuffer.create(device,partCapacity*4L,GpuBuffer.USAGE_COPY_DST,false);
                 transitions=NativeBuffer.create(device,(long)partCapacity*LodRenderer.TRANSITION_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_VERTEX,false);
                 ordered=NativeBuffer.create(device,64,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
                 if(meshShader!=null&&!meshShader.usesTaskShader()) {
@@ -1401,8 +1467,8 @@ final class VulkanVisibility implements AutoCloseable {
             submittedOrder=null;
             orderedCache.clear();
             if(submission!=null){submission.close();submission=null;}
-            for(NativeBuffer b:new NativeBuffer[]{uploadStaging,queue,control,commands,lateCommands,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
-            uploadStaging=queue=control=commands=lateCommands=meshIndirect=lateMeshIndirect=ordered=sorted=sortedIndices=stats=requests=transitions=ranges=compaction=null;
+            for(NativeBuffer b:new NativeBuffer[]{uploadStaging,queue,control,commands,lateCommands,commandKeys,lateCommandKeys,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
+            uploadStaging=queue=control=commands=lateCommands=commandKeys=lateCommandKeys=meshIndirect=lateMeshIndirect=ordered=sorted=sortedIndices=stats=requests=transitions=ranges=compaction=null;
             lateValid=false;fullSubmittedUpload=true;
             nodeCapacity=partCapacity=batchCapacity=0;
         }
@@ -1448,7 +1514,8 @@ final class VulkanVisibility implements AutoCloseable {
                 int node=data.id(c.key());candidateNodes[i]=node;if(node>=0)submitted.receipt(node,c.sourceReceipt());
                 candidates[at]=c.vertexCount;candidates[at+1]=c.faces==null?1:c.faces.first();
                 candidates[at+2]=c.faces==null?c.firstVertex:c.faces.second();candidates[at+3]=c.instance;
-                candidates[at+4]=c.batch;candidates[at+5]=c.batchFirst;candidates[at+6]=c.batchCapacity;
+                candidates[at+4]=c.batch|(c.discardFreeSolid?0x80000000:0);
+                candidates[at+5]=c.batchFirst;candidates[at+6]=c.batchCapacity;
                 candidates[at+7]=c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG;
             }
             for(int i=dirtyParts.nextSetBit(0);i>=0&&i<partSpan;i=dirtyParts.nextSetBit(i+1))parts[i]=data.part(i);

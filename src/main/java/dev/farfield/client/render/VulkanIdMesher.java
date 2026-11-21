@@ -55,7 +55,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
     static final int JOB_OUT_WORDS = 65_536;
-    static final int R1_WORD_OFFSET = 49_152;
+    static final int R1_WORD_OFFSET = 40_960;
     static final int R2_WORD_OFFSET = 61_440;
 
     static final int COARSE_BATCH = 32;
@@ -1369,6 +1369,8 @@ public final class VulkanIdMesher implements AutoCloseable {
         int fLayer = stateScratch.fluidLayerOcc & 3;
         int sFaceLayers = sLayer * 0x555;
         int fFaceLayers = fLayer * 0x555;
+        int sDiscardFree = sLayer == 0 ? 0x3f : 0;
+        int fDiscardFree = fLayer == 0 ? 0x3f : 0;
         int[] matsTmp = new int[6];
 
         if (!unsupported && solid && !proxy && !stateScratch.solidKey.isEmpty()) {
@@ -1381,6 +1383,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                 sMat23 = matsTmp[2] | (matsTmp[3] << 16);
                 sMat45 = matsTmp[4] | (matsTmp[5] << 16);
                 sEmptyMask = MaterialTable.emptyFaceMask(stateScratch.solidKey);
+                sDiscardFree = discardFreeMask(materials, sFaceLayers, matsTmp);
             }
         }
         if (!unsupported && fluid && !stateScratch.fluidKey.isEmpty()) {
@@ -1393,6 +1396,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                 fMat23 = matsTmp[2] | (matsTmp[3] << 16);
                 fMat45 = matsTmp[4] | (matsTmp[5] << 16);
                 fEmptyMask = MaterialTable.emptyFaceMask(stateScratch.fluidKey);
+                fDiscardFree = discardFreeMask(materials, fFaceLayers, matsTmp);
             }
         }
 
@@ -1429,9 +1433,19 @@ public final class VulkanIdMesher implements AutoCloseable {
         cpuIdTable[base + 11] = fMat23;
         cpuIdTable[base + 12] = fMat45;
         cpuIdTable[base + 13] = (sFaceLayers & 0xfff) | ((fFaceLayers & 0xfff) << 12);
-        cpuIdTable[base + 14] = 0;
+        cpuIdTable[base + 14] = (sDiscardFree & 0x3f) | ((fDiscardFree & 0x3f) << 6);
         cpuIdTable[base + 15] = 0;
         return true;
+    }
+
+    private static int discardFreeMask(MaterialTable materials, int faceLayers, int[] mats) {
+        int mask = 0;
+        for (int f = 0; f < 6; f++) {
+            if (((faceLayers >>> (f * 2)) & 3) == 0 && materials.isDiscardFreeSolid(mats[f])) {
+                mask |= 1 << f;
+            }
+        }
+        return mask;
     }
 
     private int resolveSixFaceMaterials(MaterialTable materials, String key, int bakeLayer, int[] outMats) {

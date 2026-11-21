@@ -272,6 +272,17 @@ vec3 gridPosition(uint packed, uint face, int corner) {
         face, corner);
 }
 
+vec3 gridCellPosition(uint packed, uint face, int corner) {
+    vec3 base = vec3(packed & 31u, (packed >> 5u) & 31u, (packed >> 10u) & 31u);
+    base[int(face >> 1u)] += float(face & 1u);
+    return rectangleVertex(
+        base,
+        float(((packed >> 15u) & 31u) + 1u),
+        float(((packed >> 20u) & 31u) + 1u),
+        float(1u << ((packed >> 25u) & 15u)) / 16.0,
+        face, corner);
+}
+
 vec3 evalCornerLight(uint light) {
 #if defined(LOD_MESH_DEPTH_ONLY) || !defined(BIND_LIGHTMAP)
     return vec3(0.0);
@@ -480,7 +491,7 @@ void main() {
     uint wgFormat = hGeomInfo.y & 127u;
 
 #if !defined(MESH_QUAD_CULL) && defined(MESH_SUBGROUP_SHUFFLE)
-    if (wgFormat == 82u) {
+    if (wgFormat == 82u || wgFormat == 114u) {
         uint grid = 0u;
         uint metadata = 0u;
         uint color = 0xffffffffu;
@@ -512,7 +523,7 @@ void main() {
         inward = subgroupShuffle(inward, sgLeader);
 
         uint face = (metadata >> 24u) & 7u;
-        vec3 pos = gridPosition(grid, face, int(corner));
+        vec3 pos = wgFormat == 114u ? gridCellPosition(grid, face, int(corner)) : gridPosition(grid, face, int(corner));
         pos[int(face >> 1u)] += inward;
         vec3 relPos = pos + tileOffset;
 
@@ -554,12 +565,12 @@ void main() {
         uint kind = format & 3u;
         uint baseWords = kind == 1u ? 4u : kind == 2u ? 3u : kind == 3u ? 16u : 8u;
         uint colorWords = (format & 4u) == 0u ? 0u : (format & 32u) != 0u ? 3u : 4u;
-        uint stride = (format == 18u || format == 66u || format == 82u)
+        uint stride = (format == 18u || format == 66u || format == 82u || format == 114u)
                 ? 2u
                 : baseWords + colorWords + ((format & 8u) != 0u ? 1u : 0u);
         address = hGeomInfo.x + uint(quadIndex) * stride;
 
-        if (format == 82u) {
+        if (format == 82u || format == 114u) {
             uvec2 record = geometryPair(address, hGeomInfo);
             uint expBits = (hGeomInfo.y >> 8u) & 15u;
             uint grid = (record.x & 0x1ffffffu) | (expBits << 25u);
@@ -602,7 +613,9 @@ void main() {
 
 #ifdef MESH_QUAD_CULL
         if (rectangle) {
-            vec3 p0 = kind == 2u ? gridPosition(gridGeometry, face, 0) : rectanglePosition(first, face, 0);
+            vec3 p0 = kind == 2u
+                    ? (format == 114u ? gridCellPosition(gridGeometry, face, 0) : gridPosition(gridGeometry, face, 0))
+                    : rectanglePosition(first, face, 0);
             p0[int(face >> 1u)] += inward;
             vec3 rel0 = p0 + tileOffset;
             if ((face == 0u && rel0.x < -1e-3) || (face == 1u && rel0.x > 1e-3)
@@ -654,7 +667,7 @@ void main() {
 #endif
 
     if (qValid) {
-        if (kind == 2u) pos = gridPosition(gridGeometry, face, int(corner));
+        if (kind == 2u) pos = format == 114u ? gridCellPosition(gridGeometry, face, int(corner)) : gridPosition(gridGeometry, face, int(corner));
         else if (kind == 1u) pos = rectanglePosition(first, face, int(corner));
         else if ((metadata & (1u << 29u)) != 0u) pos = precisePosition(first, second, int(corner));
         else pos = normalPosition(first, second, int(corner));

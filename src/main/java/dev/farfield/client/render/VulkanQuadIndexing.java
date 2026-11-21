@@ -18,6 +18,8 @@ final class VulkanQuadIndexing implements AutoCloseable {
     private final VulkanVisibility.ComputePipeline pipeline;
     private final VulkanVisibility.NativeBuffer indices;
     private final IdentityHashMap<Object,VulkanVisibility.NativeBuffer> commands=new IdentityHashMap<>();
+    private final IdentityHashMap<Object,VulkanVisibility.NativeBuffer> discardCommands=new IdentityHashMap<>();
+    private final IdentityHashMap<Object,VulkanVisibility.NativeBuffer> splitCounts=new IdentityHashMap<>();
     private long conversions;
 
     static boolean supported(int vertices,int firstVertex) {
@@ -30,7 +32,9 @@ final class VulkanQuadIndexing implements AutoCloseable {
     VulkanQuadIndexing(VulkanDevice device) {
         this.device=device;
         pipeline=new VulkanVisibility.ComputePipeline(device,"quad_indices.comp",
-                new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},16);
+                new int[]{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},24);
         VulkanVisibility.NativeBuffer created=null;
         java.nio.ByteBuffer data=null;
         try {
@@ -43,47 +47,77 @@ final class VulkanQuadIndexing implements AutoCloseable {
             if(created!=null)created.close();pipeline.destroy();throw failure;
         } finally {if(data!=null)MemoryUtil.memFree(data);}
     }
-    VulkanVisibility.NativeBuffer storage(Object slot,int count) {
-        long bytes=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1)*(long)COMMAND_BYTES;
+    private VulkanVisibility.NativeBuffer allocateStorage(
+            IdentityHashMap<Object,VulkanVisibility.NativeBuffer> map,Object slot,long bytes,int usage) {
         if(bytes>128L*1024*1024)throw new IllegalArgumentException("Indexed commands exceed storage range");
-        var result=commands.get(slot);
+        var result=map.get(slot);
         if(result==null||result.size()<bytes) {
-            if(result!=null){commands.remove(slot);result.close();}
-            var next=VulkanVisibility.NativeBuffer.create(device,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
-            commands.put(slot,next);result=next;
+            if(result!=null){map.remove(slot);result.close();}
+            var next=VulkanVisibility.NativeBuffer.create(device,bytes,usage,false);
+            map.put(slot,next);result=next;
         }
         return result;
+    }
+    VulkanVisibility.NativeBuffer storage(Object slot,int count) {
+        long bytes=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1)*(long)COMMAND_BYTES;
+        return allocateStorage(commands,slot,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS);
+    }
+    VulkanVisibility.NativeBuffer storageDiscard(Object slot,int count) {
+        long bytes=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1)*(long)COMMAND_BYTES;
+        return allocateStorage(discardCommands,slot,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS);
+    }
+    VulkanVisibility.NativeBuffer splitCounts(Object slot,int batchCapacity) {
+        long bytes=Math.max(64L,Math.max(1L,batchCapacity)*16L);
+        return allocateStorage(splitCounts,slot,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS);
     }
     void remove(Object slot) {
         var existing=commands.remove(slot);
         if(existing!=null)existing.close();
+        var discard=discardCommands.remove(slot);
+        if(discard!=null)discard.close();
+        var counts=splitCounts.remove(slot);
+        if(counts!=null)counts.close();
     }
-    void convert(VkCommandBuffer command,VulkanVisibility.NativeBuffer source,
-                 VulkanVisibility.NativeBuffer target,int count,VulkanVisibility.NativeBuffer counts,int batches,MemoryStack stack) {
-        convert(command,source,target,count,counts,batches,(int)VulkanVisibility.drawCountOffset(0)/4,stack);
-    }
-    /** counterWord: index of batch 0's visible count in {@code counts} (the late stage keeps its own block). */
-    void convert(VkCommandBuffer command,VulkanVisibility.NativeBuffer source,
-                 VulkanVisibility.NativeBuffer target,int count,VulkanVisibility.NativeBuffer counts,int batches,int counterWord,MemoryStack stack) {
+    /**
+     * Converts visibility commands to indexed indirect commands, sorting front-to-back and splitting
+     * discard-free solid draws from general discard-capable draws into separate indirect streams.
+     */
+    void convert(VkCommandBuffer command,VulkanVisibility.NativeBuffer source,VulkanVisibility.NativeBuffer commandKeys,
+                 VulkanVisibility.NativeBuffer solidTarget,VulkanVisibility.NativeBuffer discardTarget,
+                 VulkanVisibility.NativeBuffer splitCountsTarget,
+                 int count,VulkanVisibility.NativeBuffer counts,int batches,int counterWord,int splitOffset,MemoryStack stack) {
         VulkanVisibility.barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
         vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
-        var writes=VkWriteDescriptorSet.calloc(3,stack);
+        var writes=VkWriteDescriptorSet.calloc(6,stack);
         VulkanVisibility.bufferDescriptor(writes.get(0),0,source,0,source.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
-        VulkanVisibility.bufferDescriptor(writes.get(1),1,target,0,target.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+        VulkanVisibility.bufferDescriptor(writes.get(1),1,solidTarget,0,solidTarget.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
         VulkanVisibility.bufferDescriptor(writes.get(2),2,counts,0,counts.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+        VulkanVisibility.bufferDescriptor(writes.get(3),3,commandKeys,0,commandKeys.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+        VulkanVisibility.bufferDescriptor(writes.get(4),4,discardTarget,0,discardTarget.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
+        VulkanVisibility.bufferDescriptor(writes.get(5),5,splitCountsTarget,0,splitCountsTarget.size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
         KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.layout,0,writes);
         int capacity=batches>0&&batches<=65535&&count%batches==0&&!Boolean.getBoolean("farfield.fullCommandConversion")?count/batches:0;
-        vkCmdPushConstants(command,pipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,stack.ints(count,capacity,counterWord,batches));
-        if(capacity!=0)vkCmdDispatch(command,batches,4,1);
-        else {int groups=(count+63)/64;vkCmdDispatch(command,Math.min(groups,65535),(groups+65534)/65535,1);}
+        int sortFlags=Boolean.getBoolean("farfield.disableFrontToBack")?1:0;
+        vkCmdPushConstants(command,pipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,
+                stack.ints(count,capacity,counterWord,batches,sortFlags,splitOffset));
+        if(capacity!=0)vkCmdDispatch(command,batches,1,1);
+        else {int groups=(count+255)/256;vkCmdDispatch(command,Math.min(groups,65535),(groups+65534)/65535,1);}
         conversions++;
     }
     void bind(RenderPass pass) {pass.setIndexBuffer(indices,IndexType.INT);}
-    long bytes() {return indices.size()+commands.values().stream().mapToLong(GpuBuffer::size).sum();}
+    long bytes() {
+        return indices.size()
+                +commands.values().stream().mapToLong(GpuBuffer::size).sum()
+                +discardCommands.values().stream().mapToLong(GpuBuffer::size).sum()
+                +splitCounts.values().stream().mapToLong(GpuBuffer::size).sum();
+    }
     long conversions(){return conversions;}
     @Override public void close() {
-        indices.close();commands.values().forEach(GpuBuffer::close);commands.clear();
+        indices.close();
+        commands.values().forEach(GpuBuffer::close);commands.clear();
+        discardCommands.values().forEach(GpuBuffer::close);discardCommands.clear();
+        splitCounts.values().forEach(GpuBuffer::close);splitCounts.clear();
         device.createCommandEncoder().queueForDestroy(pipeline::destroy);
     }
 }

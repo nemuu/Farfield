@@ -47,7 +47,7 @@ public final class PackedGeometry {
                 if(!ownsData)for(int i=0;i<quadCount;i++)if(Integer.compareUnsigned(header.getInt(20+i*8),entries)>=0)
                     throw new IllegalArgumentException("Invalid geometry dictionary index");
             }
-            if(format==PagedGeometryCodec.DIRECT_8B){
+            if(format==PagedGeometryCodec.DIRECT_8B||format==PagedGeometryCodec.DIRECT_8B_CELL){
                 if(data==null||data.length<quadCount*8+4)throw new IllegalArgumentException("Truncated direct 8B geometry");
                 var tail=ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
                 int ctrl=tail.getInt(quadCount*8);
