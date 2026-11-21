@@ -1160,50 +1160,61 @@ final class VulkanVisibility implements AutoCloseable {
                  Map.entry("meshShaderFailure",meshShader==null?"":meshShader.failure()),
                  Map.entry("gpuTimings",timings==null?Map.of("enabled",false):timings.snapshot()));
     }
-    private void ensureHistory(int nodes){
-        boolean grow=history==null||historyCapacity<nodes;
-        if(!grow&&!resetHistory)return;
-        ensureVisibility(grow?Math.max(64,Integer.highestOneBit(Math.max(1,nodes-1))<<1):historyCapacity,resetHistory);
-        int capacity=grow?Math.max(64,Integer.highestOneBit(Math.max(1,nodes-1))<<1):historyCapacity;
-        NativeBuffer next=grow?NativeBuffer.create(device,capacity*48L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false):history;
-        NativeBuffer previous=history;
-        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
-        try(MemoryStack stack=MemoryStack.stackPush()){
-            barrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
-            long preserved=previous==null||resetHistory?0:previous.size();
-            vkCmdFillBuffer(command,next.vkBuffer(),preserved,next.size()-preserved,0);
-            if(preserved>0){
-                var copy=VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(previous.size());
-                vkCmdCopyBuffer(command,previous.vkBuffer(),next.vkBuffer(),copy);
-            }
-            barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
-            check(vkEndCommandBuffer(command),"initialize handoff history");
-        }catch(RuntimeException|Error failure){if(grow)next.close();throw failure;}
-        encoder.execute(command);history=next;historyCapacity=capacity;resetHistory=false;
-        if(previous!=null&&previous!=next)previous.close();
+    static int nextTableCapacity(int required,int floor){
+        return Math.max(floor,Integer.highestOneBit(Math.max(1,required-1))<<1);
     }
-    /** One visible-last flag per node slot, sized with the history table; growth keeps flags, a history reset clears them. */
-    private void ensureVisibility(int capacity,boolean reset){
-        long bytes=capacity*4L;
-        if(visibility!=null&&visibility.size()>=bytes&&!reset)return;
-        NativeBuffer next=visibility!=null&&visibility.size()>=bytes?visibility
-                :NativeBuffer.create(device,bytes,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);
-        NativeBuffer previous=visibility;
-        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
-        try(MemoryStack stack=MemoryStack.stackPush()){
-            barrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
-            long preserved=previous==null||reset||previous==next?0:previous.size();
-            vkCmdFillBuffer(command,next.vkBuffer(),preserved,next.size()-preserved,0);
-            if(preserved>0)vkCmdCopyBuffer(command,previous.vkBuffer(),next.vkBuffer(),VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(preserved));
-            barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
-            check(vkEndCommandBuffer(command),"initialize visibility flags");
-        }catch(RuntimeException|Error failure){if(next!=previous)next.close();throw failure;}
-        encoder.execute(command);visibility=next;
-        if(previous!=null&&previous!=next)previous.close();
+    /** Ensure handoff history and visibility bit/word buffers together in one GPU transfer submission. */
+    private void ensureHistory(int nodes){
+        boolean growHistory=history==null||historyCapacity<nodes;
+        int capacity=growHistory?nextTableCapacity(nodes,4096):historyCapacity;
+        long visibilityBytes=capacity*4L;
+        boolean growVisibility=visibility==null||visibility.size()<visibilityBytes;
+        if(!growHistory&&!growVisibility&&!resetHistory)return;
+        boolean updateVisibility=growVisibility||resetHistory;
+        boolean updateHistory=growHistory||resetHistory;
+        NativeBuffer previousVisibility=visibility;
+        NativeBuffer previousHistory=history;
+        NativeBuffer nextVisibility=visibility;
+        NativeBuffer nextHistory=history;
+        try {
+            if(growVisibility) nextVisibility=NativeBuffer.create(device,visibilityBytes,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);
+            if(growHistory) nextHistory=NativeBuffer.create(device,capacity*48L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);
+            VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+            try(MemoryStack stack=MemoryStack.stackPush()){
+                barrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+                if(updateVisibility){
+                    long preservedVis=previousVisibility==null||resetHistory||previousVisibility==nextVisibility?0:previousVisibility.size();
+                    vkCmdFillBuffer(command,nextVisibility.vkBuffer(),preservedVis,nextVisibility.size()-preservedVis,0);
+                    if(preservedVis>0){
+                        vkCmdCopyBuffer(command,previousVisibility.vkBuffer(),nextVisibility.vkBuffer(),
+                                VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(preservedVis));
+                    }
+                }
+                if(updateHistory){
+                    long preservedHist=previousHistory==null||resetHistory?0:previousHistory.size();
+                    vkCmdFillBuffer(command,nextHistory.vkBuffer(),preservedHist,nextHistory.size()-preservedHist,0);
+                    if(preservedHist>0){
+                        vkCmdCopyBuffer(command,previousHistory.vkBuffer(),nextHistory.vkBuffer(),
+                                VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(preservedHist));
+                    }
+                }
+                barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
+                check(vkEndCommandBuffer(command),"initialize handoff history and visibility");
+            }
+            encoder.execute(command);
+        }catch(RuntimeException|Error failure){
+            if(nextVisibility!=null&&nextVisibility!=previousVisibility)nextVisibility.close();
+            if(nextHistory!=null&&nextHistory!=previousHistory)nextHistory.close();
+            throw failure;
+        }
+        visibility=nextVisibility;
+        history=nextHistory;
+        historyCapacity=capacity;
+        resetHistory=false;
+        if(previousVisibility!=null&&previousVisibility!=nextVisibility)previousVisibility.close();
+        if(previousHistory!=null&&previousHistory!=nextHistory)previousHistory.close();
     }
     private void ensurePyramid(int w,int h) {
         if(pyramid!=null && width==w && height==h) return;
@@ -1337,13 +1348,13 @@ final class VulkanVisibility implements AutoCloseable {
     private boolean uploadSharedTables(Slot slot) {
         if(pendingTableCopy)flushPendingTableUploadStandalone();
         int nextNodeCap=gpuNodes!=null&&gpuNodeCapacity>=image.nodeSpan?gpuNodeCapacity
-                :Math.max(4096,Integer.highestOneBit(Math.max(1,image.nodeSpan-1))<<1);
+                :nextTableCapacity(image.nodeSpan,4096);
         int nextCandCap=gpuCandidates!=null&&gpuCandidateCapacity>=image.candidateCount?gpuCandidateCapacity
-                :Math.max(4096,Integer.highestOneBit(Math.max(1,image.candidateCount-1))<<1);
+                :nextTableCapacity(image.candidateCount,4096);
         int nextPartCap=gpuParts!=null&&gpuPartCapacity>=image.partSpan?gpuPartCapacity
-                :Math.max(4096,Integer.highestOneBit(Math.max(1,image.partSpan-1))<<1);
+                :nextTableCapacity(image.partSpan,4096);
         int nextRootCap=gpuRoots!=null&&gpuRootCapacity>=image.rootCount?gpuRootCapacity
-                :Math.max(64,Integer.highestOneBit(Math.max(1,image.rootCount-1))<<1);
+                :nextTableCapacity(image.rootCount,64);
         if((long)nextCandCap*32L>128L*1024*1024||(long)nextNodeCap*64L>128L*1024*1024
                 ||(long)nextPartCap*4L>128L*1024*1024||(long)nextRootCap*4L>128L*1024*1024)
             throw new IllegalArgumentException("GPU table exceeds portable storage-buffer range");
@@ -1435,9 +1446,9 @@ final class VulkanVisibility implements AutoCloseable {
         }
         void ensure(int count,int nodeCount,int batches) {
             if(fence!=null) throw new IllegalStateException("Cannot update an in-flight GPU table slot");
-            int nextNodeCap=Math.max(4096,Integer.highestOneBit(Math.max(1,nodeCount-1))<<1);
-            int nextPartCap=Math.max(4096,Integer.highestOneBit(Math.max(1,count-1))<<1);
-            int nextBatchCap=Math.max(16,Integer.highestOneBit(Math.max(1,batches-1))<<1);
+            int nextNodeCap=nextTableCapacity(nodeCount,4096);
+            int nextPartCap=nextTableCapacity(count,4096);
+            int nextBatchCap=nextTableCapacity(batches,16);
             if(nextPartCap*32L>128L*1024*1024 || nextNodeCap*64L>128L*1024*1024)
                 throw new IllegalArgumentException("GPU table exceeds portable storage-buffer range");
             if(stats==null) stats=NativeBuffer.create(device,STAT_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_MAP_READ,true);
@@ -1551,9 +1562,9 @@ final class VulkanVisibility implements AutoCloseable {
             dirtyCandidates.or(changedCandidates);
         }
         void invalidate(){full=true;version=-1;}
-        private static int[] fit(int[] array,int count){
+        private static int[] fit(int[] array,int count,int floor){
             if(array.length>=count)return array;
-            return Arrays.copyOf(array,Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1));
+            return Arrays.copyOf(array,nextTableCapacity(count,floor));
         }
         void update(GpuHierarchy.Persistent data,List<Candidate> draws) {
             nodeSpan=data.nodeSpan();candidateCount=draws.size();partSpan=data.partSpan();rootCount=data.rootCount();
@@ -1561,8 +1572,8 @@ final class VulkanVisibility implements AutoCloseable {
                 dirtyNodes.set(0,nodeSpan); dirtyCandidates.set(0,candidateCount);
                 dirtyParts.set(0,partSpan); dirtyRoots.set(0,rootCount); full=false;
             }
-            nodes=fit(nodes,nodeSpan*NODE_WORDS);candidates=fit(candidates,candidateCount*CANDIDATE_WORDS);
-            candidateNodes=fit(candidateNodes,candidateCount);parts=fit(parts,partSpan);roots=fit(roots,rootCount);
+            nodes=fit(nodes,nodeSpan*NODE_WORDS,4096*NODE_WORDS);candidates=fit(candidates,candidateCount*CANDIDATE_WORDS,4096*CANDIDATE_WORDS);
+            candidateNodes=fit(candidateNodes,candidateCount,4096);parts=fit(parts,partSpan,4096);roots=fit(roots,rootCount,64);
             submitted.resize(nodeSpan);
             for(int i=dirtyNodes.nextSetBit(0);i>=0&&i<nodeSpan;i=dirtyNodes.nextSetBit(i+1)) {
                 data.writeTableNode(i, nodes, i * NODE_WORDS, submitted);

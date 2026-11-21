@@ -41,12 +41,12 @@ import static org.lwjgl.vulkan.VK12.*;
 public final class VulkanIdMesher implements AutoCloseable {
     public static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdMesh"));
     public static final int CHECK_EVERY = Integer.getInteger("farfield.gpuIdMeshCheck", 0);
-    public static final int IN_FLIGHT_LIMIT = Math.max(16, Integer.getInteger("farfield.gpuIdMeshInFlight", 64));
+    public static final int IN_FLIGHT_LIMIT = Math.max(16, Integer.getInteger("farfield.gpuIdMeshInFlight", 128));
 
     public static final boolean COARSE_ENABLED = ENABLED
             && !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdCoarseMesh"));
     public static final int COARSE_CHECK_EVERY = Integer.getInteger("farfield.gpuIdCoarseMeshCheck", CHECK_EVERY);
-    public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 128));
+    public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 192));
 
     static final int BATCH = 16;
     static final int SLOTS = 4;
@@ -288,12 +288,28 @@ public final class VulkanIdMesher implements AutoCloseable {
     private static volatile boolean asyncQueueActive;
     private static volatile String failure = "";
 
+    public static boolean isGpuAvailable() {
+        return ENABLED && active && failure.isEmpty();
+    }
+
+    public static boolean isCoarseGpuAvailable() {
+        return COARSE_ENABLED && active && failure.isEmpty();
+    }
+
+    public static int l0RemainingCapacity() {
+        return isGpuAvailable() ? Math.max(0, IN_FLIGHT_LIMIT - WORK_IN_FLIGHT.get()) : Integer.MAX_VALUE;
+    }
+
+    public static int coarseRemainingCapacity() {
+        return isCoarseGpuAvailable() ? Math.max(0, COARSE_IN_FLIGHT_LIMIT - COARSE_WORK_IN_FLIGHT.get()) : Integer.MAX_VALUE;
+    }
+
     public static boolean accepting() {
-        return ENABLED && active && failure.isEmpty() && WORK_IN_FLIGHT.get() < IN_FLIGHT_LIMIT;
+        return isGpuAvailable() && WORK_IN_FLIGHT.get() < IN_FLIGHT_LIMIT;
     }
 
     public static boolean acceptingCoarse() {
-        return COARSE_ENABLED && active && failure.isEmpty() && COARSE_WORK_IN_FLIGHT.get() < COARSE_IN_FLIGHT_LIMIT;
+        return isCoarseGpuAvailable() && COARSE_WORK_IN_FLIGHT.get() < COARSE_IN_FLIGHT_LIMIT;
     }
 
     public static void submit(Work work) {

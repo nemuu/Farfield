@@ -362,6 +362,7 @@ public final class LodRenderer implements AutoCloseable {
     private final Map<LodNodeKey,Long> invalidatedSources=new HashMap<>();
     private volatile int renderDistanceBlocks = 1024;
     private volatile boolean closed;
+    private boolean sessionActive;
     private long residentGeneration;
     private boolean registered;
     private VulkanVisibility gpuVisibility;
@@ -661,6 +662,11 @@ public final class LodRenderer implements AutoCloseable {
                 || mc.level.getThunderLevel(event.getPartialTick()) > 0.0f || mc.gui.hud.getBossOverlay().shouldCreateWorldFog();
         fog.environmentalEnd = DistanceFog.environmentalEnd(event.getEnvironment() instanceof AtmosphericFogEnvironment,
                 weatherOrBoss, fog.environmentalStart, fog.environmentalEnd, end);
+    }
+
+    public void setSessionActive(boolean active) {
+        RenderSystem.assertOnRenderThread();
+        sessionActive = active;
     }
 
     /** Invalidates old-world snapshots immediately; GPU disposal stays on the render thread. */
@@ -973,6 +979,14 @@ public final class LodRenderer implements AutoCloseable {
         if (!enabled) gpuFramePayloads.clear();
     }
 
+    public int streamingFeedbackSize() {
+        return streamingFeedback.size();
+    }
+
+    public boolean hasStreamingFeedback() {
+        return streamingFeedbackSize() > 0;
+    }
+
     /** GPU feedback plus bounded screen demand beyond the sparse startup metadata index. */
     public List<LodNodeKey> drainStreamingRequests() {
         return drainStreamingRequests(Set.of());
@@ -1217,8 +1231,9 @@ public final class LodRenderer implements AutoCloseable {
         drainEncodedResults();
         if(pagedGeometry!=null)pagedGeometry.poll();
         drainStaleGpuInvalidations();
+        boolean canInitGpu = Minecraft.getInstance().level != null && sessionActive;
         if (VulkanIdMesher.ENABLED && PAGED && PagedGeometryCodec.DIRECT_8B_ENABLED && GeometryInstanceHeader.ENABLED && !closed) {
-            if (!idMesherAttempted) {
+            if (canInitGpu && !idMesherAttempted) {
                 idMesherAttempted = true;
                 idMesher = VulkanIdMesher.create();
             }
@@ -1231,8 +1246,8 @@ public final class LodRenderer implements AutoCloseable {
         if(hotRestoreUploads&&!preparedScene.hasNodes())pumpTransitionUploads();
         else transitionUploads.clear();
         if (!closed) {
-            if (disabledAo == null) disabledAo = VulkanSsao.createDisabledData();
-            if (ssaoEnabled && !ssaoAttempted) {
+            if (canInitGpu && disabledAo == null) disabledAo = VulkanSsao.createDisabledData();
+            if (canInitGpu && ssaoEnabled && !ssaoAttempted) {
                 ssaoAttempted = true;
                 try {
                     ssao = VulkanSsao.create();
@@ -1257,7 +1272,7 @@ public final class LodRenderer implements AutoCloseable {
             }
             if (input.knownDiskKeys().contains(key)) streamingFeedback.add(key);
         }
-        if (gpuCullingEnabled && !gpuVisibilityAttempted && !closed) {
+        if (canInitGpu && gpuCullingEnabled && !gpuVisibilityAttempted && !closed) {
             gpuVisibilityAttempted = true;
             try {
                 gpuVisibility = VulkanVisibility.create();
@@ -3813,7 +3828,7 @@ public final class LodRenderer implements AutoCloseable {
         if (frameStream != null && frameStream.size() >= requiredBytes) {
             return;
         }
-        int capacity = 1024 * 1024;
+        int capacity = 4 * 1024 * 1024;
         while (capacity < requiredBytes) {
             capacity *= 2;
         }
@@ -3830,7 +3845,7 @@ public final class LodRenderer implements AutoCloseable {
 
     private void ensureReadinessStream(int requiredBytes) {
         if (readinessStream != null && readinessStream.size() >= requiredBytes) return;
-        int capacity = 256 * 1024;
+        int capacity = 1024 * 1024;
         while (capacity < requiredBytes) capacity *= 2;
         if (readinessStream != null) {
             readinessStream.close();
