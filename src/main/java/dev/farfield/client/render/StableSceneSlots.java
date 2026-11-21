@@ -21,6 +21,7 @@ final class StableSceneSlots<K,P,B> {
         B key;
         final BitSet used = new BitSet();
         int count;
+        int nextFreeHint;
     }
     private final int bucketCapacity, nodeLimit;
     private final Function<P,B> batchOf;
@@ -32,6 +33,10 @@ final class StableSceneSlots<K,P,B> {
     private SceneList<Part<P>> parts = SceneList.empty();
     private SceneList<Bucket<B>> buckets = SceneList.empty();
     private SceneMap<K,List<Integer>> owners = SceneMap.empty();
+    private SceneList.Editor<K> nodesEd;
+    private SceneList.Editor<Part<P>> partsEd;
+    private SceneList.Editor<Bucket<B>> bucketsEd;
+    private SceneMap.Editor<K,List<Integer>> ownersEd;
     private int liveParts;
 
     StableSceneSlots(int bucketCapacity, int nodeLimit, Function<P,B> batchOf) {
@@ -40,15 +45,43 @@ final class StableSceneSlots<K,P,B> {
         nodeIds.defaultReturnValue(-1);
     }
 
+    void beginBatch() {
+        if (nodesEd != null) throw new IllegalStateException("Scene slot batch already active");
+        nodesEd = nodes.edit();
+        partsEd = parts.edit();
+        bucketsEd = buckets.edit();
+        ownersEd = owners.edit();
+    }
+
+    void endBatch() {
+        if (nodesEd == null) return;
+        nodes = nodesEd.finish();
+        parts = partsEd.finish();
+        buckets = bucketsEd.finish();
+        owners = ownersEd.finish();
+        nodesEd = null;
+        partsEd = null;
+        bucketsEd = null;
+        ownersEd = null;
+    }
+
+    private int nodesSize() { return nodesEd != null ? nodesEd.size() : nodes.size(); }
+    private void setNode(int index, K value) { if (nodesEd != null) nodesEd.set(index, value); else nodes = nodes.with(index, value); }
+    private void setPart(int index, Part<P> value) { if (partsEd != null) partsEd.set(index, value); else parts = parts.with(index, value); }
+    private void setBucket(int index, Bucket<B> value) { if (bucketsEd != null) bucketsEd.set(index, value); else buckets = buckets.with(index, value); }
+    private List<Integer> getOwner(K key) { return ownersEd != null ? ownersEd.get(key) : owners.get(key); }
+    private void putOwner(K key, List<Integer> value) { if (ownersEd != null) ownersEd.put(key, value); else owners = owners.with(key, value); }
+    private void removeOwner(K key) { if (ownersEd != null) ownersEd.remove(key); else owners = owners.without(key); }
+
     boolean replace(K key, List<P> next) {
         if (next.isEmpty()) { remove(key); return true; }
         int node = nodeIds.getInt(key);
         if (node < 0) {
-            if (freeNodes.isEmpty() && nodes.size() >= nodeLimit) return false;
-            node = freeNodes.isEmpty() ? nodes.size() : takeFirst(freeNodes);
-            nodeIds.put(key,node); nodes = nodes.with(node,key);
+            if (freeNodes.isEmpty() && nodesSize() >= nodeLimit) return false;
+            node = freeNodes.isEmpty() ? nodesSize() : takeFirst(freeNodes);
+            nodeIds.put(key,node); setNode(node,key);
         }
-        List<Integer> old = owners.get(key);
+        List<Integer> old = getOwner(key);
         // Keep compatible part slots; a changed shape only touches this owner's records.
         var result = new ArrayList<Integer>(next.size());
         for (int i = 0; i < next.size(); i++) {
@@ -56,19 +89,19 @@ final class StableSceneSlots<K,P,B> {
             int slot = old != null && i < old.size() ? old.get(i) : -1;
             if (slot >= 0 && !batch.equals(allocations.get(slot / bucketCapacity).key)) { release(slot); slot = -1; }
             if (slot < 0) slot = allocate(batch);
-            parts = parts.with(slot,new Part<>(node,part)); result.add(slot);
+            setPart(slot,new Part<>(node,part)); result.add(slot);
         }
         if (old != null) for (int i = next.size(); i < old.size(); i++) release(old.get(i));
-        owners = owners.with(key,List.copyOf(result));
+        putOwner(key,List.copyOf(result));
         return true;
     }
 
     void remove(K key) {
         int node = nodeIds.removeInt(key);
         if (node < 0) return;
-        List<Integer> old = owners.get(key);
+        List<Integer> old = getOwner(key);
         if (old != null) for (int slot : old) release(slot);
-        owners = owners.without(key); nodes = nodes.with(node,null); freeNodes.add(node);
+        removeOwner(key); setNode(node,null); freeNodes.add(node);
     }
 
     private int allocate(B key) {
@@ -82,10 +115,11 @@ final class StableSceneSlots<K,P,B> {
             allocation.key = key; choices.add(bucket);
         } else bucket = choices.firstInt();
         Allocation<B> allocation = allocations.get(bucket);
-        int local = allocation.used.nextClearBit(0);
-        allocation.used.set(local); allocation.count++; liveParts++;
+        int local = allocation.used.nextClearBit(allocation.nextFreeHint);
+        allocation.used.set(local); allocation.nextFreeHint = local + 1;
+        allocation.count++; liveParts++;
         if (allocation.count == bucketCapacity) choices.remove(bucket);
-        buckets = buckets.with(bucket,new Bucket<>(key,allocation.count));
+        setBucket(bucket,new Bucket<>(key,allocation.count));
         return Math.addExact(Math.multiplyExact(bucket,bucketCapacity),local);
     }
 
@@ -93,14 +127,16 @@ final class StableSceneSlots<K,P,B> {
         int bucket = slot / bucketCapacity, local = slot % bucketCapacity;
         Allocation<B> allocation = allocations.get(bucket);
         if (!allocation.used.get(local)) throw new IllegalStateException("Scene slot already free");
-        allocation.used.clear(local); allocation.count--; liveParts--;
-        parts = parts.with(slot,null);
+        allocation.used.clear(local); if (local < allocation.nextFreeHint) allocation.nextFreeHint = local;
+        allocation.count--; liveParts--;
+        setPart(slot,null);
         IntAVLTreeSet choices = available.computeIfAbsent(allocation.key, unused -> new IntAVLTreeSet());
         if (allocation.count == 0) {
             choices.remove(bucket); if (choices.isEmpty()) available.remove(allocation.key);
-            allocation.key = null; freeBuckets.add(bucket); buckets = buckets.with(bucket,null);
+            allocation.key = null; allocation.nextFreeHint = 0;
+            freeBuckets.add(bucket); setBucket(bucket,null);
         } else {
-            choices.add(bucket); buckets = buckets.with(bucket,new Bucket<>(allocation.key,allocation.count));
+            choices.add(bucket); setBucket(bucket,new Bucket<>(allocation.key,allocation.count));
         }
     }
 

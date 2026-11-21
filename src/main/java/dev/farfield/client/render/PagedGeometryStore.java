@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import net.minecraft.client.renderer.MappableRingBuffer;
+import org.lwjgl.system.MemoryUtil;
 
 /** Four bound slabs per bank, immutable per-frame page tables and fence-delayed range recycling. */
 final class PagedGeometryStore implements AutoCloseable {
@@ -21,7 +21,7 @@ final class PagedGeometryStore implements AutoCloseable {
         final GeometryPageTable table;
         final GpuBuffer[] slabs=new GpuBuffer[SLABS];
         final Map<GpuBuffer,SceneList<GeometryPageTable.Page>> uploaded=new IdentityHashMap<>();
-        MappableRingBuffer mappings;
+        PersistentRingBuffer mappings;
         boolean used;
         boolean draining;
         final int capacity;
@@ -40,17 +40,31 @@ final class PagedGeometryStore implements AutoCloseable {
             SceneList<GeometryPageTable.Page> now=table.pages();int bytes=Math.max(16,now.size()*16);
             if(mappings==null||mappings.size()<bytes){
                 if(mappings!=null){mappings.close();mappings=null;}int capacity=4096;while(capacity<bytes)capacity*=2;
-                mappings=new MappableRingBuffer(()->"FarField geometry page mapping",GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_MAP_WRITE,capacity);uploaded.clear();
+                mappings=new PersistentRingBuffer(()->"FarField geometry page mapping",GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_MAP_WRITE,capacity);uploaded.clear();
             }
             GpuBuffer current=mappings.currentBuffer();var before=uploaded.get(current);
             if(before==now){used=true;return;}
-            try(var mapped=current.slice(0,bytes).map(false,true)){
+            SceneList<GeometryPageTable.Page> prevList=before==null?SceneList.empty():before;
+            int pagesPerSlab=slabBytes/GeometryPageTable.PAGE_BYTES;
+            if(current instanceof VulkanVisibility.NativeBuffer nb&&nb.mappedAddress()!=0L){
+                long addr=nb.mappedAddress();
+                if(before==null){MemoryUtil.memSet(addr,0,bytes);mappingWrittenBytes+=bytes;}
+                now.changesFrom(prevList,index->{var page=now.get(index);long at=addr+(long)index*16L;
+                    mappingWrittenBytes+=16;
+                    if(page==null){MemoryUtil.memPutLong(at,0L);MemoryUtil.memPutLong(at+8L,0L);return;}
+                    int phys=page.physical();
+                    MemoryUtil.memPutInt(at,phys/pagesPerSlab);
+                    MemoryUtil.memPutInt(at+4L,(phys%pagesPerSlab)*GeometryPageTable.PAGE_BYTES/4);
+                    MemoryUtil.memPutInt(at+8L,page.generation());
+                    MemoryUtil.memPutInt(at+12L,1);
+                });
+            } else try(var mapped=current.slice(0,bytes).map(false,true)){
                 ByteBuffer out=mapped.data().order(ByteOrder.nativeOrder());
                 if(before==null){for(int i=0;i<bytes;i+=4)out.putInt(i,0);mappingWrittenBytes+=bytes;}
-                now.changesFrom(before==null?SceneList.empty():before,index->{var page=now.get(index);int at=index*16;
+                now.changesFrom(prevList,index->{var page=now.get(index);int at=index*16;
                     mappingWrittenBytes+=16;
-                    out.putInt(at,page==null?0:page.physical()/(slabBytes/GeometryPageTable.PAGE_BYTES));
-                    out.putInt(at+4,page==null?0:(page.physical()%(slabBytes/GeometryPageTable.PAGE_BYTES))*GeometryPageTable.PAGE_BYTES/4);
+                    out.putInt(at,page==null?0:page.physical()/pagesPerSlab);
+                    out.putInt(at+4,page==null?0:(page.physical()%pagesPerSlab)*GeometryPageTable.PAGE_BYTES/4);
                     out.putInt(at+8,page==null?0:page.generation());out.putInt(at+12,page==null?0:1);
                 });
             }

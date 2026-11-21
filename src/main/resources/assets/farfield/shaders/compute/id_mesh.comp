@@ -276,7 +276,7 @@ void resolveSolidSurface(uint inBase, uint cell, uint x, uint y, uint z, uint f,
     uint emit = (m1 >> 14u) & 15u;
     uint raw = fullBlock ? lightOf(nb, unknownLight) : (cell & 255u);
     uint faceLight = (raw & 240u) | max(emit, raw & 15u);
-    bool df = (layer == 0u) && (mat == 0u || stateSolidDiscardFree(id, f));
+    bool df = (layer == 0u && mat == 0u) || (layer != 2u && stateSolidDiscardFree(id, f));
     bool decor = !df && (layer == 1u) && stateSolidMicroDecor(id);
     outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u) | (decor ? (1u << 27u) : 0u);
     outRawColor = mat == 0u ? (0xff000000u | unshaded) : tn;

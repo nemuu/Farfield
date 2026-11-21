@@ -66,6 +66,10 @@ public final class SubtreeCoverage {
     }
 
     public void setPacked(long cur, boolean present) {
+        setPacked(cur, present, null);
+    }
+
+    public void setPacked(long cur, boolean present, java.util.function.LongConsumer onParentMaskChanged) {
         int level = LodNodeKey.unpackLevel(cur);
         if (level > maxLevel) throw new IllegalArgumentException("Coverage level exceeds tree");
         boolean before = coversPacked(cur);
@@ -77,15 +81,19 @@ public final class SubtreeCoverage {
             if (ownerOnlyL0 && level == 0 && oct != 0) return;
             long parent = LodNodeKey.parentPacked(cur);
             if (parent != LodNodeKey.UNPACKED) {
-                propagatePackedAncestors(parent, (ownerOnlyL0 && level == 0) ? 0xFF : (1 << oct), after);
+                propagatePackedAncestors(parent, (ownerOnlyL0 && level == 0) ? 0xFF : (1 << oct), after, onParentMaskChanged);
             }
         }
     }
 
     public void set(LodNodeKey key, boolean present) {
+        set(key, present, null);
+    }
+
+    public void set(LodNodeKey key, boolean present, java.util.function.Consumer<LodNodeKey> onParentChanged) {
         long packed = key.packed();
         if (packed != LodNodeKey.UNPACKED) {
-            setPacked(packed, present);
+            setPacked(packed, present, onParentChanged == null ? null : pk -> onParentChanged.accept(LodNodeKey.unpack(pk)));
             return;
         }
         if (key.level() > maxLevel) throw new IllegalArgumentException("Coverage level exceeds tree");
@@ -105,21 +113,25 @@ public final class SubtreeCoverage {
             int bit = (ownerOnlyL0 && cur.level() == 0) ? 0xFF : (1 << oct);
             long parentPacked = parent.packed();
             if (parentPacked != LodNodeKey.UNPACKED) {
-                propagatePackedAncestors(parentPacked, bit, after);
+                propagatePackedAncestors(parentPacked, bit, after,
+                        onParentChanged == null ? null : pk -> onParentChanged.accept(LodNodeKey.unpack(pk)));
                 return;
             }
             before = covers(parent);
             if (overflowMasks == null) overflowMasks = new Object2ByteOpenHashMap<>(4);
             int mask = overflowMasks.getByte(parent) & 255;
-            mask = after ? (mask | bit) : (mask & ~bit);
-            if (mask == 0) overflowMasks.removeByte(parent);
-            else overflowMasks.put(parent, (byte) mask);
+            int nextMask = after ? (mask | bit) : (mask & ~bit);
+            if (nextMask == mask) return;
+            if (nextMask == 0) overflowMasks.removeByte(parent);
+            else overflowMasks.put(parent, (byte) nextMask);
+            if (onParentChanged != null) onParentChanged.accept(parent);
             cur = parent;
             after = covers(cur);
         }
     }
 
-    private void propagatePackedAncestors(long curParent, int childBit, boolean childCovered) {
+    private void propagatePackedAncestors(long curParent, int childBit, boolean childCovered,
+                                          java.util.function.LongConsumer onParentMaskChanged) {
         int level = LodNodeKey.unpackLevel(curParent);
         while (true) {
             boolean before = coversPacked(curParent);
@@ -128,6 +140,7 @@ public final class SubtreeCoverage {
             if (nextMask == mask) return;
             if (nextMask == 0) masksPacked.remove(curParent);
             else masksPacked.put(curParent, (byte) nextMask);
+            if (onParentMaskChanged != null) onParentMaskChanged.accept(curParent);
             boolean after = coversPacked(curParent);
             if (before == after || level >= maxLevel) return;
             childBit = 1 << LodNodeKey.childOctantPacked(curParent);

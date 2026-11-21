@@ -1,6 +1,9 @@
 package dev.farfield.lod.selection;
 
+import dev.farfield.client.render.PersistentKeySet;
 import dev.farfield.lod.hierarchy.LodNodeKey;
+import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.util.*;
 
 /** Bounded recent GPU use. This is a residency hint, never a proof of coverage or invisibility. */
@@ -10,7 +13,8 @@ public final class RecentDraws {
     private final it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap<LodNodeKey> times;
     private final int maxLevel,limit;
     private final long keepMillis;
-    private final Set<LodNodeKey> changed=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
+    private final ObjectLinkedOpenHashSet<LodNodeKey> changed=new ObjectLinkedOpenHashSet<>();
+    private PersistentKeySet.Mutable snapshotSet=new PersistentKeySet.Mutable();
     private Object lifetime=new Object();
     private long version;
     private Snapshot snapshot=new Snapshot(lifetime,0,-1,Set.of(),Set.of());
@@ -42,7 +46,7 @@ public final class RecentDraws {
         for(var key:keys)for(var current=key;;current=current.parent()){
             if(current.level()>maxLevel)throw new IllegalArgumentException("Level exceeds history tree");
             long previous=times.putAndMoveToLast(current,now);
-            if(previous==ABSENT)changed(current);
+            if(previous==ABSENT){changed(current);snapshotSet.add(current);}
             if(times.size()>limit)changed(pollFirst());
             // Siblings share ancestors. This timestamp already refreshed the
             // rest of this path; it need not repeat up to seven map writes.
@@ -58,16 +62,18 @@ public final class RecentDraws {
         while(!times.isEmpty()&&now-times.getLong(times.firstKey())>=keep)
             changed(pollFirst());
         if(!changed.isEmpty()){
-            // Bulk copies allocate one hash table rather than a path of trie
-            // nodes for every newly restored mesh in a large startup batch.
-            var keys=Collections.unmodifiableSet(new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>(times.keySet()));
-            var delta=Collections.unmodifiableSet(new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>(changed));
-            snapshot=new Snapshot(lifetime,++version,version-1,keys,delta);changed.clear();
+            // O(1) structural-sharing epoch bump avoids copying up to 65K entries per 250ms sample.
+            var keys=snapshotSet.snapshot();
+            int prevChanged=changed.size();
+            var delta=Collections.unmodifiableSet(new ObjectOpenHashSet<>(changed));
+            snapshot=new Snapshot(lifetime,++version,version-1,keys,delta);
+            changed.clear();
+            if(prevChanged>2048)changed.trim(256);
         }
         return snapshot;
     }
-    private LodNodeKey pollFirst(){LodNodeKey eldest=times.firstKey();times.removeFirstLong();return eldest;}
-    public void clear(){times.clear();changed.clear();lifetime=new Object();version=0;snapshot=new Snapshot(lifetime,0,-1,Set.of(),Set.of());}
+    private LodNodeKey pollFirst(){LodNodeKey eldest=times.firstKey();times.removeFirstLong();snapshotSet.remove(eldest);return eldest;}
+    public void clear(){times.clear();changed.clear();changed.trim(256);snapshotSet=new PersistentKeySet.Mutable();lifetime=new Object();version=0;snapshot=new Snapshot(lifetime,0,-1,Set.of(),Set.of());}
     public static double priority(ScreenSpaceView view,LodNodeKey key,Set<LodNodeKey> recent){
         return priority(view,key,0,recent);
     }

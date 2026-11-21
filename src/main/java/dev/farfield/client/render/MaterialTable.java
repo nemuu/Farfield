@@ -145,17 +145,22 @@ final class MaterialTable implements AutoCloseable {
         return flags;
     }
 
+    static boolean isDiscardFreeSolidFace(int layer, int bakeId, ProjectedModel.Face proj, int bakeFlags) {
+        if (layer == 2) return false;
+        if (bakeId == 0) return layer == 0;
+        if (proj == null || proj.empty() || proj.geometryOnly() || proj.bounds() != FULL_BOUNDS_VALUE) return false;
+        return (bakeFlags & ALPHA_ONE) != 0;
+    }
+
     /** True if a resolved solid face can never discard a fragment (opaque full-square or plain/untinted block texture). */
     boolean isDiscardFreeSolid(int id) {
         int index = id & ID_MASK;
         if (index == 0) return true;
         var mat = entries.get(index);
-        if (mat == null || mat.layer() != 0) return false;
+        if (mat == null) return false;
         int bakeId = faceBakes.get(index);
-        if (bakeId == 0) return true;
-        var proj = mat.projection();
-        if (proj == null || proj.empty() || proj.geometryOnly() || proj.bounds() != FULL_BOUNDS_VALUE) return false;
-        return (bakedFlags.getInt(bakeId - 1) & ALPHA_ONE) != 0;
+        int bakeFlags = bakeId == 0 ? 0 : bakedFlags.getInt(bakeId - 1);
+        return isDiscardFreeSolidFace(mat.layer(), bakeId, mat.projection(), bakeFlags);
     }
 
     private void initialize() {

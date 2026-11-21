@@ -96,7 +96,7 @@ void appendUniformQueue(uint level,uint id) {
     }
 #endif
 }
-void appendSelectedQueue(uint id) { appendUniformQueue((p.options.x>>8u)-1u,id); }
+void appendSelectedQueue(uint id) { appendUniformQueue(((p.options.x>>8u)&255u)-1u,id); }
 void appendChildQueue(uint id) { appendUniformQueue(uint(p.camera.w)+1u,id); }
 void request(uint id) {
     bool eligible=id!=0xffffffffu && (nodes[id].data.z&3u)==2u;
@@ -222,13 +222,39 @@ bool visible(Node n,out float screenArea) {
     }
     // Match ScreenSpaceView for every node, regardless of cached reduction loss.
     // Normalized projected node area is compared with pixels^2 / viewport area.
-    if(lv>0 && p.options.y==0u)
-        screenArea=(faceArea(corners[0],corners[1],corners[3],corners[2])
-                   +faceArea(corners[4],corners[5],corners[7],corners[6])
-                   +faceArea(corners[0],corners[1],corners[5],corners[4])
-                   +faceArea(corners[2],corners[3],corners[7],corners[6])
-                   +faceArea(corners[0],corners[2],corners[6],corners[4])
-                   +faceArea(corners[1],corners[3],corners[7],corners[5]))*.5;
+    if(lv>0 && p.options.y==0u) {
+        if(tightEnabled && (p.options.x&65536u)==0u && nodeHasTightBounds(n)) {
+            vec3 tMin,tMax;
+            unpackTightBounds(n,base,groupSpan,tMin,tMax);
+            vec3 bMax=base+vec3(groupSpan);
+            vec3 tCenter=(tMin+tMax)*0.5;
+            vec3 tSpan=max(tMax-tMin,vec3(groupSpan*0.25));
+            tMin=clamp(tCenter-tSpan*0.5,base,bMax-tSpan);
+            tMax=tMin+tSpan;
+            vec3 relMin=(tMin-base)/groupSpan;
+            vec3 relExt=tSpan/groupSpan;
+            vec4 tc0=c0+dx*relMin.x+dy*relMin.y+dz*relMin.z;
+            vec4 tdx=dx*relExt.x,tdy=dy*relExt.y,tdz=dz*relExt.z;
+            vec4 tc1=tc0+tdx,tc2=tc0+tdy,tc3=tc1+tdy;
+            vec4 tc4=tc0+tdz,tc5=tc4+tdx,tc6=tc4+tdy,tc7=tc5+tdy;
+            vec4 tClips[8]=vec4[8](tc0,tc1,tc2,tc3,tc4,tc5,tc6,tc7);
+            vec2 tc[8];
+            for(uint i=0u;i<8u;i++) tc[i]=(tClips[i].xy/max(tClips[i].w,0.0001))*0.5+0.5;
+            screenArea=(faceArea(tc[0],tc[1],tc[3],tc[2])
+                       +faceArea(tc[4],tc[5],tc[7],tc[6])
+                       +faceArea(tc[0],tc[1],tc[5],tc[4])
+                       +faceArea(tc[2],tc[3],tc[7],tc[6])
+                       +faceArea(tc[0],tc[2],tc[6],tc[4])
+                       +faceArea(tc[1],tc[3],tc[7],tc[5]))*.5;
+        } else {
+            screenArea=(faceArea(corners[0],corners[1],corners[3],corners[2])
+                       +faceArea(corners[4],corners[5],corners[7],corners[6])
+                       +faceArea(corners[0],corners[1],corners[5],corners[4])
+                       +faceArea(corners[2],corners[3],corners[7],corners[6])
+                       +faceArea(corners[0],corners[2],corners[6],corners[4])
+                       +faceArea(corners[1],corners[3],corners[7],corners[5]))*.5;
+        }
+    }
     return true;
 }
 void emit(uint id,Node node,uint blend) {
@@ -261,13 +287,15 @@ void emit(uint id,Node node,uint blend) {
             ?min(uint((dist/max(p.pixelPolicy.z,1.0))*(1.0/64.0)),27u)
             :min(28u+uint(lv-1),31u);
     bool nodeDiscardFree=p.range.w>=0.0
-            &&(node.data.z&16u)==0u
+            &&((node.data.z&16u)==0u||(blend&WHOLE)!=0u)
             &&(blend&ACTIVE)==0u;
     if(nodeDiscardFree) {
-        vec3 fullMax=relative+vec3(size);
-        vec2 nearH=max(max(relative.xz,-fullMax.xz),vec2(0.0));
-        if(dot(nearH,nearH)<=p.range.w*p.range.w) nodeDiscardFree=false;
-        vec3 farP=max(abs(relative),abs(fullMax));
+        vec3 bMin=lv==0?tMin:relative;
+        vec3 bMax=lv==0?tMax:relative+vec3(size);
+        vec2 nearH=max(max(bMin.xz,-bMax.xz),vec2(0.0));
+        float nearY=max(max(bMin.y,-bMax.y),0.0);
+        if(dot(nearH,nearH)<=p.range.w*p.range.w && nearY<=p.range.w) nodeDiscardFree=false;
+        vec3 farP=max(abs(bMin),abs(bMax));
         float safeVis=max(p.range.x-2.0,0.0);
         if(dot(farP.xz,farP.xz)>=safeVis*safeVis || farP.y>=safeVis) nodeDiscardFree=false;
     }
@@ -296,7 +324,7 @@ void emit(uint id,Node node,uint blend) {
         bool partSolid=nodeDiscardFree&&(c.batch.x&0x80000000u)!=0u;
         // The late stage counts into its own block; its dispatch binds the late command buffer at binding 5.
         uint late=p.options.y==2u?uint(p.range.z):0u;
-        uint local=atomicAdd(control[(p.options.x>>8u)*4u+late+batchIdx],1u);
+        uint local=atomicAdd(control[((p.options.x>>8u)&255u)*4u+late+batchIdx],1u);
         // Each part is emitted at most once per stage; batch capacity is exact.
         if(local<c.batch.z) {
             commands[c.batch.y+local]=draw;

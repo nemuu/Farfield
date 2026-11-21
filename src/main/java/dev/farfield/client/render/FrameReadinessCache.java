@@ -25,11 +25,11 @@ final class FrameReadinessCache {
 
     private long lastKey;
     private int[] lastPage;
-    private final long[] l1Keys = new long[2048];
-    private final int[][] l1Pages = new int[2048][];
+    private final long[] l1Keys = new long[8192];
+    private final int[][] l1Pages = new int[8192][];
 
     private static int l1Slot(long key) {
-        return (int) ((key * 0x9E3779B97F4A7C15L) >>> 53);
+        return (int) ((key * 0x9E3779B97F4A7C15L) >>> 51);
     }
 
     void clear() {
@@ -40,15 +40,26 @@ final class FrameReadinessCache {
 
     void invalidateColumns(Set<Long> columns) {
         for (long column : columns) {
-            int cx = (int) (column >> 32), cz = (int) column;
-            for (int page = 0; page < columnPages; page++) {
-                long k = key(cx, cz, page);
-                pages.remove(k);
-                int slot = l1Slot(k);
-                if (l1Pages[slot] != null && l1Keys[slot] == k) l1Pages[slot] = null;
-            }
+            invalidateColumn(column);
         }
         lastPage = null;
+    }
+
+    void invalidateColumns(long[] columns) {
+        for (int i = 0; i < columns.length; i++) {
+            invalidateColumn(columns[i]);
+        }
+        lastPage = null;
+    }
+
+    private void invalidateColumn(long column) {
+        int cx = (int) (column >> 32), cz = (int) column;
+        for (int page = 0; page < columnPages; page++) {
+            long k = key(cx, cz, page);
+            pages.remove(k);
+            int slot = l1Slot(k);
+            if (l1Pages[slot] != null && l1Keys[slot] == k) l1Pages[slot] = null;
+        }
     }
 
     /** Chunk coordinates keep 28 bits, past the world border; page 0 is the one starting below the world. */

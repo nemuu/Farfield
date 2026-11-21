@@ -130,6 +130,7 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     static final class ResultHeader {
         boolean exposed;
+        boolean r0DiscardFree;
         int opaqueCount, opaqueTintCount, of0, of1, of2;
         int rectCount, rf0, rf1, rf2;
         int decorCount, df0, df1, df2;
@@ -156,6 +157,7 @@ public final class VulkanIdMesher implements AutoCloseable {
 
         void unpack(int[] h, int base) {
             exposed = false;
+            r0DiscardFree = true;
             unpackCommon(h, base);
             int bMin = h[base + 11], bMax = h[base + 12];
             minX = bMin & 255;
@@ -179,6 +181,7 @@ public final class VulkanIdMesher implements AutoCloseable {
 
         void unpackCoarse(int[] h, int base) {
             exposed = (h[base] & 0x10000) != 0;
+            r0DiscardFree = (h[base] & 0x20000) != 0;
             unpackCommon(h, base);
             decorCount = 0;
             df0 = 0;
@@ -1500,7 +1503,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     private static int discardFreeMask(MaterialTable materials, int faceLayers, int[] mats) {
         int mask = 0;
         for (int f = 0; f < 6; f++) {
-            if (((faceLayers >>> (f * 2)) & 3) == 0 && materials.isDiscardFreeSolid(mats[f])) {
+            if (((faceLayers >>> (f * 2)) & 3) != 2 && materials.isDiscardFreeSolid(mats[f])) {
                 mask |= 1 << f;
             }
         }

@@ -91,6 +91,14 @@ final class SubmittedNodes {
         return overflowKeys == null ? null : overflowKeys[index];
     }
 
+    long keyPacked(int index) {
+        return index < 0 || index >= size ? LodNodeKey.UNPACKED : packedKeys[index];
+    }
+
+    LodNodeKey overflowKey(int index) {
+        return index < 0 || index >= size || overflowKeys == null ? null : overflowKeys[index];
+    }
+
     SourceTimeline.Receipt receipt(int index) {
         return index >= 0 && index < size ? receipts[index] : null;
     }

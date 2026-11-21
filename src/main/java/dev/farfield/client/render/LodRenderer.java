@@ -26,9 +26,12 @@ import dev.farfield.lod.QuadMesh;
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.security.MessageDigest;
@@ -119,6 +122,8 @@ public final class LodRenderer implements AutoCloseable {
             .addAttribute("FaceCounts", GpuFormat.RGB32_UINT).build();
     static final int TRANSITION_BYTES = 16;
     private static final boolean LEGACY_INLINE_SSAO = Boolean.getBoolean("farfield.legacyInlineSsao");
+    private static final boolean SOLID_COMPACT_IO = !Boolean.getBoolean("farfield.disableSolidCompactIo");
+    private static final boolean COARSE_EARLY_Z_SOLID = !Boolean.getBoolean("farfield.disableCoarseEarlyZSolid");
     private static final BindGroupLayout AO_LAYOUT = BindGroupLayout.builder()
             .withUniform("LodAo", UniformType.TEXEL_BUFFER, GpuFormat.RGBA32_UINT).build();
     private static final BindGroupLayout SSAO_COMPOSITE_LAYOUT = BindGroupLayout.builder()
@@ -219,6 +224,8 @@ public final class LodRenderer implements AutoCloseable {
         if(indexed)builder.withShaderDefine("LOD_INDEXED_QUADS");
         if(noSsao)builder.withShaderDefine("LOD_NO_SSAO");
         if(earlyZSolid)builder.withShaderDefine("LOD_EARLY_Z_SOLID");
+        if(earlyZSolid && mode == GeometryMode.COMPACT && SOLID_COMPACT_IO)
+            builder.withShaderDefine("LOD_SOLID_COMPACT_IO");
         if (pass != SurfacePass.OPAQUE && pass != SurfacePass.PRE_DEPTH
                 && pass != SurfacePass.OPAQUE_HDR && pass != SurfacePass.PRE_DEPTH_HDR) builder.withShaderDefine("LOD_TRANSLUCENT");
         if (pass == SurfacePass.OPAQUE || pass == SurfacePass.OPAQUE_HDR) builder.withColorTargetState(
@@ -329,10 +336,11 @@ public final class LodRenderer implements AutoCloseable {
     private Map<LodNodeKey, Set<LodNodeKey>> emptyOverflowRootKeys;
     private final Set<LodNodeKey> emptyOrphanCandidates = new HashSet<>();
     private SceneSet<LodNodeKey> gpuUnderlayKeys = SceneSet.empty();
+    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet gpuUnderlayPacked = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(256);
     private SceneSet<LodNodeKey> maskedUnderlayKeys=SceneSet.empty();
     private final DescendantMasks descendantMasks=new DescendantMasks();
-    private final DescendantMasks.Changes descendantMaskChanges=new DescendantMasks.Changes();
-    private final Map<LodNodeKey,Integer> activeAncestorReferences = new HashMap<>();
+    private final it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<LodNodeKey> activeAncestorReferences = new it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<>();
+    { activeAncestorReferences.defaultReturnValue(0); }
     private final Map<LodNodeKey,Integer> residentRootReferences = new HashMap<>();
     private boolean allReadinessDirty;
     private final List<GeometryArena> arenas = new ArrayList<>();
@@ -419,9 +427,10 @@ public final class LodRenderer implements AutoCloseable {
     private List<LayoutBatch> gpuLayout = List.of();
     private List<Batch> gpuBatches = List.of();
     private List<VulkanVisibility.Candidate> gpuCandidates = List.of();
-    private final Map<LodNodeKey, Integer> gpuNodeIndices = new HashMap<>();
-    private final Set<LodNodeKey> dirtyGeometry = new HashSet<>();
-    private final IntOpenHashSet dirtyFrameNodes = new IntOpenHashSet();
+    private final it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<LodNodeKey> gpuNodeIndices = new it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<>();
+    { gpuNodeIndices.defaultReturnValue(-1); }
+    private final ObjectLinkedOpenHashSet<LodNodeKey> dirtyGeometry = new ObjectLinkedOpenHashSet<>(256);
+    private final IntLinkedOpenHashSet dirtyFrameNodes = new IntLinkedOpenHashSet(256);
     private StableSceneSlots<LodNodeKey,MeshPart,BatchKey> stableSlots;
     private SceneList<StableSceneSlots.Part<MeshPart>> previousSceneParts = SceneList.empty();
     private SceneList<StableSceneSlots.Bucket<BatchKey>> previousSceneBuckets = SceneList.empty();
@@ -434,8 +443,8 @@ public final class LodRenderer implements AutoCloseable {
     private final Int2IntOpenHashMap nodeMaskCapacity = new Int2IntOpenHashMap();
     { nodeMaskCapacity.defaultReturnValue(0); }
     private int maskSpan = READINESS_HEADER_TEXELS;
-    private final IntOpenHashSet nearMaskNodes = new IntOpenHashSet();
-    private final IntOpenHashSet nextNearMaskNodes = new IntOpenHashSet();
+    private final IntLinkedOpenHashSet nearMaskNodes = new IntLinkedOpenHashSet(1024);
+    private final IntLinkedOpenHashSet nextNearMaskNodes = new IntLinkedOpenHashSet(1024);
     private long gpuLayoutBuilds, gpuLayoutPatches, gpuPatchedNodes, gpuTemplateBuilds, gpuTemplatePatches;
     private long gpuInstanceRevision;
     private int gpuPartCount;
@@ -453,8 +462,8 @@ public final class LodRenderer implements AutoCloseable {
     private long transitionUploadNanos;
     private final Set<LodNodeKey> debugEvicted = new HashSet<>();
     private final BoundedRequestQueue<LodNodeKey> streamingFeedback = new BoundedRequestQueue<>(16384, key -> key.level() > 0);
-    private MappableRingBuffer frameStream;
-    private MappableRingBuffer readinessStream;
+    private PersistentRingBuffer frameStream;
+    private PersistentRingBuffer readinessStream;
     private final IdentityHashMap<GpuBuffer, GpuFramePayload> gpuFramePayloads = new IdentityHashMap<>();
     private final IdentityHashMap<GpuBuffer, ShadowPlan> shadowPlans = new IdentityHashMap<>();
     private TranslucencyPlan translucentPlan;
@@ -482,7 +491,8 @@ public final class LodRenderer implements AutoCloseable {
     private final GeometryAddressIndex geometryAddressIndex=new GeometryAddressIndex();
     private SceneList<LayoutPart> indexedAddressParts=SceneList.empty();
     private long frameAddressPatches,frameInstanceWrites,framePayloadFullWrites,framePayloadImageCopies;
-    private static final boolean PAYLOAD_IMAGE=!Boolean.getBoolean("farfield.disablePayloadImage");
+    private static final boolean LEGACY_PAYLOAD_IMAGE=Boolean.getBoolean("farfield.legacyPayloadImage");
+    private static final boolean PAYLOAD_IMAGE=LEGACY_PAYLOAD_IMAGE&&!Boolean.getBoolean("farfield.disablePayloadImage");
     private long payloadImage,maskImage,payloadImageBytes,maskImageBytes;
     private GpuFramePayload payloadImageState;
     private ByteBuffer uploadScratch;
@@ -501,12 +511,43 @@ public final class LodRenderer implements AutoCloseable {
     private SodiumBridge.ReadinessSnapshot cachedSodiumReadiness;
     private FrameReadinessCache cachedReadinessPages;
     private FrameReadinessCache clippedReadinessPages;
+    private static final boolean INCREMENTAL_READINESS_PATCH = !Boolean.getBoolean("farfield.disableIncrementalReadinessPatch");
+    private static final class RawReadiness {
+        static final RawReadiness EMPTY = new RawReadiness(DescendantMasks.EMPTY_MASKS, 0);
+        final int[] masks;
+        int nonZeroCols;
+        RawReadiness(int[] masks, int nonZeroCols) { this.masks = masks; this.nonZeroCols = nonZeroCols; }
+    }
+    private static void clearIntSet(IntLinkedOpenHashSet set, int baseCap) {
+        int prev = set.size();
+        if (prev == 0) return;
+        if (prev <= 32) { while (!set.isEmpty()) set.removeFirstInt(); return; }
+        set.clear();
+        if (prev > baseCap * 4) set.trim(baseCap);
+    }
+    private static <T> void clearObjSet(ObjectLinkedOpenHashSet<T> set, int baseCap) {
+        int prev = set.size();
+        if (prev == 0) return;
+        if (prev <= 32) { while (!set.isEmpty()) set.removeFirst(); return; }
+        set.clear();
+        if (prev > baseCap * 4) set.trim(baseCap);
+    }
     private final IdentityHashMap<RenderTile, int[]> tileReadinessMasks = new IdentityHashMap<>();
-    private final IdentityHashMap<RenderTile, int[]> rawTileReadinessMasks = new IdentityHashMap<>();
+    private final IdentityHashMap<RenderTile, RawReadiness> rawTileReadinessMasks = new IdentityHashMap<>();
+    private final ReadinessTexelPatchLog readinessPatchLog = new ReadinessTexelPatchLog();
+    private final int[] readinessScratch4 = new int[4];
     private long rawReadinessEpoch;
     private long tileReadinessHits, tileReadinessMisses;
+    private long readinessColumnPatches, readinessColumnSkips, texelPatchesApplied;
     /** Diagnostic: where prepares over 10 ms spent their time (phase totals and maxima). */
     private final SlowFrameProfile slowPrepare=new SlowFrameProfile(10_000_000L);
+    private static final String[] TEMPLATE_BREAKDOWN_NAMES={"readiness","build","paged","materials","stream"};
+    private final long[] templateBreakdownNanos=new long[TEMPLATE_BREAKDOWN_NAMES.length];
+    private final long[] templateBreakdownMaxNanos=new long[TEMPLATE_BREAKDOWN_NAMES.length];
+    private void recordTemplateBreakdown(int idx,long elapsed){
+        templateBreakdownNanos[idx]+=elapsed;
+        if(elapsed>templateBreakdownMaxNanos[idx])templateBreakdownMaxNanos[idx]=elapsed;
+    }
     private long nearRingPatches;
     /** Horizontal radius (blocks) inside which surfaces yield to ready native sections, as last sent to the shaders. */
     private float nativeCoverageRadius;
@@ -1121,6 +1162,12 @@ public final class LodRenderer implements AutoCloseable {
                 RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount()));
         result.put("tileReadinessHits", tileReadinessHits);
         result.put("slowPrepare", slowPrepare.snapshot());
+        var templateBreakdown = new LinkedHashMap<String, Object>();
+        for (int i = 0; i < TEMPLATE_BREAKDOWN_NAMES.length; i++) {
+            templateBreakdown.put(TEMPLATE_BREAKDOWN_NAMES[i] + "TotalMs", templateBreakdownNanos[i] / 1e6);
+            templateBreakdown.put(TEMPLATE_BREAKDOWN_NAMES[i] + "MaxMs", templateBreakdownMaxNanos[i] / 1e6);
+        }
+        result.put("templateBreakdown", templateBreakdown);
         result.put("prepareCalls", prepareCalls);result.put("prepareNanosTotal", prepareNanosTotal);
         for (int i = 0; i < PACK_PATH_STEPS.length; i++) result.put("packPath." + PACK_PATH_STEPS[i] + "Nanos", packPathNanos[i]);
         result.put("shadowCasterBuilds", shadowCasterBuilds);result.put("shadowCasterNodes", shadowCasterNodes);
@@ -1134,6 +1181,9 @@ public final class LodRenderer implements AutoCloseable {
         result.put("sodiumSectionEvents", dev.farfield.client.SodiumBridge.sectionEvents());
         result.put("sodiumReadinessEvents", dev.farfield.client.SodiumBridge.readinessEvents());
         result.put("tileReadinessMisses", tileReadinessMisses);
+        result.put("readinessColumnPatches", readinessColumnPatches);
+        result.put("readinessColumnSkips", readinessColumnSkips);
+        result.put("texelPatchesApplied", texelPatchesApplied);
         result.put("gpuPartCount", gpuPartCount);
         result.putAll(sceneInputs.stats());
         result.put("sceneUploadQueue",pendingSceneUploads.size());
@@ -1429,7 +1479,8 @@ public final class LodRenderer implements AutoCloseable {
                         : GeometryInstanceHeader.encodeDirect8bCell(opaqueCount, hdr.opaqueTintCount, expBits);
                 parts.add(new MeshPart(null, alloc.range().offset() + oPrefix, opaqueCount, oAllocBytes,
                         true, false, 1, batch, centerX, centerY, centerZ, header, alloc, fg,
-                        isCoarse ? VulkanVisibility.SOLID_DISCARD : VulkanVisibility.SOLID_ALWAYS));
+                        (hdr.r0DiscardFree && (!isCoarse || COARSE_EARLY_Z_SOLID))
+                                ? VulkanVisibility.SOLID_ALWAYS : VulkanVisibility.SOLID_DISCARD));
                 srcOffsets[srcCount++] = jobByteOffset + (oFaces ? 0L : 16L);
             }
             if (rectCount > 0) {
@@ -1579,31 +1630,38 @@ public final class LodRenderer implements AutoCloseable {
             gpuResidentOrder = SceneList.empty(); gpuOrder = SceneList.empty(); gpuLayoutBuilds++;
         }
         SceneList.Editor<ResidentMesh> residentOrderEd = ((SceneList<ResidentMesh>) gpuResidentOrder).edit();
-        for (LodNodeKey key : dirtyGeometry) {
-            int before = gpuNodeIndices.getOrDefault(key,-1);
-            ResidentMesh now = residents.get(key);
-            ResidentMesh old = before < 0 ? null : residentOrderEd.get(before);
-            boolean admitted = stableSlots.replace(key,now == null || now.bytes() == 0 ? List.of() : now.parts());
-            int index = stableSlots.nodeId(key);
-            if (now != null && admitted) {gpuReadyKeys = gpuReadyKeys.with(key);if(now.receipt()!=null)now.receipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.GPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);dev.farfield.diagnostics.DisplayTrace.gpuReady(key);}
-            else gpuReadyKeys = gpuReadyKeys.without(key);
-            if (before >= 0) {
-                dirtyFrameNodes.add(before);
-                if (index != before) {
-                    residentOrderEd.set(before,null);
-                    readinessIndex.remove(key);
+        SceneSet.Editor<LodNodeKey> readyEd = gpuReadyKeys.edit();
+        stableSlots.beginBatch();
+        try {
+            for (LodNodeKey key : dirtyGeometry) {
+                int before = gpuNodeIndices.getInt(key);
+                ResidentMesh now = residents.get(key);
+                ResidentMesh old = before < 0 ? null : residentOrderEd.get(before);
+                boolean admitted = stableSlots.replace(key,now == null || now.bytes() == 0 ? List.of() : now.parts());
+                int index = stableSlots.nodeId(key);
+                if (now != null && admitted) {readyEd.add(key);if(now.receipt()!=null)now.receipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.GPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);dev.farfield.diagnostics.DisplayTrace.gpuReady(key);}
+                else readyEd.remove(key);
+                if (before >= 0) {
+                    dirtyFrameNodes.add(before);
+                    if (index != before) {
+                        residentOrderEd.set(before,null);
+                        readinessIndex.remove(key);
+                    }
+                    if (old != null && (now == null || old.tile() != now.tile())) {
+                        RawReadiness masks = rawTileReadinessMasks.remove(old.tile());
+                        if (masks != null && now != null && old.tile().minY() == now.tile().minY())
+                            rawTileReadinessMasks.put(now.tile(),masks);
+                    }
                 }
-                if (old != null && (now == null || old.tile() != now.tile())) {
-                    int[] masks = rawTileReadinessMasks.remove(old.tile());
-                    if (masks != null && now != null && old.tile().minY() == now.tile().minY())
-                        rawTileReadinessMasks.put(now.tile(),masks);
-                }
+                if (index >= 0) {
+                    residentOrderEd.set(index,now);
+                    gpuNodeIndices.put(key,index); dirtyFrameNodes.add(index);
+                    if (index != before) readinessIndex.put(key,index);
+                } else gpuNodeIndices.removeInt(key);
             }
-            if (index >= 0) {
-                residentOrderEd.set(index,now);
-                gpuNodeIndices.put(key,index); dirtyFrameNodes.add(index);
-                if (index != before) readinessIndex.put(key,index);
-            } else gpuNodeIndices.remove(key);
+        } finally {
+            gpuReadyKeys = readyEd.finish();
+            stableSlots.endBatch();
         }
         gpuResidentOrder = residentOrderEd.finish();
         gpuOrder = stableSlots.nodes();
@@ -1624,7 +1682,8 @@ public final class LodRenderer implements AutoCloseable {
             VulkanVisibility.Candidate candidate = null;
             if (part != null) {
                 LodNodeKey nodeKey = gpuOrder.get(part.nodeIndex());
-                ResidentMesh resident = residents.get(nodeKey);
+                ResidentMesh resident = part.nodeIndex() < gpuResidentOrder.size() ? gpuResidentOrder.get(part.nodeIndex()) : null;
+                if (resident == null) resident = residents.get(nodeKey);
                 AABB box = resident.bounds();
                 double dy = resident.tile().minY() - nodeKey.originBlockY();
                 int packedBounds = GpuHierarchy.packTightBounds(nodeKey,
@@ -1677,7 +1736,7 @@ public final class LodRenderer implements AutoCloseable {
         gpuBatches = batchesEd.finish();
         gpuCoveredChunks = readinessIndex.coveredColumns();
         gpuLayoutPatches++; gpuPatchedNodes += dirtyGeometry.size(); gpuInstanceRevision++;
-        dirtyGeometry.clear(); gpuOrderRevision = geometryRevision;
+        clearObjSet(dirtyGeometry, 256); gpuOrderRevision = geometryRevision;
     }
 
     private GpuFrameTemplate buildGpuFrameTemplate(ClientLevel level, FrameReadinessCache rawPages,
@@ -1686,13 +1745,18 @@ public final class LodRenderer implements AutoCloseable {
         // descendant plane can change; higher planes already cover that ancestor's whole region.
         if (!gpuUnderlayKeys.isEmpty()) {
             PersistentEmptyMap emptySnapshot=emptyResidents.snapshot();
-            descendantMaskChanges.replace(gpuReadyKeys,emptySnapshot,key->{
-                int index=gpuUnderlayKeys.contains(key)?gpuNodeIndices.getOrDefault(key,-1):-1;
-                if(index>=0)dirtyFrameNodes.add(index);
-            });
-            descendantMasks.replace(gpuReadyKeys,emptySnapshot);
+            descendantMasks.replaceAndNotifyPacked(gpuReadyKeys,emptySnapshot,
+                    ap->{
+                        if(gpuUnderlayPacked.contains(ap)){
+                            int index=gpuNodeIndices.getInt(LodNodeKey.unpack(ap));
+                            if(index>=0)dirtyFrameNodes.add(index);
+                        }
+                    },
+                    key->{
+                        int index=gpuUnderlayKeys.contains(key)?gpuNodeIndices.getInt(key):-1;
+                        if(index>=0)dirtyFrameNodes.add(index);
+                    });
         } else {
-            descendantMaskChanges.clear();
             descendantMasks.clear();
         }
         GpuFrameTemplate old = cachedGpuFrameTemplate;
@@ -1706,7 +1770,7 @@ public final class LodRenderer implements AutoCloseable {
         boolean cameraOnly = old != null && !allReadinessDirty && old.level() == level && old.rawPages() == rawPages
                 && old.renderDistance() == renderDistance && !Boolean.getBoolean("farfield.fullNearRebuild");
         if (windowChanged && cameraOnly) {
-            nextNearMaskNodes.clear();
+            clearIntSet(nextNearMaskNodes, 1024);
             int margin = renderDistance+5;
             readinessIndex.window(cameraChunkX-margin,cameraChunkZ-margin,cameraChunkX+margin,cameraChunkZ+margin,index -> {
                 var key = gpuOrder.get(index);
@@ -1721,6 +1785,7 @@ public final class LodRenderer implements AutoCloseable {
                 if (!nearMaskNodes.contains(index)) dirtyFrameNodes.add(index);
             }
             nearMaskNodes.clear(); nearMaskNodes.addAll(nextNearMaskNodes);
+            clearIntSet(nextNearMaskNodes, 1024);
             nearRingPatches++;
         } else if (windowChanged || allReadinessDirty) {
             dirtyFrameNodes.addAll(nearMaskNodes);
@@ -1737,6 +1802,7 @@ public final class LodRenderer implements AutoCloseable {
         int visible = old == null ? 0 : old.visibleCount(), coarse = old == null ? 0 : old.coarseCount();
         int cornerTiles = old == null ? 0 : old.cornerAttributeTiles();
         SceneList.Editor<FrameNode> frameNodesEditor = stableFrameNodes.edit();
+        SceneSet.Editor<LodNodeKey> maskedEd = maskedUnderlayKeys.edit();
         for (var it = dirtyFrameNodes.iterator(); it.hasNext(); ) {
             int index = it.nextInt();
             FrameNode previous = index < frameNodesEditor.size() ? frameNodesEditor.get(index) : null;
@@ -1749,7 +1815,7 @@ public final class LodRenderer implements AutoCloseable {
             }
             if (now == null) {
                 releaseNodeMask(index,previous); nearMaskNodes.remove(index);
-                if(previous!=null)maskedUnderlayKeys=maskedUnderlayKeys.without(previous.resident().tile().key());
+                if(previous!=null)maskedEd.remove(previous.resident().tile().key());
                 frameNodesEditor.set(index,null); continue;
             }
             RenderTile tile = now.tile();
@@ -1757,11 +1823,13 @@ public final class LodRenderer implements AutoCloseable {
             int[] masks = DescendantMasks.EMPTY_MASKS; int base = 0;
             if (near) {
                 nearMaskNodes.add(index);
-                masks = rawTileReadinessMasks.get(tile);
-                if (masks == null) { masks=readinessForTile(rawPages,tile); rawTileReadinessMasks.put(tile,masks); tileReadinessMisses++; }
+                RawReadiness raw = rawTileReadinessMasks.get(tile);
+                if (raw == null) { raw=readinessForTile(rawPages,tile); rawTileReadinessMasks.put(tile,raw); tileReadinessMisses++; }
                 else tileReadinessHits++;
+                masks = raw.masks;
             } else nearMaskNodes.remove(index);
             masks = underlayMasks(tile,masks,previous == null ? null : previous.sectionMasks());
+            boolean hasDescendantBits = descendantMasks.lastComposeHadDescendants();
             int area = masks.length/4;
             if (area != 0 && previous != null && previous.maskBase()!=0 && nodeMaskCapacity.get(index)==area)
                 base = previous.maskBase();
@@ -1770,14 +1838,15 @@ public final class LodRenderer implements AutoCloseable {
                 if (area != 0) { base=allocateMask(area); if (base!=0) nodeMaskCapacity.put(index,area); }
             }
             if (base == 0) masks=DescendantMasks.EMPTY_MASKS;
-            maskedUnderlayKeys=base!=0&&gpuUnderlayKeys.contains(tile.key())?maskedUnderlayKeys.with(tile.key()):maskedUnderlayKeys.without(tile.key());
-            frameNodesEditor.set(index,new FrameNode(now,tile.chunkX()*16,tile.minY(),tile.chunkZ()*16,masks,base,false));
+            if(base!=0&&gpuUnderlayKeys.contains(tile.key()))maskedEd.add(tile.key());else maskedEd.remove(tile.key());
+            frameNodesEditor.set(index,new FrameNode(now,tile.chunkX()*16,tile.minY(),tile.chunkZ()*16,masks,base,false,hasDescendantBits));
             textured+=now.texturedQuads(); detail+=now.detailQuads(); cutout+=now.cutoutQuads(); translucent+=now.translucentQuads();
             if (now.hasCornerAttributes()) cornerTiles++;
             visible++; if(tile.key().level()>0)coarse++;
         }
         stableFrameNodes = frameNodesEditor.finish();
-        dirtyFrameNodes.clear(); allReadinessDirty=false;
+        maskedUnderlayKeys = maskedEd.finish();
+        clearIntSet(dirtyFrameNodes, 256); allReadinessDirty=false;
         if(old==null)gpuTemplateBuilds++;else gpuTemplatePatches++;
         return new GpuFrameTemplate(level,gpuOrder,residentRevision,geometryRevision,rawPages,readinessEpoch,
                 renderDistance,cameraChunkX,cameraChunkZ,stableFrameNodes,gpuReadyKeys,visible,coarse,maskSpan,
@@ -2036,6 +2105,7 @@ public final class LodRenderer implements AutoCloseable {
         Set<LodNodeKey> preparedNodes = Set.of();
         long texturedQuads = 0, detailQuads = 0, cutoutQuads = 0, translucentQuads = 0;
         double readinessRadius = (event.getOptionsRenderState().renderDistance + 2) * 16.0;
+        long tplReadinessStart = System.nanoTime();
         var sodiumReadiness = SodiumBridge.readinessSnapshot(snapshot.level());
         boolean readinessSourceChanged=!sodiumReadiness.sameSourceAs(cachedSodiumReadiness);
         boolean readinessChanged=!sodiumReadiness.sameReadinessAs(cachedSodiumReadiness);
@@ -2045,16 +2115,87 @@ public final class LodRenderer implements AutoCloseable {
             rawReadinessEpoch++; allReadinessDirty=true;
             var rawSource=sodiumReadiness;
             cachedReadinessPages = new FrameReadinessCache(snapshot.level().getMinSectionY(),
-                    snapshot.level().getMaxSectionY(), rawSource::rawSectionMasks);
+                    snapshot.level().getMaxSectionY(), rawSource::rawSectionMasksReadOnly);
         } else if(cachedSodiumReadiness.revision()!=sodiumReadiness.revision()) {
             var changes=SodiumBridge.drainReadinessChanges();
-            if(changes.all()||changes.columns().isEmpty()) {
+            if(changes.all()||changes.isEmpty()) {
                 cachedReadinessPages.clear();
                 rawTileReadinessMasks.clear();
                 rawReadinessEpoch++; allReadinessDirty=true;
+            } else if (INCREMENTAL_READINESS_PATCH && useGpuCulling && !allReadinessDirty && cachedGpuFrameTemplate != null) {
+                long[] cols = changes.packedColumns();
+                cachedReadinessPages.invalidateColumns(cols);
+                var pages = cachedReadinessPages;
+                for (int ci = 0; ci < cols.length; ci++) {
+                    long column = cols[ci];
+                    int cx = (int) (column >> 32), cz = (int) column;
+                    readinessIndex.column(column, index -> {
+                        ResidentMesh resident = index >= 0 && index < gpuResidentOrder.size() ? gpuResidentOrder.get(index) : null;
+                        if (!nearMaskNodes.contains(index)) {
+                            if (resident != null) rawTileReadinessMasks.remove(resident.tile());
+                            return;
+                        }
+                        if (resident == null) return;
+                        RenderTile tile = resident.tile();
+                        int span = dev.farfield.lod.MeshGroups.maskSpan(tile.key());
+                        int lx = cx - tile.chunkX(), lz = cz - tile.chunkZ();
+                        if (lx < 0 || lx >= span || lz < 0 || lz >= span) return;
+                        RawReadiness raw = rawTileReadinessMasks.get(tile);
+                        if (raw == null) {
+                            dirtyFrameNodes.add(index);
+                            return;
+                        }
+                        int firstSectionY = Math.floorDiv(tile.minY(), 16) - 1;
+                        pages.masksInto(cx, cz, firstSectionY, readinessScratch4, 0);
+                        int n0 = readinessScratch4[0], n1 = readinessScratch4[1];
+                        int n2 = readinessScratch4[2], n3 = readinessScratch4[3];
+                        boolean nowNz = (n0 | n1 | n2 | n3) != 0;
+                        int colIdx = lz * span + lx;
+                        if (raw == RawReadiness.EMPTY) {
+                            if (!nowNz) { readinessColumnSkips++; return; }
+                            int[] arr = new int[span * span * 4];
+                            int b = colIdx * 4;
+                            arr[b] = n0; arr[b + 1] = n1; arr[b + 2] = n2; arr[b + 3] = n3;
+                            rawTileReadinessMasks.put(tile, new RawReadiness(arr, 1));
+                            FrameNode prev = index < stableFrameNodes.size() ? stableFrameNodes.get(index) : null;
+                            if (!dirtyFrameNodes.contains(index) && prev != null && prev.maskBase() != 0
+                                    && prev.resident() == resident && prev.sectionMasks().length == span * span * 8) {
+                                int mb = colIdx * 8;
+                                int[] dst = prev.sectionMasks();
+                                dst[mb] = n0; dst[mb + 1] = n1; dst[mb + 2] = n2; dst[mb + 3] = n3;
+                                readinessPatchLog.append(prev.maskBase() + colIdx * 2, n0, n1, n2, n3);
+                                readinessColumnPatches++;
+                            } else {
+                                dirtyFrameNodes.add(index);
+                            }
+                        } else {
+                            int b = colIdx * 4;
+                            int o0 = raw.masks[b], o1 = raw.masks[b + 1], o2 = raw.masks[b + 2], o3 = raw.masks[b + 3];
+                            if (o0 == n0 && o1 == n1 && o2 == n2 && o3 == n3) { readinessColumnSkips++; return; }
+                            boolean wasNz = (o0 | o1 | o2 | o3) != 0;
+                            raw.masks[b] = n0; raw.masks[b + 1] = n1; raw.masks[b + 2] = n2; raw.masks[b + 3] = n3;
+                            raw.nonZeroCols += (nowNz ? 1 : 0) - (wasNz ? 1 : 0);
+                            if (raw.nonZeroCols <= 0) rawTileReadinessMasks.put(tile, RawReadiness.EMPTY);
+                            FrameNode prev = index < stableFrameNodes.size() ? stableFrameNodes.get(index) : null;
+                            if (!dirtyFrameNodes.contains(index) && prev != null && prev.maskBase() != 0
+                                    && prev.resident() == resident && prev.sectionMasks().length == span * span * 8
+                                    && (raw.nonZeroCols > 0 || prev.hasDescendantBits())) {
+                                int mb = colIdx * 8;
+                                int[] dst = prev.sectionMasks();
+                                dst[mb] = n0; dst[mb + 1] = n1; dst[mb + 2] = n2; dst[mb + 3] = n3;
+                                readinessPatchLog.append(prev.maskBase() + colIdx * 2, n0, n1, n2, n3);
+                                readinessColumnPatches++;
+                            } else {
+                                dirtyFrameNodes.add(index);
+                            }
+                        }
+                    });
+                }
+                rawReadinessEpoch++;
             } else {
-                cachedReadinessPages.invalidateColumns(changes.columns());
-                for(long column:changes.columns()) readinessIndex.column(column,index -> {
+                long[] cols = changes.packedColumns();
+                cachedReadinessPages.invalidateColumns(cols);
+                for (int ci = 0; ci < cols.length; ci++) readinessIndex.column(cols[ci], index -> {
                     ResidentMesh resident=gpuResidentOrder.get(index);
                     if(resident!=null)rawTileReadinessMasks.remove(resident.tile());
                     dirtyFrameNodes.add(index);
@@ -2078,6 +2219,8 @@ public final class LodRenderer implements AutoCloseable {
                     });
         }
         var readinessCache = clippedReadinessPages;
+        long tplBuildStart = System.nanoTime();
+        recordTemplateBreakdown(0, tplBuildStart - tplReadinessStart);
         List<FrameNode> frameNodes;
         Set<LodNodeKey> frameCut=activeCut;
         CachedFramePreparation cached = cachedGpuFramePreparation;
@@ -2182,7 +2325,7 @@ public final class LodRenderer implements AutoCloseable {
                             && maskTexels + area <= MAX_MASK_TEXELS) {
                         sectionMasks = tileReadinessMasks.get(tile);
                         if (sectionMasks == null) {
-                            sectionMasks = readinessForTile(readinessCache,tile);
+                            sectionMasks = readinessForTile(readinessCache,tile).masks;
                             tileReadinessMasks.put(tile, sectionMasks);
                             tileReadinessMisses++;
                         } else tileReadinessHits++;
@@ -2199,7 +2342,7 @@ public final class LodRenderer implements AutoCloseable {
                     translucentQuads += resident.translucentQuads();
                     if (resident.hasCornerAttributes()) cornerAttributeTiles++;
                     FrameNode node = new FrameNode(resident, tile.chunkX() * 16, tile.minY(), tile.chunkZ() * 16,
-                            sectionMasks, maskBase, true);
+                            sectionMasks, maskBase, true, false);
                     int nodeIndex = frameNodes.size();
                     frameNodes.add(node);
                     for (MeshPart part : resident.parts()) {
@@ -2227,6 +2370,8 @@ public final class LodRenderer implements AutoCloseable {
                         frameNodes, preparedNodes, visibleCount, coarseCount, maskTexels, deferredTiles,
                         texturedQuads, detailQuads, cutoutQuads, translucentQuads, cornerAttributeTiles);
         }
+        long tplBuildEnd = System.nanoTime();
+        recordTemplateBreakdown(1, tplBuildEnd - tplBuildStart);
         residentTileCount = residents.size() + emptyResidents.size();
         uploadedBytesLastFrame = uploadedBytes;
         List<LayoutBatch> layout;
@@ -2238,13 +2383,18 @@ public final class LodRenderer implements AutoCloseable {
         if (layout.isEmpty() || useGpuCulling && stableSlots.liveParts()==0) {
             return;
         }
+        long tplPagedStart = System.nanoTime();
         if(pagedGeometry!=null){
             if(System.nanoTime()-uploadStart<uploadTimeBudget)
                 uploadedBytes+=pagedGeometry.compact((int)Math.max(0,uploadByteBudget-uploadedBytes));
             pagedGeometry.prepare();allocatedArenaBytes=pagedGeometry.allocatedBytes();
             uploadedBytesLastFrame=uploadedBytes;
         }
+        long tplMatStart = System.nanoTime();
+        recordTemplateBreakdown(2, tplMatStart - tplPagedStart);
         GpuBuffer materialBuffer = materials.uploadPending();
+        long tplStreamStart = System.nanoTime();
+        recordTemplateBreakdown(3, tplStreamStart - tplMatStart);
 
         int count = useGpuCulling ? gpuPartCount : layout.stream().mapToInt(batch -> batch.parts().size()).sum();
         // Native visibility writes its own indirect commands. Keep CPU commands
@@ -2260,6 +2410,7 @@ public final class LodRenderer implements AutoCloseable {
         ensureReadinessStream(maskTexels * 16);
         GpuBuffer stream = frameStream.currentBuffer();
         GpuBuffer readiness = readinessStream.currentBuffer();
+        recordTemplateBreakdown(4, System.nanoTime() - tplStreamStart);
         List<Batch> batches = useGpuCulling ? gpuBatches : new ArrayList<>();
         if (!useGpuCulling) { gpuFramePayloads.clear(); shadowPlans.clear(); }
         if(useGpuCulling) {
@@ -2963,29 +3114,41 @@ public final class LodRenderer implements AutoCloseable {
                     && (surface == SurfacePass.OPAQUE || surface == SurfacePass.PRE_DEPTH)
                     && !Boolean.getBoolean("farfield.disableEarlyZSolid");
             if (earlyZSplit) {
+                boolean timeSplit = timing != null && surface == SurfacePass.OPAQUE
+                        && !(frame.gpuFrame() != null && frame.gpuFrame().drawLate);
                 CompiledRenderPipeline solidPipeline = RenderSystem.getCompiledPipeline(
                         surface == SurfacePass.PRE_DEPTH
                                 ? INDEXED_SOLID_PRE_DEPTH
                                 : (ssaoActive ? INDEXED_SOLID_OPAQUE : INDEXED_SOLID_OPAQUE_NO_SSAO));
-                pass.setPipeline(solidPipeline);
-                bindCommonSurfaceState(pass, frame, surface, null, gpuCommands, ssaoActive, true);
-                for (int batchIndex = 0; batchIndex < frame.batches().size(); batchIndex++) {
-                    Batch batch = frame.batches().get(batchIndex);
-                    if ((batch.layerMask() & 1) == 0) continue;
-                    bindGeometry(pass, batch.vertices());
-                    if (gpuVisibility.drawIndexedSplit(frame.gpuFrame(), pass, batchIndex, batch.first(), batch.count(), true)) {
-                        drawCalls++;
+                if (timeSplit) timing.beginGraphics(pass, VulkanGpuTimings.Stage.OPAQUE_SOLID);
+                try {
+                    pass.setPipeline(solidPipeline);
+                    bindCommonSurfaceState(pass, frame, surface, null, gpuCommands, ssaoActive, true);
+                    for (int batchIndex = 0; batchIndex < frame.batches().size(); batchIndex++) {
+                        Batch batch = frame.batches().get(batchIndex);
+                        if ((batch.layerMask() & 1) == 0) continue;
+                        bindGeometry(pass, batch.vertices());
+                        if (gpuVisibility.drawIndexedSplit(frame.gpuFrame(), pass, batchIndex, batch.first(), batch.count(), true)) {
+                            drawCalls++;
+                        }
                     }
+                } finally {
+                    if (timeSplit) timing.endGraphics(pass, VulkanGpuTimings.Stage.OPAQUE_SOLID);
                 }
-                pass.setPipeline(pipeline);
-                bindCommonSurfaceState(pass, frame, surface, null, gpuCommands, ssaoActive, true);
-                for (int batchIndex = 0; batchIndex < frame.batches().size(); batchIndex++) {
-                    Batch batch = frame.batches().get(batchIndex);
-                    if ((batch.layerMask() & 1) == 0) continue;
-                    bindGeometry(pass, batch.vertices());
-                    if (gpuVisibility.drawIndexedSplit(frame.gpuFrame(), pass, batchIndex, batch.first(), batch.count(), false)) {
-                        drawCalls++;
+                if (timeSplit) timing.beginGraphics(pass, VulkanGpuTimings.Stage.OPAQUE_DISCARD);
+                try {
+                    pass.setPipeline(pipeline);
+                    bindCommonSurfaceState(pass, frame, surface, null, gpuCommands, ssaoActive, true);
+                    for (int batchIndex = 0; batchIndex < frame.batches().size(); batchIndex++) {
+                        Batch batch = frame.batches().get(batchIndex);
+                        if ((batch.layerMask() & 1) == 0) continue;
+                        bindGeometry(pass, batch.vertices());
+                        if (gpuVisibility.drawIndexedSplit(frame.gpuFrame(), pass, batchIndex, batch.first(), batch.count(), false)) {
+                            drawCalls++;
+                        }
                     }
+                } finally {
+                    if (timeSplit) timing.endGraphics(pass, VulkanGpuTimings.Stage.OPAQUE_DISCARD);
                 }
             } else {
             pass.setPipeline(pipeline);
@@ -3941,7 +4104,7 @@ public final class LodRenderer implements AutoCloseable {
         }
         gpuFramePayloads.clear();
         shadowPlans.clear();
-        frameStream = new MappableRingBuffer(() -> "FarField indirect commands and tile instances",
+        frameStream = new PersistentRingBuffer(() -> "FarField indirect commands and tile instances",
                 GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDIRECT_PARAMETERS
                         | GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, capacity);
     }
@@ -3956,7 +4119,7 @@ public final class LodRenderer implements AutoCloseable {
         }
         gpuFramePayloads.clear();
         shadowPlans.clear();
-        readinessStream = new MappableRingBuffer(() -> "FarField native section readiness",
+        readinessStream = new PersistentRingBuffer(() -> "FarField native section readiness",
                 GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_MAP_WRITE
                         |(UNIFORM_CAMERA?GpuBuffer.USAGE_UNIFORM:0), capacity);
     }
@@ -3972,12 +4135,38 @@ public final class LodRenderer implements AutoCloseable {
                         Minecraft.getInstance().options.textureFiltering().get() == net.minecraft.client.TextureFilteringMethod.RGSS));
     }
 
+    private void writeReadinessHeaderAddress(long addr, CameraRenderState camera, float radius) {
+        nativeCoverageRadius = radius;
+        int x = (int) Math.floor(camera.pos.x), y = (int) Math.floor(camera.pos.y), z = (int) Math.floor(camera.pos.z);
+        MemoryUtil.memPutInt(addr, x);
+        MemoryUtil.memPutInt(addr + 4L, y);
+        MemoryUtil.memPutInt(addr + 8L, z);
+        MemoryUtil.memPutFloat(addr + 12L, radius);
+        MemoryUtil.memPutFloat(addr + 16L, (float) (camera.pos.x - x));
+        MemoryUtil.memPutFloat(addr + 20L, (float) (camera.pos.y - y));
+        MemoryUtil.memPutFloat(addr + 24L, (float) (camera.pos.z - z));
+        MemoryUtil.memPutInt(addr + 28L, VisibleDistance.packedOptions(renderDistanceBlocks,
+                Minecraft.getInstance().options.textureFiltering().get() == net.minecraft.client.TextureFilteringMethod.RGSS));
+    }
+
+    private void writeFullStream(long address, int instanceBytes, int transitionBytes) {
+        MemoryUtil.memSet(address, 0, instanceBytes + transitionBytes);
+        stableInstances.forEachPresent((part, slot) -> {
+            if ((long) (slot + 1) * INSTANCE_BYTES <= instanceBytes) {
+                frameInstanceWrites++;
+                writeInstance(address + (long) slot * INSTANCE_BYTES, stableFrameNodes.get(part.nodeIndex()), part);
+            }
+        });
+    }
+
     private void writeGpuFramePayload(GpuBuffer stream,GpuBuffer readiness,CameraRenderState camera,
             float radius,int maskTexels,int instanceBytes,int transitionBytes) {
         GpuFramePayload previous=framePayloadCacheEnabled?gpuFramePayloads.get(stream):null;
         long geometryMoves=pagedGeometry==null||!GeometryInstanceAddress.ENABLED?0:pagedGeometry.movedBytes();
         var addresses=pagedGeometry==null||!GeometryInstanceAddress.ENABLED?null:pagedGeometry.addressSnapshot();
+        long patchSeq = readinessPatchLog.sequence();
         if(previous!=null&&previous.readiness()!=readiness)previous=null;
+        if(previous!=null&&previous.maskPatchSeq()!=patchSeq&&!readinessPatchLog.canReplay(previous.maskPatchSeq()))previous=null;
         if(addresses!=null){
             var indexed=indexedAddressParts;
             stableInstances.changesFrom(indexed,slot->{
@@ -3989,7 +4178,6 @@ public final class LodRenderer implements AutoCloseable {
         }
         boolean mirrored=framePayloadCacheEnabled&&PAYLOAD_IMAGE;
         if(mirrored)updatePayloadImage(maskTexels,instanceBytes,geometryMoves,addresses);
-        BitSet changedParts,changedMasks;
         if(previous==null&&mirrored) {
             // A new or regrown ring buffer copies the mirror instead of serializing every part and mask again.
             try(GpuBufferSlice.MappedView mapped=stream.slice(0,instanceBytes+transitionBytes).map(false,true)) {
@@ -4001,29 +4189,85 @@ public final class LodRenderer implements AutoCloseable {
                 writeReadinessHeader(mapped.data(),camera,radius);
             }
             framePayloadFullWrites++;framePayloadImageCopies++;framePayloadWrites++;
+        } else if (previous == null) {
+            if (stream instanceof VulkanVisibility.NativeBuffer sNb && sNb.mappedAddress() != 0L) {
+                writeFullStream(sNb.mappedAddress(), instanceBytes, transitionBytes);
+            } else {
+                try (GpuBufferSlice.MappedView mapped = stream.slice(0, instanceBytes + transitionBytes).map(false, true)) {
+                    writeFullStream(MemoryUtil.memAddress(mapped.data()), instanceBytes, transitionBytes);
+                }
+            }
+            if (readiness instanceof VulkanVisibility.NativeBuffer rNb && rNb.mappedAddress() != 0L) {
+                writeReadinessHeaderAddress(rNb.mappedAddress(), camera, radius);
+                stableFrameNodes.forEachPresent((node, idx) -> {
+                    if (node.maskBase() != 0 && node.maskBase() + node.sectionMasks().length / 4 <= maskTexels) {
+                        writeNodeMaskToNative(rNb, node);
+                    }
+                });
+            } else {
+                try (GpuBufferSlice.MappedView mapped = readiness.slice(0, maskTexels * 16L).map(false, true)) {
+                    ByteBuffer masks = mapped.data().order(ByteOrder.nativeOrder());
+                    writeReadinessHeader(masks, camera, radius);
+                    IntBuffer masksInts = masks.asIntBuffer();
+                    stableFrameNodes.forEachPresent((node, idx) -> {
+                        if (node.maskBase() != 0 && node.maskBase() + node.sectionMasks().length / 4 <= maskTexels) {
+                            writeNodeMask(masksInts, node);
+                        }
+                    });
+                }
+            }
+            framePayloadFullWrites++;
+            framePayloadWrites++;
         } else {
-            changedParts=payloadParts;changedMasks=payloadMasks;changedParts.clear();changedMasks.clear();
+            BitSet changedParts=payloadParts,changedMasks=payloadMasks;changedParts.clear();changedMasks.clear();
             payloadChanges(previous,geometryMoves,addresses,changedParts,changedMasks);
             // Each ring buffer keeps its own immutable snapshot. Skipped publications are diffed
             // against that slot, after its fence, so slot reuse cannot overwrite an in-flight frame.
-            if(!changedParts.isEmpty()||previous==null) {
-                try(GpuBufferSlice.MappedView mapped=stream.slice(0,instanceBytes+transitionBytes).map(false,true)) {
-                    long address=MemoryUtil.memAddress(mapped.data());
-                    if(previous==null){MemoryUtil.memSet(address,0,instanceBytes+transitionBytes);framePayloadFullWrites++;}
-                    else if(previous.instanceBytes()!=instanceBytes)
-                        MemoryUtil.memSet(address+instanceBytes,0,transitionBytes);
-                    writeParts(address,changedParts);
+            if(!changedParts.isEmpty()) {
+                if (stream instanceof VulkanVisibility.NativeBuffer sNb && sNb.mappedAddress() != 0L) {
+                    long address = sNb.mappedAddress();
+                    if (previous.instanceBytes() != instanceBytes) {
+                        MemoryUtil.memSet(address + instanceBytes, 0, transitionBytes);
+                    }
+                    writeParts(address, changedParts);
+                } else {
+                    try(GpuBufferSlice.MappedView mapped=stream.slice(0,instanceBytes+transitionBytes).map(false,true)) {
+                        long address=MemoryUtil.memAddress(mapped.data());
+                        if(previous.instanceBytes()!=instanceBytes)
+                            MemoryUtil.memSet(address+instanceBytes,0,transitionBytes);
+                        writeParts(address,changedParts);
+                    }
                 }
             }
-            try(GpuBufferSlice.MappedView mapped=readiness.slice(0,maskTexels*16L).map(false,true)) {
-                ByteBuffer masks=mapped.data().order(ByteOrder.nativeOrder());writeReadinessHeader(masks,camera,radius);
-                for(int index=changedMasks.nextSetBit(0);index>=0;index=changedMasks.nextSetBit(index+1))
-                    writeNodeMask(masks,stableFrameNodes.get(index));
+            boolean hasTexelPatches = previous.maskPatchSeq() != patchSeq;
+            if (readiness instanceof VulkanVisibility.NativeBuffer rNb && rNb.mappedAddress() != 0L) {
+                long rAddr = rNb.mappedAddress();
+                writeReadinessHeaderAddress(rAddr, camera, radius);
+                if (hasTexelPatches) {
+                    texelPatchesApplied += readinessPatchLog.replayToAddress(previous.maskPatchSeq(), maskTexels, rAddr);
+                }
+                for (int index = changedMasks.nextSetBit(0); index >= 0; index = changedMasks.nextSetBit(index + 1)) {
+                    writeNodeMaskToNative(rNb, stableFrameNodes.get(index));
+                }
+            } else {
+                long readinessMapBytes = (changedMasks.isEmpty() && !hasTexelPatches)
+                        ? READINESS_HEADER_TEXELS * 16L : maskTexels * 16L;
+                try(GpuBufferSlice.MappedView mapped=readiness.slice(0,readinessMapBytes).map(false,true)) {
+                    ByteBuffer masks=mapped.data().order(ByteOrder.nativeOrder());writeReadinessHeader(masks,camera,radius);
+                    if (hasTexelPatches || !changedMasks.isEmpty()) {
+                        IntBuffer masksInts = masks.asIntBuffer();
+                        if (hasTexelPatches) {
+                            texelPatchesApplied += readinessPatchLog.replayToBuffer(previous.maskPatchSeq(), maskTexels, masksInts);
+                        }
+                        for(int index=changedMasks.nextSetBit(0);index>=0;index=changedMasks.nextSetBit(index+1))
+                            writeNodeMask(masksInts,stableFrameNodes.get(index));
+                    }
+                }
             }
-            if(changedParts.isEmpty()&&changedMasks.isEmpty()&&previous!=null)framePayloadCacheHits++;
+            if(changedParts.isEmpty()&&changedMasks.isEmpty()&&!hasTexelPatches)framePayloadCacheHits++;
             else framePayloadWrites++;
         }
-        if(framePayloadCacheEnabled)gpuFramePayloads.put(stream,new GpuFramePayload(readiness,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses));
+        if(framePayloadCacheEnabled)gpuFramePayloads.put(stream,new GpuFramePayload(readiness,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses,patchSeq));
     }
     /** Parts and node masks that differ from a snapshot (all of them without one), including moved geometry pages. */
     private void payloadChanges(GpuFramePayload previous,long geometryMoves,GeometryAddressIndex.Snapshot addresses,
@@ -4041,11 +4285,11 @@ public final class LodRenderer implements AutoCloseable {
         stableFrameNodes.changesFrom(oldNodes,index->{
             FrameNode now=stableFrameNodes.get(index),before=index<oldNodes.size()?oldNodes.get(index):null;
             if(now==null)return;
-            if(before==null||now.maskBase()!=before.maskBase()||!Arrays.equals(now.sectionMasks(),before.sectionMasks()))
+            if(before==null||now.maskBase()!=before.maskBase()||(now.sectionMasks()!=before.sectionMasks()&&!Arrays.equals(now.sectionMasks(),before.sectionMasks())))
                 changedMasks.set(index);
             if(before==null||now.maskBase()!=before.maskBase()||now.x()!=before.x()||now.y()!=before.y()||now.z()!=before.z()) {
                 List<Integer> parts=stableSlots.owners().get(now.resident().tile().key());
-                if(parts!=null)parts.forEach(changedParts::set);
+                if(parts!=null)for(int i=0,n=parts.size();i<n;i++)changedParts.set(parts.get(i));
             }
         });
     }
@@ -4063,7 +4307,13 @@ public final class LodRenderer implements AutoCloseable {
      * farfield.disablePayloadImage restores the per-buffer full writes.
      */
     private void updatePayloadImage(int maskTexels,int instanceBytes,long geometryMoves,GeometryAddressIndex.Snapshot addresses) {
+        long patchSeq = readinessPatchLog.sequence();
         GpuFramePayload previous=payloadImageState;
+        if (previous != null && payloadImageBytes >= instanceBytes && maskImageBytes >= maskTexels * 16L
+                && previous.instances() == stableInstances && previous.nodes() == stableFrameNodes
+                && previous.geometryMoves() == geometryMoves && previous.maskPatchSeq() == patchSeq) {
+            return;
+        }
         if(payloadImageBytes<instanceBytes){
             long bytes=Math.max(4096,Long.highestOneBit(Math.max(1,instanceBytes-1))<<1);
             long next=MemoryUtil.nmemRealloc(payloadImage,bytes);
@@ -4078,15 +4328,22 @@ public final class LodRenderer implements AutoCloseable {
             maskImage=next;
             MemoryUtil.memSet(maskImage+maskImageBytes,0,bytes-maskImageBytes);maskImageBytes=bytes;
         }
+        if (previous != null && previous.maskPatchSeq() != patchSeq && !readinessPatchLog.canReplay(previous.maskPatchSeq())) {
+            previous = null;
+        }
         BitSet changedParts=payloadParts,changedMasks=payloadMasks;changedParts.clear();changedMasks.clear();
         payloadChanges(previous,geometryMoves,addresses,changedParts,changedMasks);
         writeParts(payloadImage,changedParts);
-        if(!changedMasks.isEmpty()){
-            ByteBuffer masks=MemoryUtil.memByteBuffer(maskImage,(int)Math.min(Integer.MAX_VALUE,maskImageBytes)).order(ByteOrder.nativeOrder());
-            for(int index=changedMasks.nextSetBit(0);index>=0;index=changedMasks.nextSetBit(index+1))
-                writeNodeMask(masks,stableFrameNodes.get(index));
+        boolean hasTexelPatches = previous != null && previous.maskPatchSeq() != patchSeq;
+        if (hasTexelPatches) {
+            readinessPatchLog.replayToAddress(previous.maskPatchSeq(), maskTexels, maskImage);
         }
-        payloadImageState=new GpuFramePayload(null,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses);
+        if(!changedMasks.isEmpty()){
+            IntBuffer masksInts=MemoryUtil.memByteBuffer(maskImage,(int)Math.min(Integer.MAX_VALUE,maskImageBytes)).order(ByteOrder.nativeOrder()).asIntBuffer();
+            for(int index=changedMasks.nextSetBit(0);index>=0;index=changedMasks.nextSetBit(index+1))
+                writeNodeMask(masksInts,stableFrameNodes.get(index));
+        }
+        payloadImageState=new GpuFramePayload(null,stableInstances,stableFrameNodes,maskTexels,instanceBytes,geometryMoves,addresses,patchSeq);
     }
     private void freePayloadImage(){
         if(payloadImage!=0)MemoryUtil.nmemFree(payloadImage);
@@ -4102,27 +4359,37 @@ public final class LodRenderer implements AutoCloseable {
         MemoryUtil.memPutInt(data+24,part.part().format());
     }
     private static void writeNodeMask(ByteBuffer masks,FrameNode node) {
+        writeNodeMask(masks.asIntBuffer(), node);
+    }
+    private static void writeNodeMask(IntBuffer masksInts,FrameNode node) {
         if(node==null||node.maskBase()==0)return;
-        int offset=node.maskBase()*16;
-        for(int word:node.sectionMasks()){masks.putInt(offset,word);offset+=4;}
+        int[] src=node.sectionMasks();
+        if(src.length==0)return;
+        masksInts.put(node.maskBase()*4,src,0,src.length);
+    }
+    private static void writeNodeMaskToNative(VulkanVisibility.NativeBuffer nb, FrameNode node) {
+        if (node == null || node.maskBase() == 0) return;
+        int[] src = node.sectionMasks();
+        if (src.length == 0) return;
+        nb.putInts(node.maskBase() * 4, src, 0, src.length);
     }
 
-    private static int[] readinessForTile(FrameReadinessCache readiness,RenderTile tile) {
+    private static RawReadiness readinessForTile(FrameReadinessCache readiness,RenderTile tile) {
         int span = dev.farfield.lod.MeshGroups.maskSpan(tile.key());
         int[] masks = new int[span * span * 4];
-        boolean anyReady = false;
+        int nonZeroCols = 0;
         int chunkX = tile.chunkX(), chunkZ = tile.chunkZ();
         int firstSectionY = Math.floorDiv(tile.minY(), 16) - 1;
         for (int z = 0; z < span; z++) {
             for (int x = 0; x < span; x++) {
                 int base = (z * span + x) * 4;
                 readiness.masksInto(chunkX + x, chunkZ + z, firstSectionY, masks, base);
-                for (int i = 0; i < 4; i++) {
-                    anyReady |= masks[base + i] != 0;
+                if ((masks[base] | masks[base + 1] | masks[base + 2] | masks[base + 3]) != 0) {
+                    nonZeroCols++;
                 }
             }
         }
-        return anyReady ? masks : DescendantMasks.EMPTY_MASKS;
+        return nonZeroCols > 0 ? new RawReadiness(masks, nonZeroCols) : RawReadiness.EMPTY;
     }
 
     /** Native clipping and progressive clipping have independent full-height planes. */
@@ -4353,7 +4620,7 @@ public final class LodRenderer implements AutoCloseable {
         if(now-lastUseSample>=250_000_000L){
             lastUseSample=now;
             var drawn=gpuCullingEnabled&&gpuVisibility!=null?gpuVisibility.recentlyDrawn():residentKeys;
-            if(!drawn.equals(directlyDrawnGeometry))directlyDrawnGeometry=drawn;
+            if(drawn!=directlyDrawnGeometry)directlyDrawnGeometry=drawn;
             long nowMs=now/1_000_000L;
             recentDraws.observe(drawn,nowMs);
             recentGeometry=recentDraws.snapshot(nowMs,recentRetentionMillis(now));
@@ -4501,9 +4768,10 @@ public final class LodRenderer implements AutoCloseable {
     private void setActive(LodNodeKey key,boolean present) {
         if(activeCut.contains(key)==present)return;
         activeCut=present?activeCut.with(key):activeCut.without(key);activeFingerprintDirty=true;
+        int delta = present ? 1 : -1;
         for(var ancestor=key;;ancestor=ancestor.parent()) {
-            int count=activeAncestorReferences.getOrDefault(ancestor,0)+(present?1:-1);
-            if(count==0)activeAncestorReferences.remove(ancestor);else activeAncestorReferences.put(ancestor,count);
+            int next = activeAncestorReferences.addTo(ancestor, delta) + delta;
+            if (next <= 0) activeAncestorReferences.removeInt(ancestor);
             if(ancestor.level()==GpuHierarchy.ROOT_LEVEL)break;
         }
     }
@@ -4545,6 +4813,8 @@ public final class LodRenderer implements AutoCloseable {
         if(residents.put(key,mesh)==null)residentRootReferences.merge(rootOf(key),1,Integer::sum);
         residentIndex.put(key,mesh);residentKeys=residentKeys.with(key);
         gpuUnderlayKeys=underlay?gpuUnderlayKeys.with(key):gpuUnderlayKeys.without(key);
+        long packedKey=key.packed();
+        if(packedKey!=LodNodeKey.UNPACKED){if(underlay)gpuUnderlayPacked.add(packedKey);else gpuUnderlayPacked.remove(packedKey);}
         // A resource reload can consume a cut before its new GPU residency arrives.
         // Restore that selected key even when the worker coalesces away the empty-ready state.
         if(adoptedCut.contains(key))setActive(key,true);
@@ -4575,6 +4845,7 @@ public final class LodRenderer implements AutoCloseable {
             if(!gpuDrivenMode()&&!preparedScene.containsNode(key))forgetRefinementCost(key);
             residentIndex.remove(key);residentKeys=residentKeys.without(key);gpuReadyKeys=gpuReadyKeys.without(key);
             gpuUnderlayKeys=gpuUnderlayKeys.without(key);maskedUnderlayKeys=maskedUnderlayKeys.without(key);
+            long packedKey=key.packed();if(packedKey!=LodNodeKey.UNPACKED)gpuUnderlayPacked.remove(packedKey);
             var root=rootOf(key);int count=residentRootReferences.get(root)-1;
             if(count==0)residentRootReferences.remove(root);else residentRootReferences.put(root,count);
             tileReadinessMasks.remove(old.tile());rawTileReadinessMasks.remove(old.tile());
@@ -4884,7 +5155,7 @@ public final class LodRenderer implements AutoCloseable {
         geometryPlans.setPageBytes(geometryPageBytes);
         residents.clear();
         emptyResidents.clear();emptyRootKeys.clear();canonicalRoots.clear();if(emptyOverflowRootKeys!=null)emptyOverflowRootKeys.clear();emptyOrphanCandidates.clear();
-        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();descendantMaskChanges.clear();cpuReadyCoverage.clear();
+        residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();gpuUnderlayPacked.clear();gpuUnderlayPacked.trim(256);maskedUnderlayKeys=SceneSet.empty();descendantMasks.clear();cpuReadyCoverage.clear();
         refinementService.clear();refinementStates.clear();geometryTargets=geometryDemandTargets=Set.of();refinementSubmittedReady=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
         refinementSourceRequests=refinementSourceGaps=Set.of();
         directlyDrawnGeometry=Set.of();
@@ -4896,18 +5167,19 @@ public final class LodRenderer implements AutoCloseable {
         shadowUseSample.clear();lastShadowUseSample=0;shadowUseChecked=false;sampleShadowUse=false;
         refinementPlannedBytes=refinementPlanNanos=refinementCoverageBytes=0;
         refinementStatus=dev.farfield.lod.selection.RefinementPlanner.Status.EMPTY;
-        residentRootReferences.clear();activeAncestorReferences.clear();
+        residentRootReferences.clear();activeAncestorReferences.clear();activeAncestorReferences.trim(256);
         sceneInputs.ready(SceneSet.empty(),sceneInputs.latest().inputVersion());preparedScene=SceneInputService.State.empty(-1);
         pendingSceneUploads.clear();materialDeferredUploads.clear();orphanCandidates.clear();adoptedCut=SceneSet.empty();
         sceneBackpressured=false;
         scenePublicationBacklog=0;
         stableSlots=null;previousSceneParts=SceneList.empty();previousSceneBuckets=SceneList.empty();
         stableFrameNodes=SceneList.empty();stableInstances=SceneList.empty();readinessIndex.clear();
-        clearFreeMaskRanges();nodeMaskCapacity.clear();nearMaskNodes.clear();nextNearMaskNodes.clear();maskSpan=READINESS_HEADER_TEXELS;
+        clearFreeMaskRanges();nodeMaskCapacity.clear();nearMaskNodes.clear();nearMaskNodes.trim(1024);nextNearMaskNodes.clear();nextNearMaskNodes.trim(1024);maskSpan=READINESS_HEADER_TEXELS;
+        readinessPatchLog.clear();readinessColumnPatches=readinessColumnSkips=texelPatchesApplied=0;
         allReadinessDirty=true;
         gpuOrder = List.of(); gpuResidentOrder = List.of(); gpuLayout = List.of();
         gpuBatches = List.of(); gpuCandidates = List.of();
-        gpuNodeIndices.clear(); dirtyGeometry.clear(); dirtyFrameNodes.clear();
+        gpuNodeIndices.clear(); gpuNodeIndices.trim(256); dirtyGeometry.clear(); dirtyGeometry.trim(256); dirtyFrameNodes.clear(); dirtyFrameNodes.trim(256);
         gpuLayoutBuilds = gpuLayoutPatches = gpuPatchedNodes = gpuTemplateBuilds = gpuTemplatePatches = 0;
         gpuInstanceRevision = 0;
         gpuPartCount = gpuCoveredChunks = 0;
@@ -5080,7 +5352,7 @@ public final class LodRenderer implements AutoCloseable {
     private Set<LodNodeKey> gpuShadowSourceCut;private int gpuShadowLevel;
     private record GpuShadowPlan(SceneList<LayoutPart> instances,SceneSet<LodNodeKey> cut,SceneList<VulkanSubmission.Caster> casters) {}
     private record FrameNode(ResidentMesh resident, int x, int y, int z,
-                             int[] sectionMasks, int maskBase, boolean cpuSelected) {}
+                             int[] sectionMasks, int maskBase, boolean cpuSelected, boolean hasDescendantBits) {}
     private record GpuFrameTemplate(ClientLevel level, List<LodNodeKey> order, long residentRevision,
                                     long geometryRevision, FrameReadinessCache rawPages, long readinessEpoch,
                                     int renderDistance, int cameraChunkX, int cameraChunkZ,
@@ -5103,7 +5375,7 @@ public final class LodRenderer implements AutoCloseable {
     }
     private record GpuFramePayload(GpuBuffer readiness, SceneList<LayoutPart> instances,
                                    SceneList<FrameNode> nodes, int maskTexels, int instanceBytes,long geometryMoves,
-                                   GeometryAddressIndex.Snapshot addresses) {}
+                                   GeometryAddressIndex.Snapshot addresses, long maskPatchSeq) {}
     private record CachedFramePreparation(long inputRevision, long residentRevision, long geometryRevision,
                                           ClientLevel level, VulkanVisibility visibility,
                                           SodiumBridge.ReadinessSnapshot sodium, Set<LodNodeKey> activeCut,

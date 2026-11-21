@@ -9,7 +9,6 @@ import dev.farfield.mixin.VulkanQueryPoolAccessor;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.OptionalLong;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
@@ -21,7 +20,7 @@ final class VulkanGpuTimings implements AutoCloseable {
         INITIAL_HIZ("initialHiZ"), INITIAL_TRAVERSAL("initialTraversal"), PRE_DEPTH("preDepth"),
         FINAL_HIZ("finalHiZ"), FINAL_TRAVERSAL("finalTraversal"),
         SSAO_NATIVE_COPY("ssaoNativeCopy"), SSAO_SAMPLE("ssaoSample"), SSAO_FILTER("ssaoFilter"),
-        OPAQUE("opaque"), SSAO_COMPOSITE("ssaoComposite"),
+        OPAQUE("opaque"), OPAQUE_SOLID("opaqueSolid"), OPAQUE_DISCARD("opaqueDiscard"), SSAO_COMPOSITE("ssaoComposite"),
         CLASSIC_TRANSLUCENCY("classicTranslucency"), OIT_DEPTH_BOUNDS("oitDepthBounds"),
         OIT_TRANSMITTANCE("oitTransmittance"), OIT_ACCUMULATION("oitAccumulation"),
         TRANSLUCENT_SORT("translucentSort"), ORDERED_GATHER("orderedGather"),
@@ -146,17 +145,29 @@ final class VulkanGpuTimings implements AutoCloseable {
     void complete(Ticket ticket) {
         if (ticket == null || ticket.generation != generation || ticket.used == 0 || !failure.isEmpty()) return;
         try {
-            OptionalLong[] values = ticket.pool.getValues(0, QUERY_COUNT);
-            for (Stage stage : Stage.values()) {
-                int index = stage.ordinal();
-                if ((ticket.used & (1L << index)) == 0) continue;
-                var start = values[stage.start()]; var end = values[stage.end()];
-                if (start.isEmpty() || end.isEmpty()) continue;
-                long ticks = end.getAsLong() - start.getAsLong();
-                if (ticks < 0) continue;
-                long nanos = Math.round(ticks * nanosPerTick);
-                samples[index][writes[index]++ % SAMPLE_CAPACITY] = nanos;
-                counts[index] = Math.min(SAMPLE_CAPACITY, counts[index] + 1);
+            long used = ticket.used;
+            int firstStage = Long.numberOfTrailingZeros(used);
+            int lastStage = 63 - Long.numberOfLeadingZeros(used);
+            int firstQuery = firstStage * 2;
+            int queryCount = (lastStage - firstStage + 1) * 2;
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                var values = stack.callocLong(queryCount * 2);
+                int result = vkGetQueryPoolResults(device.vkDevice(), ticket.handle, firstQuery, queryCount,
+                        values, 16L, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                if (result < 0) {
+                    throw new IllegalStateException("Cannot fetch query results: " + result);
+                }
+                while (used != 0L) {
+                    int index = Long.numberOfTrailingZeros(used);
+                    used &= used - 1L;
+                    int off = (index - firstStage) * 4;
+                    if (values.get(off + 1) == 0L || values.get(off + 3) == 0L) continue;
+                    long ticks = values.get(off + 2) - values.get(off);
+                    if (ticks < 0L) continue;
+                    long nanos = Math.round(ticks * nanosPerTick);
+                    samples[index][writes[index]++ % SAMPLE_CAPACITY] = nanos;
+                    counts[index] = Math.min(SAMPLE_CAPACITY, counts[index] + 1);
+                }
             }
         } catch (RuntimeException | LinkageError error) {
             failure = error.toString();

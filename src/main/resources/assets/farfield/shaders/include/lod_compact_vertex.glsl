@@ -84,6 +84,12 @@ uniform sampler2D Lightmap;
 layout(std140) uniform DistantFrame { vec4 DistantFrameData; vec4 DistantOrigin; };
 #endif
 
+#ifdef LOD_SOLID_COMPACT_IO
+#ifndef LOD_DEPTH_ONLY
+layout(location = LOD_LOC_0) out vec4 lodSolidCoordFog;
+layout(location = LOD_LOC_1) flat out uvec2 lodSolidMeta;
+#endif
+#else
 layout(location = LOD_LOC_0) out vec4 lodColor;
 layout(location = LOD_LOC_1) out float lodDistance;
 layout(location = LOD_LOC_2) out vec3 lodLocalPosition;
@@ -95,9 +101,21 @@ layout(location = LOD_LOC_7) flat out uint lodTransition;
 layout(location = LOD_LOC_8) out vec3 lodVertexLight;
 layout(location = LOD_LOC_9) flat out ivec3 lodTileOrigin;
 #include <farfield:corner_lighting.glsl>
+#endif
 
 const int TRIANGLE_CORNERS[6] = int[6](0, 1, 2, 0, 2, 3);
 const vec2 CORNER_UV[4] = vec2[4](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,1));
+
+#if defined(LOD_SOLID_COMPACT_IO) && !defined(LOD_DEPTH_ONLY)
+vec2 solidFaceCoordinates(uint face, vec3 p) {
+    if (face == 0u) return p.zy;
+    if (face == 1u) return vec2(-p.z, p.y);
+    if (face == 2u) return vec2(-p.z, p.x);
+    if (face == 3u) return p.zx;
+    if (face == 4u) return vec2(-p.x, p.y);
+    return p.xy;
+}
+#endif
 
 vec3 normalPosition(uvec4 first, uvec4 second, int corner) {
     if (corner == 0) return vec3(first.x & 65535u, first.x >> 16u, first.y & 65535u) / 16.0;
@@ -249,6 +267,20 @@ void main() {
         vec3 relativePosition=position+vec3(TileOrigin-ivec3(camera.xyz))-fraction;
         vec3 viewPosition=mat3(ModelViewMat)*relativePosition+ModelViewMat[3].xyz;
         gl_Position=ProjMat*vec4(viewPosition,1.0);
+#ifdef LOD_SOLID_COMPACT_IO
+#ifndef LOD_DEPTH_ONLY
+        uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
+        uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
+                :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+        float cellScale=float(MaskInfo.y&0x1fffffffu);
+        lodSolidCoordFog=vec4(
+                solidFaceCoordinates(face,position)/cellScale,
+                length(viewPosition),
+                max(length(relativePosition.xz),abs(relativePosition.y)));
+        lodSolidMeta=uvec2(color,matId|(((metadata>>16u)&255u)<<14u));
+#endif
+        return;
+#else
         uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
         uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
                 :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
@@ -268,6 +300,7 @@ void main() {
 #endif
         lodVertexLight=vec3(0.0);
         return;
+#endif
     }
 #endif
     uint kind=format&3u;
@@ -361,12 +394,32 @@ void main() {
 #ifdef LOD_SHADER_PACK
     gl_Position.xy += DistantFrameData.xy * gl_Position.w;
 #endif
+#ifdef LOD_SOLID_COMPACT_IO
+#ifndef LOD_DEPTH_ONLY
+    uint face = (metadata >> 24u) & 7u;
+    uint color = second.w;
+#ifdef LOD_PAGED_GEOMETRY
+    if (kind == 3u || (format & 4u) != 0u) {
+        color = geometryCornerColor(address, format, baseWords, uint(corner), second.w);
+    }
+#endif
+    float cellScale = float(MaskInfo.y & 0x1fffffffu);
+    lodSolidCoordFog = vec4(
+            solidFaceCoordinates(face, position) / cellScale,
+            length(viewPosition.xyz),
+            max(length(relativePosition.xz), abs(relativePosition.y)));
+    lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u));
+#endif
+    return;
+#else
 #ifdef LOD_DEPTH_ONLY
     lodDistance = 0.0;
 #else
     lodDistance = length(viewPosition.xyz);
 #endif
 #endif
+#endif
+#ifndef LOD_SOLID_COMPACT_IO
     lodColor = vec4((second.w >> 16u) & 255u, (second.w >> 8u) & 255u,
         second.w & 255u, second.w >> 24u) / 255.0;
     lodLocalPosition = position;
@@ -406,6 +459,7 @@ void main() {
 #else
     if ((metadata & 0x60000000u) != 0u) applyCornerLighting(light);
     else lodVertexLight = vec3(0.0);
+#endif
 #endif
 #ifdef FARFIELD_ABI_LIBRARY
     FarfieldVertex result;

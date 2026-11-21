@@ -8,14 +8,12 @@ import net.caffeinemc.mods.sodium.client.util.FogStorage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Set;
 
 /** Integration with the pinned Sodium 0.9.2 renderer, independent of its GPU backend. */
@@ -23,10 +21,11 @@ public final class SodiumBridge {
     private static boolean versionLogged;
     private static boolean unavailableLogged;
     private static final AtomicLong READINESS_REVISION = new AtomicLong();
-    private static final ConcurrentLinkedQueue<Long> CHANGED_COLUMNS=new ConcurrentLinkedQueue<>();
-    private static final AtomicInteger CHANGED_COUNT=new AtomicInteger();
-    private static final AtomicBoolean CHANGED_OVERFLOW=new AtomicBoolean();
     private static final int MAX_CHANGED_COLUMNS=8192;
+    private static final Object CHANGED_LOCK = new Object();
+    private static final LongOpenHashSet CHANGED_COLUMNS = new LongOpenHashSet(256);
+    private static boolean CHANGED_OVERFLOW;
+    private static final long[] EMPTY_COLUMNS = new long[0];
 
     private SodiumBridge() {}
 
@@ -46,10 +45,16 @@ public final class SodiumBridge {
         if(!builtChanged&&!"false".equalsIgnoreCase(System.getProperty("farfield.readinessTransitionsOnly")))return;
         READINESS_EVENTS.incrementAndGet();
         READINESS_REVISION.incrementAndGet();
-        if(CHANGED_COUNT.incrementAndGet()>MAX_CHANGED_COLUMNS) {
-            CHANGED_COUNT.decrementAndGet();CHANGED_OVERFLOW.set(true);return;
+        long packedCol=((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ);
+        synchronized (CHANGED_LOCK) {
+            if (CHANGED_OVERFLOW || CHANGED_COLUMNS.contains(packedCol)) return;
+            if (CHANGED_COLUMNS.size() >= MAX_CHANGED_COLUMNS) {
+                CHANGED_OVERFLOW = true;
+                CHANGED_COLUMNS.clear();
+                return;
+            }
+            CHANGED_COLUMNS.add(packedCol);
         }
-        CHANGED_COLUMNS.add(((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ));
     }
 
     /**
@@ -57,12 +62,42 @@ public final class SodiumBridge {
      * section exists and isBuilt()", and every change of that state passes setRenderState/clearRenderState (delete()
      * clears through clearRenderState), so this mirror answers readiness without Sodium's per-section map lookups.
      */
-    private static final Map<Long,long[]> BUILT=new HashMap<>();
+    private static final Long2ObjectOpenHashMap<long[]> BUILT=new Long2ObjectOpenHashMap<>(4096);
+    private static final int[] EMPTY_RAW_MASKS = new int[4];
     private static final AtomicLong VERIFY_MISMATCHES=new AtomicLong(),VERIFY_READS=new AtomicLong();
     public static long readinessVerifyMismatches(){return VERIFY_MISMATCHES.get();}
     public static long readinessVerifyReads(){return VERIFY_READS.get();}
     /** Clears all cached Sodium built-section bits on session/world reset. */
     public static void clearBuilt(){synchronized(BUILT){BUILT.clear();}}
+
+    public static void extractBuiltMasks(long[] words, int worldMinY, int worldMaxY, int minSectionY, int[] dst) {
+        int first = Math.max(Math.max(minSectionY, worldMinY), -128);
+        int last = Math.min(Math.min(minSectionY + 127, worldMaxY), 127);
+        if (first > last) {
+            dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+            return;
+        }
+        for (int i = 0; i < 4; i++) {
+            int outStart = minSectionY + i * 32;
+            int outEnd = outStart + 31;
+            int lo = Math.max(first, outStart);
+            int hi = Math.min(last, outEnd);
+            if (lo > hi) {
+                dst[i] = 0;
+                continue;
+            }
+            int startBit = lo + 128;
+            int endBit = hi + 128;
+            int w0 = startBit >>> 6;
+            int w1 = endBit >>> 6;
+            int shift = startBit & 63;
+            long raw = words[w0] >>> shift;
+            if (w1 != w0 && shift != 0) raw |= words[w1] << (64 - shift);
+            int count = hi - lo + 1;
+            int validMask = count == 32 ? -1 : (1 << count) - 1;
+            dst[i] = (((int) raw) & validMask) << (lo - outStart);
+        }
+    }
 
     private static long column(int chunkX,int chunkZ){return ((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ);}
     private static void setBuilt(int chunkX,int sectionY,int chunkZ,boolean built){
@@ -77,17 +112,48 @@ public final class SodiumBridge {
     /** farfield.readinessBitmap (default on, read per call); false queries Sodium per section as before. */
     static boolean bitmapReadiness(){return !"false".equalsIgnoreCase(System.getProperty("farfield.readinessBitmap"));}
 
-    public record ReadinessChanges(boolean all,Set<Long> columns) {}
+    public record ReadinessChanges(boolean all, long[] packedColumns) {
+        public ReadinessChanges(boolean all, Set<Long> columns) {
+            this(all, toArray(columns));
+        }
+
+        private static long[] toArray(Set<Long> columns) {
+            if (columns == null || columns.isEmpty()) return EMPTY_COLUMNS;
+            long[] arr = new long[columns.size()];
+            int i = 0;
+            for (long c : columns) arr[i++] = c;
+            return arr;
+        }
+
+        public boolean isEmpty() {
+            return packedColumns.length == 0;
+        }
+
+        public Set<Long> columns() {
+            if (packedColumns.length == 0) return Set.of();
+            var set = new HashSet<Long>(packedColumns.length * 2);
+            for (long c : packedColumns) set.add(c);
+            return Collections.unmodifiableSet(set);
+        }
+    }
 
     /** One render owner consumes changed columns; a missed/overflowed event requests a full refresh. */
     public static ReadinessChanges drainReadinessChanges() {
-        boolean all=CHANGED_OVERFLOW.getAndSet(false);
-        var columns=new HashSet<Long>();
-        Long key;
-        while((key=CHANGED_COLUMNS.poll())!=null) {
-            CHANGED_COUNT.decrementAndGet();columns.add(key);
+        boolean all;
+        long[] columns;
+        synchronized (CHANGED_LOCK) {
+            all = CHANGED_OVERFLOW;
+            CHANGED_OVERFLOW = false;
+            if (CHANGED_COLUMNS.isEmpty()) {
+                columns = EMPTY_COLUMNS;
+            } else {
+                columns = CHANGED_COLUMNS.toLongArray();
+                int prev = CHANGED_COLUMNS.size();
+                CHANGED_COLUMNS.clear();
+                if (prev > 4096) CHANGED_COLUMNS.trim(256);
+            }
         }
-        return new ReadinessChanges(all,Set.copyOf(columns));
+        return new ReadinessChanges(all, columns);
     }
 
     public static void logVersion() {
@@ -205,6 +271,22 @@ public final class SodiumBridge {
             return masks;
         }
 
+        /** Unclipped read-only section bits shared across camera frames; never mutated by callers. */
+        public int[] rawSectionMasksReadOnly(int chunkX, int chunkZ, int minSectionY) {
+            if (renderer == null) return EMPTY_RAW_MASKS;
+            if (bitmapReadiness() && !Boolean.getBoolean("farfield.readinessVerify")) {
+                int[] masks;
+                synchronized (BUILT) {
+                    long[] words = BUILT.get(column(chunkX, chunkZ));
+                    if (words == null) return EMPTY_RAW_MASKS;
+                    masks = new int[4];
+                    extractBuiltMasks(words, worldMinY, worldMaxY, minSectionY, masks);
+                }
+                return (masks[0] | masks[1] | masks[2] | masks[3]) == 0 ? EMPTY_RAW_MASKS : masks;
+            }
+            return rawSectionMasks(chunkX, chunkZ, minSectionY);
+        }
+
         /** Unclipped section bits are shared across camera frames until the readiness revision changes. */
         public int[] rawSectionMasks(int chunkX, int chunkZ, int minSectionY) {
             int[] masks = new int[4];
@@ -214,10 +296,7 @@ public final class SodiumBridge {
             if (bitmapReadiness()) {
                 synchronized (BUILT) {
                     long[] words = BUILT.get(column(chunkX, chunkZ));
-                    if (words != null) for (int sectionY = Math.max(first, -128); sectionY <= Math.min(last, 127); sectionY++) {
-                        int bit = sectionY + 128;
-                        if ((words[bit >>> 6] & (1L << (bit & 63))) != 0) { int out = sectionY - minSectionY; masks[out >>> 5] |= 1 << (out & 31); }
-                    }
+                    if (words != null) extractBuiltMasks(words, worldMinY, worldMaxY, minSectionY, masks);
                 }
                 if (!Boolean.getBoolean("farfield.readinessVerify")) return masks;
                 VERIFY_READS.incrementAndGet();

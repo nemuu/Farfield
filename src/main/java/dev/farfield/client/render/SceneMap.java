@@ -1,5 +1,6 @@
 package dev.farfield.client.render;
 
+import java.lang.invoke.VarHandle;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayDeque;
@@ -26,7 +27,17 @@ final class SceneMap<K, V> extends AbstractMap<K, V> {
         public Object key(int i){return entries[i*2];}
         public Object value(int i){return entries[i*2+1];}
     }
-    private record Branch(int bitmap, Node[] children) implements Node {}
+    private static final class Branch implements Node {
+        final Object owner;
+        int bitmap;
+        Node[] children;
+
+        Branch(Object owner, int bitmap, Node[] children) {
+            this.owner = owner;
+            this.bitmap = bitmap;
+            this.children = children;
+        }
+    }
     private final Node root;
     private final int size;
 
@@ -37,6 +48,51 @@ final class SceneMap<K, V> extends AbstractMap<K, V> {
 
     @Override public V get(Object key) { return key == null ? null : lookup(root, hash(key), key, 0); }
     @Override public boolean containsKey(Object key) { return get(key) != null; }
+
+    Editor<K, V> edit() { return new Editor<>(root, size); }
+
+    static final class Editor<K, V> {
+        private final Object token = new Object();
+        private Node root;
+        private int size;
+        private final int[] sizeDelta = new int[1];
+        private final boolean[] removedOut = new boolean[1];
+        private boolean finished;
+
+        private Editor(Node root, int size) {
+            this.root = root;
+            this.size = size;
+        }
+
+        V get(K key) {
+            if (finished) throw new IllegalStateException("SceneMap.Editor already finished");
+            return key == null ? null : lookup(root, hash(key), key, 0);
+        }
+
+        void put(K key, V value) {
+            if (finished) throw new IllegalStateException("SceneMap.Editor already finished");
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(value);
+            sizeDelta[0] = 0;
+            root = SceneMap.put(root, hash(key), key, value, 0, token, sizeDelta);
+            size += sizeDelta[0];
+        }
+
+        void remove(K key) {
+            if (finished) throw new IllegalStateException("SceneMap.Editor already finished");
+            if (key == null || root == null) return;
+            removedOut[0] = false;
+            root = SceneMap.remove(root, hash(key), key, 0, token, removedOut);
+            if (removedOut[0]) size--;
+        }
+
+        SceneMap<K, V> finish() {
+            if (finished) throw new IllegalStateException("SceneMap.Editor already finished");
+            finished = true;
+            VarHandle.releaseFence();
+            return new SceneMap<>(root, size);
+        }
+    }
 
     @SuppressWarnings("unchecked")
     private static <V> V lookup(Node node, int hash, Object key, int shift) {
@@ -53,22 +109,29 @@ final class SceneMap<K, V> extends AbstractMap<K, V> {
 
     SceneMap<K,V> with(K key, V value) {
         Objects.requireNonNull(key); Objects.requireNonNull(value);
-        V old = get(key);
-        if (old == value) return this;
-        return new SceneMap<>(put(root, hash(key), key, value, 0), size + (old == null ? 1 : 0));
+        int[] delta = new int[1];
+        Node next = put(root, hash(key), key, value, 0, null, delta);
+        return next == root ? this : new SceneMap<>(next, size + delta[0]);
     }
 
     SceneMap<K,V> without(K key) {
-        if (!containsKey(key)) return this;
-        return new SceneMap<>(remove(root, hash(key), key, 0), size - 1);
+        if (key == null || root == null) return this;
+        boolean[] removed = new boolean[1];
+        Node next = remove(root, hash(key), key, 0, null, removed);
+        return !removed[0] ? this : new SceneMap<>(next, size - 1);
     }
 
-    private static Node put(Node node, int hash, Object key, Object value, int shift) {
-        if (node == null) return new Single(hash,key,value);
+    private static Node put(Node node, int hash, Object key, Object value, int shift, Object owner, int[] delta) {
+        if (node == null) {
+            delta[0] = 1;
+            return new Single(hash, key, value);
+        }
         if (node instanceof Leaf l) {
             if (l.hash() == hash) {
                 int found=-1;
                 for(int i=0;i<l.count();i++)if(key.equals(l.key(i))){found=i;break;}
+                if (found >= 0 && l.value(found) == value) return node;
+                delta[0] = found < 0 ? 1 : 0;
                 if(l.count()==1&&found==0)return new Single(hash,l.key(0),value);
                 Object[] entries=new Object[(l.count()+(found<0?1:0))*2];
                 for(int i=0;i<l.count();i++){entries[i*2]=l.key(i);entries[i*2+1]=i==found?value:l.value(i);}
@@ -76,44 +139,79 @@ final class SceneMap<K, V> extends AbstractMap<K, V> {
                 return new Collision(hash,entries);
             }
             int a = (l.hash() >>> shift) & 31, b = (hash >>> shift) & 31;
-            if (a == b) return new Branch(1 << a, new Node[]{put(l, hash, key, value, shift + 5)});
-            Node next = new Single(hash,key,value);
-            return new Branch((1 << a) | (1 << b), a < b ? new Node[]{l, next} : new Node[]{next, l});
+            if (a == b) return new Branch(owner, 1 << a, new Node[]{put(l, hash, key, value, shift + 5, owner, delta)});
+            delta[0] = 1;
+            Node next = new Single(hash, key, value);
+            return new Branch(owner, (1 << a) | (1 << b), a < b ? new Node[]{l, next} : new Node[]{next, l});
         }
         Branch b = (Branch) node;
         int bit = 1 << ((hash >>> shift) & 31), index = Integer.bitCount(b.bitmap & (bit - 1));
         if ((b.bitmap & bit) != 0) {
-            Node[] children = b.children.clone(); children[index] = put(children[index], hash, key, value, shift + 5);
-            return new Branch(b.bitmap, children);
+            Node child = b.children[index];
+            Node next = put(child, hash, key, value, shift + 5, owner, delta);
+            if (next == child) return b;
+            if (owner != null && b.owner == owner) {
+                b.children[index] = next;
+                return b;
+            }
+            Node[] children = b.children.clone(); children[index] = next;
+            return new Branch(owner, b.bitmap, children);
         }
+        delta[0] = 1;
         Node[] children = new Node[b.children.length + 1];
         System.arraycopy(b.children, 0, children, 0, index);
         System.arraycopy(b.children, index, children, index + 1, b.children.length - index);
-        children[index] = new Single(hash,key,value);
-        return new Branch(b.bitmap | bit, children);
+        children[index] = new Single(hash, key, value);
+        if (owner != null && b.owner == owner) {
+            b.bitmap |= bit;
+            b.children = children;
+            return b;
+        }
+        return new Branch(owner, b.bitmap | bit, children);
     }
 
-    private static Node remove(Node node, int hash, Object key, int shift) {
+    private static Node remove(Node node, int hash, Object key, int shift, Object owner, boolean[] removed) {
+        if (node == null) return null;
         if (node instanceof Leaf l) {
+            if (l.hash() != hash) return node;
+            int found = -1;
+            for (int i = 0; i < l.count(); i++) if (key.equals(l.key(i))) { found = i; break; }
+            if (found < 0) return node;
+            removed[0] = true;
             if(l.count()==1)return null;
-            if(l.count()==2){int keep=key.equals(l.key(0))?1:0;return new Single(hash,l.key(keep),l.value(keep));}
+            if(l.count()==2){int keep=1-found;return new Single(hash,l.key(keep),l.value(keep));}
             Object[] entries=new Object[(l.count()-1)*2];int out=0;
-            for(int i=0;i<l.count();i++)if(!key.equals(l.key(i))){entries[out++]=l.key(i);entries[out++]=l.value(i);}
+            for(int i=0;i<l.count();i++)if(i!=found){entries[out++]=l.key(i);entries[out++]=l.value(i);}
             return new Collision(hash,entries);
         }
         Branch b = (Branch) node;
-        int bit = 1 << ((hash >>> shift) & 31), index = Integer.bitCount(b.bitmap & (bit - 1));
-        Node replacement = remove(b.children[index], hash, key, shift + 5);
+        int bit = 1 << ((hash >>> shift) & 31);
+        if ((b.bitmap & bit) == 0) return b;
+        int index = Integer.bitCount(b.bitmap & (bit - 1));
+        Node child = b.children[index];
+        Node replacement = remove(child, hash, key, shift + 5, owner, removed);
+        if (!removed[0]) return b;
         if (replacement != null) {
+            if (replacement == child) return b;
+            if (owner != null && b.owner == owner) {
+                b.children[index] = replacement;
+                return b;
+            }
             Node[] children = b.children.clone(); children[index] = replacement;
-            return new Branch(b.bitmap, children);
+            return new Branch(owner, b.bitmap, children);
         }
         if (b.children.length == 1) return null;
         Node[] children = new Node[b.children.length - 1];
         System.arraycopy(b.children, 0, children, 0, index);
         System.arraycopy(b.children, index + 1, children, index, children.length - index);
         // Branch levels cannot be collapsed; a leaf can be compared at any depth.
-        return children.length == 1 && children[0] instanceof Leaf ? children[0] : new Branch(b.bitmap ^ bit, children);
+        if (children.length == 1 && children[0] instanceof Leaf) return children[0];
+        if (owner != null && b.owner == owner) {
+            b.bitmap ^= bit;
+            b.children = children;
+            return b;
+        }
+        return new Branch(owner, b.bitmap ^ bit, children);
     }
 
     /** Reports a null value for removal. Identity sharing skips all unrelated branches. */

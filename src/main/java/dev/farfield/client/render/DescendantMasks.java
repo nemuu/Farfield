@@ -2,6 +2,7 @@ package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import it.unimi.dsi.fastutil.longs.Long2ShortOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.*;
 
@@ -13,6 +14,8 @@ final class DescendantMasks {
         private final LongOpenHashSet readyPacked = new LongOpenHashSet();
         private Set<LodNodeKey> readyOverflow;
         private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
+        private final LongArrayList changedPackedScratch = new LongArrayList(256);
+        private final ArrayList<LodNodeKey> changedOverflowScratch = new ArrayList<>();
 
         void replace(SceneSet<LodNodeKey> next,java.util.function.Consumer<LodNodeKey> changed){
             replace(next,PersistentEmptyMap.EMPTY,changed);
@@ -22,11 +25,14 @@ final class DescendantMasks {
             PersistentEmptyMap effectiveEmpty=nextEmpty==null?PersistentEmptyMap.EMPTY:nextEmpty;
             if(next==ready&&effectiveEmpty==emptyReady)return;
             if(next!=ready){
+                changedPackedScratch.clear();
+                changedOverflowScratch.clear();
                 next.changesFrom(ready,(key,present)->{
                     long pk = key.packed();
                     if (pk != LodNodeKey.UNPACKED) {
                         if (present) readyPacked.add(pk);
                         else readyPacked.remove(pk);
+                        changedPackedScratch.add(pk);
                     } else {
                         if (present) {
                             if (readyOverflow == null) readyOverflow = new HashSet<>(4);
@@ -34,9 +40,21 @@ final class DescendantMasks {
                         } else if (readyOverflow != null) {
                             readyOverflow.remove(key);
                         }
+                        changedOverflowScratch.add(key);
                     }
                 });
-                next.changesFrom(ready,(key,present)->notifyNearestAncestor(key,readyPacked,readyOverflow,effectiveEmpty,changed));
+                for (int i = 0, n = changedPackedScratch.size(); i < n; i++) {
+                    notifyNearestAncestorPacked(changedPackedScratch.getLong(i), readyPacked, readyOverflow, effectiveEmpty, changed);
+                }
+                for (int i = 0, n = changedOverflowScratch.size(); i < n; i++) {
+                    notifyNearestAncestor(changedOverflowScratch.get(i), readyPacked, readyOverflow, effectiveEmpty, changed);
+                }
+                int packedPrev = changedPackedScratch.size();
+                changedPackedScratch.clear();
+                if (packedPrev > 4096) changedPackedScratch.trim(256);
+                int overflowPrev = changedOverflowScratch.size();
+                changedOverflowScratch.clear();
+                if (overflowPrev > 256) changedOverflowScratch.trimToSize();
             }
             if(effectiveEmpty!=emptyReady){
                 effectiveEmpty.changesFrom(emptyReady,
@@ -53,15 +71,27 @@ final class DescendantMasks {
 
         private static void notifyNearestAncestorPacked(long packed,LongOpenHashSet readyPacked,Set<LodNodeKey> readyOverflow,
                                                         PersistentEmptyMap empty,java.util.function.Consumer<LodNodeKey> changed){
+            if(changed==null)return;
+            notifyNearestAncestorPackedKey(packed,readyPacked,readyOverflow,empty,ap->changed.accept(LodNodeKey.unpack(ap)),changed);
+        }
+
+        private static void notifyNearestAncestorPackedKey(long packed,LongOpenHashSet readyPacked,Set<LodNodeKey> readyOverflow,
+                                                           PersistentEmptyMap empty,java.util.function.LongConsumer packedChanged,
+                                                           java.util.function.Consumer<LodNodeKey> overflowChanged){
             long ap = packed;
             int level = LodNodeKey.unpackLevel(ap);
             while (level < GpuHierarchy.ROOT_LEVEL) {
-                ap = LodNodeKey.parentPacked(ap);
-                if (ap == LodNodeKey.UNPACKED) break;
+                long next = LodNodeKey.parentPacked(ap);
+                if (next == LodNodeKey.UNPACKED) {
+                    notifyNearestAncestorKey(LodNodeKey.unpack(ap), readyPacked, readyOverflow, empty, packedChanged, overflowChanged);
+                    return;
+                }
+                ap = next;
                 level++;
                 if (empty.containsPacked(ap) || readyPacked.contains(ap)
                         || (readyOverflow != null && !readyOverflow.isEmpty() && readyOverflow.contains(LodNodeKey.unpack(ap)))) {
-                    changed.accept(LodNodeKey.unpack(ap));
+                    if (packedChanged != null) packedChanged.accept(ap);
+                    else if (overflowChanged != null) overflowChanged.accept(LodNodeKey.unpack(ap));
                     break;
                 }
             }
@@ -69,9 +99,16 @@ final class DescendantMasks {
 
         private static void notifyNearestAncestor(LodNodeKey key,LongOpenHashSet readyPacked,Set<LodNodeKey> readyOverflow,
                                                   PersistentEmptyMap empty,java.util.function.Consumer<LodNodeKey> changed){
+            if(changed==null)return;
+            notifyNearestAncestorKey(key,readyPacked,readyOverflow,empty,ap->changed.accept(LodNodeKey.unpack(ap)),changed);
+        }
+
+        private static void notifyNearestAncestorKey(LodNodeKey key,LongOpenHashSet readyPacked,Set<LodNodeKey> readyOverflow,
+                                                     PersistentEmptyMap empty,java.util.function.LongConsumer packedChanged,
+                                                     java.util.function.Consumer<LodNodeKey> overflowChanged){
             long packed = key.packed();
             if (packed != LodNodeKey.UNPACKED) {
-                notifyNearestAncestorPacked(packed, readyPacked, readyOverflow, empty, changed);
+                notifyNearestAncestorPackedKey(packed, readyPacked, readyOverflow, empty, packedChanged, overflowChanged);
                 return;
             }
             for(var ancestor=key;ancestor.level()<GpuHierarchy.ROOT_LEVEL;){
@@ -80,13 +117,17 @@ final class DescendantMasks {
                 if (ap != LodNodeKey.UNPACKED) {
                     if (empty.containsPacked(ap) || readyPacked.contains(ap)
                             || (readyOverflow != null && !readyOverflow.isEmpty() && readyOverflow.contains(ancestor))) {
-                        changed.accept(ancestor);
+                        if (packedChanged != null) packedChanged.accept(ap);
+                        else if (overflowChanged != null) overflowChanged.accept(ancestor);
                         break;
                     }
-                    notifyNearestAncestorPacked(ap, readyPacked, readyOverflow, empty, changed);
+                    notifyNearestAncestorPackedKey(ap, readyPacked, readyOverflow, empty, packedChanged, overflowChanged);
                     break;
                 }
-                if(empty.contains(ancestor)||(readyOverflow!=null&&readyOverflow.contains(ancestor))){changed.accept(ancestor);break;}
+                if(empty.contains(ancestor)||(readyOverflow!=null&&readyOverflow.contains(ancestor))){
+                    if (overflowChanged != null) overflowChanged.accept(ancestor);
+                    break;
+                }
             }
         }
 
@@ -98,11 +139,16 @@ final class DescendantMasks {
     private final boolean ownerOnlyL0;
     private int[] scratchMasks=EMPTY_MASKS;
     private Set<LodNodeKey> ready=Set.of();
+    private final LongOpenHashSet readyPacked = new LongOpenHashSet(4096);
+    private Set<LodNodeKey> readyOverflow;
+    private final LongArrayList changedPackedScratch = new LongArrayList(256);
+    private final ArrayList<LodNodeKey> changedOverflowScratch = new ArrayList<>();
     private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
     private final SceneNodeIndex<Boolean> index=new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
     // Low byte: any empty node at/below child octant; high byte: child octant directly in emptyReady.
     private final Long2ShortOpenHashMap emptyChildMasks=new Long2ShortOpenHashMap(4096);
     private Set<LodNodeKey> emptyOverflow;
+    private boolean lastComposeHadDescendants;
 
     DescendantMasks(){
         this(GpuHierarchy.Persistent.defaultOwnerOnlyL0());
@@ -111,6 +157,10 @@ final class DescendantMasks {
     DescendantMasks(boolean ownerOnlyL0){
         this.ownerOnlyL0=ownerOnlyL0;
         emptyChildMasks.defaultReturnValue((short)0);
+    }
+
+    boolean lastComposeHadDescendants() {
+        return lastComposeHadDescendants;
     }
 
     void replace(Set<LodNodeKey> next){
@@ -122,7 +172,7 @@ final class DescendantMasks {
         if(next==ready&&effectiveEmpty==emptyReady)return;
         if(next!=ready){
             if(next instanceof SceneSet<LodNodeKey> n&&ready instanceof SceneSet<LodNodeKey> old)n.changesFrom(old,this::set);
-            else {for(var k:ready)if(!next.contains(k))index.remove(k);for(var k:next)if(!ready.contains(k))index.put(k,true);}
+            else {for(var k:ready)if(!next.contains(k))set(k,false);for(var k:next)if(!ready.contains(k))set(k,true);}
             ready=next;
         }
         if(effectiveEmpty!=emptyReady){
@@ -143,7 +193,100 @@ final class DescendantMasks {
         }
     }
 
-    private void set(LodNodeKey key,boolean present){if(present)index.put(key,true);else index.remove(key);}
+    /** Updates descendant composition state and notifies nearest ready ancestor in one diff pass. */
+    void replaceAndNotify(SceneSet<LodNodeKey> next,PersistentEmptyMap nextEmpty,java.util.function.Consumer<LodNodeKey> changed){
+        replaceAndNotifyPacked(next, nextEmpty,
+                changed == null ? null : ap -> changed.accept(LodNodeKey.unpack(ap)),
+                changed);
+    }
+
+    /** Updates descendant composition state, delivering packed ancestor notifications without unpacking unless needed. */
+    void replaceAndNotifyPacked(SceneSet<LodNodeKey> next,PersistentEmptyMap nextEmpty,
+                                java.util.function.LongConsumer packedChanged,
+                                java.util.function.Consumer<LodNodeKey> overflowChanged){
+        PersistentEmptyMap effectiveEmpty=nextEmpty==null?PersistentEmptyMap.EMPTY:nextEmpty;
+        if(next==ready&&effectiveEmpty==emptyReady)return;
+        boolean notify = packedChanged != null || overflowChanged != null;
+        if(next!=ready){
+            changedPackedScratch.clear();
+            changedOverflowScratch.clear();
+            if(ready instanceof SceneSet<LodNodeKey> old){
+                next.changesFrom(old,(key,present)->{
+                    set(key,present);
+                    if (notify) {
+                        long pk=key.packed();
+                        if(pk!=LodNodeKey.UNPACKED)changedPackedScratch.add(pk);
+                        else changedOverflowScratch.add(key);
+                    }
+                });
+            }else{
+                for(var k:ready)if(!next.contains(k)){
+                    set(k,false);
+                    if (notify) {
+                        long pk=k.packed();
+                        if(pk!=LodNodeKey.UNPACKED)changedPackedScratch.add(pk);
+                        else changedOverflowScratch.add(k);
+                    }
+                }
+                for(var k:next)if(!ready.contains(k)){
+                    set(k,true);
+                    if (notify) {
+                        long pk=k.packed();
+                        if(pk!=LodNodeKey.UNPACKED)changedPackedScratch.add(pk);
+                        else changedOverflowScratch.add(k);
+                    }
+                }
+            }
+            ready=next;
+            if(notify){
+                for(int i=0,n=changedPackedScratch.size();i<n;i++){
+                    Changes.notifyNearestAncestorPackedKey(changedPackedScratch.getLong(i),readyPacked,readyOverflow,effectiveEmpty,packedChanged,overflowChanged);
+                }
+                for(int i=0,n=changedOverflowScratch.size();i<n;i++){
+                    Changes.notifyNearestAncestorKey(changedOverflowScratch.get(i),readyPacked,readyOverflow,effectiveEmpty,packedChanged,overflowChanged);
+                }
+            }
+            int packedPrev=changedPackedScratch.size();
+            changedPackedScratch.clear();
+            if(packedPrev>4096)changedPackedScratch.trim(256);
+            int overflowPrev=changedOverflowScratch.size();
+            changedOverflowScratch.clear();
+            if(overflowPrev>256)changedOverflowScratch.trimToSize();
+        }
+        if(effectiveEmpty!=emptyReady){
+            PersistentEmptyMap prev=emptyReady;
+            emptyReady=effectiveEmpty;
+            effectiveEmpty.changesFrom(prev,
+                    (pk,oldF,newF)->{
+                        boolean before=oldF!=0,after=newF!=0;
+                        if(before!=after){
+                            setEmptyPacked(pk,after);
+                            if(notify)Changes.notifyNearestAncestorPackedKey(pk,readyPacked,readyOverflow,effectiveEmpty,packedChanged,overflowChanged);
+                        }
+                    },
+                    (key,oldF,newF)->{
+                        boolean before=oldF!=0,after=newF!=0;
+                        if(before!=after){
+                            if(after){if(emptyOverflow==null)emptyOverflow=new HashSet<>(4);emptyOverflow.add(key);}
+                            else if(emptyOverflow!=null)emptyOverflow.remove(key);
+                            if(notify)Changes.notifyNearestAncestorKey(key,readyPacked,readyOverflow,effectiveEmpty,packedChanged,overflowChanged);
+                        }
+                    });
+        }
+    }
+
+    private void set(LodNodeKey key,boolean present){
+        long pk=key.packed();
+        if(present){
+            index.put(key,true);
+            if(pk!=LodNodeKey.UNPACKED)readyPacked.add(pk);
+            else{if(readyOverflow==null)readyOverflow=new HashSet<>(4);readyOverflow.add(key);}
+        }else{
+            index.remove(key);
+            if(pk!=LodNodeKey.UNPACKED)readyPacked.remove(pk);
+            else if(readyOverflow!=null)readyOverflow.remove(key);
+        }
+    }
 
     private void setEmptyPacked(long packed,boolean present){
         long cur=packed;
@@ -174,9 +317,11 @@ final class DescendantMasks {
     }
 
     void clear(){
-        ready=Set.of();emptyReady=PersistentEmptyMap.EMPTY;
+        ready=Set.of();readyPacked.clear();if(readyOverflow!=null)readyOverflow.clear();
+        emptyReady=PersistentEmptyMap.EMPTY;
         index.clear();emptyChildMasks.clear();
         if(emptyOverflow!=null)emptyOverflow.clear();
+        lastComposeHadDescendants=false;
     }
 
     private int[] acquireScratch(int needed){
@@ -190,6 +335,7 @@ final class DescendantMasks {
     }
 
     int[] compose(LodNodeKey key,int[] nativeMask,boolean underlay,int[] previous){
+        lastComposeHadDescendants=false;
         if(!underlay){
             if(nativeMask.length==0)return EMPTY_MASKS;
             int span=dev.farfield.lod.MeshGroups.maskSpan(key),area=span*span,needed=area*8;
@@ -274,6 +420,7 @@ final class DescendantMasks {
 
     private void fillPackedBits(int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,
                                 int bLevel,int bx,int by,int bz,int[][] result){
+        lastComposeHadDescendants = true;
         int[] arr=result[0];
         if(arr==null){arr=acquireScratch(area*8);result[0]=arr;}
         int bSpan=1<<bLevel;

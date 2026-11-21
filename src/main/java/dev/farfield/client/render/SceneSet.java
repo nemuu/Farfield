@@ -1,5 +1,6 @@
 package dev.farfield.client.render;
 
+import java.lang.invoke.VarHandle;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -18,14 +19,78 @@ final class SceneSet<K> extends AbstractSet<K> {
         public int count(){return keys.length;}
         public Object key(int i){return keys[i];}
     }
-    private record Branch(int bitmap,Node[] children) implements Node {}
+    private static final class Branch implements Node {
+        final Object owner;
+        int bitmap;
+        Node[] children;
+
+        Branch(Object owner, int bitmap, Node[] children) {
+            this.owner = owner;
+            this.bitmap = bitmap;
+            this.children = children;
+        }
+    }
     private final Node root;
     private final int size;
     private SceneSet(Node root,int size){this.root=root;this.size=size;}
     static <K> SceneSet<K> empty(){return new SceneSet<>(null,0);}
     static <K> SceneSet<K> copyOf(Set<K> keys){
         if(keys instanceof SceneSet<K> scene)return scene;
-        SceneSet<K> result=empty();for(K key:keys)result=result.with(key);return result;
+        if(keys==null||keys.isEmpty())return empty();
+        Editor<K> editor=SceneSet.<K>empty().edit();
+        for(K key:keys)editor.add(key);
+        return editor.finish();
+    }
+    Editor<K> edit(){return new Editor<>(this);}
+    static final class Editor<K> {
+        private final Object token = new Object();
+        private final SceneSet<K> original;
+        private Node root;
+        private int size;
+        private boolean mutated;
+        private boolean finished;
+        private final boolean[] changedOut = new boolean[1];
+
+        private Editor(SceneSet<K> original) {
+            this.original = original;
+            this.root = original.root;
+            this.size = original.size;
+        }
+
+        boolean contains(K key) {
+            if (finished) throw new IllegalStateException("SceneSet.Editor already finished");
+            return key != null && nodeContains(root, hash(key), key, 0);
+        }
+
+        void add(K key) {
+            if (finished) throw new IllegalStateException("SceneSet.Editor already finished");
+            Objects.requireNonNull(key);
+            changedOut[0] = false;
+            root = put(root, hash(key), key, 0, token, changedOut);
+            if (changedOut[0]) {
+                size++;
+                mutated = true;
+            }
+        }
+
+        void remove(K key) {
+            if (finished) throw new IllegalStateException("SceneSet.Editor already finished");
+            if (root == null || key == null) return;
+            changedOut[0] = false;
+            root = SceneSet.remove(root, hash(key), key, 0, token, changedOut);
+            if (changedOut[0]) {
+                size--;
+                mutated = true;
+            }
+        }
+
+        SceneSet<K> finish() {
+            if (finished) throw new IllegalStateException("SceneSet.Editor already finished");
+            finished = true;
+            if (!mutated) return original;
+            VarHandle.releaseFence();
+            return new SceneSet<>(root, size);
+        }
     }
     private static int hash(Object key){int h=key.hashCode();return h^(h>>>16);}
     @Override public int size(){return size;}
@@ -43,55 +108,67 @@ final class SceneSet<K> extends AbstractSet<K> {
     }
     SceneSet<K> with(K key){
         Objects.requireNonNull(key);
-        Node next=put(root,hash(key),key,0);
+        Node next=put(root,hash(key),key,0,null,null);
         return next==root?this:new SceneSet<>(next,size+1);
     }
     SceneSet<K> without(K key){
         if(root==null||key==null)return this;
-        Node next=remove(root,hash(key),key,0);
+        Node next=remove(root,hash(key),key,0,null,null);
         return next==root?this:new SceneSet<>(next,size-1);
     }
-    private static Node put(Node node,int hash,Object key,int shift){
-        if(node==null)return new Single(hash,key);
+    private static Node put(Node node,int hash,Object key,int shift,Object owner,boolean[] changed){
+        if(node==null){if(changed!=null)changed[0]=true;return new Single(hash,key);}
         if(node instanceof Leaf l){
             if(l.hash()==hash){
                 for(int i=0;i<l.count();i++){Object loc=l.key(i);if(key==loc||key.equals(loc))return node;}
+                if(changed!=null)changed[0]=true;
                 Object[] keys=new Object[l.count()+1];for(int i=0;i<l.count();i++)keys[i]=l.key(i);keys[l.count()]=key;return new Collision(hash,keys);
             }
+            if(changed!=null)changed[0]=true;
             int a=(l.hash()>>>shift)&31,b=(hash>>>shift)&31;
-            if(a==b)return new Branch(1<<a,new Node[]{put(l,hash,key,shift+5)});
-            Node next=new Single(hash,key);return new Branch((1<<a)|(1<<b),a<b?new Node[]{l,next}:new Node[]{next,l});
+            if(a==b)return new Branch(owner,1<<a,new Node[]{put(l,hash,key,shift+5,owner,null)});
+            Node next=new Single(hash,key);return new Branch(owner,(1<<a)|(1<<b),a<b?new Node[]{l,next}:new Node[]{next,l});
         }
         Branch b=(Branch)node;int bit=1<<((hash>>>shift)&31),index=Integer.bitCount(b.bitmap&(bit-1));
         if((b.bitmap&bit)!=0){
-            Node child=b.children[index],next=put(child,hash,key,shift+5);
-            if(next==child)return node;
-            Node[] children=b.children.clone();children[index]=next;return new Branch(b.bitmap,children);
+            Node child=b.children[index],next=put(child,hash,key,shift+5,owner,changed);
+            if(next==child)return b;
+            if(owner!=null&&b.owner==owner){b.children[index]=next;return b;}
+            Node[] children=b.children.clone();children[index]=next;return new Branch(owner,b.bitmap,children);
         }
+        if(changed!=null)changed[0]=true;
         Node[] children=new Node[b.children.length+1];System.arraycopy(b.children,0,children,0,index);
-        System.arraycopy(b.children,index,children,index+1,b.children.length-index);children[index]=new Single(hash,key);return new Branch(b.bitmap|bit,children);
+        System.arraycopy(b.children,index,children,index+1,b.children.length-index);children[index]=new Single(hash,key);
+        if(owner!=null&&b.owner==owner){b.bitmap|=bit;b.children=children;return b;}
+        return new Branch(owner,b.bitmap|bit,children);
     }
-    private static Node remove(Node node,int hash,Object key,int shift){
+    private static Node remove(Node node,int hash,Object key,int shift,Object owner,boolean[] changed){
         if(node==null)return null;
         if(node instanceof Leaf l){
             if(l.hash()!=hash)return node;
             int match=-1;
             for(int i=0;i<l.count();i++){Object loc=l.key(i);if(key==loc||key.equals(loc)){match=i;break;}}
             if(match<0)return node;
+            if(changed!=null)changed[0]=true;
             if(l.count()==1)return null;
             if(l.count()==2)return new Single(hash,l.key(1-match));
             Object[] keys=new Object[l.count()-1];int out=0;for(int i=0;i<l.count();i++)if(i!=match)keys[out++]=l.key(i);return new Collision(hash,keys);
         }
         Branch b=(Branch)node;int bit=1<<((hash>>>shift)&31);
-        if((b.bitmap&bit)==0)return node;
+        if((b.bitmap&bit)==0)return b;
         int index=Integer.bitCount(b.bitmap&(bit-1));
-        Node child=b.children[index],next=remove(child,hash,key,shift+5);
-        if(next==child)return node;
-        if(next!=null){Node[] children=b.children.clone();children[index]=next;return new Branch(b.bitmap,children);}
+        Node child=b.children[index],next=remove(child,hash,key,shift+5,owner,changed);
+        if(next==child)return b;
+        if(next!=null){
+            if(owner!=null&&b.owner==owner){b.children[index]=next;return b;}
+            Node[] children=b.children.clone();children[index]=next;return new Branch(owner,b.bitmap,children);
+        }
         if(b.children.length==1)return null;
         Node[] children=new Node[b.children.length-1];System.arraycopy(b.children,0,children,0,index);
         System.arraycopy(b.children,index+1,children,index,children.length-index);
-        return children.length==1&&children[0] instanceof Leaf?children[0]:new Branch(b.bitmap^bit,children);
+        if(children.length==1&&children[0] instanceof Leaf)return children[0];
+        if(owner!=null&&b.owner==owner){b.bitmap^=bit;b.children=children;return b;}
+        return new Branch(owner,b.bitmap^bit,children);
     }
     void changesFrom(SceneSet<K> previous,BiConsumer<K,Boolean> changed){diff(root,previous.root,0,changed);}
     @FunctionalInterface interface Step<K> { boolean accept(K key,boolean present); }
