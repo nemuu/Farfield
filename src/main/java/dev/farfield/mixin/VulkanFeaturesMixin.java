@@ -18,6 +18,7 @@ public abstract class VulkanFeaturesMixin {
         sets.add(VulkanIndirectCount.FEATURE);
         sets.add(dev.farfield.client.render.VulkanBda.FEATURE);
         sets.add(dev.farfield.client.render.VulkanSubmission.PRECISE_KEYS);
+        sets.add(dev.farfield.client.render.VulkanMeshShader.FEATURE);
         cir.setReturnValue(sets);
     }
 }

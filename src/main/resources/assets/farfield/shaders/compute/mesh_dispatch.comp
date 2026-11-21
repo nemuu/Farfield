@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Control { uint control[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer MeshIndirect { uvec4 indirect[]; };
+
+layout(push_constant) uniform Params {
+    uint batches;
+    uint counterWord;
+    uint dstBase;
+} p;
+
+void main() {
+    uint batch = gl_GlobalInvocationID.x;
+    if (batch >= p.batches) return;
+    uint visibleParts = control[p.counterWord + batch];
+    uint taskGroups = (visibleParts + 31u) >> 5u;
+    indirect[p.dstBase + batch] = uvec4(taskGroups, 1u, 1u, visibleParts);
+}

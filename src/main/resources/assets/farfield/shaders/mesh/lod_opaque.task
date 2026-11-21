@@ -1,0 +1,80 @@
+#version 450
+#extension GL_EXT_mesh_shader : require
+#ifdef MESH_SUBGROUP_32
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#ifndef QUADS_PER_MESHLET
+#define QUADS_PER_MESHLET 8
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = BIND_MESH_COMMANDS) readonly buffer MeshCommands {
+    uvec4 meshCommands[];
+};
+
+layout(std430, set = 0, binding = BIND_MESH_CONTROL) readonly buffer MeshControl {
+    uint meshControl[];
+};
+
+layout(push_constant) uniform MeshParams {
+    uint batchFirst;
+    uint batchCapacity;
+    uint controlWord;
+    uint flags;
+} pc;
+
+struct MeshTaskPayload {
+    uint totalMeshlets;
+    uint partCount;
+    uint cmdIndices[32];
+    uint meshletEnds[32];
+};
+
+taskPayloadSharedEXT MeshTaskPayload payload;
+
+#ifndef MESH_SUBGROUP_32
+shared uint sScan[32];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint visibleParts = min(meshControl[pc.controlWord], pc.batchCapacity);
+    uint partBase = gl_WorkGroupID.x * 32u;
+    uint partIdx = partBase + lane;
+    uint cmdIdx = pc.batchFirst + partIdx;
+
+    uint meshlets = 0u;
+    if (partIdx < visibleParts) {
+        uint quadCount = meshCommands[cmdIdx].x / 6u;
+        meshlets = (quadCount + uint(QUADS_PER_MESHLET) - 1u) / uint(QUADS_PER_MESHLET);
+    }
+
+#ifdef MESH_SUBGROUP_32
+    uint inclusive = subgroupInclusiveAdd(meshlets);
+#else
+    sScan[lane] = meshlets;
+    barrier();
+    for (uint offset = 1u; offset < 32u; offset <<= 1u) {
+        uint prev = lane >= offset ? sScan[lane - offset] : 0u;
+        barrier();
+        sScan[lane] += prev;
+        barrier();
+    }
+    uint inclusive = sScan[lane];
+#endif
+
+    payload.cmdIndices[lane] = cmdIdx;
+    payload.meshletEnds[lane] = inclusive;
+    if (lane == 31u) {
+        payload.totalMeshlets = inclusive;
+        payload.partCount = visibleParts > partBase ? min(32u, visibleParts - partBase) : 0u;
+    }
+    barrier();
+
+    uint total = payload.totalMeshlets;
+    uint gx = min(total, 65535u);
+    uint gy = total == 0u ? 0u : (total + 65534u) / 65535u;
+    EmitMeshTasksEXT(gx, gy, 1u);
+}

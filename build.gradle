@@ -482,6 +482,7 @@ tasks.register('defaultStackTest', Test) {
     include '**/TraverseShaderCompileTest.class'
     include '**/IdMeshShaderCompileTest.class'
     include '**/VulkanIdMesherEncodingTest.class'
+    include '**/MeshShaderCompileTest.class'
     shouldRunAfter tasks.named('test')
 }
 

@@ -1,0 +1,38 @@
+#version 450
+#ifndef QUADS_PER_MESHLET
+#define QUADS_PER_MESHLET 8
+#endif
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer OriginalDraws { uvec4 originalDraws[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer MeshIndirect { uvec4 meshIndirect[]; };
+layout(std430, set = 0, binding = 2) readonly buffer VisibleCounts { uint visibleCounts[]; };
+
+layout(push_constant) uniform ConvertParameters {
+    uint count;
+    uint capacity;
+    uint counterOffset;
+    uint batches;
+};
+
+void convert(uint i) {
+    uvec4 src = originalDraws[i];
+    uint quads = src.x / 6u;
+    meshIndirect[i] = uvec4((quads + uint(QUADS_PER_MESHLET) - 1u) / uint(QUADS_PER_MESHLET), 1u, 1u, src.w);
+}
+
+void main() {
+    if (capacity == 0u) {
+        uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+        if (i < count) convert(i);
+    } else {
+        uint batch = gl_WorkGroupID.x;
+        if (batch >= batches) return;
+        uint n = min(visibleCounts[counterOffset + batch], capacity);
+        for (uint local = gl_WorkGroupID.y * 64u + gl_LocalInvocationIndex;
+             local < n;
+             local += gl_NumWorkGroups.y * 64u) {
+            convert(batch * capacity + local);
+        }
+    }
+}

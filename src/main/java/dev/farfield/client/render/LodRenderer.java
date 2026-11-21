@@ -2640,6 +2640,9 @@ public final class LodRenderer implements AutoCloseable {
                 RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount());
         indirectActive = features.drawIndirect() && features.nonZeroFirstInstance();
         boolean gpuCommands = frame.gpuFrame() != null && frame.gpuFrame().dispatched;
+        boolean useMeshShader = PAGED && program == null && gpuCommands && frame.commandBytes() == 0
+                && (surface == SurfacePass.OPAQUE || surface == SurfacePass.PRE_DEPTH)
+                && gpuVisibility != null && gpuVisibility.meshShaderActive();
         boolean indexedSurface=program==null
                 ?surface==SurfacePass.OPAQUE||surface==SurfacePass.PRE_DEPTH||surface==SurfacePass.DEPTH_BOUNDS
                 ||surface==SurfacePass.TRANSMITTANCE||surface==SurfacePass.ACCUMULATE
@@ -2647,7 +2650,7 @@ public final class LodRenderer implements AutoCloseable {
                 &&!sortedTranslucency.gpuSorted()&&frame.gpuFrame().orderedIndexed
                 :program.indexed()!=null&&(surface==SurfacePass.OPAQUE_HDR||surface==SurfacePass.PRE_DEPTH_HDR)
                     &&!"false".equals(System.getProperty("farfield.packIndexed"));
-        boolean indexedQuads=PAGED&&gpuCommands&&frame.gpuFrame().indexedCommands!=null&&indexedSurface;
+        boolean indexedQuads=!useMeshShader&&PAGED&&gpuCommands&&frame.gpuFrame().indexedCommands!=null&&indexedSurface;
         Frustum fallbackFrustum = null;
         if (frame.commandBytes() == 0 && !gpuCommands) {
             Matrix4f cullProjection = new Matrix4f(frame.projection());
@@ -2658,6 +2661,7 @@ public final class LodRenderer implements AutoCloseable {
         }
         boolean canIndirect = gpuCommands || indirectActive && frame.commandBytes() != 0;
         GpuBuffer commandSource = gpuCommands ? frame.gpuFrame().commands() : frame.stream();
+        boolean meshBound = false;
         pass.pushDebugGroup(() -> "FarField distant terrain " + surface);
         try {
             CompiledRenderPipeline pipeline = program == null ? RenderSystem.getCompiledPipeline(
@@ -2737,6 +2741,12 @@ public final class LodRenderer implements AutoCloseable {
                         || surface == SurfacePass.OPAQUE_HDR || surface == SurfacePass.PRE_DEPTH_HDR ? 1 : 2;
                 if ((batch.layerMask() & passMask) == 0) continue;
                 bindGeometry(pass, batch.vertices());
+                if (useMeshShader && gpuVisibility.drawMeshBatch(frame.gpuFrame(), pass,
+                        surface == SurfacePass.PRE_DEPTH, batchIndex, batch.first(), batch.count(), frame.stream())) {
+                    meshBound = true;
+                    drawCalls++;
+                    continue;
+                }
                 if (gpuCommands && gpuVisibility.drawCount(frame.gpuFrame(), pass, batchIndex, batch.first(), batch.count(),indexedQuads)) {
                     drawCalls++;
                     // Translucent batches of a temporal frame include its late-stage parts in the same pass;
@@ -2787,6 +2797,7 @@ public final class LodRenderer implements AutoCloseable {
             frameFingerprint = null;
             fingerprintFrame = frame;
         } finally {
+            if (meshBound) gpuVisibility.restoreMeshPass(pass);
             pass.popDebugGroup();
             if (timing != null) timing.endGraphics(pass, timingStage);
         }
@@ -3605,7 +3616,8 @@ public final class LodRenderer implements AutoCloseable {
         gpuFramePayloads.clear();
         shadowPlans.clear();
         frameStream = new MappableRingBuffer(() -> "FarField indirect commands and tile instances",
-                GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDIRECT_PARAMETERS | GpuBuffer.USAGE_MAP_WRITE, capacity);
+                GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDIRECT_PARAMETERS
+                        | GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, capacity);
     }
 
     private void ensureReadinessStream(int requiredBytes) {

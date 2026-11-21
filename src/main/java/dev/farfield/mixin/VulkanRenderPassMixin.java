@@ -1,28 +1,65 @@
 package dev.farfield.mixin;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPass;
+import com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import com.mojang.renderpearl.backend.vulkan.Destroyable;
 import dev.farfield.client.render.VulkanIndirectCount;
+import dev.farfield.client.render.VulkanRenderPassAccess;
 import dev.farfield.client.render.TexelBufferViews;
 import dev.farfield.client.render.VulkanTexelViewAccess;
+import it.unimi.dsi.fastutil.objects.ReferenceList;
 import java.nio.LongBuffer;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkBufferViewCreateInfo;
 import org.lwjgl.vulkan.VkAllocationCallbacks;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(value = VulkanRenderPass.class, remap = false)
-public abstract class VulkanRenderPassMixin {
+public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
+    @Shadow @Final private VulkanDevice device;
+    @Shadow @Final private VulkanCommandEncoder encoder;
+    @Shadow @Final private VkCommandBuffer commandBuffer;
+    @Shadow @Final private boolean hasDepth;
+    @Shadow protected VulkanRenderPipeline pipeline;
+    @Shadow @Final protected ReferenceList<Object> uniforms;
+    @Shadow private boolean anyDescriptorDirty;
     @Unique private static final boolean farfield$cacheViews=!Boolean.getBoolean("farfield.disableTexelViewCache");
     @Unique private VulkanGpuBuffer farfield$descriptorBuffer;
     @Unique private boolean farfield$ownedView;
+    @Unique private long farfield$boundMeshPipeline;
+    @Override public VulkanDevice farfield$device(){return device;}
+    @Override public VulkanCommandEncoder farfield$encoder(){return encoder;}
+    @Override public VkCommandBuffer farfield$commandBuffer(){return commandBuffer;}
+    @Override public VulkanRenderPipeline farfield$pipeline(){return pipeline;}
+    @Override public ReferenceList<Object> farfield$uniforms(){return uniforms;}
+    @Override public boolean farfield$hasDepth(){return hasDepth;}
+    @Override public boolean farfield$bindMeshPipeline(long vkPipeline){
+        if(farfield$boundMeshPipeline==vkPipeline)return false;
+        VK12.vkCmdBindPipeline(commandBuffer,VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,vkPipeline);
+        farfield$boundMeshPipeline=vkPipeline;
+        return true;
+    }
+    @Override public void farfield$restorePipeline(){
+        if(farfield$boundMeshPipeline==0L)return;
+        farfield$boundMeshPipeline=0L;
+        if(pipeline!=null){
+            VK12.vkCmdBindPipeline(commandBuffer,VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    hasDepth?pipeline.withDepthPipeline():pipeline.withoutDepthPipeline());
+            anyDescriptorDirty=true;
+        }
+    }
+    @Inject(method="setPipeline",at=@At("TAIL"))
+    private void farfield$resetMeshPipeline(CallbackInfo ci){farfield$boundMeshPipeline=0L;}
     @Inject(method="pushDescriptors",at=@At("HEAD"))
     private void farfield$beginDescriptors(CallbackInfo ci){farfield$descriptorBuffer=null;farfield$ownedView=false;}
     // Capture the actual Java buffer identity at the backend's original lookup, without local-slot assumptions.
