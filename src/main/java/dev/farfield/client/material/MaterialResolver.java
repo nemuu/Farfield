@@ -55,6 +55,7 @@ public final class MaterialResolver {
     private static final AtomicLong inputBytes = new AtomicLong();
     private static final java.util.concurrent.atomic.AtomicInteger COMPLETED_PROJECTIONS = new java.util.concurrent.atomic.AtomicInteger();
     private static boolean hasUnsubmittedPending;
+    private static long publishedProjections;
     private static final Map<String, ProjectionWork> PENDING = new java.util.LinkedHashMap<>();
 
     /** Retry on a later client budget; never execute queued projection on the caller. */
@@ -132,6 +133,7 @@ public final class MaterialResolver {
             }
             var base=work.base;
             RESOLVED.put(entry.getKey(),new StateMaterial(base.state(),faces,base.tintIndex(),layer,base.fluid(),base.tintIndices()));
+            publishedProjections++;
             }finally{work.release();}
         }
         hasUnsubmittedPending=unsubmitted||(iterator.hasNext()&&hasUnsubmittedPending);
@@ -197,6 +199,7 @@ public final class MaterialResolver {
     public static long generation() { return generation; }
     public static int pendingCount() { return PENDING.size(); }
     public static boolean needsPump() { return COMPLETED_PROJECTIONS.get() > 0 || hasUnsubmittedPending; }
+    public static long publishedProjections() { return publishedProjections; }
     public static Map<String, Long> debugModelBake() {
         return Map.of("bakedModels",bakedModels,"sharedFaces",(long)SHARED_FACES.size(),"reusedFaces",reusedFaces,
                 "partialFaces",SHARED_FACES.keySet().stream().filter(f->f.coveredPixels()>0 && (f.coveredPixels()<256 || f.depth()>0)).count(),

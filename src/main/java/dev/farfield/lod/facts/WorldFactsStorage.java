@@ -951,9 +951,54 @@ public final class WorldFactsStorage implements AutoCloseable {
     }
     /** Fast in-memory check without RocksDB fallback. */
     public boolean hasInMemoryKnownAirProof(LodNodeKey key){
-        long packed=key.packed();
+        return hasInMemoryKnownAirProof(key.packed());
+    }
+    /** Fast in-memory check by packed L0 key without allocating {@link LodNodeKey}. */
+    public boolean hasInMemoryKnownAirProof(long packed){
         if(packed==LodNodeKey.UNPACKED)return false;
         synchronized(knownAirProofs){return knownAirProofs.get(packed)>0;}
+    }
+    /** 8-bit in-memory known-air mask across the 2x2x2 L0 group starting at {@code (ox, oy, oz)}. */
+    public int inMemoryKnownAirMask(int ox,int oy,int oz){
+        int mask=0;
+        synchronized(knownAirProofs){
+            for(int o=0;o<8;o++){
+                long packed=LodNodeKey.pack(0,ox+(o&1),oy+((o>>>1)&1),oz+((o>>>2)&1));
+                if(packed!=LodNodeKey.UNPACKED&&knownAirProofs.get(packed)>0)mask|=1<<o;
+            }
+        }
+        return mask;
+    }
+    /** 24-bit in-memory known-air mask for the 24 outer face-adjacent L0 neighbours around group {@code (ox, oy, oz)}. */
+    public int inMemoryKnownAirFaceNeighboursMask(int ox,int oy,int oz){
+        int mask=0;
+        synchronized(knownAirProofs){
+            for(int f=0;f<6;f++){
+                for(int b=0;b<2;b++){
+                    for(int a=0;a<2;a++){
+                        int nx=f==0?ox-1:f==1?ox+2:ox+a;
+                        int ny=f==2?oy-1:f==3?oy+2:oy+(f<2?a:b);
+                        int nz=f==4?oz-1:f==5?oz+2:oz+b;
+                        long packed=LodNodeKey.pack(0,nx,ny,nz);
+                        if(packed!=LodNodeKey.UNPACKED&&knownAirProofs.get(packed)>0){
+                            mask|=1<<dev.farfield.lod.ids.IdSectionStore.faceNeighbourBit(f,a,b);
+                        }
+                    }
+                }
+            }
+        }
+        return mask;
+    }
+    /** Batch in-memory known-air check under a single {@code knownAirProofs} lock acquisition. */
+    public boolean[] inMemoryKnownAirFlags(List<LodNodeKey> keys){
+        boolean[] flags=new boolean[keys.size()];
+        synchronized(knownAirProofs){
+            for(int i=0;i<flags.length;i++){
+                long packed=keys.get(i).packed();
+                flags[i]=packed!=LodNodeKey.UNPACKED&&knownAirProofs.get(packed)>0;
+            }
+        }
+        return flags;
     }
     public Map<String,Long> storageStats(){var stats=new LinkedHashMap<String,Long>(Map.of("savedSections",savedSections,"skippedUnchanged",skippedUnchanged,"committedBatches",committedBatches,"encodedBytes",encodedBytes,"factPagesWritten",pagesWritten,"factPagesReused",pagesReused,"factPageReadHits",pageReadHits,"factPageCacheBytes",pageCacheBytes));stats.put("coresWritten",coresWritten);stats.put("coresReused",coresReused);stats.put("coreReadHits",coreReadHits);stats.put("corePrefetches",prefetchedCores);stats.put("coreCacheBytes",coreCacheBytes);stats.put("coreStoredSections",coreSections);stats.put("coreCompleteColumns",coreCompleteColumns);return stats;}
     public void flush()throws IOException{ensureOpen();database.flush();}

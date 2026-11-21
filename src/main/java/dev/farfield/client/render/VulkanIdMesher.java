@@ -364,8 +364,8 @@ public final class VulkanIdMesher implements AutoCloseable {
         return new int[COARSE_INPUT_WORDS];
     }
 
-    private static void releaseWindow34(int[] window34) {
-        if (window34 != null && WINDOW_POOL_COUNT.get() < IN_FLIGHT_LIMIT + 16) {
+    public static void releaseWindow34(int[] window34) {
+        if (window34 != null && window34.length == WINDOW34_INTS && WINDOW_POOL_COUNT.get() < IN_FLIGHT_LIMIT + 16) {
             WINDOW_POOL_COUNT.incrementAndGet();
             WINDOW_POOL.offer(window34);
         }
@@ -572,6 +572,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     private final BitSet batchSeenCols = new BitSet();
     private final BitSet pendingStates = new BitSet();
     private int lastPendingResourcesVersion = -1;
+    private long lastPendingPublishedProjections = -1L;
     private int pendingPauseFrames;
     private boolean needsFullTintUpload;
     private int idDirtyMin;
@@ -886,8 +887,11 @@ public final class VulkanIdMesher implements AutoCloseable {
         if (closed || !failure.isEmpty()) return;
         try {
             if (!pendingStates.isEmpty() && syncedRebaker != null && (!WORK.isEmpty() || !COARSE_WORK.isEmpty())) {
+                if (MaterialResolver.needsPump()) MaterialResolver.pumpWarmup();
                 int rv = syncedRebaker.resourcesVersion();
-                if (rv != lastPendingResourcesVersion && anySlotComputing() && pendingPauseFrames < 4) {
+                long pp = MaterialResolver.publishedProjections();
+                if ((rv != lastPendingResourcesVersion || pp != lastPendingPublishedProjections)
+                        && anySlotComputing() && pendingPauseFrames < 8) {
                     pendingPauseFrames++;
                     return;
                 }
@@ -1220,6 +1224,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             tintSync.reset();
             pendingStates.clear();
             lastPendingResourcesVersion = rebaker.resourcesVersion();
+            lastPendingPublishedProjections = MaterialResolver.publishedProjections();
             pendingPauseFrames = 0;
             waitComputeIdle();
             if (idTableBuf != null) {
@@ -1278,6 +1283,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         boolean canPatchExisting = !anySlotComputing();
         if (canPatchExisting) {
             lastPendingResourcesVersion = rebaker.resourcesVersion();
+            lastPendingPublishedProjections = MaterialResolver.publishedProjections();
             pendingPauseFrames = 0;
             if (!pendingStates.isEmpty()) {
                 for (int id = pendingStates.nextSetBit(0); id >= 0 && id < syncedStates; id = pendingStates.nextSetBit(id + 1)) {
@@ -1572,42 +1578,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             Arrays.fill(dst, dstOffset, dstOffset + 256, IdNode.UNKNOWN);
             return;
         }
-        if (node.uniformValue()) {
-            Arrays.fill(dst, dstOffset, dstOffset + 256, node.uniformCell());
-            return;
-        }
-        switch (face) {
-            case 0 -> {
-                for (int y = 0; y < 16; y++) {
-                    int yb = (y << 8) | 15, db = dstOffset + (y << 4);
-                    for (int z = 0; z < 16; z++) dst[db + z] = node.cell(yb | (z << 4));
-                }
-            }
-            case 1 -> {
-                for (int y = 0; y < 16; y++) {
-                    int yb = y << 8, db = dstOffset + (y << 4);
-                    for (int z = 0; z < 16; z++) dst[db + z] = node.cell(yb | (z << 4));
-                }
-            }
-            case 2 -> {
-                for (int zx = 0; zx < 256; zx++) dst[dstOffset + zx] = node.cell((15 << 8) | zx);
-            }
-            case 3 -> {
-                for (int zx = 0; zx < 256; zx++) dst[dstOffset + zx] = node.cell(zx);
-            }
-            case 4 -> {
-                for (int y = 0; y < 16; y++) {
-                    int yb = (y << 8) | (15 << 4), db = dstOffset + (y << 4);
-                    for (int x = 0; x < 16; x++) dst[db + x] = node.cell(yb | x);
-                }
-            }
-            default -> {
-                for (int y = 0; y < 16; y++) {
-                    int yb = y << 8, db = dstOffset + (y << 4);
-                    for (int x = 0; x < 16; x++) dst[db + x] = node.cell(yb | x);
-                }
-            }
-        }
+        node.copyFaceLinear(face, dst, dstOffset);
     }
 
     public static void packCoarseDrops(byte[] drops, int[] dst, int dstOffset) {
@@ -1825,6 +1796,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         pendingStates.clear();
         tintSync.reset();
         lastPendingResourcesVersion = -1;
+        lastPendingPublishedProjections = -1L;
         pendingPauseFrames = 0;
         encoder.queueForDestroy(pipeline::destroy);
         encoder.queueForDestroy(coarsePipeline::destroy);

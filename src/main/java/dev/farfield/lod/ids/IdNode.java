@@ -232,33 +232,38 @@ public final class IdNode {
     public int cell(int i){
         int state=state(i);return state==UNKNOWN?UNKNOWN:state<<8|light(i);
     }
-    public int[] cells(){return cellsInto(new int[CELLS]);}
+    public int[] cells(){return cellsInto(new int[CELLS],0);}
     /** {@link #cells} into {@code out} (4096 entries), which is returned. */
     public int[] cellsInto(int[] out){
         if(out.length!=CELLS)throw new IllegalArgumentException("An ID node has 4096 cells");
+        return cellsInto(out,0);
+    }
+    /** Unpacks all 4096 cells into {@code out[outOffset .. outOffset + 4096)} and returns {@code out}. */
+    public int[] cellsInto(int[] out,int outOffset){
+        if(outOffset<0||outOffset+CELLS>out.length)throw new IllegalArgumentException("ID node destination range out of bounds");
         int cb=constantBlock&15,cs=constantSky&15,cl=cb|(cs<<4);
         if(bits==0){
             int st=palette[0];
-            if(st==UNKNOWN){Arrays.fill(out,UNKNOWN);return out;}
+            if(st==UNKNOWN){Arrays.fill(out,outOffset,outOffset+CELLS,UNKNOWN);return out;}
             int hi=st<<8;
             byte[] bl=this.blockLight,sl=this.skyLight;
-            if(bl==null&&sl==null){Arrays.fill(out,hi|cl);return out;}
+            if(bl==null&&sl==null){Arrays.fill(out,outOffset,outOffset+CELLS,hi|cl);return out;}
             if(bl!=null&&sl!=null){
-                for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                for(int j=0,i=outOffset;j<CELLS/2;j++,i+=2){
                     int bb=bl[j]&255,sb=sl[j]&255;
                     out[i]=hi|(bb&15)|((sb&15)<<4);
                     out[i+1]=hi|(bb>>>4)|(sb&0xf0);
                 }
             }else if(bl!=null){
                 int hcs=hi|(cs<<4);
-                for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                for(int j=0,i=outOffset;j<CELLS/2;j++,i+=2){
                     int bb=bl[j]&255;
                     out[i]=hcs|(bb&15);
                     out[i+1]=hcs|(bb>>>4);
                 }
             }else{
                 int hcb=hi|cb;
-                for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+                for(int j=0,i=outOffset;j<CELLS/2;j++,i+=2){
                     int sb=sl[j]&255;
                     out[i]=hcb|((sb&15)<<4);
                     out[i+1]=hcb|(sb&0xf0);
@@ -274,7 +279,7 @@ public final class IdNode {
             for(int k=0;k<palLen;k++){int s=pal[k];spal[k]=s==UNKNOWN?UNKNOWN:((s<<8)|cl);}
             if((bBits&(bBits-1))==0){
                 int per=64/bBits;
-                for(int w=0,i=0;w<pWords.length;w++){
+                for(int w=0,i=outOffset;w<pWords.length;w++){
                     long word=pWords[w];
                     for(int k=0;k<per;k++,i++){
                         out[i]=spal[(int)(word&mask)];
@@ -283,7 +288,7 @@ public final class IdNode {
                 }
             }else{
                 long word=pWords[0];int avail=64,wIdx=1;
-                for(int i=0;i<CELLS;i++){
+                for(int i=outOffset,end=outOffset+CELLS;i<end;i++){
                     int idx;
                     if(avail>=bBits){idx=(int)(word&mask);word>>>=bBits;avail-=bBits;}
                     else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
@@ -301,7 +306,7 @@ public final class IdNode {
         if((bBits&(bBits-1))==0){
             int pairs=32/bBits,bBits2=bBits<<1;
             if(bl!=null&&sl!=null){
-                for(int w=0,j=0,i=0;w<pWords.length;w++){
+                for(int w=0,j=0,i=outOffset;w<pWords.length;w++){
                     long word=pWords[w];
                     for(int p=0;p<pairs;p++,j++,i+=2){
                         int bb=bl[j]&255,sb=sl[j]&255;
@@ -311,7 +316,7 @@ public final class IdNode {
                     }
                 }
             }else if(bl!=null){
-                for(int w=0,j=0,i=0;w<pWords.length;w++){
+                for(int w=0,j=0,i=outOffset;w<pWords.length;w++){
                     long word=pWords[w];
                     for(int p=0;p<pairs;p++,j++,i+=2){
                         int bb=bl[j]&255;
@@ -321,7 +326,7 @@ public final class IdNode {
                     }
                 }
             }else{
-                for(int w=0,j=0,i=0;w<pWords.length;w++){
+                for(int w=0,j=0,i=outOffset;w<pWords.length;w++){
                     long word=pWords[w];
                     for(int p=0;p<pairs;p++,j++,i+=2){
                         int sb=sl[j]&255;
@@ -335,7 +340,7 @@ public final class IdNode {
         }
         long word=pWords[0];int avail=64,wIdx=1;
         if(bl!=null&&sl!=null){
-            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+            for(int j=0,i=outOffset;j<CELLS/2;j++,i+=2){
                 int idx0,idx1;
                 if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
                 else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
@@ -346,7 +351,7 @@ public final class IdNode {
                 out[i+1]=spal[idx1]|(bb>>>4)|(sb&0xf0);
             }
         }else if(bl!=null){
-            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+            for(int j=0,i=outOffset;j<CELLS/2;j++,i+=2){
                 int idx0,idx1;
                 if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
                 else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
@@ -357,7 +362,7 @@ public final class IdNode {
                 out[i+1]=spal[idx1]|(bb>>>4);
             }
         }else{
-            for(int j=0,i=0;j<CELLS/2;j++,i+=2){
+            for(int j=0,i=outOffset;j<CELLS/2;j++,i+=2){
                 int idx0,idx1;
                 if(avail>=bBits){idx0=(int)(word&mask);word>>>=bBits;avail-=bBits;}
                 else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx0=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
@@ -630,6 +635,20 @@ public final class IdNode {
     }
 
     /**
+     * Unpacks one 16×16 boundary face of this node linearly into {@code dst[dstOffset .. dstOffset + 256)}
+     * matching {@code VulkanIdMesher.packCoarseAroundFace} coordinate order.
+     */
+    public void copyFaceLinear(int face,int[] dst,int dstOffset){
+        if(uniformValue()){
+            Arrays.fill(dst,dstOffset,dstOffset+256,uniformCell());
+            return;
+        }
+        int strideW=face<2?1:(face<4?16:0);
+        int strideP=face<2||face>=4?16:0;
+        copyFaceIntoWindow(face,dst,dstOffset,0,0,strideW,strideP);
+    }
+
+    /**
      * Unpacks one 16×16 boundary face of this node directly into a 3D padded window {@code out} at
      * {@code (xOff, yOff, zOff)} with Z-stride {@code strideW} and Y-stride {@code strideP}.
      * Face index: 0=-X neighbour (srcX=15), 1=+X neighbour (srcX=0), 2=-Y neighbour (srcY=15),
@@ -656,6 +675,7 @@ public final class IdNode {
         }
         int cb=constantBlock&15,cs=constantSky&15;
         byte[] bl=this.blockLight,sl=this.skyLight;
+        boolean constantLight=bl==null&&sl==null;
         int[] pal=this.palette;
         int palLen=pal.length;
         int[] spal=spalScratch(palLen);
@@ -670,6 +690,27 @@ public final class IdNode {
             case 0,1->{
                 int srcX=face==0?15:0;
                 int at=yOff*strideP+zOff*strideW+xOff;
+                if(constantLight){
+                    if(bBits==4){
+                        int shift=srcX<<2;
+                        for(int y=0;y<16;y++,at+=strideP){
+                            int wBase=y<<4;
+                            for(int z=0,p=at;z<16;z++,p+=strideW)out[p]=spal[(int)((pWords[wBase+z]>>>shift)&15)];
+                        }
+                    }else{
+                        for(int y=0;y<16;y++,at+=strideP){
+                            int ySrc=(y<<8)|srcX;
+                            for(int z=0,p=at;z<16;z++,p+=strideW){
+                                int src=ySrc|(z<<4);
+                                long bitPos=(long)src*bBits;int wIdx=(int)(bitPos>>>6),off=(int)(bitPos&63);
+                                long val=pWords[wIdx]>>>off;
+                                if(off+bBits>64)val|=pWords[wIdx+1]<<(64-off);
+                                out[p]=spal[(int)(val&mask)];
+                            }
+                        }
+                    }
+                    return;
+                }
                 if(bBits==0){
                     int s0=spal[0];
                     for(int y=0;y<16;y++,at+=strideP){
@@ -703,6 +744,31 @@ public final class IdNode {
             case 2,3->{
                 int srcBase=(face==2?15:0)<<8;
                 int dstBase=yOff*strideP+zOff*strideW+xOff;
+                if(constantLight){
+                    if(bBits==4){
+                        int wIdx=srcBase>>>4;
+                        for(int z=0;z<16;z++,dstBase+=strideW){
+                            long word=pWords[wIdx++];
+                            for(int x=0;x<16;x+=2,word>>>=8){
+                                out[dstBase+x]=spal[(int)(word&15)];
+                                out[dstBase+x+1]=spal[(int)((word>>>4)&15)];
+                            }
+                        }
+                    }else{
+                        long bitPos=(long)srcBase*bBits;
+                        int wIdx=(int)(bitPos>>>6),off=(int)(bitPos&63);
+                        long word=pWords[wIdx++]>>>off;int avail=64-off;
+                        for(int z=0;z<16;z++,dstBase+=strideW){
+                            for(int x=0;x<16;x++){
+                                int idx;
+                                if(avail>=bBits){idx=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                                out[dstBase+x]=spal[idx];
+                            }
+                        }
+                    }
+                    return;
+                }
                 int j=srcBase>>>1;
                 if(bBits==0){
                     int s0=spal[0];
@@ -745,6 +811,31 @@ public final class IdNode {
             default->{
                 int srcZ=(face==4?15:0)<<4;
                 int dstBase=yOff*strideP+zOff*strideW+xOff;
+                if(constantLight){
+                    if(bBits==4){
+                        for(int y=0;y<16;y++,dstBase+=strideP){
+                            long word=pWords[((y<<8)|srcZ)>>>4];
+                            for(int x=0;x<16;x+=2,word>>>=8){
+                                out[dstBase+x]=spal[(int)(word&15)];
+                                out[dstBase+x+1]=spal[(int)((word>>>4)&15)];
+                            }
+                        }
+                    }else{
+                        for(int y=0;y<16;y++,dstBase+=strideP){
+                            int src=(y<<8)|srcZ;
+                            long bitPos=(long)src*bBits;
+                            int wIdx=(int)(bitPos>>>6),off=(int)(bitPos&63);
+                            long word=pWords[wIdx++]>>>off;int avail=64-off;
+                            for(int x=0;x<16;x++){
+                                int idx;
+                                if(avail>=bBits){idx=(int)(word&mask);word>>>=bBits;avail-=bBits;}
+                                else{long next=wIdx<pWords.length?pWords[wIdx++]:0L;idx=(int)((word|(next<<avail))&mask);word=next>>>(bBits-avail);avail+=64-bBits;}
+                                out[dstBase+x]=spal[idx];
+                            }
+                        }
+                    }
+                    return;
+                }
                 if(bBits==0){
                     int s0=spal[0];
                     for(int y=0;y<16;y++,dstBase+=strideP){

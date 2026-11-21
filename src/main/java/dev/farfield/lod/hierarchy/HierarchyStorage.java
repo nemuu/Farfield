@@ -247,6 +247,11 @@ public final class HierarchyStorage implements AutoCloseable {
         return (long)key.originBlockY()+key.spanBlocks()<=minY||key.originBlockY()>=(long)minY+height;
     }
     public boolean exterior(LodNodeKey key){return dimensionMinY!=null&&exterior(key,dimensionMinY,dimensionHeight);}
+    public boolean exteriorL0Y(int sectionY) {
+        if (dimensionMinY == null) return false;
+        long y = (long) sectionY << 4;
+        return y + 16L <= dimensionMinY || y >= (long) dimensionMinY + dimensionHeight;
+    }
     public Set<LodNodeKey> withExteriorChildren(Collection<LodNodeKey> source) {
         var result=new HashSet<>(source);
         if(dimensionMinY!=null)for(var key:source)if(key.level()>0&&!exterior(key))

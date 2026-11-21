@@ -243,7 +243,7 @@ public final class IdSectionStore implements AutoCloseable {
                 epoch.incrementAndGet();
                 for (int i = 0; i < nodes.length; i++) putWrite(keys[i], nodes[i]);
                 if (writeBudget > 0 && writeTotalBytes.get() > writeBudget) trimGlobalWrite();
-                if (readBudget > 0 && readTotalBytes.get() > readBudget) trimGlobalRead();
+                if (readBudget > 0 && readTotalBytes.get() > effectiveReadBudget()) trimGlobalRead();
                 puts.add(nodes.length);
                 putBytes.add(bytes);
                 encodeNanos.add(encodeElapsed);
@@ -266,6 +266,179 @@ public final class IdSectionStore implements AutoCloseable {
             return (shard.unpackedRead != null && shard.unpackedRead.containsKey(key))
                     || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(key))
                     || (shard.unpackedPresent != null && shard.unpackedPresent.contains(key));
+        }
+    }
+
+    /** Returns true if L0 section {@code (x, y, z)} is already known to be present in in-memory caches without touching RocksDB. */
+    public boolean isKnownPresentCached(int x, int y, int z) {
+        long packed = LodNodeKey.pack(0, x, y, z);
+        if (packed == LodNodeKey.UNPACKED) return isKnownPresentCached(new LodNodeKey(0, x, y, z));
+        CacheShard shard = shardFor(packed);
+        synchronized (shard) {
+            return shard.read.containsKey(packed) || shard.write.containsKey(packed) || shard.present.contains(packed);
+        }
+    }
+
+    private static final class OctantWarmScratch {
+        final int[] missSlots = new int[8];
+        final int[] missCoords = new int[8 * 3];
+        final long[] missPacked = new long[8];
+        final LodNodeKey[] missKeys = new LodNodeKey[8];
+        final int[] sortOrder = new int[8];
+        final byte[][] keyBufs = new byte[8][13];
+        final ArrayList<byte[]> keyList = new ArrayList<>(8);
+        final long[] seenOut = new long[1];
+
+        void clearRefs() {
+            Arrays.fill(missKeys, null);
+            keyList.clear();
+        }
+    }
+
+    private static final ThreadLocal<OctantWarmScratch> OCTANT_WARM_SCRATCH = ThreadLocal.withInitial(OctantWarmScratch::new);
+
+    private static int compareCoords(int[] coords, int ia, int ib) {
+        int ba = ia * 3, bb = ib * 3;
+        int cmp = Integer.compare(coords[ba], coords[bb]);
+        if (cmp != 0) return cmp;
+        cmp = Integer.compare(coords[ba + 2], coords[bb + 2]);
+        if (cmp != 0) return cmp;
+        return Integer.compare(coords[ba + 1], coords[bb + 1]);
+    }
+
+    private static void sortCoordsOrder(int[] coords, int count, int[] orderOut) {
+        for (int i = 0; i < count; i++) {
+            int pos = i;
+            while (pos > 0 && compareCoords(coords, orderOut[pos - 1], i) > 0) {
+                orderOut[pos] = orderOut[pos - 1];
+                pos--;
+            }
+            orderOut[pos] = i;
+        }
+    }
+
+    /**
+     * Checks and warms up to 8 octants of a 2x2x2 L0 group starting at {@code (ox, oy, oz)} in a single sorted
+     * RocksDB {@code multiGetAsList} (or single {@code db.get} when 1 miss), returning the 8-bit present mask.
+     */
+    public int containsAndWarmOctants(int ox, int oy, int oz, int candidateMask) throws IOException {
+        int masked = candidateMask & 0xff;
+        if (masked == 0) return 0;
+        var sc = OCTANT_WARM_SCRATCH.get();
+        int presentMask = 0;
+        int missCount = 0;
+        try {
+            for (int o = 0; o < 8; o++) {
+                if ((masked & (1 << o)) == 0) continue;
+                int cx = ox + (o & 1), cy = oy + ((o >>> 1) & 1), cz = oz + ((o >>> 2) & 1);
+                long packed = LodNodeKey.pack(0, cx, cy, cz);
+                LodNodeKey key = packed == LodNodeKey.UNPACKED ? new LodNodeKey(0, cx, cy, cz) : null;
+                CacheShard shard = shardFor(packed);
+                boolean hit = false, knownAbsent = false;
+                synchronized (shard) {
+                    if (packed != LodNodeKey.UNPACKED) {
+                        if (shard.read.containsKey(packed) || shard.write.containsKey(packed) || shard.present.contains(packed)) hit = true;
+                        else if (shard.absent.contains(packed)) knownAbsent = true;
+                    } else {
+                        if ((shard.unpackedRead != null && shard.unpackedRead.containsKey(key))
+                                || (shard.unpackedWrite != null && shard.unpackedWrite.containsKey(key))
+                                || (shard.unpackedPresent != null && shard.unpackedPresent.contains(key))) hit = true;
+                        else if (shard.unpackedAbsent != null && shard.unpackedAbsent.contains(key)) knownAbsent = true;
+                    }
+                }
+                if (hit) {
+                    presentMask |= 1 << o;
+                } else if (!knownAbsent) {
+                    sc.missSlots[missCount] = o;
+                    int base = missCount * 3;
+                    sc.missCoords[base] = cx;
+                    sc.missCoords[base + 1] = cy;
+                    sc.missCoords[base + 2] = cz;
+                    sc.missPacked[missCount] = packed;
+                    sc.missKeys[missCount] = key;
+                    missCount++;
+                }
+            }
+            if (missCount == 0) return presentMask;
+            if (missCount == 1) {
+                int cx = sc.missCoords[0], cy = sc.missCoords[1], cz = sc.missCoords[2];
+                long packed = sc.missPacked[0];
+                LodNodeKey key = sc.missKeys[0];
+                byte[] keyBuf = fillNodeKey(cx, cy, cz, sc.keyBufs[0]);
+                long seen;
+                byte[] value;
+                long loadStarted = System.nanoTime();
+                life.readLock().lock();
+                try {
+                    if (closed) throw new IOException("ID section store closed");
+                    seen = epoch.get();
+                    value = db.get(reads, keyBuf);
+                } catch (RocksDBException failure) {
+                    throw new IOException("Cannot read ID section", failure);
+                } finally {
+                    life.readLock().unlock();
+                }
+                if (value == null || value.length == 0) {
+                    recordExistence(packed, key, false, seen);
+                    if (epoch.get() != seen && lookupCachedOnly(packed, key) != null) presentMask |= 1 << sc.missSlots[0];
+                } else if (readBudget > 0) {
+                    Stored decoded = decodeOrHeal(value, cx, cy, cz);
+                    if (decoded == null) {
+                        recordExistence(packed, key, false, seen);
+                        if (epoch.get() != seen && lookupCachedOnly(packed, key) != null) presentMask |= 1 << sc.missSlots[0];
+                    } else {
+                        loads.increment();
+                        putLoaded(packed, key, decoded, seen);
+                        presentMask |= 1 << sc.missSlots[0];
+                    }
+                } else {
+                    recordExistence(packed, key, true, seen);
+                    presentMask |= 1 << sc.missSlots[0];
+                }
+                loadNanos.add(System.nanoTime() - loadStarted);
+                return presentMask;
+            }
+            sortCoordsOrder(sc.missCoords, missCount, sc.sortOrder);
+            sc.keyList.clear();
+            for (int s = 0; s < missCount; s++) {
+                int m = sc.sortOrder[s];
+                int base = m * 3;
+                sc.keyList.add(fillNodeKey(sc.missCoords[base], sc.missCoords[base + 1], sc.missCoords[base + 2], sc.keyBufs[s]));
+            }
+            long loadStarted = System.nanoTime();
+            List<byte[]> values = multiGetRaw(sc.keyList, sc.seenOut);
+            long seen = sc.seenOut[0];
+            long loadedCount = 0;
+            for (int s = 0; s < missCount; s++) {
+                byte[] value = values.get(s);
+                int m = sc.sortOrder[s];
+                long packed = sc.missPacked[m];
+                LodNodeKey key = sc.missKeys[m];
+                int base = m * 3;
+                int cx = sc.missCoords[base], cy = sc.missCoords[base + 1], cz = sc.missCoords[base + 2];
+                if (value == null || value.length == 0) {
+                    recordExistence(packed, key, false, seen);
+                    if (epoch.get() != seen && lookupCachedOnly(packed, key) != null) presentMask |= 1 << sc.missSlots[m];
+                } else if (readBudget > 0) {
+                    Stored decoded = decodeOrHeal(value, cx, cy, cz);
+                    if (decoded == null) {
+                        recordExistence(packed, key, false, seen);
+                        if (epoch.get() != seen && lookupCachedOnly(packed, key) != null) presentMask |= 1 << sc.missSlots[m];
+                    } else {
+                        loadedCount++;
+                        putLoaded(packed, key, decoded, seen);
+                        presentMask |= 1 << sc.missSlots[m];
+                    }
+                } else {
+                    recordExistence(packed, key, true, seen);
+                    presentMask |= 1 << sc.missSlots[m];
+                }
+            }
+            if (loadedCount > 0) loads.add(loadedCount);
+            loadNanos.add(System.nanoTime() - loadStarted);
+            return presentMask;
+        } finally {
+            sc.clearRefs();
         }
     }
 
@@ -425,12 +598,19 @@ public final class IdSectionStore implements AutoCloseable {
 
     private static final ThreadLocal<boolean[]> ABSENT_FLAG = ThreadLocal.withInitial(() -> new boolean[1]);
 
+    private long effectiveReadBudget() {
+        if (readBudget <= 0L) return 0L;
+        long unusedWrite = Math.max(0L, writeBudget - writeTotalBytes.get());
+        return readBudget + unusedWrite;
+    }
+
     private Stored checkCacheOrAbsent(int x, int y, int z, long packed, LodNodeKey keyOrNull, boolean promoteWrite, boolean[] outAbsent) {
         outAbsent[0] = false;
         CacheShard shard = shardFor(packed);
         synchronized (shard) {
             if (packed != LodNodeKey.UNPACKED) {
-                boolean moveToLast = promoteWrite && readTotalBytes.get() >= (readBudget * 3L) / 4L;
+                long cap = effectiveReadBudget();
+                boolean moveToLast = promoteWrite && cap > 0L && readTotalBytes.get() >= (cap * 3L) / 4L;
                 Stored hit = moveToLast ? shard.read.getAndMoveToLast(packed) : shard.read.get(packed);
                 if (hit != null) return hit;
                 if (promoteWrite) {
@@ -563,34 +743,54 @@ public final class IdSectionStore implements AutoCloseable {
 
     public static final int GROUP_WINDOW_SIDE = 34, GROUP_WINDOW_CELLS = GROUP_WINDOW_SIDE * GROUP_WINDOW_SIDE * GROUP_WINDOW_SIDE;
 
+    /** Bit index in the 24-bit neighbour skip mask used by {@link #groupFaceWindow}. */
+    public static int faceNeighbourBit(int face, int a, int b) {
+        return (face << 2) | (b << 1) | a;
+    }
+
+    private static int faceOctant(int face, int a, int b) {
+        return switch (face) {
+            case 0 -> ((b & 1) << 2) | ((a & 1) << 1);
+            case 1 -> 1 | ((b & 1) << 2) | ((a & 1) << 1);
+            case 2 -> (a & 1) | ((b & 1) << 2);
+            case 3 -> (a & 1) | 2 | ((b & 1) << 2);
+            case 4 -> (a & 1) | ((b & 1) << 1);
+            default -> (a & 1) | ((b & 1) << 1) | 4;
+        };
+    }
+
     /**
      * Populates a 34³ window for a 32³ L0 group ({@code owner} = octant 0), reading only the 8 group octants and the
      * 24 outer face-adjacent neighbours adjacent to present octants. Returns the 8-bit octant presence mask ({@code 0}
      * before reading any neighbour if all 8 octants are absent).
      */
     public int groupFaceWindow(LodNodeKey owner, int[] out, int[][] octantNoiseOut) throws IOException {
-        return groupFaceWindow(owner, 0, out, octantNoiseOut);
+        return groupFaceWindow(owner, 0, 0, false, out, octantNoiseOut);
     }
 
     private static final class GroupWindowScratch {
-        final int[] coords = new int[24 * 3];
-        final long[] packed = new long[24];
-        final LodNodeKey[] keys = new LodNodeKey[24];
+        final int[] coords = new int[32 * 3];
+        final long[] packed = new long[32];
+        final LodNodeKey[] keys = new LodNodeKey[32];
+        final Stored[] resolved = new Stored[32];
         final Stored[] octants = new Stored[8];
         final int[] octantSlots = new int[8];
-        final Stored[] resolvedOctants = new Stored[8];
-        final Stored[] faceNeighbours = new Stored[24];
+        final byte[] nbOct = new byte[24];
         final byte[] nbFaces = new byte[24];
         final byte[] nbA = new byte[24];
         final byte[] nbB = new byte[24];
-        final int[] missIdx = new int[24];
-        final int[] missCoords = new int[24 * 3];
+        final int[] missIdx = new int[32];
+        final int[] missCoords = new int[32 * 3];
+        final int[] sortOrder = new int[32];
+        final byte[][] keyBufs = new byte[32][13];
+        final ArrayList<byte[]> keyList = new ArrayList<>(32);
+        final long[] seenOut = new long[1];
 
         void clearRefs() {
             Arrays.fill(keys, null);
             Arrays.fill(octants, null);
-            Arrays.fill(resolvedOctants, null);
-            Arrays.fill(faceNeighbours, null);
+            Arrays.fill(resolved, null);
+            keyList.clear();
         }
     }
 
@@ -601,16 +801,37 @@ public final class IdSectionStore implements AutoCloseable {
      * {@code skipOctantsMask} (known-air or exterior octants that are never stored in {@code IdSectionStore}).
      */
     public int groupFaceWindow(LodNodeKey owner, int skipOctantsMask, int[] out, int[][] octantNoiseOut) throws IOException {
+        return groupFaceWindow(owner, skipOctantsMask, 0, false, out, octantNoiseOut);
+    }
+
+    /**
+     * Populates a 34³ window for a 32³ L0 group, skipping octant probes in {@code skipOctantsMask} and neighbour probes
+     * in {@code skipNeighboursMask} (indexed by {@link #faceNeighbourBit(int, int, int)}). When {@code combineProbe} is
+     * true and at least one octant is unskipped, unskipped octants and unskipped face neighbours are resolved together in
+     * a single sorted {@code multiGetAsList}.
+     */
+    public int groupFaceWindow(LodNodeKey owner, int skipOctantsMask, int skipNeighboursMask, boolean combineProbe,
+                               int[] out, int[][] octantNoiseOut) throws IOException {
         long started = System.nanoTime();
         int ox = owner.x(), oy = owner.y(), oz = owner.z();
         Arrays.fill(octantNoiseOut, 0, 8, null);
+        if ((skipOctantsMask & 0xFF) == 0xFF) {
+            windows.increment();
+            windowMissing.increment();
+            windowNanos.add(System.nanoTime() - started);
+            return 0;
+        }
         var sc = GROUP_SCRATCH.get();
         int[] coords = sc.coords;
         long[] packed = sc.packed;
         LodNodeKey[] keys = sc.keys;
+        Stored[] resolved = sc.resolved;
         Stored[] octants = sc.octants;
         int[] octantSlots = sc.octantSlots;
-        Stored[] resolvedOctants = sc.resolvedOctants;
+        byte[] nbOct = sc.nbOct;
+        byte[] nbFaces = sc.nbFaces;
+        byte[] nbA = sc.nbA;
+        byte[] nbB = sc.nbB;
         try {
             int queryCount = 0;
             for (int o = 0; o < 8; o++) {
@@ -624,10 +845,38 @@ public final class IdSectionStore implements AutoCloseable {
                 octantSlots[queryCount] = o;
                 queryCount++;
             }
-            resolveSections(coords, packed, keys, queryCount, resolvedOctants, sc.missIdx, sc.missCoords);
+            int nbCount = 0;
+            if (combineProbe) {
+                for (int f = 0; f < 6; f++) {
+                    for (int b = 0; b < 2; b++) {
+                        for (int a = 0; a < 2; a++) {
+                            int oct = faceOctant(f, a, b);
+                            if ((skipOctantsMask & (1 << oct)) != 0) continue;
+                            if ((skipNeighboursMask & (1 << faceNeighbourBit(f, a, b))) != 0) continue;
+                            int nx = f == 0 ? ox - 1 : f == 1 ? ox + 2 : ox + a;
+                            int ny = f == 2 ? oy - 1 : f == 3 ? oy + 2 : oy + (f < 2 ? a : b);
+                            int nz = f == 4 ? oz - 1 : f == 5 ? oz + 2 : oz + b;
+                            int slot = queryCount + nbCount;
+                            int base = slot * 3;
+                            coords[base] = nx; coords[base + 1] = ny; coords[base + 2] = nz;
+                            long pk = LodNodeKey.pack(0, nx, ny, nz);
+                            packed[slot] = pk;
+                            keys[slot] = pk == LodNodeKey.UNPACKED ? new LodNodeKey(0, nx, ny, nz) : null;
+                            nbOct[nbCount] = (byte) oct;
+                            nbFaces[nbCount] = (byte) f;
+                            nbA[nbCount] = (byte) a;
+                            nbB[nbCount] = (byte) b;
+                            nbCount++;
+                        }
+                    }
+                }
+                resolveSections(sc, queryCount + nbCount, resolved);
+            } else {
+                resolveSections(sc, queryCount, resolved);
+            }
             int presentMask = 0;
             for (int i = 0; i < queryCount; i++) {
-                Stored s = resolvedOctants[i];
+                Stored s = resolved[i];
                 if (s != null) {
                     int o = octantSlots[i];
                     octants[o] = s;
@@ -641,50 +890,54 @@ public final class IdSectionStore implements AutoCloseable {
                 windowNanos.add(System.nanoTime() - started);
                 return 0;
             }
-            if (presentMask == 0xFF) fillGroupWindowBorderUnknown(out);
-            else Arrays.fill(out, 0, GROUP_WINDOW_CELLS, IdNode.UNKNOWN);
+            fillGroupWindowBorderUnknown(out);
             for (int o = 0; o < 8; o++) {
+                int dx = o & 1, dy = (o >>> 1) & 1, dz = (o >>> 2) & 1;
                 if (octants[o] != null) {
-                    copyGroupOctant(octants[o], o & 1, (o >>> 1) & 1, (o >>> 2) & 1, out);
+                    copyGroupOctant(octants[o], dx, dy, dz, out);
+                } else {
+                    fillGroupOctantUnknown(dx, dy, dz, out);
                 }
             }
-            Stored[] faceNeighbours = sc.faceNeighbours;
-            byte[] nbFaces = sc.nbFaces;
-            byte[] nbA = sc.nbA;
-            byte[] nbB = sc.nbB;
-            int nbCount = 0;
-            for (int f = 0; f < 6; f++) {
-                for (int b = 0; b < 2; b++) {
-                    for (int a = 0; a < 2; a++) {
-                        int oct = switch (f) {
-                            case 0 -> ((b & 1) << 2) | ((a & 1) << 1);
-                            case 1 -> 1 | ((b & 1) << 2) | ((a & 1) << 1);
-                            case 2 -> (a & 1) | ((b & 1) << 2);
-                            case 3 -> (a & 1) | 2 | ((b & 1) << 2);
-                            case 4 -> (a & 1) | ((b & 1) << 1);
-                            default -> (a & 1) | ((b & 1) << 1) | 4;
-                        };
-                        if ((presentMask & (1 << oct)) == 0) continue;
-                        int nx = f == 0 ? ox - 1 : f == 1 ? ox + 2 : ox + a;
-                        int ny = f == 2 ? oy - 1 : f == 3 ? oy + 2 : oy + (f < 2 ? a : b);
-                        int nz = f == 4 ? oz - 1 : f == 5 ? oz + 2 : oz + b;
-                        int base = nbCount * 3;
-                        coords[base] = nx; coords[base + 1] = ny; coords[base + 2] = nz;
-                        long pk = LodNodeKey.pack(0, nx, ny, nz);
-                        packed[nbCount] = pk;
-                        keys[nbCount] = pk == LodNodeKey.UNPACKED ? new LodNodeKey(0, nx, ny, nz) : null;
-                        nbFaces[nbCount] = (byte) f;
-                        nbA[nbCount] = (byte) a;
-                        nbB[nbCount] = (byte) b;
-                        nbCount++;
+            int missing = 0;
+            if (combineProbe) {
+                for (int i = 0; i < nbCount; i++) {
+                    if ((presentMask & (1 << nbOct[i])) == 0) continue;
+                    Stored nb = resolved[queryCount + i];
+                    if (nb != null) {
+                        copyGroupBoundaryLayer(nb, nbFaces[i], nbA[i], nbB[i], out);
+                    } else {
+                        missing++;
                     }
                 }
-            }
-            int missing = resolveSections(coords, packed, keys, nbCount, faceNeighbours, sc.missIdx, sc.missCoords);
-            for (int i = 0; i < nbCount; i++) {
-                Stored nb = faceNeighbours[i];
-                if (nb != null) {
-                    copyGroupBoundaryLayer(nb, nbFaces[i], nbA[i], nbB[i], out);
+            } else {
+                for (int f = 0; f < 6; f++) {
+                    for (int b = 0; b < 2; b++) {
+                        for (int a = 0; a < 2; a++) {
+                            int oct = faceOctant(f, a, b);
+                            if ((presentMask & (1 << oct)) == 0) continue;
+                            if ((skipNeighboursMask & (1 << faceNeighbourBit(f, a, b))) != 0) continue;
+                            int nx = f == 0 ? ox - 1 : f == 1 ? ox + 2 : ox + a;
+                            int ny = f == 2 ? oy - 1 : f == 3 ? oy + 2 : oy + (f < 2 ? a : b);
+                            int nz = f == 4 ? oz - 1 : f == 5 ? oz + 2 : oz + b;
+                            int base = nbCount * 3;
+                            coords[base] = nx; coords[base + 1] = ny; coords[base + 2] = nz;
+                            long pk = LodNodeKey.pack(0, nx, ny, nz);
+                            packed[nbCount] = pk;
+                            keys[nbCount] = pk == LodNodeKey.UNPACKED ? new LodNodeKey(0, nx, ny, nz) : null;
+                            nbFaces[nbCount] = (byte) f;
+                            nbA[nbCount] = (byte) a;
+                            nbB[nbCount] = (byte) b;
+                            nbCount++;
+                        }
+                    }
+                }
+                missing = resolveSections(sc, nbCount, resolved);
+                for (int i = 0; i < nbCount; i++) {
+                    Stored nb = resolved[i];
+                    if (nb != null) {
+                        copyGroupBoundaryLayer(nb, nbFaces[i], nbA[i], nbB[i], out);
+                    }
                 }
             }
             windows.increment();
@@ -693,6 +946,18 @@ public final class IdSectionStore implements AutoCloseable {
             return presentMask;
         } finally {
             sc.clearRefs();
+        }
+    }
+
+    private static void fillGroupOctantUnknown(int dx, int dy, int dz, int[] out) {
+        final int W = GROUP_WINDOW_SIDE, P = W * W;
+        int xOff = 1 + dx * 16, yOff = 1 + dy * 16, zOff = 1 + dz * 16;
+        for (int y = 0; y < 16; y++) {
+            int yBase = (yOff + y) * P + xOff;
+            for (int z = 0; z < 16; z++) {
+                int row = yBase + (zOff + z) * W;
+                Arrays.fill(out, row, row + 16, IdNode.UNKNOWN);
+            }
         }
     }
 
@@ -712,8 +977,13 @@ public final class IdSectionStore implements AutoCloseable {
         }
     }
 
-    private int resolveSections(int[] coords, long[] packed, LodNodeKey[] keys, int count, Stored[] out, int[] missIdx, int[] missCoords) throws IOException {
+    private int resolveSections(GroupWindowScratch sc, int count, Stored[] out) throws IOException {
         if (count == 0) return 0;
+        int[] coords = sc.coords;
+        long[] packed = sc.packed;
+        LodNodeKey[] keys = sc.keys;
+        int[] missIdx = sc.missIdx;
+        int[] missCoords = sc.missCoords;
         int missing = 0;
         int missCount = 0;
         boolean[] absentHit = ABSENT_FLAG.get();
@@ -743,19 +1013,22 @@ public final class IdSectionStore implements AutoCloseable {
             out[idx] = loaded;
             if (loaded == null) missing++;
         } else if (missCount > 1) {
-            var dbKeys = new ArrayList<byte[]>(missCount);
-            for (int i = 0; i < missCount; i++) {
-                int mBase = i * 3;
-                dbKeys.add(fillNodeKey(missCoords[mBase], missCoords[mBase + 1], missCoords[mBase + 2], new byte[13]));
+            sortCoordsOrder(missCoords, missCount, sc.sortOrder);
+            sc.keyList.clear();
+            for (int s = 0; s < missCount; s++) {
+                int m = sc.sortOrder[s];
+                int mBase = m * 3;
+                sc.keyList.add(fillNodeKey(missCoords[mBase], missCoords[mBase + 1], missCoords[mBase + 2], sc.keyBufs[s]));
             }
-            long[] seenOut = new long[1];
             long loadStarted = System.nanoTime();
-            List<byte[]> values = multiGetRaw(dbKeys, seenOut);
-            long seen = seenOut[0];
+            List<byte[]> values = multiGetRaw(sc.keyList, sc.seenOut);
+            sc.keyList.clear();
+            long seen = sc.seenOut[0];
             long absentCount = 0, loadedCount = 0;
-            for (int i = 0; i < missCount; i++) {
-                byte[] value = values.get(i);
-                int idx = missIdx[i];
+            for (int s = 0; s < missCount; s++) {
+                byte[] value = values.get(s);
+                int m = sc.sortOrder[s];
+                int idx = missIdx[m];
                 long np = packed[idx];
                 LodNodeKey nKey = keys[idx];
                 Stored nb;
@@ -764,7 +1037,7 @@ public final class IdSectionStore implements AutoCloseable {
                     recordAbsent(np, nKey, seen);
                     nb = epoch.get() != seen ? lookupCachedOnly(np, nKey) : null;
                 } else {
-                    int mBase = i * 3;
+                    int mBase = m * 3;
                     Stored decoded = decodeOrHeal(value, missCoords[mBase], missCoords[mBase + 1], missCoords[mBase + 2]);
                     if (decoded == null) {
                         absentCount++;
@@ -1109,7 +1382,8 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private Stored putLoaded(long packed, LodNodeKey keyOrNull, Stored stored, long seenEpoch) {
-        if (readBudget <= 0 || stored.bytes() > readBudget) {
+        long cap = effectiveReadBudget();
+        if (cap <= 0 || stored.bytes() > cap) {
             Stored existing = lookupCachedOnly(packed, keyOrNull);
             return existing != null ? existing : stored;
         }
@@ -1145,7 +1419,8 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private boolean insertReadInShard(CacheShard shard, long packed, LodNodeKey key, Stored stored) {
-        if (readBudget <= 0 || stored.bytes() > readBudget) return false;
+        long cap = effectiveReadBudget();
+        if (cap <= 0 || stored.bytes() > cap) return false;
         long bytes = stored.bytes();
         if (packed != LodNodeKey.UNPACKED) {
             Stored old = shard.read.putAndMoveToLast(packed, stored);
@@ -1159,14 +1434,14 @@ public final class IdSectionStore implements AutoCloseable {
             shard.readBytes += delta;
             readTotalBytes.addAndGet(delta);
         }
-        long localCap = Math.max(bytes, (readBudget * 3L) / (SHARDS * 2L));
-        while (!shard.read.isEmpty() && shard.readBytes > localCap && readTotalBytes.get() > readBudget) {
+        long localCap = Math.max(bytes, (cap * 3L) / (SHARDS * 2L));
+        while (!shard.read.isEmpty() && shard.readBytes > localCap && readTotalBytes.get() > cap) {
             Stored evicted = shard.read.removeFirst();
             long eb = evicted.bytes();
             shard.readBytes -= eb;
             readTotalBytes.addAndGet(-eb);
         }
-        return readTotalBytes.get() > readBudget;
+        return readTotalBytes.get() > cap;
     }
 
     private void trimLocalWrite(CacheShard shard) {
@@ -1182,7 +1457,8 @@ public final class IdSectionStore implements AutoCloseable {
     private void trimGlobalRead() {
         if (!trimmingRead.compareAndSet(false, true)) return;
         try {
-            long target = readBudget - (readBudget >>> 4);
+            long cap = effectiveReadBudget();
+            long target = cap - (cap >>> 4);
             for (int spins = 0; spins < SHARDS * 2 && readTotalBytes.get() > target; spins++) {
                 CacheShard peer = shards[readEvictCursor.getAndIncrement() & SHARD_MASK];
                 synchronized (peer) {
@@ -1397,18 +1673,42 @@ public final class IdSectionStore implements AutoCloseable {
         }
     }
 
-    /** Visits every persisted L0 section key sequentially without value decoding or building a key list. */
+    private static int readIntBE(byte[] src, int off) {
+        return ((src[off] & 0xFF) << 24)
+                | ((src[off + 1] & 0xFF) << 16)
+                | ((src[off + 2] & 0xFF) << 8)
+                | (src[off + 3] & 0xFF);
+    }
+
+    /** Visits every persisted L0 section key sequentially without value decoding, allocating per-key buffers, or polluting blockCache. */
     public void forEachKey(java.util.function.Consumer<LodNodeKey> consumer) throws IOException {
+        forEachPackedKey(
+                pk -> consumer.accept(LodNodeKey.unpack(pk)),
+                consumer,
+                null);
+    }
+
+    /** Visits every persisted L0 section key sequentially in packed form when representable, supporting cancellation. */
+    public void forEachPackedKey(
+            java.util.function.LongConsumer packedConsumer,
+            java.util.function.Consumer<LodNodeKey> unpackedConsumer,
+            java.util.function.BooleanSupplier cancelled) throws IOException {
         life.readLock().lock();
         try {
             if (closed) throw new IOException("ID section store closed");
-            try (var iterator = db.newIterator(reads)) {
+            try (var scanOpts = new ReadOptions().setFillCache(false).setVerifyChecksums(false).setReadaheadSize(2L << 20);
+                 var iterator = db.newIterator(scanOpts)) {
+                int steps = 0;
                 for (iterator.seek(new byte[]{'n'}); iterator.isValid(); iterator.next()) {
+                    if ((steps++ & 255) == 0 && cancelled != null && cancelled.getAsBoolean()) break;
                     byte[] key = iterator.key();
                     if (key.length != 13 || key[0] != 'n') break;
-                    var in = ByteBuffer.wrap(key, 1, 12);
-                    int x = in.getInt() ^ Integer.MIN_VALUE, z = in.getInt() ^ Integer.MIN_VALUE, y = in.getInt() ^ Integer.MIN_VALUE;
-                    consumer.accept(new LodNodeKey(0, x, y, z));
+                    int x = readIntBE(key, 1) ^ Integer.MIN_VALUE;
+                    int z = readIntBE(key, 5) ^ Integer.MIN_VALUE;
+                    int y = readIntBE(key, 9) ^ Integer.MIN_VALUE;
+                    long packed = LodNodeKey.pack(0, x, y, z);
+                    if (packed != LodNodeKey.UNPACKED) packedConsumer.accept(packed);
+                    else unpackedConsumer.accept(new LodNodeKey(0, x, y, z));
                 }
             }
         } finally {

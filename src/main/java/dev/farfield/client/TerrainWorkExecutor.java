@@ -27,13 +27,13 @@ public final class TerrainWorkExecutor {
      * The renderer's byte lease still bounds expansion memory.
      */
     public static final int ENCODE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.encodeInFlight",64));
-    private static final int DEFAULT_MESH_WORKERS=dev.farfield.PipelineOptions.enabledByDefault("farfield.sodiumBorrow")?Math.clamp(WORKERS/2,3,5):3;
+    private static final int DEFAULT_MESH_WORKERS=dev.farfield.PipelineOptions.enabledByDefault("farfield.sodiumBorrow")?Math.clamp((WORKERS*3)/5,3,6):3;
     private static final int ENCODE_WORKERS=Math.clamp(Integer.getInteger("farfield.encodeWorkers",Math.clamp(WORKERS/3,2,4)),1,WORKERS);
     private static final int ENCODE_CAPACITY=Math.max(32,ENCODE_IN_FLIGHT*4);
     private static final int ENCODE_URGENT_RESERVE=Math.min(32,Math.max(8,ENCODE_CAPACITY/8));
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
             new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",DEFAULT_MESH_WORKERS),1,WORKERS),ENCODE_WORKERS},
-            new int[]{64,32,64,ENCODE_CAPACITY},250_000_000L);
+            new int[]{64,32,Math.max(128,Integer.getInteger("farfield.meshQueueCapacity",256)),ENCODE_CAPACITY},250_000_000L);
     static { SodiumBorrowBridge.attachPool(POOL); }
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}
