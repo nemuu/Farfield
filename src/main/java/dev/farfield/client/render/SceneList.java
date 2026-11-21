@@ -7,44 +7,101 @@ import java.util.function.IntConsumer;
 
 /** Immutable sparse slots. An edit copies only its radix-tree path, never the live scene. */
 final class SceneList<T> extends AbstractList<T> implements RandomAccess {
-    private final Object[] root;
+    private static final class Node {
+        final Object[] slots;
+        final Object owner;
+
+        Node(Object[] slots, Object owner) {
+            this.slots = slots;
+            this.owner = owner;
+        }
+    }
+
+    private final Node root;
     private final int shift, size;
 
-    private SceneList(Object[] root, int shift, int size) {
+    private SceneList(Node root, int shift, int size) {
         this.root = root; this.shift = shift; this.size = size;
     }
 
-    static <T> SceneList<T> empty() { return new SceneList<>(new Object[32], 0, 0); }
+    static <T> SceneList<T> empty() { return new SceneList<>(new Node(new Object[32], null), 0, 0); }
 
     @Override public int size() { return size; }
 
-    @SuppressWarnings("unchecked")
     @Override public T get(int index) {
         java.util.Objects.checkIndex(index, size);
-        Object[] node = root;
+        return getAt(root, shift, index);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T getAt(Node node, int shift, int index) {
+        Node cur = node;
         for (int level = shift; level > 0; level -= 5) {
-            node = (Object[]) node[(index >>> level) & 31];
-            if (node == null) return null;
+            cur = (Node) cur.slots[(index >>> level) & 31];
+            if (cur == null) return null;
         }
-        return (T) node[index & 31];
+        return (T) cur.slots[index & 31];
     }
 
     SceneList<T> with(int index, T value) {
         if (index < 0 || index == Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid scene slot");
-        if (index < size && get(index) == value) return this;
-        Object[] top = root;
+        if (index < size && getAt(root, shift, index) == value) return this;
+        Node top = root;
         int level = shift;
         while ((long) index >= (1L << (level + 5))) {
-            Object[] next = new Object[32]; next[0] = top; top = next; level += 5;
+            Object[] next = new Object[32]; next[0] = top; top = new Node(next, null); level += 5;
         }
-        return new SceneList<>(put(top, level, index, value), level, Math.max(size, index + 1));
+        return new SceneList<>(put(top, level, index, value, null), level, Math.max(size, index + 1));
     }
 
-    private static Object[] put(Object[] node, int level, int index, Object value) {
-        Object[] copy = node == null ? new Object[32] : node.clone();
+    Editor<T> edit() { return new Editor<>(root, shift, size); }
+
+    static final class Editor<T> {
+        private final Object token = new Object();
+        private Node root;
+        private int shift, size;
+        private boolean finished;
+
+        private Editor(Node root, int shift, int size) {
+            this.root = root; this.shift = shift; this.size = size;
+        }
+
+        int size() { return size; }
+
+        T get(int index) {
+            java.util.Objects.checkIndex(index, size);
+            return getAt(root, shift, index);
+        }
+
+        void set(int index, T value) {
+            if (finished) throw new IllegalStateException("SceneList.Editor already finished");
+            if (index < 0 || index == Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid scene slot");
+            if (index < size && getAt(root, shift, index) == value) return;
+            while ((long) index >= (1L << (shift + 5))) {
+                Object[] next = new Object[32]; next[0] = root; root = new Node(next, token); shift += 5;
+            }
+            root = put(root, shift, index, value, token);
+            if (index + 1 > size) size = index + 1;
+        }
+
+        SceneList<T> finish() {
+            finished = true;
+            return new SceneList<>(root, shift, size);
+        }
+    }
+
+    private static Node put(Node node, int level, int index, Object value, Object owner) {
+        Node target;
+        if (node == null) {
+            target = new Node(new Object[32], owner);
+        } else if (owner != null && node.owner == owner) {
+            target = node;
+        } else {
+            target = new Node(node.slots.clone(), owner);
+        }
         int slot = (index >>> level) & 31;
-        copy[slot] = level == 0 ? value : put((Object[]) copy[slot], level - 5, index, value);
-        return copy;
+        target.slots[slot] = level == 0 ? value : put((Node) target.slots[slot], level - 5, index, value, owner);
+        return target;
     }
 
     /** Includes removals. Unchanged subtrees are skipped by identity, even across many revisions. */
@@ -65,29 +122,29 @@ final class SceneList<T> extends AbstractList<T> implements RandomAccess {
         present(root, shift, 0, (java.util.function.ObjIntConsumer<Object>) action);
     }
 
-    private void present(Object[] node, int level, int base, java.util.function.ObjIntConsumer<Object> action) {
+    private void present(Node node, int level, int base, java.util.function.ObjIntConsumer<Object> action) {
         for (int i = 0; i < 32; i++) {
-            Object child = node[i];
+            Object child = node.slots[i];
             if (child == null) continue;
             int index = base | (i << level);
             if (level == 0) { if (index < size) action.accept(child, index); }
-            else present((Object[]) child, level - 5, index, action);
+            else present((Node) child, level - 5, index, action);
         }
     }
 
-    private static Object[] grow(Object[] node, int from, int to) {
-        while (from < to) { Object[] top = new Object[32]; top[0] = node; node = top; from += 5; }
+    private static Node grow(Node node, int from, int to) {
+        while (from < to) { Object[] top = new Object[32]; top[0] = node; node = new Node(top, null); from += 5; }
         return node;
     }
 
-    private static void diff(Object[] now, Object[] old, int level, int base, IntConsumer changed) {
+    private static void diff(Node now, Node old, int level, int base, IntConsumer changed) {
         if (now == old) return;
         for (int i = 0; i < 32; i++) {
-            Object a = now == null ? null : now[i], b = old == null ? null : old[i];
+            Object a = now == null ? null : now.slots[i], b = old == null ? null : old.slots[i];
             if (a == b) continue;
             int index = base | (i << level);
             if (level == 0) changed.accept(index);
-            else diff((Object[]) a, (Object[]) b, level - 5, index, changed);
+            else diff((Node) a, (Node) b, level - 5, index, changed);
         }
     }
 }

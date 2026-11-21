@@ -190,6 +190,25 @@ final class DescendantMasks {
     }
 
     int[] compose(LodNodeKey key,int[] nativeMask,boolean underlay,int[] previous){
+        if(!underlay){
+            if(nativeMask.length==0)return EMPTY_MASKS;
+            int span=dev.farfield.lod.MeshGroups.maskSpan(key),area=span*span,needed=area*8;
+            if(previous!=null&&previous.length==needed){
+                boolean same=true;
+                for(int i=0;i<area&&same;i++){
+                    int sBase=i*4,pBase=i*8;
+                    for(int j=0;j<4;j++){
+                        if(previous[pBase+j]!=nativeMask[sBase+j]||previous[pBase+4+j]!=0){
+                            same=false;break;
+                        }
+                    }
+                }
+                if(same)return previous;
+            }
+            int[] out=new int[needed];
+            for(int i=0;i<area;i++)System.arraycopy(nativeMask,i*4,out,i*8,4);
+            return out;
+        }
         int span=dev.farfield.lod.MeshGroups.maskSpan(key),area=span*span,needed=area*8;
         final int[][] result={null};
         if(nativeMask.length!=0){
@@ -197,8 +216,7 @@ final class DescendantMasks {
             for(int i=0;i<area;i++)System.arraycopy(nativeMask,i*4,buf,i*8,4);
             result[0]=buf;
         }
-        if(underlay){
-            index.frontierBelow(key,(below,ignored)->fillDescendantBits(key,span,area,below,result));
+        index.frontierBelow(key,(below,ignored)->fillDescendantBits(key,span,area,below,result));
             if(!emptyReady.isEmpty()){
                 long packed=key.packed();
                 if(packed!=LodNodeKey.UNPACKED&&key.level()<=GpuHierarchy.ROOT_LEVEL&&key.level()>0){
@@ -215,7 +233,6 @@ final class DescendantMasks {
                     }
                 }
             }
-        }
         int[] written=result[0];
         if(written==null)return EMPTY_MASKS;
         if(previous!=null&&previous.length==needed&&Arrays.equals(previous,0,needed,written,0,needed))return previous;

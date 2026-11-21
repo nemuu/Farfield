@@ -44,6 +44,7 @@ const uint NODE_MASK=2097151u,ACTIVE=256u,FINE=512u,FREEZE=1u<<31u;
 const uint WHOLE=1u;
 shared mat4 sViewProjection;
 shared vec3 sAbsPlanes[6];
+shared uvec3 sMipInfo[16];
 void diagnostic(uint index) { if((p.options.x&1u)!=0u) atomicAdd(stats[index],1u); }
 uint queued(uint id,uint blend) { return id|(blend<<21u); }
 History history(uint id) {
@@ -135,24 +136,40 @@ bool visible(Node n,out float screenArea) {
         || clipCenter.w-clipCenter.z+dot(sAbsPlanes[5],radius)<0.0) {
         diagnostic(1u); return false;
     }
-    uint outside[6]=uint[6](0u,0u,0u,0u,0u,0u);
+    vec3 ext=maximum-minimum;
+    vec4 c0=viewProjection*vec4(minimum,1.0);
+    vec4 dx=viewProjection[0]*ext.x;
+    vec4 dy=viewProjection[1]*ext.y;
+    vec4 dz=viewProjection[2]*ext.z;
+    vec4 c1=c0+dx;
+    vec4 c2=c0+dy;
+    vec4 c3=c1+dy;
+    vec4 c4=c0+dz;
+    vec4 c5=c4+dx;
+    vec4 c6=c4+dy;
+    vec4 c7=c5+dy;
+    vec4 clips[8]=vec4[8](c0,c1,c2,c3,c4,c5,c6,c7);
+    uint allOut=63u;
     vec2 low=vec2(1e30),high=vec2(-1e30),corners[8];
     float nearest=0.0;
     vec2 extent=vec2(p.dimensions.yz);
     bool crossesEye=false;
     for(uint i=0u;i<8u;i++) {
-        vec3 v=mix(minimum,maximum,vec3(i&1u,(i>>1u)&1u,(i>>2u)&1u));
-        vec4 clip=viewProjection*vec4(v,1);
-        outside[0]+=uint(clip.x < -clip.w); outside[1]+=uint(clip.x > clip.w);
-        outside[2]+=uint(clip.y < -clip.w); outside[3]+=uint(clip.y > clip.w);
-        outside[4]+=uint(clip.z < 0); outside[5]+=uint(clip.z > clip.w);
+        vec4 clip=clips[i];
+        uint oc=(clip.x < -clip.w ? 1u : 0u)
+                |(clip.x > clip.w ? 2u : 0u)
+                |(clip.y < -clip.w ? 4u : 0u)
+                |(clip.y > clip.w ? 8u : 0u)
+                |(clip.z < 0.0 ? 16u : 0u)
+                |(clip.z > clip.w ? 32u : 0u);
+        allOut&=oc;
         if(clip.w<=.0001 || clip.z>clip.w) crossesEye=true;
         vec3 ndc=clip.xyz/max(clip.w,.0001);
         corners[i]=ndc.xy*.5+.5;
         low=min(low,corners[i]); high=max(high,corners[i]); nearest=max(nearest,ndc.z);
     }
     screenArea=1e20;
-    for(int plane=0;plane<6;plane++) if(outside[plane]==8u) {
+    if(allOut!=0u) {
         diagnostic(1u); return false;
     }
     if(crossesEye) return true;
@@ -161,8 +178,8 @@ bool visible(Node n,out float screenArea) {
     float span=max((high.x-low.x)*extent.x,(high.y-low.y)*extent.y);
     // A finer mip reads more texels but each covers less ground behind the node; still every covered texel.
     uint level=min(uint(max(ceil(log2(max(span,1.0)))-p.range.y,0.0)),p.dimensions.w-1u);
-    uint offset=0u,w=p.dimensions.y,h=p.dimensions.z;
-    for(uint l=0u;l<level;l++) { offset+=w*h; w=(w+1u)/2u; h=(h+1u)/2u; }
+    uvec3 mip=sMipInfo[min(level,15u)];
+    uint offset=mip.x,w=mip.y,h=mip.z;
     float blockSize=exp2(float(level));
     uvec2 a=min(uvec2(floor(low*extent/blockSize)),uvec2(w-1u,h-1u));
     uvec2 b=min(uvec2(floor(high*extent/blockSize)),uvec2(w-1u,h-1u));
@@ -270,6 +287,14 @@ void main() {
         sAbsPlanes[3]=abs((rows[3]-rows[1]).xyz);
         sAbsPlanes[4]=abs(rows[2].xyz);
         sAbsPlanes[5]=abs((rows[3]-rows[2]).xyz);
+        uint off=0u,mw=p.dimensions.y,mh=p.dimensions.z;
+        uint maxMips=min(p.dimensions.w,16u);
+        for(uint l=0u;l<maxMips;l++) {
+            sMipInfo[l]=uvec3(off,mw,mh);
+            off+=mw*mh;
+            mw=(mw+1u)>>1u;
+            mh=(mh+1u)>>1u;
+        }
     }
     barrier();
     uint lane=gl_GlobalInvocationID.x, level=uint(p.camera.w);

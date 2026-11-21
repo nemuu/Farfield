@@ -208,14 +208,22 @@ int lodOriginalQuad(int visible, uint transition, uvec3 faceCounts) {
     if ((transition & 1024u) != 0u) {
         uint mask = (transition >> 11u) & 63u;
         int base = 0;
-        for (uint face = 0u; face < 6u; face++) {
-            int n = int((faceCounts[face >> 1u] >> ((face & 1u) * 15u)) & 32767u);
-            if ((mask & (1u << face)) != 0u) {
-                if (visible < n) return base + visible;
-                visible -= n;
-            }
-            base += n;
-        }
+        int n0 = int(faceCounts.x & 32767u);
+        if ((mask & 1u) != 0u) { if (visible < n0) return base + visible; visible -= n0; }
+        base += n0;
+        int n1 = int((faceCounts.x >> 15u) & 32767u);
+        if ((mask & 2u) != 0u) { if (visible < n1) return base + visible; visible -= n1; }
+        base += n1;
+        int n2 = int(faceCounts.y & 32767u);
+        if ((mask & 4u) != 0u) { if (visible < n2) return base + visible; visible -= n2; }
+        base += n2;
+        int n3 = int((faceCounts.y >> 15u) & 32767u);
+        if ((mask & 8u) != 0u) { if (visible < n3) return base + visible; visible -= n3; }
+        base += n3;
+        int n4 = int(faceCounts.z & 32767u);
+        if ((mask & 16u) != 0u) { if (visible < n4) return base + visible; visible -= n4; }
+        base += n4;
+        return base + visible;
     }
     return visible;
 }
@@ -488,12 +496,11 @@ void main() {
                 color = geometryWord(hGeomInfo.x + (hGeomInfo.y >> 12u) + tintIdx - 1u, hGeomInfo);
             }
             metadata = record.y & 0x1fffffffu;
-            if ((metadata & 65535u) != 0u) {
+            if ((metadata & 16384u) != 0u) {
                 uint face = (metadata >> 24u) & 7u;
-                uvec4 model = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 4);
-                if ((model.z & 16383u) != 0u && (model.x & 1024u) == 0u) {
-                    uvec4 stateMeta = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 5);
-                    float scale = (stateMeta.w & 3u) != 0u ? 1.0 : float(hMaskInfo.y & 0x1fffffffu);
+                uvec4 model = texelFetch(MaterialFaces, int(metadata & 16383u) * 7 + 4);
+                if ((model.x & 33554432u) != 0u) {
+                    float scale = (model.x & 67108864u) != 0u ? 1.0 : float(hMaskInfo.y & 0x1fffffffu);
                     float rawInward = uintBitsToFloat(model.w) * scale;
                     inward = (face & 1u) == 0u ? rawInward : -rawInward;
                 }
@@ -515,7 +522,7 @@ void main() {
         lodLocalPosition[vi] = pos;
         maskInfo[vi] = uvec2(hMaskInfo.x, hMaskInfo.y & 0x3fffffffu);
         materialInfo[vi] = uvec3(
-            metadata & 65535u,
+            metadata & 16383u,
             face,
             ((metadata >> 16u) & 255u)
                 | (((metadata >> 27u) & 3u) << 8u));
@@ -584,11 +591,10 @@ void main() {
 
         uint metadata = second.z;
         uint face = (metadata >> 24u) & 7u;
-        if ((metadata & 65535u) != 0u && (metadata & (1u << 29u)) == 0u) {
-            uvec4 model = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 4);
-            if ((model.z & 16383u) != 0u && (model.x & 1024u) == 0u) {
-                uvec4 stateMeta = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 5);
-                float scale = (stateMeta.w & 3u) != 0u ? 1.0 : float(hMaskInfo.y & 0x1fffffffu);
+        if ((metadata & 16384u) != 0u && (metadata & (1u << 29u)) == 0u) {
+            uvec4 model = texelFetch(MaterialFaces, int(metadata & 16383u) * 7 + 4);
+            if ((model.x & 33554432u) != 0u) {
+                float scale = (model.x & 67108864u) != 0u ? 1.0 : float(hMaskInfo.y & 0x1fffffffu);
                 float rawInward = uintBitsToFloat(model.w) * scale;
                 inward = (face & 1u) == 0u ? rawInward : -rawInward;
             }
@@ -719,7 +725,7 @@ void main() {
     lodLocalPosition[vi] = pos;
     maskInfo[vi] = uvec2(hMaskInfo.x, hMaskInfo.y & 0x3fffffffu);
     materialInfo[vi] = uvec3(
-        metadata & 65535u,
+        metadata & 16383u,
         face,
         ((metadata >> 16u) & 255u)
             | (((metadata >> 27u) & 3u) << 8u)

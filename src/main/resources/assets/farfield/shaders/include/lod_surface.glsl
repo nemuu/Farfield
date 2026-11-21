@@ -45,7 +45,9 @@ bool transitionRejects() {
     return fine != childPixel;
 }
 
+#if !defined(LOD_TRANSLUCENT) && !defined(LOD_NO_SSAO)
 #include <farfield:ambient_visibility.glsl>
+#endif
 
 // Parametric coordinates follow QuadMesh corners 0,1,2,3 on every face.
 // Absolute tile-local positions preserve a one-block texture repeat on greedy faces.
@@ -228,6 +230,24 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
     if (materialInfo.x != 0u) {
         int base = int(materialInfo.x) * 7;
         uvec4 metadata = texelFetch(MaterialFaces, base + 4);
+        // Fast path for opaque full-square projected faces (bakedColor & ALPHA_ONE & FULL_BOUNDS & !FAST):
+        // skips empty check, bounds clipping, level-0 alpha fetch, and premul alpha division.
+        if (!detail && (metadata.x & (16u | 4194304u | 16777216u | 1024u)) == (16u | 4194304u | 16777216u)
+                && ((lodCameraOptions().w >> 24u) & 96u) == 0u) {
+            uint slot = (metadata.z & 16383u) - 1u;
+            vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
+            vec2 pixel = clamp(fract(coordinates) * 16.0, vec2(0.5), vec2(15.5));
+            vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
+            shade = uintBitsToFloat(metadata.y);
+            if ((metadata.x & 8388608u) != 0u) {
+                vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+                return vec4(tintSample * lodColor.rgb, lodColor.a);
+            }
+            vec3 baseSample = textureGrad(ModelBakeAtlas, (origin + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+            if ((metadata.x & 2097152u) != 0u) return vec4(baseSample, lodColor.a);
+            vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+            return vec4(baseSample + tintSample * lodColor.rgb, lodColor.a);
+        }
         // farfield.fragDebug bit 128 (measurement only) takes the full layout even for fast descriptors.
         if (!detail && (metadata.x & 1024u) != 0u && ((lodCameraOptions().w >> 24u) & 128u) == 0u) {
             // Fast descriptor (MaterialTable.FAST): one axis-aligned base layer whose exact corners are in this texel.
@@ -345,7 +365,7 @@ void main() {
     uint depthBaked = (depthMetadata.x & 1024u) != 0u ? 0u : depthMetadata.z & 16383u;
     bool depthBakedColor = !detail && depthBaked != 0u && (depthMetadata.x & 16u) != 0u;
     float depthProjectedAlpha = 1.0;
-    if (!detail && depthBaked != 0u) {
+    if (!detail && depthBaked != 0u && (depthMetadata.x & (4194304u | 16777216u)) != (4194304u | 16777216u)) {
         if ((depthMetadata.x & 64u) != 0u) discard;
         vec2 repeated = fract(coordinates);
         vec2 minimum = vec2((depthMetadata.z >> 14u) & 15u, (depthMetadata.z >> 18u) & 15u) / 16.0;
@@ -397,7 +417,7 @@ void main() {
     if (layer == 1u && color.a < 0.5) discard;
     if (layer == 0u) color.a = 1.0;
     if (color.a < 0.01) discard;
-#ifndef LOD_TRANSLUCENT
+#if !defined(LOD_TRANSLUCENT) && !defined(LOD_NO_SSAO)
     // Native terrain has already been shaded. DETAIL captures native AO; only
     // shared model faces use SSAO, including level zero. Transparent passes never consume it.
     if (!detail && (fragDebug & 2u) == 0u) color.rgb *= ambientVisibility();

@@ -33,13 +33,13 @@ const vec2 CORNER_UV[4] = vec2[4](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,1));
 
 void main() {
     uint metadata = QuadData.x;
+    uint matId = metadata & 16383u;
     vec3 position = Position;
-    if ((metadata & 65535u) != 0u && (metadata & (1u << 29u)) == 0u) {
-        uvec4 model = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 4);
-        if ((model.z & 16383u) != 0u && (model.x & 1024u) == 0u) {
+    if ((metadata & 16384u) != 0u && (metadata & (1u << 29u)) == 0u) {
+        uvec4 model = texelFetch(MaterialFaces, int(matId) * 7 + 4);
+        if ((model.x & 33554432u) != 0u) {
             uint face = (metadata >> 24u) & 7u;
-            uvec4 stateMeta = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 5);
-            float scale = (stateMeta.w & 3u) != 0u ? 1.0 : float(MaskInfo.y & 0x1fffffffu);
+            float scale = (model.x & 67108864u) != 0u ? 1.0 : float(MaskInfo.y & 0x1fffffffu);
             float inward = uintBitsToFloat(model.w) * scale;
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
         }
@@ -53,15 +53,25 @@ void main() {
     gl_Position.xy += DistantFrameData.xy * gl_Position.w;
 #endif
     lodColor = Color;
+#ifdef LOD_DEPTH_ONLY
+    lodDistance = 0.0;
+    lodCylindricalDistance = 0.0;
+#else
     lodDistance = length(viewPosition.xyz);
+    lodCylindricalDistance = max(length(relativePosition.xz), abs(relativePosition.y));
+#endif
     lodLocalPosition = position;
     lodTileOrigin = TileOrigin;
     maskInfo = MaskInfo;
-    lodCylindricalDistance = max(length(relativePosition.xz), abs(relativePosition.y));
-    materialInfo = uvec3(metadata & 65535u, (metadata >> 24u) & 7u,
+    materialInfo = uvec3(matId, (metadata >> 24u) & 7u,
         ((metadata >> 16u) & 255u) | (((metadata >> 27u) & 3u) << 8u)
         | (((metadata >> 29u) & 1u) << 10u) | (((metadata >> 30u) & 1u) << 11u));
     detailCorner = CORNER_UV[int(QuadData.z)];
     lodTransition = TransitionInfo;
-    applyCornerLighting(QuadData.w);
+#ifdef LOD_DEPTH_ONLY
+    lodVertexLight = vec3(0.0);
+#else
+    if ((metadata & 0x60000000u) != 0u) applyCornerLighting(QuadData.w);
+    else lodVertexLight = vec3(0.0);
+#endif
 }

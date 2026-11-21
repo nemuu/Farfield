@@ -93,6 +93,7 @@ final class VulkanSsao implements AutoCloseable {
         return true;
     }
     GpuBuffer data() { return active&&filtered!=null?filtered:disabled; }
+    boolean isActive() { return active&&filtered!=null; }
     /** PRE_DEPTH and every transparent pass must pass false even after dispatch. */
     GpuBuffer data(boolean applyToThisPass) {
         if(applyToThisPass&&active&&filtered!=null) {colorBindings++;return filtered;}

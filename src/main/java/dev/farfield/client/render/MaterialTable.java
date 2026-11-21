@@ -21,6 +21,10 @@ final class MaterialTable implements AutoCloseable {
     static final int TEXELS_PER_FACE = 7;
     static final int BYTES_PER_FACE = TEXELS_PER_FACE * 16;
     static final int MAX_FACES = 65536 / TEXELS_PER_FACE;
+    /** Lower 14 bits index MaterialFaces (0..9361); bit 14 tags models with non-zero inward depth. */
+    static final int ID_MASK = 16383;
+    static final int INWARD_ID_FLAG = 1 << 14;
+    private static final int FULL_BOUNDS_VALUE = (16 << 10) | (16 << 15);
     static final int MAX_EXTRA_TEXELS = 65536;
     private static final int ATLAS_SIZE = 2048, MAX_BAKED_FACES = 8192;
     private record StateFace(String state, int face) {}
@@ -63,23 +67,30 @@ final class MaterialTable implements AutoCloseable {
             if (overflowFaces == 1) FarField.LOGGER.error("FarField material table reached {} descriptors / {} texels; new faces use the missing texture", MAX_FACES, MAX_FACES * TEXELS_PER_FACE);
             id = 1;
         } else {
-            id = entries.size();
+            int index = entries.size();
+            int bakeId = registerBake(descriptor.projection());
             entries.add(descriptor);
             stateIds.add(stateId);
             extraStarts.add(extraLayers.size()*3);
             extraLayers.addAll(descriptor.extraLayers());
-            faceBakes.add(registerBake(descriptor.projection()));
+            faceBakes.add(bakeId);
+            boolean hasInward = bakeId != 0 && descriptor.projection() != null && descriptor.projection().depth() != 0f;
+            id = hasInward ? (index | INWARD_ID_FLAG) : index;
             descriptors.put(descriptorKey, id);
         }
         // The shader discards every fragment of a baked, empty projection: meshes may leave the face out.
-        var resolved=entries.get(id);
-        if(resolved!=null&&faceBakes.get(id)!=0&&resolved.projection()!=null&&resolved.projection().empty())EMPTY_FACES.merge(state,1<<face,(x,y)->x|y);
+        int index = id & ID_MASK;
+        var resolved=entries.get(index);
+        if(resolved!=null&&faceBakes.get(index)!=0&&resolved.projection()!=null&&resolved.projection().empty())EMPTY_FACES.merge(state,1<<face,(x,y)->x|y);
         // Descriptor identity remains stable; overflow/many equivalent keys cannot grow the CPU cache forever.
         if (keys.size() < MAX_KEY_CACHE) keys.put(key, id);
         return id;
     }
 
-    int layer(int id) { return id == 0 ? 0 : entries.get(id).layer(); }
+    int layer(int id) {
+        int index = id & ID_MASK;
+        return index == 0 ? 0 : entries.get(index).layer();
+    }
 
     /** Changes only the runtime material/layer fields; detail precision and lighting stay intact. */
     static int remapMetadata(int metadata, int material, int layer) {
@@ -161,7 +172,7 @@ final class MaterialTable implements AutoCloseable {
         }
         return flags;
     }
-    private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material,int bakeId,int extraStart,int stateId) {
+    static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId) {
         if (material == null) {
             for (int i = 0; i < BYTES_PER_FACE / 4; i++) out.putInt(0);
             return;
@@ -174,21 +185,34 @@ final class MaterialTable implements AutoCloseable {
                 | (material.layer() << 8);
         int packed=bakeId;
         float depth=0;
+        int sf=stateFlags(stateId);
         int[] fast=bakeId==0?fastRectangle(material):null;
         if(bakeId!=0) {
             var projection=material.projection();int bounds=projection.bounds();
             flags|=projection.geometryOnly()?32:16;
             if(projection.empty())flags|=64;
-            else packed|=(bounds&31)<<14 | ((bounds>>>5)&31)<<18
-                    | (((bounds>>>10)&31)-1)<<22 | (((bounds>>>15)&31)-1)<<26;
+            else {
+                packed|=(bounds&31)<<14 | ((bounds>>>5)&31)<<18
+                        | (((bounds>>>10)&31)-1)<<22 | (((bounds>>>15)&31)-1)<<26;
+                if(bounds==FULL_BOUNDS_VALUE)flags|=FULL_BOUNDS;
+            }
             depth=projection.depth();
-            if(untinted(projection))flags|=UNTINTED;
-            if(opaqueAlpha(projection))flags|=ALPHA_ONE;
+            if(depth!=0f) {
+                flags|=HAS_INWARD_DEPTH;
+                if((sf&3)!=0)flags|=INWARD_UNIT_SCALE;
+            }
+            var mips=dev.farfield.client.material.ProjectedMipmaps.create(projection.base(),projection.tint());
+            boolean isUntinted=untinted(mips);
+            if(isUntinted)flags|=UNTINTED;
+            if(opaqueAlpha(projection)) {
+                flags|=ALPHA_ONE;
+                if(!projection.geometryOnly()&&!isUntinted&&tintOnly(mips))flags|=TINT_ONLY;
+            }
         }
         if(fast!=null)out.putInt(flags|FAST|fast[0]<<11|fast[1]<<16).putFloat(material.shade()).putInt(fast[2]).putInt(fast[3]);
         else out.putInt(flags).putFloat(material.shade()).putInt(packed).putFloat(depth);
         out.putInt(material.explicitTint() ? material.baseTint() : 0)
-                .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(stateId).putInt(stateFlags(stateId));
+                .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(stateId).putInt(sf);
         out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(0).putInt(0);
     }
 
@@ -218,13 +242,32 @@ final class MaterialTable implements AutoCloseable {
      * sample reads level 0 even far away, where it scatters across the atlas.
      */
     static final int ALPHA_ONE = 1 << 22;
+    /** Descriptor flag 1<<23 on an opaque projected model: base.rgb is zero at every mip level (grass top, solidified leaves). */
+    static final int TINT_ONLY = 1 << 23;
+    /** Descriptor flag 1<<24 on a non-empty projected model: covers full [0,16] x [0,16] bounds. */
+    static final int FULL_BOUNDS = 1 << 24;
+    /** Descriptor flag 1<<25 on a projected model: non-zero inward depth shift. */
+    static final int HAS_INWARD_DEPTH = 1 << 25;
+    /** Descriptor flag 1<<26 on an inward-shifted model: fluid unit scale (stateFlags & 3) != 0. */
+    static final int INWARD_UNIT_SCALE = 1 << 26;
     static boolean opaqueAlpha(ProjectedModel.Face face){
         for(int value:face.base())if((value>>>24)!=255)return false;
         return true;
     }
     static boolean untinted(ProjectedModel.Face face){
-        for(var level:dev.farfield.client.material.ProjectedMipmaps.create(face.base(),face.tint()))
+        return untinted(dev.farfield.client.material.ProjectedMipmaps.create(face.base(),face.tint()));
+    }
+    private static boolean untinted(dev.farfield.client.material.ProjectedMipmaps.Level[] levels){
+        for(var level:levels)
             for(int value:level.tint())if((value&0xffffff)!=0)return false;
+        return true;
+    }
+    static boolean tintOnly(ProjectedModel.Face face){
+        return tintOnly(dev.farfield.client.material.ProjectedMipmaps.create(face.base(),face.tint()));
+    }
+    private static boolean tintOnly(dev.farfield.client.material.ProjectedMipmaps.Level[] levels){
+        for(var level:levels)
+            for(int value:level.base())if((value&0xffffff)!=0)return false;
         return true;
     }
     /** {kU, kV, z, w} for a fast descriptor, or null when the material needs the full layout. */

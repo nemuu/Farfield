@@ -216,7 +216,52 @@ void main() {
 #endif
 #ifdef LOD_PAGED_GEOMETRY
     quadIndex=lodOriginalQuad(quadIndex);
-    uint format=GeometryInfo.y&127u,kind=format&3u;
+    uint format=GeometryInfo.y&127u;
+#if !defined(LOD_SHADER_PACK) && !defined(FARFIELD_ABI_LIBRARY)
+    if(format==82u){
+        uint address=GeometryInfo.x+uint(quadIndex)*2u;
+        uvec2 record=geometryPair(address);
+        uint expBits=(GeometryInfo.y>>8u)&15u;
+        uint grid=(record.x&0x1ffffffu)|(expBits<<25u);
+        uint metadata=record.y&0x1fffffffu;
+        uint face=(metadata>>24u)&7u;
+        uint matId=metadata&16383u;
+        vec3 position=gridPosition(grid,face,corner);
+        if((metadata&16384u)!=0u){
+            uvec4 model=texelFetch(MaterialFaces,int(matId)*7+4);
+            if((model.x&33554432u)!=0u){
+                float scale=(model.x&67108864u)!=0u?1.0:float(MaskInfo.y&0x1fffffffu);
+                float inward=uintBitsToFloat(model.w)*scale;
+                position[int(face>>1u)]+=(face&1u)==0u?inward:-inward;
+            }
+        }
+        uvec4 camera=lodCameraBits();
+        vec3 fraction=uintBitsToFloat(lodCameraOptions().xyz);
+        vec3 relativePosition=position+vec3(TileOrigin-ivec3(camera.xyz))-fraction;
+        vec3 viewPosition=mat3(ModelViewMat)*relativePosition+ModelViewMat[3].xyz;
+        gl_Position=ProjMat*vec4(viewPosition,1.0);
+        uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
+        uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
+                :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+        lodColor=vec4((color>>16u)&255u,(color>>8u)&255u,color&255u,color>>24u)/255.0;
+        lodLocalPosition=position;
+        lodTileOrigin=TileOrigin;
+        maskInfo=uvec2(MaskInfo.x,MaskInfo.y&0x3fffffffu);
+        materialInfo=uvec3(matId,face,((metadata>>16u)&255u)|(((metadata>>27u)&3u)<<8u));
+        detailCorner=CORNER_UV[corner];
+        lodTransition=TransitionInfo;
+#ifdef LOD_DEPTH_ONLY
+        lodDistance=0.0;
+        lodCylindricalDistance=0.0;
+#else
+        lodDistance=length(viewPosition);
+        lodCylindricalDistance=max(length(relativePosition.xz),abs(relativePosition.y));
+#endif
+        lodVertexLight=vec3(0.0);
+        return;
+    }
+#endif
+    uint kind=format&3u;
     uint baseWords=kind==1u?4u:kind==2u?3u:kind==3u?16u:8u;
     uint colorWords=(format&4u)==0u?0u:(format&32u)!=0u?3u:4u;
     uint stride=(format==18u||format==66u||format==82u)?2u:baseWords+colorWords+((format&8u)!=0u?1u:0u);
@@ -262,12 +307,12 @@ void main() {
     position=rectangle?rectanglePosition(first,(metadata>>24u)&7u,corner):(metadata&(1u<<29u))!=0u
         ?precisePosition(first,second,corner):normalPosition(first,second,corner);
     vec3 inwardShift = vec3(0);
-    if ((metadata & 65535u) != 0u && (metadata & (1u << 29u)) == 0u) {
-        uvec4 model = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 4);
-        if ((model.z & 16383u) != 0u && (model.x & 1024u) == 0u) {
+    uint matId = metadata & 16383u;
+    if ((metadata & 16384u) != 0u && (metadata & (1u << 29u)) == 0u) {
+        uvec4 model = texelFetch(MaterialFaces, int(matId) * 7 + 4);
+        if ((model.x & 33554432u) != 0u) {
             uint face = (metadata >> 24u) & 7u;
-            uvec4 stateMeta = texelFetch(MaterialFaces, int(metadata & 65535u) * 7 + 5);
-            float scale = (stateMeta.w & 3u) != 0u ? 1.0 : float(MaskInfo.y & 0x1fffffffu);
+            float scale = (model.x & 67108864u) != 0u ? 1.0 : float(MaskInfo.y & 0x1fffffffu);
             float inward = uintBitsToFloat(model.w) * scale;
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
             inwardShift[int(face / 2u)] = (face & 1u) == 0u ? inward : -inward;
@@ -307,15 +352,23 @@ void main() {
 #ifdef LOD_SHADER_PACK
     gl_Position.xy += DistantFrameData.xy * gl_Position.w;
 #endif
+#ifdef LOD_DEPTH_ONLY
+    lodDistance = 0.0;
+#else
     lodDistance = length(viewPosition.xyz);
+#endif
 #endif
     lodColor = vec4((second.w >> 16u) & 255u, (second.w >> 8u) & 255u,
         second.w & 255u, second.w >> 24u) / 255.0;
     lodLocalPosition = position;
     lodTileOrigin = TileOrigin;
     maskInfo = uvec2(MaskInfo.x, MaskInfo.y & 0x3fffffffu);
+#if !defined(FARFIELD_ABI_LIBRARY) && defined(LOD_DEPTH_ONLY)
+    lodCylindricalDistance = 0.0;
+#else
     lodCylindricalDistance = max(length(relativePosition.xz), abs(relativePosition.y));
-    materialInfo = uvec3(metadata & 65535u, (metadata >> 24u) & 7u,
+#endif
+    materialInfo = uvec3(matId, (metadata >> 24u) & 7u,
         ((metadata >> 16u) & 255u) | (((metadata >> 27u) & 3u) << 8u)
         | (((metadata >> 29u) & 1u) << 10u) | (((metadata >> 30u) & 1u) << 11u));
     detailCorner = CORNER_UV[corner];
@@ -337,7 +390,14 @@ void main() {
         light = (texelFetch(QuadRecords, record + 3).x >> uint(corner * 8)) & 255u;
     }
 #endif
+#ifdef FARFIELD_ABI_LIBRARY
     applyCornerLighting(light);
+#elif defined(LOD_DEPTH_ONLY)
+    lodVertexLight = vec3(0.0);
+#else
+    if ((metadata & 0x60000000u) != 0u) applyCornerLighting(light);
+    else lodVertexLight = vec3(0.0);
+#endif
 #ifdef FARFIELD_ABI_LIBRARY
     FarfieldVertex result;
     uint face = materialInfo.y;

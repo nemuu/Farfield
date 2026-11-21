@@ -22,6 +22,7 @@ import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.shaderc.Shaderc;
 import org.lwjgl.util.vma.Vma;
 import org.lwjgl.util.vma.VmaAllocationCreateInfo;
+import org.lwjgl.util.vma.VmaAllocationInfo;
 import org.lwjgl.vulkan.*;
 import static org.lwjgl.vulkan.VK12.*;
 
@@ -43,7 +44,7 @@ final class VulkanVisibility implements AutoCloseable {
         final int serial,timeMillis;
         final long sceneEpoch;
         final VulkanGpuTimings.Ticket timing;
-        boolean dispatched, finalStage, cached, shadowTimed, postTimed,orderedIndexed,orderedCompacted,progressiveRefresh,feedbackWritten;
+        boolean dispatched, finalStage, cached, shadowTimed, postTimed,orderedIndexed,orderedCompacted,progressiveRefresh,feedbackWritten,tableUploaded;
         /** Set by the renderer before dispatch: this frame draws its first-stage cut without a prepass. */
         boolean singleStage;
         /**
@@ -77,6 +78,20 @@ final class VulkanVisibility implements AutoCloseable {
     private final HashSet<LodNodeKey> drawnUnion=new HashSet<>();
     private static String byLevel(Collection<LodNodeKey> keys){int[] n=new int[8];for(var k:keys)if(k.level()>=0&&k.level()<8)n[k.level()]++;return Arrays.toString(n);}
     private final TableImage image=new TableImage();
+    private NativeBuffer gpuNodes,gpuCandidates,gpuParts,gpuRoots;
+    private int gpuNodeCapacity,gpuCandidateCapacity,gpuPartCapacity,gpuRootCapacity,gpuRootCount;
+    private long gpuTableVersion=-1;
+    private boolean gpuTableFull=true;
+    private final BitSet gpuDirtyNodes=new BitSet(),gpuDirtyCandidates=new BitSet(),gpuDirtyParts=new BitSet(),gpuDirtyRoots=new BitSet();
+    private int[] spanTarget=new int[64],spanSrcWord=new int[64],spanStagingWord=new int[64],spanWords=new int[64];
+    private boolean pendingTableCopy;
+    private Slot pendingUploadSlot;
+    private NativeBuffer pendingOldNodes,pendingOldCandidates,pendingOldParts,pendingOldRoots;
+    private int pendingS1,pendingS2,pendingS3,pendingSpanCount,pendingTotalWords;
+    private void invalidateSharedTables(){
+        image.invalidate();gpuTableFull=true;gpuTableVersion=-1;
+        gpuDirtyNodes.clear();gpuDirtyCandidates.clear();gpuDirtyParts.clear();gpuDirtyRoots.clear();
+    }
     /** Disk membership changes applied per frame (farfield.knownStep, 0 = all at once). */
     private static int knownStep(){return Integer.getInteger("farfield.knownStep",dev.farfield.client.ExecutionDefaults.GPU_DRIVEN?0:(dev.farfield.PipelineOptions.enabledByDefault("farfield.server.localFastStream")?4096:512));}
     /** A larger disk-membership gap is a catch-up (join, teleport, cache reopen) and is applied at once. */
@@ -254,8 +269,10 @@ final class VulkanVisibility implements AutoCloseable {
                     && failure.getMessage().startsWith("GPU node table exceeds");
             failedCandidates=candidates; topology=null; currentFrame=null;resetHistory=true;
             cachedEmpty=PersistentEmptyMap.EMPTY; cachedTerminalEmpty=SceneSet.empty(); cachedUnderlay=SceneSet.empty(); cachedKnown=Set.of();
-            for(Slot slot:slots) if(slot!=null) slot.fullUpload=true;
-            image.invalidate();
+            for(Slot slot:slots) if(slot!=null) slot.fullSubmittedUpload=true;
+            clearPendingTableUpload();
+            invalidateSharedTables();
+            gpuRootCount=0;
             for(int i=0;i<slots.length;i++) if(slots[i]!=null && slots[i].fence==null) {
                 if(quadIndexing!=null){quadIndexing.remove(slots[i]);quadIndexing.remove(slots[i].lateKey);}
                 slots[i].close(); slots[i]=null;
@@ -274,7 +291,7 @@ final class VulkanVisibility implements AutoCloseable {
         if(topology!=null||prepared==null)return;
         boolean exact=prepared.matches(ready,empty,known);
         if(!exact&&(!prepared.ready().isEmpty()||!prepared.empty().isEmpty()))return;
-        topology=prepared.topology();resetHistory=true;image.invalidate();
+        topology=prepared.topology();resetHistory=true;invalidateSharedTables();
         knownLagging=!exact;
         cachedKnown=exact?known:prepared.known();
         cachedEmpty=exact?empty:prepared.empty();
@@ -302,7 +319,7 @@ final class VulkanVisibility implements AutoCloseable {
         boolean partsChanged=firstTopology || cachedCandidates!=candidates;
         boolean emptyChanged=firstTopology || cachedEmpty!=emptyReady || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
         if(readyChanged || knownChanged || partsChanged || emptyChanged) {
-            if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; image.invalidate(); }
+            if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; invalidateSharedTables(); }
             long topologyStarted=System.nanoTime();
             var knownTarget=PersistentKeySet.copyOf(known);var knownStep=knownTarget;
             // An index batch or window crossing changes thousands of disk keys at once, and the table update costs
@@ -331,8 +348,10 @@ final class VulkanVisibility implements AutoCloseable {
                 }
             }
             if(!changes.empty() || !changedCandidates.isEmpty()) {
-                for(Slot pending:slots) if(pending!=null) pending.mark(changes,changedCandidates);
+                for(Slot pending:slots) if(pending!=null) pending.markSubmitted(changes.nodes(),changedCandidates);
                 image.mark(changes,changedCandidates);
+                gpuDirtyNodes.or(changes.nodes());gpuDirtyParts.or(changes.parts());gpuDirtyRoots.or(changes.roots());
+                gpuDirtyCandidates.or(changedCandidates);
                 tableVersion++;
             }
             if(partsChanged)cachedCandidates=candidates;
@@ -346,13 +365,20 @@ final class VulkanVisibility implements AutoCloseable {
             if(slots[i].fence==null) { slot=slots[i]; slotIndex=i; break; }
         }
         if(slot==null) { slotStarvations++; return null; } // no host wait: complete CPU fallback
-        slot.ensure(candidates.size(),topology.nodeSpan(),topology.partSpan(),batches);
+        slot.ensure(candidates.size(),topology.nodeSpan(),batches);
         if(orderedCommandsRequired)slot.ensureOrderedSource();
         if(slot.submission!=null)slot.submission.used=false;
+        boolean tableUploaded=false;
+        if(gpuTableVersion!=tableVersion||gpuNodes==null) {
+            if(image.version!=tableVersion){image.update(topology,cachedCandidates);image.version=tableVersion;}
+            tableUploaded=uploadSharedTables(slot);
+            gpuTableVersion=tableVersion;
+            gpuRootCount=image.rootCount;
+        }
         if(slot.version!=tableVersion) {
             if(image.version!=tableVersion){image.update(topology,cachedCandidates);image.version=tableVersion;}
-            slot.upload(image);
-            slot.version=tableVersion;slot.cachedSceneEpoch=-1;topologyUploads++;
+            slot.syncSubmitted(image);
+            slot.version=tableVersion;slot.cachedSceneEpoch=-1;
         }
         ensureHistory(topology.nodeSpan());
         slot.timing=timings==null?null:timings.beginFrame(slotIndex);
@@ -387,6 +413,7 @@ final class VulkanVisibility implements AutoCloseable {
         currentFrame=new Frame(slot,candidates.size(),topology.nodeSpan(),batches,cameraX,cameraY,cameraZ,
                 transitionsEnabled,orderedCommandsRequired,++frameSerial,(int)((now-clockOrigin)/1_000_000L),
                 sceneEpoch,cached,visibleDistanceBlocks);
+        currentFrame.tableUploaded=tableUploaded;
         currentFrame.indexedCommands=indexed;currentFrame.indexedLate=indexed==null?null:indexedLate;
         currentFrame.progressiveRefresh=progressive;
         slot.feedbackFrameStarted=now;
@@ -430,9 +457,10 @@ final class VulkanVisibility implements AutoCloseable {
     }
     int drawSorted(Frame frame,RenderPass pass,int count){return submissions.drawSorted(frame.slot.submission,pass,count);}
     boolean shadowCommands(Frame frame,SceneList<VulkanSubmission.Caster> casters,net.minecraft.world.phys.AABB bounds,float exclusion) {
-        if(submissions==null||frame==null||frame!=currentFrame||frame.slot.fence!=null)return false;
+        if(submissions==null||frame==null||frame!=currentFrame||frame.slot.fence!=null||gpuCandidates==null)return false;
+        if(pendingTableCopy)flushPendingTableUploadStandalone();
         if(frame.slot.submission==null)frame.slot.submission=submissions.slot();
-        return submissions.shadow(frame.slot.submission,frame.slot.candidates,frame.slot.version,casters,frame.count,frame.batches,bounds,
+        return submissions.shadow(frame.slot.submission,gpuCandidates,gpuTableVersion,casters,frame.count,frame.batches,bounds,
                 frame.cameraX,frame.cameraZ,exclusion,frame.shadowTimed?null:frame.timing());
     }
     int drawShadow(Frame frame,RenderPass pass,int batch,int first,int count){return submissions.drawShadow(frame.slot.submission,pass,batch,first,count);}
@@ -623,7 +651,10 @@ final class VulkanVisibility implements AutoCloseable {
         frame.slot.orderedCache.clear();
         ensurePyramid(w,h);
         VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        boolean hadPendingTableUpload;
         try(MemoryStack stack=MemoryStack.stackPush()) {
+            hadPendingTableUpload=pendingTableCopy;
+            if(hadPendingTableUpload)recordPendingTableUpload(command,stack);
             // Per-slot fences already retire the preceding frame. Synchronize
             // only resources used by this dispatch instead of draining the
             // entire graphics queue before every Hi-Z build.
@@ -648,9 +679,11 @@ final class VulkanVisibility implements AutoCloseable {
                 vkCmdFillBuffer(command,frame.slot.transitions.vkBuffer(),0,(long)frame.count*LodRenderer.TRANSITION_BYTES,0);
                 ByteBuffer headers=stack.calloc(QUEUE_LEVELS*16).order(ByteOrder.nativeOrder());
                 for(int i=0;i<QUEUE_LEVELS;i++) { headers.putInt(i*16+4,1); headers.putInt(i*16+8,1); }
-                int roots=frame.slot.rootCount;
+                int roots=gpuRootCount;
                 headers.putInt(0,(roots+63)/64); headers.putInt(12,roots);
                 vkCmdUpdateBuffer(command,frame.slot.control.vkBuffer(),0,headers);
+                if(roots>0) vkCmdCopyBuffer(command,gpuRoots.vkBuffer(),frame.slot.queue.vkBuffer(),
+                        VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size((long)roots*4L));
             } else if(!late) {
                 // Preserve native-depth pruning counters and the exact selected queue.
                 // Only final visible/compacted totals replace their pre-depth values.
@@ -683,7 +716,7 @@ final class VulkanVisibility implements AutoCloseable {
             }
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,traversalPipeline.pipeline);
             var writes=VkWriteDescriptorSet.calloc(15,stack);
-            NativeBuffer[] buffers={frame.slot.nodes,frame.slot.candidates,frame.slot.parts,frame.slot.queue,
+            NativeBuffer[] buffers={gpuNodes,gpuCandidates,gpuParts,frame.slot.queue,
                     frame.slot.control,late?frame.slot.lateCommands:frame.slot.commands,frame.slot.ordered,frame.slot.stats,frame.slot.requests,pyramid};
             for(int i=0;i<10;i++) bufferDescriptor(writes.get(i),i,buffers[i],0,buffers[i].size(),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,stack);
             bufferDescriptor(writes.get(10),10,(VulkanGpuBuffer)projection.buffer(),projection.offset(),64,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,stack);
@@ -749,6 +782,7 @@ final class VulkanVisibility implements AutoCloseable {
             check(vkEndCommandBuffer(command),"finish tree command buffer");
         }
         encoder.execute(command);
+        if(hadPendingTableUpload)clearPendingTableUpload();
         dispatches+=(fusedHiZ?(levels+3)/4:levels)+(second?1:GpuHierarchy.ROOT_LEVEL+1);
         if(late) {
             // Same published cut, now with late commands: reuse draws both until a refinement replaces them.
@@ -836,6 +870,7 @@ final class VulkanVisibility implements AutoCloseable {
         return rawLimit<0?Integer.MAX_VALUE:Math.max(1,rawLimit);
     }
     void endFrame() {
+        if(pendingTableCopy)flushPendingTableUploadStandalone();
         if(currentFrame!=null&&currentFrame.timing()!=null) {
             var command=encoder.allocateAndBeginTransientCommandBuffer();
             if(currentFrame.postTimed)currentFrame.timing().endSpan(command,VulkanGpuTimings.Stage.POST_FRAME_SPAN);
@@ -843,6 +878,7 @@ final class VulkanVisibility implements AutoCloseable {
             check(vkEndCommandBuffer(command),"finish frame timing");encoder.execute(command);
         }
         if(currentFrame!=null && (currentFrame.dispatched
+                || currentFrame.tableUploaded
                 || currentFrame.slot.submission!=null && currentFrame.slot.submission.used
                 || currentFrame.timing()!=null && currentFrame.timing().hasQueries())) {
             currentFrame.slot.statsReady=currentFrame.feedbackWritten;
@@ -927,8 +963,11 @@ final class VulkanVisibility implements AutoCloseable {
     private Map<String,Long> memoryDiagnostics() {
         long now=System.nanoTime();
         if(now-lastMemorySample<1_000_000_000L)return memorySample;
-        long tables=0;for(Slot slot:slots)if(slot!=null)for(NativeBuffer b:new NativeBuffer[]{slot.nodes,slot.candidates,slot.parts,
-                slot.queue,slot.control,slot.commands,slot.meshIndirect,slot.lateMeshIndirect,slot.ordered,slot.sorted,slot.sortedIndices,slot.stats,slot.requests,slot.transitions,slot.ranges,slot.compaction})
+        long tables=0;
+        for(NativeBuffer b:new NativeBuffer[]{gpuNodes,gpuCandidates,gpuParts,gpuRoots})
+            if(b!=null&&!b.isClosed())tables+=b.size();
+        for(Slot slot:slots)if(slot!=null)for(NativeBuffer b:new NativeBuffer[]{slot.uploadStaging,
+                slot.queue,slot.control,slot.commands,slot.lateCommands,slot.meshIndirect,slot.lateMeshIndirect,slot.ordered,slot.sorted,slot.sortedIndices,slot.stats,slot.requests,slot.transitions,slot.ranges,slot.compaction})
             if(b!=null&&!b.isClosed())tables+=b.size();
         if(quadIndexing!=null)tables+=quadIndexing.bytes();
         long allocations=0,blocks=0,deviceUsage=0,deviceBudget=0;
@@ -1059,7 +1098,12 @@ final class VulkanVisibility implements AutoCloseable {
         if(quadIndexing!=null){quadIndexing.close();quadIndexing=null;}
         if(meshShader!=null){meshShader.close();meshShader=null;}
         if(closed) return; closed=true; feedback.clear();
+        clearPendingTableUpload();
         for(Slot slot:slots) if(slot!=null) slot.close();
+        if(gpuNodes!=null){gpuNodes.close();gpuNodes=null;}
+        if(gpuCandidates!=null){gpuCandidates.close();gpuCandidates=null;}
+        if(gpuParts!=null){gpuParts.close();gpuParts=null;}
+        if(gpuRoots!=null){gpuRoots.close();gpuRoots=null;}
         if(timings!=null)timings.close();
         if(submissions!=null)submissions.close();
         if(pyramid!=null) pyramid.close();
@@ -1067,9 +1111,168 @@ final class VulkanVisibility implements AutoCloseable {
         if(visibility!=null)visibility.close();
         encoder.queueForDestroy(()->{hizPipeline.destroy();traversalPipeline.destroy();orderedGatherPipeline.destroy();orderedCompactPipeline.destroy();vkDestroySampler(device.vkDevice(),sampler,null);});
     }
+    private int collectDirtySpans(BitSet dirty,int span,int wordsPerRecord,int maxGapRecords,int targetId,int[] cursor) {
+        int count=0,spanIdx=cursor[0],stagingWord=cursor[1];
+        int first=dirty.nextSetBit(0);
+        while(first>=0&&first<span) {
+            int end=Math.min(span,dirty.nextClearBit(first));
+            count+=end-first;
+            while(true) {
+                int next=dirty.nextSetBit(end);
+                if(next<0||next>=span||next-end>maxGapRecords) break;
+                int nextEnd=Math.min(span,dirty.nextClearBit(next));
+                count+=nextEnd-next;
+                end=nextEnd;
+            }
+            if(spanIdx>=spanTarget.length) {
+                int newCap=spanTarget.length*2;
+                spanTarget=Arrays.copyOf(spanTarget,newCap);
+                spanSrcWord=Arrays.copyOf(spanSrcWord,newCap);
+                spanStagingWord=Arrays.copyOf(spanStagingWord,newCap);
+                spanWords=Arrays.copyOf(spanWords,newCap);
+            }
+            int wordLen=(end-first)*wordsPerRecord;
+            spanTarget[spanIdx]=targetId;
+            spanSrcWord[spanIdx]=first*wordsPerRecord;
+            spanStagingWord[spanIdx]=stagingWord;
+            spanWords[spanIdx]=wordLen;
+            spanIdx++;
+            stagingWord+=wordLen;
+            first=dirty.nextSetBit(end);
+        }
+        cursor[0]=spanIdx;
+        cursor[1]=stagingWord;
+        return count;
+    }
+    private void clearPendingTableUpload() {
+        if(pendingOldNodes!=null){pendingOldNodes.close();pendingOldNodes=null;}
+        if(pendingOldCandidates!=null){pendingOldCandidates.close();pendingOldCandidates=null;}
+        if(pendingOldParts!=null){pendingOldParts.close();pendingOldParts=null;}
+        if(pendingOldRoots!=null){pendingOldRoots.close();pendingOldRoots=null;}
+        pendingTableCopy=false;pendingUploadSlot=null;
+        pendingS1=pendingS2=pendingS3=pendingSpanCount=pendingTotalWords=0;
+    }
+    private void recordPendingTableUpload(VkCommandBuffer command,MemoryStack stack) {
+        if(!pendingTableCopy) return;
+        boolean anyOldCopy=pendingOldNodes!=null||pendingOldCandidates!=null||pendingOldParts!=null||pendingOldRoots!=null;
+        barrier(command,
+                VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+        if(pendingOldNodes!=null) vkCmdCopyBuffer(command,pendingOldNodes.vkBuffer(),gpuNodes.vkBuffer(),VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(pendingOldNodes.size()));
+        if(pendingOldCandidates!=null) vkCmdCopyBuffer(command,pendingOldCandidates.vkBuffer(),gpuCandidates.vkBuffer(),VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(pendingOldCandidates.size()));
+        if(pendingOldParts!=null) vkCmdCopyBuffer(command,pendingOldParts.vkBuffer(),gpuParts.vkBuffer(),VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(pendingOldParts.size()));
+        if(pendingOldRoots!=null) vkCmdCopyBuffer(command,pendingOldRoots.vkBuffer(),gpuRoots.vkBuffer(),VkBufferCopy.calloc(1,stack).srcOffset(0).dstOffset(0).size(pendingOldRoots.size()));
+        if(anyOldCopy&&pendingTotalWords>0) {
+            barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+        }
+        if(pendingTotalWords>0) {
+            int[] ends={pendingS1,pendingS2,pendingS3,pendingSpanCount};
+            NativeBuffer[] dstBufs={gpuNodes,gpuCandidates,gpuParts,gpuRoots};
+            int startIdx=0;
+            for(int t=0;t<4;t++) {
+                int endIdx=ends[t];
+                NativeBuffer dst=dstBufs[t];
+                for(int off=startIdx;off<endIdx;off+=256) {
+                    int batch=Math.min(256,endIdx-off);
+                    try(MemoryStack copyStack=MemoryStack.stackPush()) {
+                        var copies=VkBufferCopy.calloc(batch,copyStack);
+                        for(int j=0;j<batch;j++) {
+                            int si=off+j;
+                            copies.get(j).srcOffset((long)spanStagingWord[si]*4L)
+                                    .dstOffset((long)spanSrcWord[si]*4L).size((long)spanWords[si]*4L);
+                        }
+                        vkCmdCopyBuffer(command,pendingUploadSlot.uploadStaging.vkBuffer(),dst.vkBuffer(),copies);
+                    }
+                }
+                startIdx=endIdx;
+            }
+        }
+        barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+    }
+    private void flushPendingTableUploadStandalone() {
+        if(!pendingTableCopy) return;
+        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        try(MemoryStack stack=MemoryStack.stackPush()) {
+            recordPendingTableUpload(command,stack);
+            check(vkEndCommandBuffer(command),"upload GPU visibility tables");
+        }
+        encoder.execute(command);
+        clearPendingTableUpload();
+    }
+    private boolean uploadSharedTables(Slot slot) {
+        if(pendingTableCopy)flushPendingTableUploadStandalone();
+        int nextNodeCap=gpuNodes!=null&&gpuNodeCapacity>=image.nodeSpan?gpuNodeCapacity
+                :Math.max(64,Integer.highestOneBit(Math.max(1,image.nodeSpan-1))<<1);
+        int nextCandCap=gpuCandidates!=null&&gpuCandidateCapacity>=image.candidateCount?gpuCandidateCapacity
+                :Math.max(64,Integer.highestOneBit(Math.max(1,image.candidateCount-1))<<1);
+        int nextPartCap=gpuParts!=null&&gpuPartCapacity>=image.partSpan?gpuPartCapacity
+                :Math.max(64,Integer.highestOneBit(Math.max(1,image.partSpan-1))<<1);
+        int nextRootCap=gpuRoots!=null&&gpuRootCapacity>=image.rootCount?gpuRootCapacity
+                :Math.max(64,Integer.highestOneBit(Math.max(1,image.rootCount-1))<<1);
+        if((long)nextCandCap*32L>128L*1024*1024||(long)nextNodeCap*64L>128L*1024*1024
+                ||(long)nextPartCap*4L>128L*1024*1024||(long)nextRootCap*4L>128L*1024*1024)
+            throw new IllegalArgumentException("GPU table exceeds portable storage-buffer range");
+        if(gpuTableFull) {
+            gpuDirtyNodes.set(0,image.nodeSpan);gpuDirtyCandidates.set(0,image.candidateCount);
+            gpuDirtyParts.set(0,image.partSpan);gpuDirtyRoots.set(0,image.rootCount);
+            gpuTableFull=false;fullTableUploads++;
+        } else partialTableUploads++;
+        int[] cursor={0,0};
+        int nNodes=collectDirtySpans(gpuDirtyNodes,image.nodeSpan,TableImage.NODE_WORDS,4,0,cursor);
+        int s1=cursor[0];
+        int nCands=collectDirtySpans(gpuDirtyCandidates,image.candidateCount,TableImage.CANDIDATE_WORDS,8,1,cursor);
+        int s2=cursor[0];
+        int nParts=collectDirtySpans(gpuDirtyParts,image.partSpan,1,64,2,cursor);
+        int s3=cursor[0];
+        collectDirtySpans(gpuDirtyRoots,image.rootCount,1,64,3,cursor);
+        int spanCount=cursor[0],totalWords=cursor[1];
+        NativeBuffer oldNodes=null,oldCandidates=null,oldParts=null,oldRoots=null;
+        boolean growNodes=gpuNodes==null||gpuNodeCapacity<image.nodeSpan;
+        boolean growCands=gpuCandidates==null||gpuCandidateCapacity<image.candidateCount;
+        boolean growParts=gpuParts==null||gpuPartCapacity<image.partSpan;
+        boolean growRoots=gpuRoots==null||gpuRootCapacity<image.rootCount;
+        boolean anyOldCopy=(growNodes&&gpuNodes!=null)||(growCands&&gpuCandidates!=null)||(growParts&&gpuParts!=null)||(growRoots&&gpuRoots!=null);
+        if(totalWords==0&&!anyOldCopy&&!growNodes&&!growCands&&!growParts&&!growRoots) {
+            gpuDirtyNodes.clear();gpuDirtyCandidates.clear();gpuDirtyParts.clear();gpuDirtyRoots.clear();
+            return false;
+        }
+        try {
+            if(growNodes){oldNodes=gpuNodes;gpuNodeCapacity=nextNodeCap;gpuNodes=NativeBuffer.create(device,nextNodeCap*64L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);}
+            if(growCands){oldCandidates=gpuCandidates;gpuCandidateCapacity=nextCandCap;gpuCandidates=NativeBuffer.create(device,nextCandCap*32L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);}
+            if(growParts){oldParts=gpuParts;gpuPartCapacity=nextPartCap;gpuParts=NativeBuffer.create(device,nextPartCap*4L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);}
+            if(growRoots){oldRoots=gpuRoots;gpuRootCapacity=nextRootCap;gpuRoots=NativeBuffer.create(device,nextRootCap*4L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);}
+            if(totalWords>0) {
+                slot.ensureUploadStaging((long)totalWords*4L);
+                for(int i=0;i<spanCount;i++) {
+                    int[] src=switch(spanTarget[i]){case 0->image.nodes;case 1->image.candidates;case 2->image.parts;default->image.roots;};
+                    slot.uploadStaging.putInts(spanStagingWord[i],src,spanSrcWord[i],spanWords[i]);
+                }
+                dirtyNodeRecords+=nNodes;dirtyCandidateRecords+=nCands;dirtyPartRecords+=nParts;
+                tableUploadBytes+=(long)totalWords*4L;
+                topologyUploads++;
+            }
+        } catch(RuntimeException|Error failure) {
+            if(oldNodes!=null)oldNodes.close();
+            if(oldCandidates!=null)oldCandidates.close();
+            if(oldParts!=null)oldParts.close();
+            if(oldRoots!=null)oldRoots.close();
+            throw failure;
+        }
+        if(anyOldCopy||totalWords>0) {
+            pendingTableCopy=true;pendingUploadSlot=slot;
+            pendingOldNodes=oldNodes;pendingOldCandidates=oldCandidates;pendingOldParts=oldParts;pendingOldRoots=oldRoots;
+            pendingS1=s1;pendingS2=s2;pendingS3=s3;pendingSpanCount=spanCount;pendingTotalWords=totalWords;
+        }
+        gpuDirtyNodes.clear();gpuDirtyCandidates.clear();gpuDirtyParts.clear();gpuDirtyRoots.clear();
+        return anyOldCopy||totalWords>0;
+    }
     private final class Slot implements AutoCloseable {
         VulkanSubmission.Slot submission;
-        NativeBuffer nodes,candidates,parts,queue,control,commands,lateCommands,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction;
+        NativeBuffer uploadStaging,queue,control,commands,lateCommands,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction;
         /** Identity of this slot's late indexed command storage in the shared quad-index adapter. */
         final Object lateKey=new Object();
         /** The cut last published from this slot also has late commands (a temporal frame not yet refined). */
@@ -1082,52 +1285,69 @@ final class VulkanVisibility implements AutoCloseable {
         VulkanGpuTimings.Ticket timing;
         final SubmittedNodes submitted=new SubmittedNodes();
         long feedbackFrameStarted;
-        final BitSet dirtyNodes=new BitSet(),dirtyCandidates=new BitSet(),dirtyParts=new BitSet(),dirtyRoots=new BitSet();
-        boolean fullUpload=true;
+        final BitSet dirtyNodes=new BitSet(),dirtyCandidates=new BitSet();
+        boolean fullSubmittedUpload=true;
         long version=-1,cachedSceneEpoch=-1;
         boolean cachedOrdered,cachedIndexed,cachedFinal;
-        int nodeCapacity,partCapacity,partIndexCapacity,batchCapacity,rootCount;
-        void mark(GpuHierarchy.Changes changes,BitSet changedCandidates) {
-            dirtyNodes.or(changes.nodes()); dirtyParts.or(changes.parts()); dirtyRoots.or(changes.roots());
+        int nodeCapacity,partCapacity,batchCapacity;
+        void markSubmitted(BitSet changedNodes,BitSet changedCandidates) {
+            dirtyNodes.or(changedNodes);
             dirtyCandidates.or(changedCandidates);
         }
-        void ensure(int count,int nodeCount,int partCount,int batches) {
+        void ensureUploadStaging(long bytes) {
+            long needed=Math.max(4096L,bytes);
+            if(uploadStaging!=null&&uploadStaging.size()>=needed) return;
+            long cap=Math.max(4096L,Long.highestOneBit(Math.max(1L,needed-1L))<<1);
+            if(uploadStaging!=null){uploadStaging.close();uploadStaging=null;}
+            uploadStaging=NativeBuffer.create(device,cap,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_MAP_WRITE,true);
+        }
+        void ensure(int count,int nodeCount,int batches) {
             if(fence!=null) throw new IllegalStateException("Cannot update an in-flight GPU table slot");
-            if(nodes!=null && nodeCapacity>=nodeCount && partCapacity>=count && partIndexCapacity>=partCount && batchCapacity>=batches) return;
-            closeBuffers(); version=-1; fullUpload=true;
-            nodeCapacity=Math.max(64,Integer.highestOneBit(Math.max(1,nodeCount-1))<<1);
-            partCapacity=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1);
-            partIndexCapacity=Math.max(64,Integer.highestOneBit(Math.max(1,partCount-1))<<1);
-            // Stable buckets grow independently. Reserve geometrically as for the other
-            // tables; allocating exactly N used to recreate every buffer at bucket N+1.
-            batchCapacity=Math.max(16,Integer.highestOneBit(Math.max(1,batches-1))<<1);
-            // Vulkan guarantees >=128 MiB storage-buffer range. Keep descriptors
-            // within that portable bound even on devices permitting larger buffers.
-            if(partCapacity*32L>128L*1024*1024 || nodeCapacity*64L>128L*1024*1024 || partIndexCapacity*4L>128L*1024*1024)
+            int nextNodeCap=Math.max(64,Integer.highestOneBit(Math.max(1,nodeCount-1))<<1);
+            int nextPartCap=Math.max(64,Integer.highestOneBit(Math.max(1,count-1))<<1);
+            int nextBatchCap=Math.max(16,Integer.highestOneBit(Math.max(1,batches-1))<<1);
+            if(nextPartCap*32L>128L*1024*1024 || nextNodeCap*64L>128L*1024*1024)
                 throw new IllegalArgumentException("GPU table exceeds portable storage-buffer range");
-            nodes=NativeBuffer.create(device,nodeCapacity*64L,GpuBuffer.USAGE_MAP_WRITE,true);
-            candidates=NativeBuffer.create(device,partCapacity*32L,GpuBuffer.USAGE_MAP_WRITE,true);
-            parts=NativeBuffer.create(device,partIndexCapacity*4L,GpuBuffer.USAGE_MAP_WRITE,true);
-            queue=NativeBuffer.create(device,nodeCapacity*QUEUE_LEVELS*4L,GpuBuffer.USAGE_MAP_WRITE,true);
-            // Two counter blocks: first/final-stage commands, then late-stage commands (lateCountOffset).
-            control=NativeBuffer.create(device,QUEUE_LEVELS*16L+batchCapacity*8L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
-            commands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
-            lateCommands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
-            lateValid=false;
-            ordered=NativeBuffer.create(device,64,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
-            sorted=NativeBuffer.create(device,64,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
-            sortedIndices=NativeBuffer.create(device,64,GpuBuffer.USAGE_MAP_WRITE,true);
-            stats=NativeBuffer.create(device,STAT_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_MAP_READ,true);
-            requests=NativeBuffer.create(device,(REQUEST_CAPACITY+nodeCapacity)*4L,GpuBuffer.USAGE_MAP_READ,true);
-            transitions=NativeBuffer.create(device,(long)partCapacity*LodRenderer.TRANSITION_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_VERTEX,false);
-            if(meshShader!=null) {
-                if(meshShader.usesTaskShader()) {
-                    meshIndirect=NativeBuffer.create(device,batchCapacity*2L*16L,GpuBuffer.USAGE_INDIRECT_PARAMETERS|GpuBuffer.USAGE_COPY_DST,false);
-                } else {
+            if(stats==null) stats=NativeBuffer.create(device,STAT_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_MAP_READ,true);
+            if(queue==null || nodeCapacity<nodeCount) {
+                if(queue!=null){queue.close();queue=null;}
+                if(requests!=null){requests.close();requests=null;}
+                nodeCapacity=nextNodeCap;
+                queue=NativeBuffer.create(device,nodeCapacity*QUEUE_LEVELS*4L,GpuBuffer.USAGE_COPY_DST,false);
+                requests=NativeBuffer.create(device,(REQUEST_CAPACITY+nodeCapacity)*4L,GpuBuffer.USAGE_MAP_READ,true);
+            }
+            if(commands==null || partCapacity<count) {
+                if(commands!=null){commands.close();commands=null;}
+                if(lateCommands!=null){lateCommands.close();lateCommands=null;}
+                if(transitions!=null){transitions.close();transitions=null;}
+                if(meshShader!=null&&!meshShader.usesTaskShader()) {
+                    if(meshIndirect!=null){meshIndirect.close();meshIndirect=null;}
+                    if(lateMeshIndirect!=null){lateMeshIndirect.close();lateMeshIndirect=null;}
+                }
+                if(ordered!=null){ordered.close();ordered=null;}
+                partCapacity=nextPartCap;
+                lateValid=false;cachedSceneEpoch=-1;orderedCache.clear();
+                commands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+                lateCommands=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+                transitions=NativeBuffer.create(device,(long)partCapacity*LodRenderer.TRANSITION_BYTES,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_VERTEX,false);
+                ordered=NativeBuffer.create(device,64,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+                if(meshShader!=null&&!meshShader.usesTaskShader()) {
                     meshIndirect=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_INDIRECT_PARAMETERS|GpuBuffer.USAGE_COPY_DST,false);
                     lateMeshIndirect=NativeBuffer.create(device,partCapacity*16L,GpuBuffer.USAGE_INDIRECT_PARAMETERS|GpuBuffer.USAGE_COPY_DST,false);
                 }
             }
+            if(control==null || batchCapacity<batches) {
+                if(control!=null){control.close();control=null;}
+                if(meshShader!=null&&meshShader.usesTaskShader()&&meshIndirect!=null){meshIndirect.close();meshIndirect=null;}
+                batchCapacity=nextBatchCap;
+                lateValid=false;cachedSceneEpoch=-1;orderedCache.clear();
+                control=NativeBuffer.create(device,QUEUE_LEVELS*16L+batchCapacity*8L,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+                if(meshShader!=null&&meshShader.usesTaskShader()) {
+                    meshIndirect=NativeBuffer.create(device,batchCapacity*2L*16L,GpuBuffer.USAGE_INDIRECT_PARAMETERS|GpuBuffer.USAGE_COPY_DST,false);
+                }
+            }
+            if(sorted==null) sorted=NativeBuffer.create(device,64,GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);
+            if(sortedIndices==null) sortedIndices=NativeBuffer.create(device,64,GpuBuffer.USAGE_MAP_WRITE,true);
         }
         void ensureOrderedSource(){
             long bytes=partCapacity*16L;if(ordered!=null&&ordered.size()>=bytes)return;
@@ -1150,56 +1370,30 @@ final class VulkanVisibility implements AutoCloseable {
             if(compaction==null||compaction.size()<bytes){if(compaction!=null){compaction.close();compaction=null;}
                 compaction=NativeBuffer.create(device,bytes,GpuBuffer.USAGE_INDIRECT_PARAMETERS,false);orderedCache.clear();}
         }
-        /** Copies this slot's dirty ranges from the shared image; records are serialized there once per change. */
-        void upload(TableImage image) {
-            if(fence!=null) throw new IllegalStateException("Cannot upload an in-flight GPU table slot");
-            if(fullUpload) {
+        /** Syncs CPU-side node identity and receipt mirror from the shared TableImage without touching GPU buffers. */
+        void syncSubmitted(TableImage image) {
+            if(fullSubmittedUpload) {
                 dirtyNodes.set(0,image.nodeSpan); dirtyCandidates.set(0,image.candidateCount);
-                dirtyParts.set(0,image.partSpan); dirtyRoots.set(0,image.rootCount);
-                fullTableUploads++;
-            } else partialTableUploads++;
-            // Keep holes and removals in the per-slot submitted identity map as
-            // well as in GPU records; a later reuse must not inherit an old key.
+                fullSubmittedUpload=false;
+            }
             submitted.resize(image.nodeSpan);
             for(int start=dirtyNodes.nextSetBit(0);start>=0&&start<image.nodeSpan;) {
                 int end=Math.min(image.nodeSpan,dirtyNodes.nextClearBit(start));
                 submitted.copyFrom(image.submitted,start,end);start=dirtyNodes.nextSetBit(end);
             }
-            // A changed candidate refreshes its node's receipt even when the node record is unchanged.
             for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<image.candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
                 int node=image.candidateNodes[i];if(node>=0&&node<image.nodeSpan)submitted.receipt(node,image.submitted.receipt(node));
             }
-            dirtyNodeRecords+=copyRanges(nodes,dirtyNodes,image.nodeSpan,TableImage.NODE_WORDS,image.nodes);
-            dirtyCandidateRecords+=copyRanges(candidates,dirtyCandidates,image.candidateCount,TableImage.CANDIDATE_WORDS,image.candidates);
-            dirtyPartRecords+=copyRanges(parts,dirtyParts,image.partSpan,1,image.parts);
-            copyRanges(queue,dirtyRoots,image.rootCount,1,image.roots);
-            rootCount=image.rootCount; fullUpload=false;
-        }
-        private int copyRanges(NativeBuffer buffer,BitSet dirty,int size,int words,int[] source) {
-            int first=dirty.nextSetBit(0);
-            if(first<0||first>=size){dirty.clear();return 0;}
-            int last=Math.min(size,dirty.length()),count=0,base=first*words;
-            try(var map=buffer.map((long)base*4,(long)(last-first)*words*4,false,true)) {
-                var dst=map.data().order(ByteOrder.nativeOrder()).asIntBuffer();
-                for(int start=first;start>=0&&start<last;) {
-                    int end=Math.min(last,dirty.nextClearBit(start));
-                    int span=(end-start)*words;
-                    dst.position(start*words-base);
-                    dst.put(source,start*words,span);
-                    count+=end-start; tableUploadBytes+=span*4L;
-                    start=dirty.nextSetBit(end);
-                }
-            }
-            dirty.clear(); return count;
+            dirtyNodes.clear(); dirtyCandidates.clear();
         }
         void closeBuffers() {
             submittedOrder=null;
             orderedCache.clear();
             if(submission!=null){submission.close();submission=null;}
-            for(NativeBuffer b:new NativeBuffer[]{nodes,candidates,parts,queue,control,commands,lateCommands,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
-            nodes=candidates=parts=queue=control=commands=lateCommands=meshIndirect=lateMeshIndirect=ordered=sorted=sortedIndices=stats=requests=transitions=ranges=compaction=null;
-            lateValid=false;
-            nodeCapacity=partCapacity=partIndexCapacity=batchCapacity=rootCount=0;
+            for(NativeBuffer b:new NativeBuffer[]{uploadStaging,queue,control,commands,lateCommands,meshIndirect,lateMeshIndirect,ordered,sorted,sortedIndices,stats,requests,transitions,ranges,compaction}) if(b!=null)b.close();
+            uploadStaging=queue=control=commands=lateCommands=meshIndirect=lateMeshIndirect=ordered=sorted=sortedIndices=stats=requests=transitions=ranges=compaction=null;
+            lateValid=false;fullSubmittedUpload=true;
+            nodeCapacity=partCapacity=batchCapacity=0;
         }
         @Override public void close(){if(fence!=null){fence.close();fence=null;}closeBuffers();}
     }
@@ -1257,9 +1451,14 @@ final class VulkanVisibility implements AutoCloseable {
         private final VulkanDevice device;
         private final long allocation;
         private final long bda;
+        private final long mappedPtr;
+        private final java.nio.IntBuffer mappedInts;
         private boolean closed;
-        private NativeBuffer(VulkanDevice device, long handle, long allocation, long size, int usage, long bda) {
+        private NativeBuffer(VulkanDevice device, long handle, long allocation, long size, int usage, long bda, long mappedPtr) {
             super(handle, usage, size); this.device = device; this.allocation = allocation; this.bda = bda;
+            this.mappedPtr = mappedPtr;
+            this.mappedInts = mappedPtr != 0L && size > 0 && size <= Integer.MAX_VALUE
+                    ? MemoryUtil.memByteBuffer(mappedPtr, (int) size).order(ByteOrder.nativeOrder()).asIntBuffer() : null;
         }
         static NativeBuffer create(VulkanDevice device, long size, int usage, boolean host) {
             return create(device, size, usage, host, false);
@@ -1288,19 +1487,43 @@ final class VulkanVisibility implements AutoCloseable {
                     info.sharingMode(VK_SHARING_MODE_EXCLUSIVE);
                 }
                 var alloc = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO);
-                if (host) alloc.requiredFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                        .flags((usage & GpuBuffer.USAGE_MAP_READ) != 0 ? Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
+                VmaAllocationInfo allocInfo = null;
+                if (host) {
+                    alloc.requiredFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                            .flags(Vma.VMA_ALLOCATION_CREATE_MAPPED_BIT
+                                    | ((usage & GpuBuffer.USAGE_MAP_READ) != 0
+                                            ? Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                                            : Vma.VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT));
+                    allocInfo = VmaAllocationInfo.calloc(stack);
+                }
                 var handle = stack.mallocLong(1); var allocation = stack.mallocPointer(1);
-                check(Vma.vmaCreateBuffer(device.vma(), info, alloc, handle, allocation, null), "allocate compute storage buffer");
+                check(Vma.vmaCreateBuffer(device.vma(), info, alloc, handle, allocation, allocInfo), "allocate compute storage buffer");
                 long addr = withBda ? VulkanBda.deviceAddress(device, handle.get(0)) : 0L;
-                return new NativeBuffer(device, handle.get(0), allocation.get(0), size, usage, addr);
+                long mapped = allocInfo != null ? allocInfo.pMappedData() : 0L;
+                return new NativeBuffer(device, handle.get(0), allocation.get(0), size, usage, addr, mapped);
             }
         }
         long deviceAddress() { return bda; }
+        long mappedAddress() { return mappedPtr; }
+        void putInts(int dstWordOffset, int[] src, int srcOffset, int length) {
+            if (length <= 0) return;
+            if (closed) throw new IllegalStateException("NativeBuffer is closed");
+            if (mappedInts != null) {
+                mappedInts.put(dstWordOffset, src, srcOffset, length);
+                return;
+            }
+            try (var view = map((long) dstWordOffset * 4L, (long) length * 4L, false, true)) {
+                view.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(src, srcOffset, length);
+            }
+        }
         @Override public GpuBufferSlice.MappedView map(long offset, long length, boolean read, boolean write) {
             if (closed || offset < 0 || length < 0 || offset + length > size() || length > Integer.MAX_VALUE
                     || (!read && !write) || (read && (usage() & USAGE_MAP_READ) == 0) || (write && (usage() & USAGE_MAP_WRITE) == 0))
                 throw new IllegalArgumentException("Invalid native storage-buffer mapping");
+            if (mappedPtr != 0L) {
+                var data = MemoryUtil.memByteBuffer(mappedPtr + offset, (int) length);
+                return new GpuBufferSlice.MappedView(slice(offset, length), data, () -> {});
+            }
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 var pointer = stack.mallocPointer(1);
                 check(Vma.vmaMapMemory(device.vma(), allocation, pointer), "map compute storage buffer");
