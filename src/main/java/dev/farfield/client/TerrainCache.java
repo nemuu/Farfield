@@ -551,6 +551,73 @@ final class TerrainCache {
 
     private final FrameStallBackoff frameStallBackoff = new FrameStallBackoff();
 
+    static final class MotionPacer {
+        static final int WINDOW_TICKS = 5;
+        static final double FAST_WINDOW_MOVE_SQ = 16.0;
+        static final double FAST_STEP_MOVE_SQ = 4.0;
+        static final int HOLD_TICKS = 45;
+
+        private final double[] xs = new double[WINDOW_TICKS];
+        private final double[] ys = new double[WINDOW_TICKS];
+        private final double[] zs = new double[WINDOW_TICKS];
+        private int count;
+        private int cursor;
+        private int holdTicks;
+
+        boolean onTick(double x, double y, double z) {
+            if (count == 0) {
+                xs[0] = x; ys[0] = y; zs[0] = z;
+                count = 1;
+                cursor = 1;
+                return false;
+            }
+            int prev = (cursor - 1 + WINDOW_TICKS) % WINDOW_TICKS;
+            double dxStep = x - xs[prev], dyStep = y - ys[prev], dzStep = z - zs[prev];
+            double stepSq = dxStep * dxStep + dyStep * dyStep + dzStep * dzStep;
+            int oldest = count < WINDOW_TICKS ? 0 : cursor;
+            double dxWin = x - xs[oldest], dyWin = y - ys[oldest], dzWin = z - zs[oldest];
+            double windowSq = dxWin * dxWin + dyWin * dyWin + dzWin * dzWin;
+            xs[cursor] = x; ys[cursor] = y; zs[cursor] = z;
+            cursor = (cursor + 1) % WINDOW_TICKS;
+            if (count < WINDOW_TICKS) count++;
+            if (stepSq >= FAST_STEP_MOVE_SQ || windowSq >= FAST_WINDOW_MOVE_SQ) {
+                holdTicks = HOLD_TICKS;
+            } else if (holdTicks > 0) {
+                holdTicks--;
+            }
+            return holdTicks > 0;
+        }
+
+        boolean active() {
+            return holdTicks > 0;
+        }
+
+        void reset() {
+            count = 0;
+            cursor = 0;
+            holdTicks = 0;
+        }
+    }
+
+    private static final boolean MOTION_PACING = !Boolean.getBoolean("farfield.disableMotionPacing");
+    private static final int MOTION_REMOTE_COOLDOWN_TICKS = Math.clamp(Integer.getInteger("farfield.motionRemoteCooldownTicks", 20), 0, 200);
+    private final MotionPacer motionPacer = new MotionPacer();
+    private long nextMotionRemoteAdmitTick;
+    private long lastRemotePumpTick = -1L;
+    private long motionFastTicks, motionRemoteDeferred;
+
+    private boolean motionPacingActive() {
+        return MOTION_PACING && motionPacer.active() && !hotLoading && renderScenePublished && residentNonEmpty >= 256;
+    }
+
+    static boolean allowMotionRemoteCoreIntake(int nativePending, int idLanePending, int idMeshInFlight,
+                                               long currentTick, long nextAllowedTick) {
+        return currentTick >= nextAllowedTick
+                && nativePending < 256
+                && idLanePending < 256
+                && idMeshInFlight < 32;
+    }
+
     /** Open a prewarmed world before its first draw, then publish completed reads. */
     private void frameStart(RenderFrameEvent.Pre event) {
         long started=System.nanoTime();
@@ -588,7 +655,8 @@ final class TerrainCache {
     }
     private long lastGpuPublishTick=-1L;
     private boolean gpuPublishDue() {
-        long minInterval = (!pendingWarmCoarseKeys.isEmpty() || !pendingWarmL0DiskKeys.isEmpty() || pendingJobs.size() >= 16) ? 1L : 2L;
+        long minInterval = motionPacingActive() ? 2L
+                : ((!pendingWarmCoarseKeys.isEmpty() || !pendingWarmL0DiskKeys.isEmpty() || pendingJobs.size() >= 16) ? 1L : 2L);
         return !renderScenePublished || residentNonEmpty < 64
                 || lastGpuPublishTick < 0 || ticks < lastGpuPublishTick || ticks - lastGpuPublishTick >= minInterval;
     }
@@ -621,13 +689,15 @@ final class TerrainCache {
         if(session==null||!currentSession(mc))return;
         if(!mc.isPaused())frameStallBackoff.onFrame(frameStartedNs);
         else frameStallBackoff.reset();
+        boolean liveSteady = !hotLoading && renderScenePublished && residentNonEmpty >= 256;
+        boolean motionActive = MOTION_PACING && motionPacer.active() && liveSteady;
         boolean gpuPublish=!gpuDrivenActive()||gpuPublishDue();
         boolean hotMats=(!pendingHotMaterials.isEmpty()&&(dev.farfield.client.material.MaterialResolver.needsPump()||dev.farfield.client.material.MaterialResolver.pendingCount()<32))||dev.farfield.client.material.MaterialResolver.needsPump();
         boolean hasFastPreloadWork=!savedReads.isEmpty()||streamingBurstActive();
         boolean fastSavedReads=hasFastPreloadWork&&enabled&&!mc.isPaused()&&!frameStallBackoff.active()
                 &&pendingJobs.size()<PENDING_LOADS&&gpuDrivenActive()&&frameStartedNs>=nextFastSavedReadNanos
                 &&memoryPressure.optionalAllowed()&&!renderer.sceneBackpressured();
-        boolean canPublishFrame=enabled&&!mc.isPaused()&&gpuPublish&&frameStartedNs>=nextIncrementalPublication;
+        boolean canPublishFrame=enabled&&!mc.isPaused()&&gpuPublish&&!(gpuDrivenActive()&&liveSteady)&&frameStartedNs>=nextIncrementalPublication;
         boolean urgentPipeline=activeBake!=null||!readyBakes.isEmpty()||!readyRebuilds.isEmpty();
         boolean hasPrio=!priorityCompletions.isEmpty(),hasNorm=!completions.isEmpty();
         boolean periodicDrain=frameStartedNs>=nextFrameDrainNanos;
@@ -640,23 +710,24 @@ final class TerrainCache {
         if(!fastSavedReads&&!hotMats&&!warmPalette&&!drainFrame&&!urgentPipeline&&!dirtyToPublish)return;
         long step=System.nanoTime();
         if(drainFrame){
-            nextFrameDrainNanos=frameStartedNs+FRAME_DRAIN_INTERVAL_NANOS;
+            long drainInterval = motionActive ? 40_000_000L : (liveSteady ? 25_000_000L : FRAME_DRAIN_INTERVAL_NANOS);
+            nextFrameDrainNanos=frameStartedNs+drainInterval;
             drainCompletions(true,microDrain);
         }
         else if(!readyRebuilds.isEmpty())flushReadyRebuilds();
         step=frameStep(0,step);
         if(hotMats&&!mc.isPaused())pumpHotMaterials();
         if(warmPalette)warmInitialPaletteFrame(session);
-        if(enabled&&!mc.isPaused()&&(!gpuDrivenActive()||gpuPublishDue())){
+        if(enabled&&!mc.isPaused()&&!(gpuDrivenActive()&&liveSteady)&&(!gpuDrivenActive()||gpuPublishDue())){
             if(gpuDrivenActive()&&(hasDirtyRenderNodes()||!dirtyDiskAdded.isEmpty()||!dirtyDiskRemoved.isEmpty()||!renderScenePublished))lastGpuPublishTick=ticks;
             publishReadyGeometry(mc);
         }step=frameStep(1,step);
         if(fastSavedReads&&!renderer.sceneBackpressured()){
             if(renderer.hasStreamingFeedback())pumpGpuStreamingFeedback(mc,renderer.residencyView());
             int jobsBefore=pendingJobs.size();
-            preload(mc,1_000_000L);
+            preload(mc,motionActive?350_000L:1_000_000L);
             // Bound between-tick saved-read polling so deferred or filtered leftovers do not spin every render frame.
-            long fastInterval=pendingJobs.size()>jobsBefore?16_000_000L:25_000_000L;
+            long fastInterval=motionActive?80_000_000L:(liveSteady?50_000_000L:(pendingJobs.size()>jobsBefore?16_000_000L:25_000_000L));
             if(frameStallBackoff.active())fastInterval=Math.max(fastInterval,25_000_000L);
             nextFastSavedReadNanos=System.nanoTime()+fastInterval;
         }step=frameStep(5,step);
@@ -688,6 +759,13 @@ final class TerrainCache {
         return Math.max(warmup,stallReserve);
     }
 
+    static int warmupReserve(boolean singleplayer,long age,int sodiumBusy,boolean frameStall,boolean serverOverloaded,boolean fastMotion){
+        int base=warmupReserve(singleplayer,age,sodiumBusy,frameStall,serverOverloaded);
+        if(!fastMotion)return base;
+        int motionReserve=singleplayer?Math.max(5,Runtime.getRuntime().availableProcessors()/2):3;
+        return Math.max(base,motionReserve);
+    }
+
     private int cpuWarmupReserve(boolean singleplayer, int sodiumBusy) {
         if (session == null) return 0;
         return warmupReserve(singleplayer, ticks - sessionStartTick, sodiumBusy, frameStallBackoff.active(), serverOverloaded);
@@ -713,7 +791,7 @@ final class TerrainCache {
         }
         if (mc.level == null) {
             if (session != null) reset(null);
-            else { frameStallBackoff.reset(); serverOverloaded = false; }
+            else { frameStallBackoff.reset(); motionPacer.reset(); nextMotionRemoteAdmitTick = 0L; lastRemotePumpTick = -1L; serverOverloaded = false; renderer.setTerrainMotionActive(false); }
             remoteSession=null;remoteLevel=null;
             WorldCachePath.forgetLevel();
             nextSessionTick = 0;
@@ -732,6 +810,7 @@ final class TerrainCache {
         rebakeKeys.tick(ticks);
         clearPreviewIfRequested();
         if(dormant()){
+            renderer.setTerrainMotionActive(false);
             if(session!=null&&session.level!=mc.level)reset(null);
             drainCompletions();
             if(session!=null&&session.nativeCapture.stats().pending()>0)pumpNativeFacts(session);
@@ -740,9 +819,14 @@ final class TerrainCache {
         var previousMemory=memoryPressure.snapshot();
         boolean singleplayer=mc.getSingleplayerServer()!=null;
         updateServerOverload(mc);
+        if(mc.player!=null&&!mc.isPaused())motionPacer.onTick(mc.player.getX(),mc.player.getY(),mc.player.getZ());
+        boolean motionActive=motionPacingActive();
+        renderer.setTerrainMotionActive(motionActive);
+        if(motionActive)motionFastTicks++;
         memoryPressure.update(System.nanoTime(),config.maxCpuMemoryMiB()*1048576L,singleplayer,residentBytes,checkpointIndex.bytes());
         int sodiumBusy=SodiumBridge.busyBuilderThreads();
-        TerrainWorkExecutor.setSodiumBusyThreads(sodiumBusy,cpuWarmupReserve(singleplayer,sodiumBusy));
+        int reserve=session==null?0:warmupReserve(singleplayer,ticks-sessionStartTick,sodiumBusy,frameStallBackoff.active(),serverOverloaded,motionActive);
+        TerrainWorkExecutor.setSodiumBusyThreads(sodiumBusy,reserve);
         var nextMemory=memoryPressure.snapshot();
         if(previousMemory.effective()!=nextMemory.effective()||!previousMemory.reason().equals(nextMemory.reason()))
             FarField.LOGGER.info("FarField memory admission: reason={}, heapMaxMiB={}, requestedMiB={}, effectiveMiB={}, afterGcMiB={}",
@@ -751,7 +835,8 @@ final class TerrainCache {
         if (!ensureSession(mc)) { drainCompletions(); return; }
         boolean tickPressured=frameStallBackoff.active()||serverOverloaded;
         long tickStep=System.nanoTime();
-        long tickDeadline=tickStep+(tickPressured?Math.max(2_000_000L,TICK_SOFT_BUDGET_NANOS/2):TICK_SOFT_BUDGET_NANOS);
+        long tickBudget=tickPressured?Math.max(2_000_000L,TICK_SOFT_BUDGET_NANOS/2):(motionActive?Math.min(3_000_000L,TICK_SOFT_BUDGET_NANOS):TICK_SOFT_BUDGET_NANOS);
+        long tickDeadline=tickStep+tickBudget;
         refreshCompatibleResources();
         drainCompletions();
         tickStep=tickWorkStep(0,tickStep);
@@ -771,12 +856,12 @@ final class TerrainCache {
                 boolean warmEmptyReady=warmDiskReady&&(residentNonEmpty>0||!gpuOnlyResidentKeys.isEmpty()
                         ||(pendingWarmCoarseKeys.isEmpty()&&pendingWarmL0DiskKeys.isEmpty()));
                 boolean hasDisk=warmDiskReady&&(!pendingWarmCoarseKeys.isEmpty()||!pendingWarmL0DiskKeys.isEmpty());
-                long warmDeadline=System.nanoTime()+Math.min(hasDisk?2_500_000L:1_500_000L,warmSlack);
+                long warmDeadline=System.nanoTime()+Math.min(motionActive?250_000L:(hasDisk?2_500_000L:1_500_000L),warmSlack);
                 var warmBatch=new ArrayList<LodNodeKey>(256);
-                int diskPublished=0;final int maxWarmDiskPerTick=tickPressured?512:1024;
-                int emptyPublished=0;final int maxWarmEmptyPerTick=tickPressured?256:512;
-                final int maxPendingDirtyDisk=tickPressured?1024:1536;
-                final int maxPendingDirtyEmpty=tickPressured?512:768;
+                int diskPublished=0;final int maxWarmDiskPerTick=motionActive?256:(tickPressured?512:1024);
+                int emptyPublished=0;final int maxWarmEmptyPerTick=motionActive?128:(tickPressured?256:512);
+                final int maxPendingDirtyDisk=motionActive?768:(tickPressured?1024:1536);
+                final int maxPendingDirtyEmpty=motionActive?384:(tickPressured?512:768);
                 boolean progress;
                 do{
                     progress=false;
@@ -835,7 +920,7 @@ final class TerrainCache {
                             if(emptyResidentContains(owner)){emptyMeshPublications++;emptyPublished++;}
                         }
                     }
-                    if(pendingWarmCoarseKeys.isEmpty()&&pendingWarmL0DiskKeys.isEmpty()&&!pendingWarmSourceKeys.isEmpty()&&System.nanoTime()<warmDeadline){
+                    if(!motionActive&&pendingWarmCoarseKeys.isEmpty()&&pendingWarmL0DiskKeys.isEmpty()&&!pendingWarmSourceKeys.isEmpty()&&System.nanoTime()<warmDeadline){
                         warmBatch.clear();
                         int scanned=0;
                         while(warmBatch.size()<1024&&scanned<4096&&!pendingWarmSourceKeys.isEmpty()){
@@ -866,7 +951,9 @@ final class TerrainCache {
             refreshWindow(mc);
             long cu=System.nanoTime();
             tickWindowNanos[2]+=cu-rw;
-            long catchUpBudget=Math.min(CATCH_UP_BUDGET_NANOS,Math.max(300_000L,tickDeadline-cu));
+            long catchUpBudget=motionActive
+                    ?Math.min(250_000L,Math.max(100_000L,tickDeadline-cu))
+                    :Math.min(CATCH_UP_BUDGET_NANOS,Math.max(300_000L,tickDeadline-cu));
             windowCatchUp(spreadWindowCatchUp(),catchUpBudget);
             tickWindowNanos[3]+=System.nanoTime()-cu;
         }
@@ -902,7 +989,7 @@ final class TerrainCache {
         // deferred, so losing native coverage must be able to create the first repair.
         refreshRebuildPriorities();
         if (ticks % 20 == 0) pruneUnloaded(mc.level);
-        if (config.captureEnabled() && !CACHE_REPLAY && ticks >= nextCaptureRefreshTick && System.nanoTime() + 400_000L < tickDeadline) {
+        if (!motionActive && config.captureEnabled() && !CACHE_REPLAY && ticks >= nextCaptureRefreshTick && System.nanoTime() + 400_000L < tickDeadline) {
             nextCaptureRefreshTick = ticks + (tickPressured ? 40L : 20L);
             long refreshAgeTicks = (idFactsLiteActive(session) && dev.farfield.lod.ids.IdSource.DIRECT_L0)
                     ? Math.max(config.refreshSeconds()*20L, 2400L)
@@ -994,8 +1081,12 @@ final class TerrainCache {
         pumpGpuStreamingFeedback(mc,screen);
         tickStep=tickWorkStep(5,tickStep);
         if (gpuDrivenActive()) {
-            if (!gpuRequests.isEmpty() || !savedReads.isEmpty() || !hotLoading && !renderer.indirectActive() && !diskKeys.isEmpty()) {
-                long preloadBudget=Math.min(1_500_000L,Math.max(tickPressured?200_000L:400_000L,tickDeadline-System.nanoTime()));
+            boolean skipMotionPreload = motionActive && savedReads.isEmpty()
+                    && dev.farfield.client.render.VulkanIdMesher.totalInFlight() >= 48;
+            if (!skipMotionPreload && (!gpuRequests.isEmpty() || !savedReads.isEmpty() || !hotLoading && !renderer.indirectActive() && !diskKeys.isEmpty())) {
+                long preloadCap=motionActive?350_000L:1_500_000L;
+                long preloadFloor=motionActive?150_000L:(tickPressured?200_000L:400_000L);
+                long preloadBudget=Math.min(preloadCap,Math.max(preloadFloor,tickDeadline-System.nanoTime()));
                 long preloadStarted=System.nanoTime();preload(mc,preloadBudget);renderThreadNanos[3]+=System.nanoTime()-preloadStarted;
             }
             if (ticks % 10 == 0 || !withinCpuBudget()) {
@@ -1105,8 +1196,14 @@ final class TerrainCache {
     static long frameTotalBudgetNanos(boolean hotLoading,boolean renderScenePublished){
         return (hotLoading||!renderScenePublished)?2_500_000L:1_000_000L;
     }
+    static long frameTotalBudgetNanos(boolean hotLoading,boolean renderScenePublished,boolean fastMotion){
+        return (fastMotion&&!hotLoading&&renderScenePublished)?350_000L:frameTotalBudgetNanos(hotLoading,renderScenePublished);
+    }
     static long tickTotalBudgetNanos(boolean hotLoading,boolean renderScenePublished,boolean backlog){
         return (hotLoading||!renderScenePublished)?6_000_000L:(backlog?4_500_000L:2_500_000L);
+    }
+    static long tickTotalBudgetNanos(boolean hotLoading,boolean renderScenePublished,boolean backlog,boolean fastMotion){
+        return (fastMotion&&!hotLoading&&renderScenePublished)?1_200_000L:tickTotalBudgetNanos(hotLoading,renderScenePublished,backlog);
     }
     private static boolean hasAtLeast(Queue<?> queue,int limit){
         int seen=0;for(var it=queue.iterator();it.hasNext();){it.next();if(++seen>=limit)return true;}return false;
@@ -1130,11 +1227,13 @@ final class TerrainCache {
                 var mc=Minecraft.getInstance();
                 if(mc.player!=null)residentBudget.view(mc.player.getX(),mc.player.getY(),mc.player.getZ());
             }
+            boolean motionActive=motionPacingActive();
             boolean urgentDrain=hotLoading||!renderScenePublished;
             boolean backlog=!savedReads.isEmpty()||hasAtLeast(priorityCompletions,257)||hasAtLeast(completions,257);
-            long totalBudget=inFrame?(microDrain?400_000L:frameTotalBudgetNanos(hotLoading,renderScenePublished))
-                    :tickTotalBudgetNanos(hotLoading,renderScenePublished,backlog);
+            long totalBudget=inFrame?(microDrain?(motionActive?250_000L:400_000L):frameTotalBudgetNanos(hotLoading,renderScenePublished,motionActive))
+                    :tickTotalBudgetNanos(hotLoading,renderScenePublished,backlog,motionActive);
             int priorityLimit=inFrame?(microDrain?32:(urgentDrain?128:64)):512;
+            if(inFrame&&motionActive)priorityLimit=Math.min(priorityLimit,24);
             long started=System.nanoTime();
             long deadline=started+totalBudget;
             Runnable completion;
@@ -1148,8 +1247,10 @@ final class TerrainCache {
                 long now=System.nanoTime();
                 if (now < deadline) {
                     long normalBudget=inFrame?(microDrain?200_000L:frameNormalBudgetNanos(hotLoading,backlog)):(backlog?3_500_000L:1_800_000L);
+                    if(inFrame&&motionActive)normalBudget=Math.min(normalBudget,150_000L);
                     long normalDeadline=Math.min(deadline,now+normalBudget);
                     int limit=inFrame?(microDrain?8:frameNormalLimit(hotLoading,backlog)):(backlog?256:128);
+                    if(inFrame&&motionActive)limit=Math.min(limit,8);
                     int normalCount=0;
                     while ((completion = completions.poll()) != null) {
                         completion.run();count++;
@@ -1224,11 +1325,9 @@ final class TerrainCache {
                 ||session==null||!indexReady||!factsIndexReady||factsIndexQueued)return -1;
         long column=ChunkPos.pack(x,z);
         if(loaded.contains(column)||pendingColumns.contains(column))return 0;
-        for(int sy=session.minY/16;sy<(session.minY+session.height)/16;sy++){
-            var key=new LodNodeKey(0,x,sy,z);
-            if(knownFactKeys.contains(key)||hasNativePending(key))return 0;
-        }
-        return 1;
+        int minSy = session.minY >> 4, maxSy = (session.minY + session.height) >> 4;
+        return (knownFactKeys.containsColumn(x, z, minSy, maxSy)
+                || session.nativeCapture.anyPendingInColumn(x, z, minSy, maxSy)) ? 0 : 1;
     }
 
     long remoteColumnEpoch(dev.farfield.api.remote.RemoteSession token,int x,int z){
@@ -1237,8 +1336,7 @@ final class TerrainCache {
         if(shuttingDown||remoteSession==null||!remoteSession.equals(token)||remoteLevel!=mc.level||session==null||session.level!=mc.level)return 0;
         long column=ChunkPos.pack(x,z);
         if(loaded.contains(column)||pendingColumns.contains(column))return 0;
-        for(int sy=session.minY/16;sy<(session.minY+session.height)/16;sy++)
-            if(hasNativePending(new LodNodeKey(0,x,sy,z)))return 0;
+        if(session.nativeCapture.anyPendingInColumn(x,z,session.minY>>4,(session.minY+session.height)>>4))return 0;
         return session.remoteAuthority.columnEpoch(x,z);
     }
 
@@ -1255,8 +1353,7 @@ final class TerrainCache {
                 ||session==null||!detail&&(!indexReady||!factsIndexReady||factsIndexQueued))return null;
         long column=ChunkPos.pack(x,z);
         if(loaded.contains(column)||pendingColumns.contains(column))return new int[0];
-        for(int y=session.minY/16;y<(session.minY+session.height)/16;y++)
-            if(hasNativePending(new LodNodeKey(0,x,y,z)))return new int[0];
+        if(session.nativeCapture.anyPendingInColumn(x,z,session.minY>>4,(session.minY+session.height)>>4))return new int[0];
         return dev.farfield.client.cache.ColumnRecovery.missing(x,z,session.minY,session.height,knownFactKeys::contains);
     }
     List<LodNodeKey> remoteDetailSections(dev.farfield.api.remote.RemoteSession token){
@@ -1361,7 +1458,13 @@ final class TerrainCache {
         }
         for(int i=0,n=cores.size();i<n;i++)dev.farfield.diagnostics.DisplayTrace.offer(cores.get(i).key());
         remoteCoreColumns++;remoteCoreSections+=cores.size();
-        pumpNativeFacts(session);
+        if (motionPacingActive() && nextMotionRemoteAdmitTick <= ticks) {
+            nextMotionRemoteAdmitTick = ticks + MOTION_REMOTE_COOLDOWN_TICKS;
+        }
+        if (lastRemotePumpTick != ticks && session.nativeJobs.get() < NATIVE_JOBS) {
+            lastRemotePumpTick = ticks;
+            pumpNativeFacts(session);
+        }
         return dev.farfield.api.remote.RemoteCommitResult.Status.COMMITTED;
     }
     private long remoteCoreColumns,remoteCoreSections;
@@ -1405,9 +1508,20 @@ final class TerrainCache {
     boolean remoteCoreIntakeReady(dev.farfield.api.remote.RemoteSession token){
         var current=session;
         if(current==null||remoteSession==null||!remoteSession.equals(token))return false;
+        if(motionPacingActive()&&!allowMotionRemoteCoreIntake(
+                current.nativeCapture.stats().pending(),
+                current.idLanePending.get(),
+                dev.farfield.client.render.VulkanIdMesher.totalInFlight(),
+                ticks,
+                nextMotionRemoteAdmitTick)){
+            motionRemoteDeferred++;
+            remoteIntakePaused++;
+            return false;
+        }
         boolean ready=rebakeKeys.size()<REMOTE_INTAKE_REBUILDS&&current.liveReady.size()<REMOTE_INTAKE_LIVE
                 &&current.nativeCapture.stats().pending()<REMOTE_INTAKE_CAPTURE;
         if(!ready)remoteIntakePaused++;
+        else if(motionPacingActive()) nextMotionRemoteAdmitTick = ticks + MOTION_REMOTE_COOLDOWN_TICKS;
         return ready;
     }
     private record RemoteFactsOffer(Session current,long epoch,String scope,RemoteFactsBatch batch,boolean missingOnly,RemoteAuthority.Ticket authority,
@@ -2464,7 +2578,7 @@ final class TerrainCache {
             retiredSessions.add(previous);
         }
         session = next;recentlyRendered=Set.of();geometryWorkingSet=Set.of();
-        memoryPressure.reset();frameStallBackoff.reset();serverOverloaded=false;TerrainWorkExecutor.resetSodiumYield();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
+        memoryPressure.reset();frameStallBackoff.reset();motionPacer.reset();nextMotionRemoteAdmitTick=0L;lastRemotePumpTick=-1L;serverOverloaded=false;renderer.setTerrainMotionActive(false);TerrainWorkExecutor.resetSodiumYield();sourceDemand.clear();rebuildSourceMissSkips=rebuildSourceProbeHits=rebuildSourceProbeMisses=0;
         rebuildSourceChecks.clear();rebuildSourceCheckAfter.clear();rebuildDemandNodes=Set.of();
         sessionStartTick=ticks;nextCheckpointTick=ticks+600;checkpointQueued=false;
         lastCheckpointIndexRevision=-1L;lastCheckpointMembershipRevision=-1L;lastCheckpointIdInserts=-1L;lastCheckpointTick=Long.MIN_VALUE;lastCheckpointWindow=null;
@@ -2573,6 +2687,17 @@ final class TerrainCache {
     void sectionRangeChanged(ClientLevel level,int minX,int minY,int minZ,int maxX,int maxY,int maxZ){
         if (CACHE_REPLAY || !config.captureEnabled() || session == null || session.level != level) return;
         int low=Math.max(minY,session.minY>>4),high=Math.min(maxY,((session.minY+session.height)>>4)-1);
+        if (low > high) return;
+        long width=(long)maxX-minX+1,depth=(long)maxZ-minZ+1;
+        if(width>0&&width<=64&&depth>0&&depth<=64){
+            for(int dz=0;dz<depth;dz++)for(int dx=0;dx<width;dx++){
+                int x=minX+dx,z=minZ+dz;
+                if(loaded.contains(ChunkPos.pack(x,z))){
+                    for(int y=low;y<=high;y++)enqueueChangedSection(level,new LodNodeKey(0,x,y,z));
+                }
+            }
+            return;
+        }
         for(long packed:loaded){int x=ChunkPos.getX(packed),z=ChunkPos.getZ(packed);if(x<minX||x>maxX||z<minZ||z>maxZ)continue;
             for(int y=low;y<=high;y++)enqueueChangedSection(level,new LodNodeKey(0,x,y,z));}
     }
@@ -2622,7 +2747,7 @@ final class TerrainCache {
         capture(level,key->true,Math.min(cap,clientWorkBudget.remainingNanos()));
     }
     private void capture(ClientLevel level,long tickDeadline){
-        long cap=frameStallBackoff.active()?500_000L:2_000_000L;
+        long cap=motionPacingActive()?150_000L:(frameStallBackoff.active()?500_000L:2_000_000L);
         long slack=Math.max(0L,tickDeadline-System.nanoTime());
         long allowance=Math.min(cap,Math.min(clientWorkBudget.remainingNanos(),slack));
         if(allowance>0L)capture(level,key->true,allowance);
@@ -2630,6 +2755,11 @@ final class TerrainCache {
     /** Called before native storage is replaced/dropped; never drains a whole ring in one frame. */
     void beforeNativeUnload(ClientLevel level,int x,int z){
         if(session==null||session.level!=level||!config.captureEnabled()||CACHE_REPLAY||!clientWorkBudget.canStart())return;
+        if(motionPacingActive()){
+            if(session.nativeCapture.stats().pending()>=256)return;
+            capture(level,key->key.x()==x&&key.z()==z,Math.min(200_000L,clientWorkBudget.remainingNanos()),captures.column(x,z),true);
+            return;
+        }
         capture(level,key->key.x()==x&&key.z()==z,Math.min(1_000_000L,clientWorkBudget.remainingNanos()),captures.column(x,z),true);
     }
     void beforeNativeDistance(ClientLevel level,int radius){
@@ -2653,10 +2783,20 @@ final class TerrainCache {
             boolean full=false;
             // Periodic refreshes of unchanged sections are a safety net. Cheap section copies must not turn the time
             // budget into a flood of redundant refreshes (and the encode/compare/build work behind them).
-            if(captureRefreshTick!=ticks){captureRefreshTick=ticks;captureLaneLeft[0]=CAPTURE_FIRST_PER_TICK;captureLaneLeft[1]=CAPTURE_PER_TICK;
+            if(captureRefreshTick!=ticks){captureRefreshTick=ticks;
+                boolean motionActive=motionPacingActive();
                 boolean frameStall=frameStallBackoff.active();
-                captureLaneLeft[2]=(frameStall||serverOverloaded)?0:Math.min(CAPTURE_REFRESH_PER_TICK,CAPTURE_PER_TICK);
-                captureLeft=CAPTURE_FIRST_PER_TICK+(frameStall?CAPTURE_PER_TICK/2:CAPTURE_PER_TICK);}
+                if(motionActive){
+                    captureLaneLeft[0]=Math.min(CAPTURE_FIRST_PER_TICK,8);
+                    captureLaneLeft[1]=Math.min(CAPTURE_PER_TICK,8);
+                    captureLaneLeft[2]=0;
+                    captureLeft=16;
+                }else{
+                    captureLaneLeft[0]=CAPTURE_FIRST_PER_TICK;captureLaneLeft[1]=CAPTURE_PER_TICK;
+                    captureLaneLeft[2]=(frameStall||serverOverloaded)?0:Math.min(CAPTURE_REFRESH_PER_TICK,CAPTURE_PER_TICK);
+                    captureLeft=CAPTURE_FIRST_PER_TICK+(frameStall?CAPTURE_PER_TICK/2:CAPTURE_PER_TICK);
+                }
+            }
             maximum=Math.min(maximum,captureLeft);
             if(direct!=null&&direct.size()>maximum)direct=direct.subList(0,Math.max(0,maximum));
             do{
@@ -3166,13 +3306,13 @@ final class TerrainCache {
         var pool=new java.util.concurrent.ThreadPoolExecutor(ID_PREP_THREADS,ID_PREP_THREADS,15L,TimeUnit.SECONDS,
                 new java.util.concurrent.LinkedBlockingQueue<>(),new ThreadFactory(){
             private int next;
-            @Override public Thread newThread(Runnable task){var t=new Thread(task,"FarField ID prep-"+(++next));t.setDaemon(true);t.setPriority(Thread.NORM_PRIORITY-1);return t;}
+            @Override public Thread newThread(Runnable task){var t=new Thread(task,"FarField ID prep-"+(++next));t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY+1);return t;}
         });
         pool.allowCoreThreadTimeOut(true);
         return pool;
     }
     private static final java.util.concurrent.ExecutorService ID_LANE=java.util.concurrent.Executors.newSingleThreadExecutor(r->{
-        var thread=new Thread(r,"FarField ID world");thread.setDaemon(true);thread.setPriority(Thread.NORM_PRIORITY-1);return thread;});
+        var thread=new Thread(r,"FarField ID world");thread.setDaemon(true);thread.setPriority(Thread.MIN_PRIORITY+1);return thread;});
     private static void addIdStorePending(Session current,LodNodeKey key){
         current.idStorePending.merge(key,1,Integer::sum);
         long pk=key.packed();
@@ -3486,7 +3626,7 @@ final class TerrainCache {
     }
     /** farfield.idStore: one thread writing the ID section store, ahead of (and independent of) the ID world insert. */
     private static final java.util.concurrent.ExecutorService ID_STORE_LANE=java.util.concurrent.Executors.newSingleThreadExecutor(r->{
-        var thread=new Thread(r,"FarField ID store");thread.setDaemon(true);return thread;});
+        var thread=new Thread(r,"FarField ID store");thread.setDaemon(true);thread.setPriority(Thread.MIN_PRIORITY+1);return thread;});
     private void storePreparedSections(Session current,List<dev.farfield.lod.ids.IdSectionStore.PreparedPut> puts){
         ensureIdStore(current);
         try{
@@ -5560,10 +5700,12 @@ final class TerrainCache {
     private void refreshRebuildPriorities(){
         long priorityStarted=PerformanceMetrics.start();
         try{
-        rebakeKeys.prioritizeStep(128,250_000L);
+        boolean motionActive=motionPacingActive();
+        rebakeKeys.prioritizeStep(motionActive?32:128,motionActive?100_000L:250_000L);
         long viewEpoch=renderer.residencyViewEpoch();
         // A turning camera changes the view every frame; follow it at most four times a second.
-        if(ticks<lastRebuildPriorityTick+5||ticks<nextRebuildPriorityTick&&viewEpoch==rebuildPriorityView)return;
+        long minPeriod=motionActive?20L:5L;
+        if(ticks<lastRebuildPriorityTick+minPeriod||ticks<nextRebuildPriorityTick&&viewEpoch==rebuildPriorityView)return;
         rebuildPriorityView=viewEpoch;lastRebuildPriorityTick=ticks;nextRebuildPriorityTick=ticks+20;rebuildGroupPriorities.clear();
         // Ancestor probes are predominantly misses. Mix spatial hashes instead
         // of probing the JDK compact set's clustered modulo table on the client.
@@ -8892,6 +9034,7 @@ final class TerrainCache {
         result.put("indexFailedRegions",indexFailedRegions);result.put("indexLastError",indexLastError);
         result.put("metadataOmitted",metadataOmitted);result.put("indexRegions",indexRegions);result.put("indexTotalRegions",indexTotalRegions);
         result.put("remoteCoreColumns",remoteCoreColumns);result.put("remoteCoreSections",remoteCoreSections);result.put("remoteIntakePaused",remoteIntakePaused);
+        result.put("motionFastTicks",motionFastTicks);result.put("motionRemoteDeferred",motionRemoteDeferred);
         if(session!=null)result.put("pendingParentRepairs",session.storage.pendingRepairCount());
         result.put("captureFirstSelected",captures.selected(0));result.put("captureEditSelected",captures.selected(1));result.put("captureRefreshSelected",captures.selected(2));
         result.put("captureOmitted",captures.omitted());result.put("captureHistory",captures.historySize());

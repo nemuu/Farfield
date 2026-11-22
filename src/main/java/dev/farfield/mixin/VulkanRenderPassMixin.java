@@ -68,7 +68,7 @@ public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
     @Redirect(method="pushDescriptors",at=@At(value="INVOKE",target="Lorg/lwjgl/vulkan/VK12;vkCreateBufferView(Lorg/lwjgl/vulkan/VkDevice;Lorg/lwjgl/vulkan/VkBufferViewCreateInfo;Lorg/lwjgl/vulkan/VkAllocationCallbacks;Ljava/nio/LongBuffer;)I"))
     private int farfield$bufferView(VkDevice device,VkBufferViewCreateInfo info,VkAllocationCallbacks allocator,LongBuffer result){
         farfield$ownedView=false;
-        boolean scoped=VulkanIndirectCount.current()!=null;
+        boolean scoped=VulkanIndirectCount.current()!=null||TexelBufferViews.inScope();
         TexelBufferViews views=null;
         if(scoped&&farfield$cacheViews&&allocator==null&&info.pNext()==0&&info.flags()==0
                 &&farfield$descriptorBuffer instanceof VulkanTexelViewAccess owner

@@ -129,12 +129,22 @@ public final class FarFieldClient {
     public static void cancelImport() { if (activeTerrain != null) activeTerrain.cancelImport(); }
 
     public static void blockChanged(ClientLevel level, BlockPos pos) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            if (activeTerrain != null) activeTerrain.blockChanged(level, pos);
+            return;
+        }
         var stable = pos.immutable();
-        Minecraft.getInstance().execute(() -> { if (activeTerrain != null) activeTerrain.blockChanged(level, stable); });
+        mc.execute(() -> { if (activeTerrain != null) activeTerrain.blockChanged(level, stable); });
     }
 
     public static void chunkChanged(ClientLevel level, int x, int z) {
-        Minecraft.getInstance().execute(() -> { if (activeTerrain != null) activeTerrain.chunkChanged(level, x, z); });
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            if (activeTerrain != null) activeTerrain.chunkChanged(level, x, z);
+            return;
+        }
+        mc.execute(() -> { if (activeTerrain != null) activeTerrain.chunkChanged(level, x, z); });
     }
     /** These synchronous hooks must execute while vanilla still owns its source storage. */
     public static void beforeNativeUnload(ClientLevel level,int x,int z){
@@ -144,10 +154,23 @@ public final class FarFieldClient {
         if(activeTerrain!=null&&Minecraft.getInstance().isSameThread())activeTerrain.beforeNativeDistance(level,radius);
     }
     public static void sectionChanged(ClientLevel level, int x, int y, int z) {
-        Minecraft.getInstance().execute(() -> { if (activeTerrain != null) activeTerrain.sectionChanged(level, x, y, z); });
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            if (activeTerrain != null) activeTerrain.sectionChanged(level, x, y, z);
+            return;
+        }
+        mc.execute(() -> { if (activeTerrain != null) activeTerrain.sectionChanged(level, x, y, z); });
     }
     public static void sectionRangeChanged(ClientLevel level, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-        Minecraft.getInstance().execute(() -> {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            if (activeTerrain == null) return;
+            int lowY = Math.max(minY, Math.floorDiv(level.getMinY(), 16));
+            int highY = Math.min(maxY, Math.floorDiv(level.getMaxY(), 16));
+            activeTerrain.sectionRangeChanged(level, minX, lowY, minZ, maxX, highY, maxZ);
+            return;
+        }
+        mc.execute(() -> {
             if (activeTerrain == null) return;
             int lowY = Math.max(minY, Math.floorDiv(level.getMinY(), 16));
             int highY = Math.min(maxY, Math.floorDiv(level.getMaxY(), 16));
@@ -155,7 +178,12 @@ public final class FarFieldClient {
         });
     }
     public static void chunkRangeChanged(ClientLevel level, int minX, int minZ, int maxX, int maxZ) {
-        Minecraft.getInstance().execute(() -> {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.isSameThread()) {
+            if (activeTerrain != null) activeTerrain.chunkRangeChanged(level, minX, minZ, maxX, maxZ);
+            return;
+        }
+        mc.execute(() -> {
             if (activeTerrain != null) activeTerrain.chunkRangeChanged(level, minX, minZ, maxX, maxZ);
         });
     }

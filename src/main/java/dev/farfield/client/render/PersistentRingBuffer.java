@@ -17,6 +17,7 @@ import net.minecraft.client.renderer.MappableRingBuffer;
 final class PersistentRingBuffer implements AutoCloseable {
     private static final int BUFFER_COUNT = 3;
     private static final boolean DISABLED = Boolean.getBoolean("farfield.disablePersistentRingBuffers");
+    private static long fenceWaitNanos, fenceWaitMaxNanos, fenceWaits;
 
     private final MappableRingBuffer fallback;
     private final VulkanVisibility.NativeBuffer[] buffers;
@@ -60,11 +61,23 @@ final class PersistentRingBuffer implements AutoCloseable {
         }
         GpuFence fence = fences[current];
         if (fence != null) {
+            long waitStart = System.nanoTime();
             fence.awaitCompletion(-1L);
+            long waited = System.nanoTime() - waitStart;
+            fenceWaitNanos += waited;
+            if (waited > fenceWaitMaxNanos) fenceWaitMaxNanos = waited;
+            fenceWaits++;
             fence.close();
             fences[current] = null;
         }
         return buffers[current];
+    }
+
+    static java.util.Map<String, Object> diagnostics() {
+        return java.util.Map.of(
+                "waits", fenceWaits,
+                "waitTotalMs", fenceWaitNanos / 1e6,
+                "waitMaxMs", fenceWaitMaxNanos / 1e6);
     }
 
     void rotate() {

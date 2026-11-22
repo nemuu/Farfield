@@ -52,10 +52,15 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final int COARSE_CHECK_EVERY = Integer.getInteger("farfield.gpuIdCoarseMeshCheck", CHECK_EVERY);
     public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 192));
     private static final boolean SYNC_PACK = Boolean.getBoolean("farfield.syncIdMeshPack");
+    private static final boolean DISABLE_MOTION_COALESCE = Boolean.getBoolean("farfield.disableMotionCoalesce");
+    static final long LIVE_POLL_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.idMeshLivePollMs", 32L)) * 1_000_000L;
 
     static final int BATCH = 16;
     static final int SLOTS = 4;
     static final long COALESCE_NANOS = 1_500_000L;
+    static final long LIVE_COALESCE_NANOS = Math.max(COALESCE_NANOS, Long.getLong("farfield.idMeshLiveCoalesceMs", 12L) * 1_000_000L);
+    static final long MOTION_POLL_INTERVAL_NANOS = Math.max(LIVE_POLL_INTERVAL_NANOS, Long.getLong("farfield.idMeshMotionPollMs", 50L) * 1_000_000L);
+    static final long MOTION_SUBMIT_INTERVAL_NANOS = Math.max(LIVE_COALESCE_NANOS, Long.getLong("farfield.idMeshMotionSubmitMs", 32L) * 1_000_000L);
     public static final int WINDOW34_INTS = 39_304;
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
@@ -318,6 +323,16 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     public static int coarseRemainingCapacity() {
         return isCoarseGpuAvailable() ? Math.max(0, COARSE_IN_FLIGHT_LIMIT - COARSE_WORK_IN_FLIGHT.get()) : Integer.MAX_VALUE;
+    }
+
+    public static int totalInFlight() {
+        return WORK_IN_FLIGHT.get() + COARSE_WORK_IN_FLIGHT.get();
+    }
+
+    static boolean shouldDrainLiveIdMesh(boolean liveCoalesce, boolean anyRingFull, long nowNanos,
+                                         long lastDrainNanos, long intervalNanos) {
+        return !liveCoalesce || anyRingFull || intervalNanos <= 0L
+                || lastDrainNanos == 0L || (nowNanos - lastDrainNanos) >= intervalNanos;
     }
 
     public static boolean accepting() {
@@ -604,6 +619,8 @@ public final class VulkanIdMesher implements AutoCloseable {
     private int dirtyTintCellCount;
     private long coalesceSinceNanos;
     private long coarseCoalesceSinceNanos;
+    private long lastLivePollDrainNanos;
+    private long lastLiveSubmitNanos;
     private final ByteBuffer updateScratch = ByteBuffer.allocateDirect(65536).order(ByteOrder.nativeOrder());
     private VulkanVisibility.NativeBuffer idTableBuf;
     private VulkanVisibility.NativeBuffer tintTableBuf;
@@ -750,7 +767,26 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     void pollFinished(LodRenderer renderer) {
+        pollFinished(renderer, false, false);
+    }
+
+    void pollFinished(LodRenderer renderer, boolean liveCoalesce) {
+        pollFinished(renderer, liveCoalesce, false);
+    }
+
+    void pollFinished(LodRenderer renderer, boolean liveCoalesce, boolean motionActive) {
         if (closed) return;
+        releaseFinishedCopying(slots);
+        releaseFinishedCopying(coarseSlots);
+        boolean ringFull = findFreeSlot(slots) == null || findFreeSlot(coarseSlots) == null;
+        boolean pacedMotion = liveCoalesce && motionActive && !DISABLE_MOTION_COALESCE;
+        boolean effectiveRingFull = !pacedMotion && ringFull;
+        long pollInterval = pacedMotion ? MOTION_POLL_INTERVAL_NANOS : LIVE_POLL_INTERVAL_NANOS;
+        long now = System.nanoTime();
+        if (!shouldDrainLiveIdMesh(liveCoalesce && !DISABLE_MOTION_COALESCE, effectiveRingFull,
+                now, lastLivePollDrainNanos, pollInterval)) {
+            return;
+        }
         final VkCommandBuffer[] copyCmd = {null};
         Supplier<VkCommandBuffer> copyCmdSupplier = () -> {
             if (copyCmd[0] == null) {
@@ -759,8 +795,9 @@ public final class VulkanIdMesher implements AutoCloseable {
             return copyCmd[0];
         };
         try {
-            pollSlotRing(renderer, slots, false, copyCmdSupplier);
-            pollSlotRing(renderer, coarseSlots, true, copyCmdSupplier);
+            boolean drained = pollSlotRing(renderer, slots, false, copyCmdSupplier);
+            drained |= pollSlotRing(renderer, coarseSlots, true, copyCmdSupplier);
+            if (drained) lastLivePollDrainNanos = now;
             if (copyCmd[0] != null) {
                 try (MemoryStack stack = MemoryStack.stackPush()) {
                     VulkanVisibility.barrier(
@@ -785,7 +822,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
-    private void pollSlotRing(LodRenderer renderer, Slot[] ring, boolean coarse, Supplier<VkCommandBuffer> copyCmdSupplier) {
+    private static void releaseFinishedCopying(Slot[] ring) {
         for (var slot : ring) {
             if (slot.state == SlotState.COPYING && slot.fence != null && slot.fence.isReady()) {
                 slot.fence.release();
@@ -793,6 +830,10 @@ public final class VulkanIdMesher implements AutoCloseable {
                 slot.state = SlotState.FREE;
             }
         }
+    }
+
+    private boolean pollSlotRing(LodRenderer renderer, Slot[] ring, boolean coarse, Supplier<VkCommandBuffer> copyCmdSupplier) {
+        boolean drainedAny = false;
         int outWords = coarse ? COARSE_OUT_WORDS : JOB_OUT_WORDS;
         int headerInts = coarse ? COARSE_HEADER_INTS : HEADER_INTS;
         int headerBytes = headerInts * 4;
@@ -805,6 +846,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                 slot.fence.release();
                 slot.fence = null;
             }
+            drainedAny = true;
             var batch = slot.batch;
             slot.batch = null;
             boolean anyCopy = false;
@@ -924,11 +966,26 @@ public final class VulkanIdMesher implements AutoCloseable {
                 slot.state = SlotState.FREE;
             }
         }
+        return drainedAny;
     }
 
     void submitPending(LodRenderer renderer) {
+        submitPending(renderer, false, false);
+    }
+
+    void submitPending(LodRenderer renderer, boolean liveCoalesce) {
+        submitPending(renderer, liveCoalesce, false);
+    }
+
+    void submitPending(LodRenderer renderer, boolean liveCoalesce, boolean motionActive) {
         if (closed || !failure.isEmpty()) return;
         try {
+            boolean coalesce = liveCoalesce && !DISABLE_MOTION_COALESCE;
+            boolean pacedMotion = coalesce && motionActive;
+            long now = System.nanoTime();
+            if (pacedMotion && lastLiveSubmitNanos != 0L && (now - lastLiveSubmitNanos) < MOTION_SUBMIT_INTERVAL_NANOS) {
+                return;
+            }
             if (!pendingStates.isEmpty() && syncedRebaker != null && (!WORK.isEmpty() || !COARSE_WORK.isEmpty())) {
                 if (MaterialResolver.needsPump()) MaterialResolver.pumpWarmup();
                 int rv = syncedRebaker.resourcesVersion();
@@ -939,10 +996,18 @@ public final class VulkanIdMesher implements AutoCloseable {
                     return;
                 }
             }
-            flushPackedSlots(renderer, slots, false);
-            flushPackedSlots(renderer, coarseSlots, true);
-            submitL0Pending(renderer);
-            submitCoarsePending(renderer);
+            boolean flushedAny = flushPackedSlots(renderer, slots, false);
+            flushedAny |= flushPackedSlots(renderer, coarseSlots, true);
+            if (!pacedMotion && coalesce && (now - lastLiveSubmitNanos) < 16_000_000L
+                    && WORK.size() < BATCH * 2 && COARSE_WORK.size() < COARSE_BATCH * 2) {
+                if (flushedAny) lastLiveSubmitNanos = now;
+                return;
+            }
+            long l0CoalesceNs = coalesce ? LIVE_COALESCE_NANOS : COALESCE_NANOS;
+            long coarseCoalesceNs = coalesce ? LIVE_COALESCE_NANOS : COARSE_COALESCE_NANOS;
+            boolean submittedAny = submitL0Pending(renderer, l0CoalesceNs);
+            submittedAny |= submitCoarsePending(renderer, coarseCoalesceNs);
+            if (flushedAny || submittedAny) lastLiveSubmitNanos = now;
         } catch (RuntimeException | Error error) {
             failure = error.toString();
             FarField.LOGGER.warn("FarField GPU ID mesher dispatch failed; remaining work uses CPU meshing", error);
@@ -958,20 +1023,20 @@ public final class VulkanIdMesher implements AutoCloseable {
         return null;
     }
 
-    private void submitL0Pending(LodRenderer renderer) {
+    private boolean submitL0Pending(LodRenderer renderer, long coalesceNanos) {
         if (WORK.isEmpty()) {
             coalesceSinceNanos = 0L;
-            return;
+            return false;
         }
         Slot freeSlot = findFreeSlot(slots);
-        if (freeSlot == null) return;
+        if (freeSlot == null) return false;
         if (WORK.size() < BATCH) {
             long now = System.nanoTime();
             if (coalesceSinceNanos == 0L) {
                 coalesceSinceNanos = now;
-                return;
+                return false;
             }
-            if (now - coalesceSinceNanos < COALESCE_NANOS) return;
+            if (now - coalesceSinceNanos < coalesceNanos) return false;
         }
         coalesceSinceNanos = 0L;
 
@@ -1003,25 +1068,26 @@ public final class VulkanIdMesher implements AutoCloseable {
             }
         }
         if (!deferred.isEmpty()) WORK.addAll(deferred);
-        if (batch.isEmpty()) return;
+        if (batch.isEmpty()) return false;
 
         dispatchBatch(renderer, freeSlot, batch, targetRebaker, targetPalette);
+        return true;
     }
 
-    private void submitCoarsePending(LodRenderer renderer) {
+    private boolean submitCoarsePending(LodRenderer renderer, long coalesceNanos) {
         if (COARSE_WORK.isEmpty()) {
             coarseCoalesceSinceNanos = 0L;
-            return;
+            return false;
         }
         Slot freeSlot = findFreeSlot(coarseSlots);
-        if (freeSlot == null) return;
+        if (freeSlot == null) return false;
         if (COARSE_WORK.size() < COARSE_BATCH) {
             long now = System.nanoTime();
             if (coarseCoalesceSinceNanos == 0L) {
                 coarseCoalesceSinceNanos = now;
-                return;
+                return false;
             }
-            if (now - coarseCoalesceSinceNanos < COARSE_COALESCE_NANOS) return;
+            if (now - coarseCoalesceSinceNanos < coalesceNanos) return false;
         }
         coarseCoalesceSinceNanos = 0L;
 
@@ -1053,9 +1119,10 @@ public final class VulkanIdMesher implements AutoCloseable {
             }
         }
         if (!deferred.isEmpty()) COARSE_WORK.addAll(deferred);
-        if (batch.isEmpty()) return;
+        if (batch.isEmpty()) return false;
 
         dispatchCoarseBatch(renderer, freeSlot, batch, targetRebaker, targetPalette);
+        return true;
     }
 
     private boolean needsFrameFence(Slot slot) {
@@ -1109,7 +1176,8 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
-    private void flushPackedSlots(LodRenderer renderer, Slot[] ring, boolean coarse) {
+    private boolean flushPackedSlots(LodRenderer renderer, Slot[] ring, boolean coarse) {
+        boolean flushed = false;
         for (var slot : ring) {
             if (slot.state != SlotState.PACKING || !slot.packDone) continue;
             slot.packFuture = null;
@@ -1140,7 +1208,9 @@ public final class VulkanIdMesher implements AutoCloseable {
                 DISPATCHES.increment();
                 DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
             }
+            flushed = true;
         }
+        return flushed;
     }
 
     private void dispatchBatch(LodRenderer renderer, Slot slot, List<Work> batch, TerrainRebaker rebaker, IdPalette palette) {

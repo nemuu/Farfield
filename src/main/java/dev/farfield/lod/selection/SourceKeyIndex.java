@@ -57,6 +57,19 @@ public final class SourceKeyIndex {
         return packed == LodNodeKey.UNPACKED ? overflowSet.contains(key) : packedKeys.contains(packed);
     }
 
+    public boolean containsColumn(int x, int z, int minSy, int maxSyExclusive) {
+        if (isEmpty()) return false;
+        for (int sy = minSy; sy < maxSyExclusive; sy++) {
+            long packed = LodNodeKey.pack(0, x, sy, z);
+            if (packed != LodNodeKey.UNPACKED) {
+                if (packedKeys.contains(packed)) return true;
+            } else if (overflowSet.contains(new LodNodeKey(0, x, sy, z))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void clear() {
         packedKeys.clear();
         overflowSet.clear();

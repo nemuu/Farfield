@@ -37,6 +37,10 @@ public final class TexelBufferViews {
 
     private static final boolean METRICS=Boolean.getBoolean("farfield.texelViewCacheMetrics");
     private static long hits,creates,retained,destroyed;
+    private static int scopeDepth;
+    public static void beginScope(){scopeDepth++;}
+    public static void endScope(){if(scopeDepth>0)scopeDepth--;}
+    public static boolean inScope(){return scopeDepth>0;}
     public record Metrics(long hits,long creates,long retained,long destroyed) {}
     public static Metrics metrics(){return new Metrics(hits,creates,retained,destroyed);}
     public static void hit(){if(METRICS)hits++;}

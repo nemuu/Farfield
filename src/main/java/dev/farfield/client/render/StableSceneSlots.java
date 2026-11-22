@@ -35,6 +35,7 @@ final class StableSceneSlots<K,P,B> {
     private SceneList<Part<P>> parts = SceneList.empty();
     private SceneList<Bucket<B>> buckets = SceneList.empty();
     private SceneMap<K,List<Integer>> owners = SceneMap.empty();
+    private final Object2ObjectOpenHashMap<K,List<Integer>> liveOwners = new Object2ObjectOpenHashMap<>(1024);
     private SceneList.Editor<K> nodesEd;
     private SceneList.Editor<Part<P>> partsEd;
     private SceneMap.Editor<K,List<Integer>> ownersEd;
@@ -77,12 +78,15 @@ final class StableSceneSlots<K,P,B> {
     private void setNode(int index, K value) { if (nodesEd != null) nodesEd.set(index, value); else nodes = nodes.with(index, value); }
     private void setPart(int index, Part<P> value) { if (partsEd != null) partsEd.set(index, value); else parts = parts.with(index, value); }
     private void setBucket(int index, Bucket<B> value) { if (batchActive) dirtyBuckets.set(index); else buckets = buckets.with(index, value); }
-    private List<Integer> getOwner(K key) { return ownersEd != null ? ownersEd.get(key) : owners.get(key); }
+    private List<Integer> getOwner(K key) { return liveOwners.get(key); }
+    List<Integer> ownerParts(K key) { return liveOwners.get(key); }
     private void putOwner(K key, List<Integer> value) {
+        liveOwners.put(key, value);
         if (batchActive) { if (ownersEd == null) ownersEd = owners.edit(); ownersEd.put(key, value); }
         else owners = owners.with(key, value);
     }
     private void removeOwner(K key) {
+        liveOwners.remove(key);
         if (batchActive) { if (ownersEd == null) ownersEd = owners.edit(); ownersEd.remove(key); }
         else owners = owners.without(key);
     }

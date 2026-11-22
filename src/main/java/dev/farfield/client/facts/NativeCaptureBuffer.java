@@ -26,6 +26,8 @@ public final class NativeCaptureBuffer {
     private int active;
     private volatile int dirtyCount;
     private boolean retiring;
+    private boolean hasClaimReadyHint;
+    private long nextClaimReadyNanos;
     private final class Owned {
         final NativeSectionSnapshot core;int references=1;
         Owned(NativeSectionSnapshot core){this.core=core;}
@@ -123,7 +125,12 @@ public final class NativeCaptureBuffer {
         accepted++;
         if(direct){
             if(!isDirty(coreKey,corePk))next.firstDirty=now;
-            next.changedAt=now;next.revision=++version;addDirty(coreKey,corePk);return Offer.ACCEPTED;
+            next.changedAt=now;next.revision=++version;addDirty(coreKey,corePk);
+            if(hasClaimReadyHint){
+                long readyAt=Math.min(now+DIRECT_QUIET_NANOS,next.firstDirty+50_000_000L);
+                if(readyAt<nextClaimReadyNanos)nextClaimReadyNanos=readyAt;
+            }
+            return Offer.ACCEPTED;
         }
         // Each target owns one latest demand. A neighbor update cannot overwrite an in-flight result unnoticed.
         for(int y=-1;y<=1;y++)for(int z=-1;z<=1;z++)for(int x=-1;x<=1;x++){
@@ -137,16 +144,24 @@ public final class NativeCaptureBuffer {
                 else{if(!isDirty(key,npk))e.firstDirty=now;e.changedAt=now;e.revision=++version;addDirty(key,npk);removeClean(key,npk);}
             }
         }
+        hasClaimReadyHint=false;
         return Offer.ACCEPTED;
     }
     public synchronized Batch claim(int count){
         if(count<1||count>(direct?1024:8))throw new IllegalArgumentException("Invalid native batch");
-        var tickets=new ArrayList<Ticket>();var held=new LinkedHashMap<LodNodeKey,Owned>();long now=clock.getAsLong(),claimedBytes=0;
+        if(dirtyCount==0)return null;
+        long now=clock.getAsLong();
+        if(!retiring&&hasClaimReadyHint&&now<nextClaimReadyNanos)return null;
+        var tickets=new ArrayList<Ticket>();var held=new LinkedHashMap<LodNodeKey,Owned>();long claimedBytes=0;
         long quiet=direct?DIRECT_QUIET_NANOS:50_000_000L,maxWait=direct?50_000_000L:500_000_000L;
+        long earliestReady=Long.MAX_VALUE;
         for(var it=dirty.iterator();it.hasNext();){
             if(tickets.size()==count)break;
             long pk=it.nextLong();var e=entries.get(pk);
-            if(e.flight||now<e.retryAt||!retiring&&now-e.changedAt<quiet&&now-e.firstDirty<maxWait)continue;
+            if(e.flight)continue;
+            long quietReady=retiring?Long.MIN_VALUE:Math.min(e.changedAt+quiet,e.firstDirty+maxWait);
+            long readyAt=Math.max(e.retryAt,quietReady);
+            if(now<readyAt){if(readyAt<earliestReady)earliestReady=readyAt;continue;}
             if(direct&&!tickets.isEmpty()&&claimedBytes+e.owned.core.estimatedBytes()>4L*1024*1024)break;
             e.flight=true;active++;var key=e.key;tickets.add(new Ticket(key,e.revision,e.changedAt));
             if(direct){e.owned.references++;held.put(key,e.owned);claimedBytes+=e.owned.core.estimatedBytes();continue;}
@@ -160,7 +175,10 @@ public final class NativeCaptureBuffer {
         if(unpackedDirty!=null&&!unpackedDirty.isEmpty()&&tickets.size()<count){
             for(var key:unpackedDirty){
                 if(tickets.size()==count)break;var e=unpackedEntries.get(key);
-                if(e.flight||now<e.retryAt||!retiring&&now-e.changedAt<quiet&&now-e.firstDirty<maxWait)continue;
+                if(e.flight)continue;
+                long quietReady=retiring?Long.MIN_VALUE:Math.min(e.changedAt+quiet,e.firstDirty+maxWait);
+                long readyAt=Math.max(e.retryAt,quietReady);
+                if(now<readyAt){if(readyAt<earliestReady)earliestReady=readyAt;continue;}
                 if(direct&&!tickets.isEmpty()&&claimedBytes+e.owned.core.estimatedBytes()>4L*1024*1024)break;
                 e.flight=true;active++;tickets.add(new Ticket(key,e.revision,e.changedAt));
                 if(direct){e.owned.references++;held.put(key,e.owned);claimedBytes+=e.owned.core.estimatedBytes();continue;}
@@ -170,11 +188,18 @@ public final class NativeCaptureBuffer {
                 }
             }
         }
-        return tickets.isEmpty()?null:new Batch(tickets,held);
+        if(tickets.isEmpty()){
+            hasClaimReadyHint=true;
+            nextClaimReadyNanos=earliestReady;
+            return null;
+        }
+        hasClaimReadyHint=false;
+        return new Batch(tickets,held);
     }
     public synchronized boolean current(Ticket ticket){var k=ticket.key();var e=getEntry(k,k.packed());return e!=null&&e.valid&&e.revision==ticket.revision();}
     /** New remote/imported facts supersede retained vanilla observations outside the live native range. */
     public synchronized void invalidate(Collection<LodNodeKey> changed){
+        hasClaimReadyHint=false;
         long now=clock.getAsLong();
         for(var key:changed){
             long pk=key.packed();var e=getEntry(key,pk);
@@ -195,6 +220,18 @@ public final class NativeCaptureBuffer {
         if(dirtyCount==0)return false;
         synchronized(this){return isDirty(key,key.packed());}
     }
+    public boolean anyPendingInColumn(int x,int z,int minSy,int maxSyExclusive){
+        if(dirtyCount==0)return false;
+        synchronized(this){
+            if(dirty.isEmpty()&&(unpackedDirty==null||unpackedDirty.isEmpty()))return false;
+            for(int sy=minSy;sy<maxSyExclusive;sy++){
+                long pk=LodNodeKey.pack(0,x,sy,z);
+                if(pk!=LodNodeKey.UNPACKED){if(dirty.contains(pk))return true;}
+                else if(unpackedDirty!=null&&unpackedDirty.contains(new LodNodeKey(0,x,sy,z)))return true;
+            }
+            return false;
+        }
+    }
     public boolean anyPendingInGroup(int ox,int oy,int oz){
         if(dirtyCount==0)return false;
         synchronized(this){
@@ -211,7 +248,7 @@ public final class NativeCaptureBuffer {
         int pendingCount=dirty.size()+(unpackedDirty==null?0:unpackedDirty.size());
         return new Stats(accepted,reused,persisted,pendingCount,active,budget.used(),budget.limit(),failures,superseded);
     }
-    public synchronized void retire(){retiring=true;trimClean();}
+    public synchronized void retire(){retiring=true;hasClaimReadyHint=false;trimClean();}
     /** I/O owner only after all claimed work settled. Keep neighbors needed by pending targets. */
     public synchronized List<NativeSectionSnapshot> checkpoint(){
         if(active!=0)throw new IllegalStateException("Native work still active");
@@ -227,6 +264,7 @@ public final class NativeCaptureBuffer {
         if(unpackedDirty!=null)unpackedDirty.clear();
         if(unpackedClean!=null)unpackedClean.clear();
         dirtyCount=0;
+        hasClaimReadyHint=false;
     }
     public synchronized void trimClean(){
         for(var it=clean.iterator();it.hasNext();){
@@ -283,7 +321,7 @@ public final class NativeCaptureBuffer {
         }
         /** Acknowledges only revisions that actually reached storage. A stale completion never loses new work. */
         public void finish(Set<LodNodeKey> saved,boolean failed){synchronized(NativeCaptureBuffer.this){
-            if(finished)return;finished=true;
+            if(finished)return;finished=true;hasClaimReadyHint=false;
             for(var ticket:tickets){
                 var key=ticket.key();long pk=key.packed();
                 var e=getEntry(key,pk);active--;e.flight=false;
