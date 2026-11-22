@@ -18,8 +18,10 @@ public final class BoundedCpuExecutor implements AutoCloseable {
     private final int maxWorkers,minDedicated;
     private final long retireIdleNanos;
     private final Set<Thread> liveWorkers=new HashSet<>();
-    /** Lowest OS priority lets the render and server threads preempt background builds (farfield.lowWorkerPriority, default off). */
-    private static final int WORKER_PRIORITY=Boolean.getBoolean("farfield.lowWorkerPriority")?Thread.MIN_PRIORITY:Thread.NORM_PRIORITY-1;
+    /** Low OS priority lets the render and server threads preempt background builds (opt-out via farfield.normalWorkerPriority). */
+    private static final int WORKER_PRIORITY = Boolean.getBoolean("farfield.lowWorkerPriority")
+            ? Thread.MIN_PRIORITY
+            : (Boolean.getBoolean("farfield.normalWorkerPriority") ? Thread.NORM_PRIORITY - 1 : Thread.MIN_PRIORITY + 1);
     private final ReentrantLock lock=new ReentrantLock();
     private final Condition workAvailable=lock.newCondition();
     private int activeLimit,dedicatedTarget,dedicatedWorkers,activeDedicated,sleepingDedicated,activeBorrowed,totalQueued;

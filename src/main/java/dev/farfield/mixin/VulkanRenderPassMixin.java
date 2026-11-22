@@ -34,6 +34,7 @@ public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
     @Shadow @Final protected ReferenceList<Object> uniforms;
     @Shadow private boolean anyDescriptorDirty;
     @Unique private static final boolean farfield$cacheViews=!Boolean.getBoolean("farfield.disableTexelViewCache");
+    @Unique private static final boolean farfield$scopedOnly=Boolean.getBoolean("farfield.scopedTexelViewCacheOnly");
     @Unique private VulkanGpuBuffer farfield$descriptorBuffer;
     @Unique private boolean farfield$ownedView;
     @Unique private long farfield$boundMeshPipeline;
@@ -69,8 +70,9 @@ public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
     private int farfield$bufferView(VkDevice device,VkBufferViewCreateInfo info,VkAllocationCallbacks allocator,LongBuffer result){
         farfield$ownedView=false;
         boolean scoped=VulkanIndirectCount.current()!=null||TexelBufferViews.inScope();
+        boolean allowCache=!farfield$scopedOnly||scoped;
         TexelBufferViews views=null;
-        if(scoped&&farfield$cacheViews&&allocator==null&&info.pNext()==0&&info.flags()==0
+        if(allowCache&&farfield$cacheViews&&allocator==null&&info.pNext()==0&&info.flags()==0
                 &&farfield$descriptorBuffer instanceof VulkanTexelViewAccess owner
                 &&farfield$descriptorBuffer.vkBuffer()==info.buffer()){
             views=owner.farfield$texelViews();
@@ -79,7 +81,7 @@ public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
         }
         int status=VK12.vkCreateBufferView(device,info,allocator,result);
         if(status==VK12.VK_SUCCESS){
-            if(scoped)TexelBufferViews.created();
+            if(allowCache)TexelBufferViews.created();
             if(views!=null&&views.remember(info.format(),info.offset(),info.range(),result.get(result.position()))){
                 farfield$ownedView=true;TexelBufferViews.retained();
             }

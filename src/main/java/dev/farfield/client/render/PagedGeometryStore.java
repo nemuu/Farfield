@@ -4,6 +4,9 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import dev.farfield.mixin.FrontendDeviceAccessor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
@@ -81,7 +84,16 @@ final class PagedGeometryStore implements AutoCloseable {
         int physical=allocation.bank.table.pages().get(offset/GeometryPageTable.PAGE_BYTES).physical();
         return GeometryInstanceAddress.encode(offset,bytes,physical,allocation.bank.slabBytes);
     }
-    private record Retirement(GpuFence fence,List<Allocation> allocations,List<Runnable> moves){}
+    private record Retirement(GpuFence fence,long submitIndex,List<Allocation> allocations,List<Runnable> moves){}
+    private VulkanCommandEncoder cachedEncoder;
+    private VulkanCommandEncoder vulkanEncoder(){
+        if(cachedEncoder==null
+                &&RenderSystem.getDevice() instanceof FrontendDeviceAccessor access
+                &&access.farfield$backend() instanceof VulkanDevice vulkanDevice){
+            cachedEncoder=vulkanDevice.createCommandEncoder();
+        }
+        return cachedEncoder;
+    }
     private final List<Bank> banks=new ArrayList<>();
     private final Map<GpuBuffer,Bank> tokens=new IdentityHashMap<>();
     private GeometryAddressIndex.Snapshot addressSnapshot=new GeometryAddressIndex.Snapshot(Map.of());
@@ -259,16 +271,21 @@ final class PagedGeometryStore implements AutoCloseable {
     void endFrame(){
         resetBindings();
         if(!pending.isEmpty()||!pendingMoves.isEmpty()){
-            retired.add(new Retirement(RenderSystem.getDevice().createCommandEncoder().createFence(),List.copyOf(pending),List.copyOf(pendingMoves)));
+            long submitIndex=VulkanCommandEncoderAccess.currentSubmitIndex(vulkanEncoder());
+            retired.add(new Retirement(RenderSystem.getDevice().createCommandEncoder().createFence(),submitIndex,List.copyOf(pending),List.copyOf(pendingMoves)));
             pending.clear();pendingMoves.clear();
         }
         for(Bank bank:banks)if(bank.used){bank.mappings.rotate();bank.used=false;}
     }
     void poll(){
-        while(!retired.isEmpty()&&retired.peek().fence.awaitCompletion(0)){
-            var item=retired.remove();item.fence.close();
-            for(var allocation:item.allocations){allocation.bank.table.release(allocation.range);pendingBytes-=allocation.range.bytes();}
-            item.moves.forEach(Runnable::run);
+        long completed=retired.isEmpty()?-1L:VulkanCommandEncoderAccess.completedSubmitIndex(vulkanEncoder());
+        while(!retired.isEmpty()){
+            var head=retired.peek();
+            if(retired.size()<8&&VulkanVisibility.shouldSkipFencePoll(false,head.submitIndex(),completed))break;
+            if(!head.fence().awaitCompletion(0))break;
+            var item=retired.remove();item.fence().close();
+            for(var allocation:item.allocations()){allocation.bank.table.release(allocation.range);pendingBytes-=allocation.range.bytes();}
+            item.moves().forEach(Runnable::run);
         }
         long now=System.nanoTime();
         for(var iterator=banks.iterator();iterator.hasNext();) {

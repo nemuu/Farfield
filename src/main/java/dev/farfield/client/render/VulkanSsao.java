@@ -120,7 +120,8 @@ final class VulkanSsao implements AutoCloseable {
             ensureNativeDepth(width,height,format);
             var dst=((VulkanGpuTextureView)nativeDepthView).texture();
             int aspect=format.hasStencilAspect()?VK_IMAGE_ASPECT_DEPTH_BIT:VulkanConst.formatAspectMask(format);
-            VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+            VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+            VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
             try(MemoryStack stack=MemoryStack.stackPush()) {
                 barrier(command,VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                 |VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -139,9 +140,10 @@ final class VulkanSsao implements AutoCloseable {
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
                                 |VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,stack);
-                check(vkEndCommandBuffer(command),"finish SSAO native depth copy command buffer");
+                if(shared==null)check(vkEndCommandBuffer(command),"finish SSAO native depth copy command buffer");
             }
-            encoder.execute(command);nativeDepthCopies++;
+            if(shared==null)encoder.execute(command);
+            nativeDepthCopies++;
             return true;
         } catch(RuntimeException|LinkageError error) {
             failure=error.toString();skipReason="backend-failure";active=false;releaseBuffers();releaseNativeDepth();
@@ -169,7 +171,8 @@ final class VulkanSsao implements AutoCloseable {
             ensureSize(view.getWidth(0),view.getHeight(0));
             boolean useNativeDepth=hasNativeDepth&&nativeDepthView instanceof VulkanGpuTextureView;
             long nativeViewHandle=useNativeDepth?((VulkanGpuTextureView)nativeDepthView).vkImageView():view.vkImageView();
-            VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+            VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+            VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
             try(MemoryStack stack=MemoryStack.stackPush()) {
                 // Wait for depth writes and the preceding use of the SSAO work
                 // buffers without imposing an all-commands queue drain.
@@ -205,9 +208,10 @@ final class VulkanSsao implements AutoCloseable {
                         VK_ACCESS_SHADER_READ_BIT
                                 |VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
                 if(timing!=null)timing.endCompute(command,VulkanGpuTimings.Stage.SSAO_FILTER);
-                check(vkEndCommandBuffer(command),"finish SSAO command buffer");
+                if(shared==null)check(vkEndCommandBuffer(command),"finish SSAO command buffer");
             }
-            encoder.execute(command);frames++;active=true;skipReason="";
+            if(shared==null)encoder.execute(command);
+            frames++;active=true;skipReason="";
             if(frames==1)FarField.LOGGER.info("FARFIELD_SSAO active size={}x{} downsample={} samples={} radius={}..{} scale={} strength={}",
                     plan.width(),plan.height(),plan.downsample(),SsaoRules.SAMPLES,SsaoRules.MIN_RADIUS,SsaoRules.MAX_RADIUS,SsaoRules.DISTANCE_SCALE,strength);
             return true;

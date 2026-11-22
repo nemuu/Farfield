@@ -93,4 +93,36 @@ final class PackedNodeRequestQueue {
         }
         return out.isEmpty() ? List.of() : Collections.unmodifiableList(out);
     }
+
+    /** Drains packed keys directly to a primitive consumer without allocating LodNodeKeys for non-resident entries. */
+    int drainWithPriorityPacked(int normalMaximum, int highMaximum,
+                                java.util.function.LongConsumer packedConsumer,
+                                java.util.function.Consumer<LodNodeKey> overflowConsumer) {
+        if (normalMaximum < 0 || highMaximum < 0) throw new IllegalArgumentException("Negative request budget");
+        int highAvail = highMaximum > 0 ? high.size() + (overflowHigh == null ? 0 : overflowHigh.size()) : 0;
+        int normalAvail = normalMaximum > 0 ? pending.size() + (overflowPending == null ? 0 : overflowPending.size()) : 0;
+        int highTake = Math.min(highAvail, highMaximum);
+        int normalTake = Math.min(normalAvail, normalMaximum);
+        int totalTake = highTake + normalTake;
+        if (totalTake == 0) return 0;
+        int takenHigh = 0;
+        while (takenHigh < highTake && !high.isEmpty()) {
+            packedConsumer.accept(high.removeFirstLong());
+            takenHigh++;
+        }
+        while (takenHigh < highTake && overflowHigh != null && !overflowHigh.isEmpty()) {
+            overflowConsumer.accept(overflowHigh.removeFirst());
+            takenHigh++;
+        }
+        int takenNormal = 0;
+        while (takenNormal < normalTake && !pending.isEmpty()) {
+            packedConsumer.accept(pending.removeFirstLong());
+            takenNormal++;
+        }
+        while (takenNormal < normalTake && overflowPending != null && !overflowPending.isEmpty()) {
+            overflowConsumer.accept(overflowPending.removeFirst());
+            takenNormal++;
+        }
+        return totalTake;
+    }
 }

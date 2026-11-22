@@ -13,6 +13,7 @@
     "FrontendRenderPassMixin",
     "VulkanFeaturesMixin",
     "VulkanDeviceAccessor",
+    "VulkanCommandEncoderMixin",
     "VulkanRenderPipelineAccessor",
     "VulkanRenderPassMixin",
     "VulkanDirectBufferMixin",

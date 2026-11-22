@@ -14,6 +14,7 @@ public final class SourceKeyIndex {
     private static final long OVERFLOW_TAG = 31L << 59;
     private static final int SLICE = 1024;
     private static final int DEFERRED_SLICE = 512;
+    private static final int MAX_DEFERRED_WHILE_REBUILDING = 4096;
     // Squared distances inside a window stay far below this, and the sum stays an exact integer double.
     private static final double LEVEL_SCORE = 0x1p40;
 
@@ -25,7 +26,7 @@ public final class SourceKeyIndex {
     private int size;
     private StreamingWindow window;
     private final NodeWindowBounds bounds = new NodeWindowBounds();
-    private int filterRead = -1, filterWrite, heapCursor = -1;
+    private int filterRead = -1, filterWrite, distanceCursor = -1, heapCursor = -1;
     private boolean heapValid;
     private boolean boundsValid = true;
     /** Hints added while a change is pending: in membership sets at once, in the heap when complete. */
@@ -77,7 +78,7 @@ public final class SourceKeyIndex {
         bounds.clear();
         size = 0;
         window = null;
-        filterRead = heapCursor = -1;
+        filterRead = distanceCursor = heapCursor = -1;
         heapValid = false;
         boundsValid = true;
         deferred.clear();
@@ -89,7 +90,7 @@ public final class SourceKeyIndex {
     }
 
     public boolean reordering() {
-        return filterRead >= 0 || heapCursor >= 0 || !deferred.isEmpty();
+        return filterRead >= 0 || distanceCursor >= 0 || heapCursor >= 0 || !deferred.isEmpty();
     }
 
     /** Starts a window change that {@link #continueWindow} completes; false when the window is unchanged. */
@@ -106,6 +107,7 @@ public final class SourceKeyIndex {
             size = filterWrite + tail;
             filterRead = -1;
         }
+        distanceCursor = -1;
         heapCursor = -1;
         heapValid = false;
         if (!deferred.isEmpty()) {
@@ -118,6 +120,10 @@ public final class SourceKeyIndex {
         window = next;
         if (!wasFiltering && boundsValid && bounds.allIncluded(next)) {
             filterRead = -1;
+            if (size == worstFirst.length) {
+                distanceCursor = 0;
+                heapCursor = (size >>> 1) - 1;
+            }
             return true;
         }
         bounds.clear();
@@ -144,12 +150,27 @@ public final class SourceKeyIndex {
                 size = filterWrite;
                 filterRead = -1;
                 boundsValid = true;
+                if (size == worstFirst.length && !heapValid) {
+                    distanceCursor = 0;
+                    heapCursor = (size >>> 1) - 1;
+                }
             }
+            if (reordering() && System.nanoTime() >= deadline) return false;
+        }
+        boolean didHeapBuild = distanceCursor >= 0 || heapCursor >= 0;
+        while (distanceCursor >= 0) {
+            int end = Math.min(size, distanceCursor + SLICE);
+            for (int i = distanceCursor; i < end; i++) distances[i] = distance(worstFirst[i]);
+            distanceCursor = end == size ? -1 : end;
             if (reordering() && System.nanoTime() >= deadline) return false;
         }
         while (heapCursor >= 0) {
             for (int stop = Math.max(-1, heapCursor - SLICE); heapCursor > stop; heapCursor--) down(heapCursor);
             if (heapCursor >= 0 && System.nanoTime() >= deadline) return false;
+        }
+        if (didHeapBuild) {
+            heapValid = true;
+            if (reordering() && System.nanoTime() >= deadline) return false;
         }
         while (!deferred.isEmpty()) {
             int take = Math.min(DEFERRED_SLICE, deferred.size());
@@ -170,9 +191,14 @@ public final class SourceKeyIndex {
     public boolean add(LodNodeKey key) {
         if (window == null || !window.includes(key) || contains(key)) return false;
         if (reordering()) {
-            addKeyMembership(key);
-            deferred.add(key);
-            return true;
+            if (filterRead >= 0 || deferred.size() < MAX_DEFERRED_WHILE_REBUILDING) {
+                addKeyMembership(key);
+                deferred.add(key);
+                return true;
+            }
+            distanceCursor = -1;
+            heapCursor = -1;
+            return insertNow(key);
         }
         return insertNow(key);
     }

@@ -99,7 +99,8 @@ final class VulkanVisibility implements AutoCloseable {
         GpuBuffer transitions(){return slot.transitions;}
         VulkanGpuTimings.Ticket timing(){return timing;}
     }
-    private static final int REQUEST_CAPACITY=16384, STAT_BYTES=80, QUEUE_LEVELS=GpuHierarchy.ROOT_LEVEL+2;
+    static final int REQUEST_CAPACITY = 16384;
+    private static final int STAT_BYTES = 80, QUEUE_LEVELS = GpuHierarchy.ROOT_LEVEL + 2;
     private Set<LodNodeKey> recentlyDrawn=Set.of();
     /** farfield.drawnUnion (measurement only): every node drawn since start, for drawn-per-level counts. */
     private static final boolean DRAWN_UNION=Boolean.getBoolean("farfield.drawnUnion");
@@ -211,6 +212,26 @@ final class VulkanVisibility implements AutoCloseable {
     private Set<LodNodeKey> failedReady=Set.of(),failedKnown=Set.of();
     private PersistentEmptyMap failedEmpty=PersistentEmptyMap.EMPTY;
     private boolean closed;
+    static final long MOTION_KNOWN_STEP_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.motionKnownStepMs", 0L)) * 1_000_000L;
+    private boolean motionActive;
+    private long lastKnownStepNanos;
+    void setMotionActive(boolean active) { this.motionActive = active; }
+    static boolean shouldSkipFencePoll(boolean allowSyscall, long submitIndex, long completedSubmitIndex) {
+        return !allowSyscall && submitIndex >= 0L && completedSubmitIndex >= 0L && completedSubmitIndex < submitIndex;
+    }
+    static boolean shouldSkipFencePoll(boolean allowSyscall, long submitIndex, long completedSubmitIndex,
+                                       long pendingThreshold) {
+        if (submitIndex >= 0L && submitIndex >= pendingThreshold) return true;
+        return shouldSkipFencePoll(allowSyscall, submitIndex, completedSubmitIndex);
+    }
+    static boolean shouldRunKnownStep(boolean firstTopology, boolean motionActive, boolean knownChanged,
+                                      boolean otherChanged, long nowNanos, long lastKnownStepNanos,
+                                      long motionIntervalNanos) {
+        if (!knownChanged) return false;
+        if (firstTopology || !motionActive || motionIntervalNanos <= 0L || lastKnownStepNanos == 0L) return true;
+        long elapsed = nowNanos - lastKnownStepNanos;
+        return otherChanged ? elapsed >= (motionIntervalNanos / 3L) : elapsed >= motionIntervalNanos;
+    }
     private float screenPixels=Math.max(8,Math.min(512,Float.parseFloat(System.getProperty("farfield.lodPixels","64"))));
     void setScreenPixels(int pixels) {
         float next=Math.clamp(pixels,8,512);
@@ -380,7 +401,7 @@ final class VulkanVisibility implements AutoCloseable {
         if(closed || candidates.isEmpty()) return null;
         if(currentFrame!=null) { reentrantFallbacks++; return null; }
         long now=System.nanoTime();
-        poll();
+        poll(true);
         recordPrepBreakdown(0,System.nanoTime()-now);
         // Camera movement changes push constants, never persistent node/candidate tables.
         // The renderer revisions cover immutable input, resident membership and geometry.
@@ -392,14 +413,17 @@ final class VulkanVisibility implements AutoCloseable {
         boolean knownChanged=firstTopology || cachedKnown!=known || knownLagging;
         boolean partsChanged=firstTopology || cachedCandidates!=candidates;
         boolean emptyChanged=firstTopology || cachedEmpty!=emptyReady || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
-        if(readyChanged || knownChanged || partsChanged || emptyChanged) {
+        boolean otherChanged=readyChanged || partsChanged || emptyChanged;
+        boolean runKnownStep=shouldRunKnownStep(firstTopology, motionActive, knownChanged, otherChanged, now, lastKnownStepNanos, MOTION_KNOWN_STEP_INTERVAL_NANOS);
+        if(otherChanged || runKnownStep) {
             if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; invalidateSharedTables(); }
             long ksStart=System.nanoTime();
-            int baseStep=knownChanged?knownStep():0;
+            int baseStep=runKnownStep?knownStep():0;
             PersistentKeySet knownStep;
-            if(!knownChanged){
+            if(!runKnownStep){
                 knownStep=topology.known();
             }else{
+                lastKnownStepNanos=now;
                 var knownTarget=PersistentKeySet.copyOf(known);knownStep=knownTarget;
                 // Adaptive budgeted stepping keeps disk-only known-key catch-up under ~2.5 ms/frame while ready geometry stays immediate.
                 if(baseStep>0){
@@ -449,7 +473,7 @@ final class VulkanVisibility implements AutoCloseable {
                 tableVersion++;
             }
             if(partsChanged)cachedCandidates=candidates;
-            if(knownChanged)cachedKnown=known;
+            if(runKnownStep)cachedKnown=known;
             recordPrepBreakdown(3,System.nanoTime()-candStart);
         }
         cachedInputRevision=inputRevision; cachedResidentRevision=residentRevision;
@@ -541,9 +565,10 @@ final class VulkanVisibility implements AutoCloseable {
         slot.feedbackFrameStarted=now;
         if(currentFrame.timing()!=null) {
             long tbSpanStart=System.nanoTime();
-            var command=encoder.allocateAndBeginTransientCommandBuffer();
+            VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+            var command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
             currentFrame.timing().beginSpan(command,VulkanGpuTimings.Stage.WORLD_FRAME_SPAN);
-            check(vkEndCommandBuffer(command),"begin frame timing");encoder.execute(command);
+            if(shared==null){check(vkEndCommandBuffer(command),"begin frame timing");encoder.execute(command);}
             timingAcc+=System.nanoTime()-tbSpanStart;
         }
         if(timingAcc>0)recordPrepBreakdown(7,timingAcc);
@@ -592,9 +617,11 @@ final class VulkanVisibility implements AutoCloseable {
     Map<String,Object> submissionDiagnostics(){return submissions==null?Map.of("gpuSubmissionSupported",false):submissions.diagnostics();}
     void beginPostTiming(Frame frame) {
         if(frame==null||frame.timing()==null||frame.postTimed)return;
-        var command=encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        var command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
         frame.timing().beginSpan(command,VulkanGpuTimings.Stage.POST_FRAME_SPAN);
-        check(vkEndCommandBuffer(command),"begin post-translucent timing");encoder.execute(command);frame.postTimed=true;
+        if(shared==null){check(vkEndCommandBuffer(command),"begin post-translucent timing");encoder.execute(command);}
+        frame.postTimed=true;
     }
     /** Gather GPU-selected commands into view-depth order without reading visibility back to the CPU. */
     boolean gatherOrdered(Frame frame,int[] instances,boolean compute) {
@@ -677,7 +704,8 @@ final class VulkanVisibility implements AutoCloseable {
     private boolean gatherOrderedCompacted(Frame frame,int count,boolean indexed,int[] ranges) {
         int rangeCount=ranges.length/2;
         frame.slot.ranges.putInts(0,ranges,0,ranges.length);
-        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
         try(MemoryStack stack=MemoryStack.stackPush()) {
             barrier(command,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                     VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -702,9 +730,9 @@ final class VulkanVisibility implements AutoCloseable {
             barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
             if(frame.timing()!=null)frame.timing().endCompute(command,VulkanGpuTimings.Stage.ORDERED_GATHER);
-            check(vkEndCommandBuffer(command),"finish compacted ordered command gather");
+            if(shared==null)check(vkEndCommandBuffer(command),"finish compacted ordered command gather");
         }
-        encoder.execute(command);
+        if(shared==null)encoder.execute(command);
         orderedGatherDispatches++;orderedCompactions++;
         return true;
     }
@@ -716,7 +744,8 @@ final class VulkanVisibility implements AutoCloseable {
         indirectCountDraws++;
     }
     private boolean gatherOrderedCompute(Frame frame,int count,boolean indexed) {
-        VkCommandBuffer command = encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared = VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        VkCommandBuffer command = shared != null ? shared : encoder.allocateAndBeginTransientCommandBuffer();
         try (MemoryStack stack = MemoryStack.stackPush()) {
             barrier(command,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                     VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -735,15 +764,16 @@ final class VulkanVisibility implements AutoCloseable {
             barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
             if(frame.timing()!=null)frame.timing().endCompute(command,VulkanGpuTimings.Stage.ORDERED_GATHER);
-            check(vkEndCommandBuffer(command),"finish ordered indirect command gather");
+            if(shared==null)check(vkEndCommandBuffer(command),"finish ordered indirect command gather");
         }
-        encoder.execute(command);
+        if(shared==null)encoder.execute(command);
         orderedGatherDispatches++;
         return true;
     }
     /** Reference path retained for a bounded same-scene cost comparison. */
     private boolean gatherOrderedCopy(Frame frame,int[] instances) {
-        VkCommandBuffer command = encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared = VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        VkCommandBuffer command = shared != null ? shared : encoder.allocateAndBeginTransientCommandBuffer();
         try (MemoryStack stack = MemoryStack.stackPush()) {
             barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                     VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -766,9 +796,9 @@ final class VulkanVisibility implements AutoCloseable {
             }
             barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT,stack);
-            check(vkEndCommandBuffer(command),"finish sorted indirect command copy");
+            if(shared==null)check(vkEndCommandBuffer(command),"finish sorted indirect command copy");
         }
-        encoder.execute(command);
+        if(shared==null)encoder.execute(command);
         return true;
     }
     void setTransitionsEnabled(boolean enabled){
@@ -784,7 +814,8 @@ final class VulkanVisibility implements AutoCloseable {
         int w=view.getWidth(0),h=view.getHeight(0); if(w<=0 || h<=0) return false;
         frame.slot.orderedCache.clear();
         ensurePyramid(w,h);
-        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
         boolean hadPendingTableUpload;
         try(MemoryStack stack=MemoryStack.stackPush()) {
             hadPendingTableUpload=pendingTableCopy;
@@ -925,9 +956,9 @@ final class VulkanVisibility implements AutoCloseable {
                             |VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                             |(meshShader!=null?VK_ACCESS_SHADER_READ_BIT:0),stack);
             if(timing!=null) timing.endCompute(command,treeStage);
-            check(vkEndCommandBuffer(command),"finish tree command buffer");
+            if(shared==null)check(vkEndCommandBuffer(command),"finish tree command buffer");
         }
-        encoder.execute(command);
+        if(shared==null)encoder.execute(command);
         if(hadPendingTableUpload)clearPendingTableUpload();
         dispatches+=(fusedHiZ?(levels+3)/4:levels)+(second?1:GpuHierarchy.ROOT_LEVEL+1);
         if(late) {
@@ -1038,19 +1069,21 @@ final class VulkanVisibility implements AutoCloseable {
     void endFrame() {
         if(pendingTableCopy)flushPendingTableUploadStandalone();
         if(currentFrame!=null&&currentFrame.timing()!=null) {
-            var command=encoder.allocateAndBeginTransientCommandBuffer();
+            VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+            var command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
             if(currentFrame.postTimed)currentFrame.timing().endSpan(command,VulkanGpuTimings.Stage.POST_FRAME_SPAN);
             currentFrame.timing().endSpan(command,VulkanGpuTimings.Stage.WORLD_FRAME_SPAN);
-            check(vkEndCommandBuffer(command),"finish frame timing");encoder.execute(command);
+            if(shared==null){check(vkEndCommandBuffer(command),"finish frame timing");encoder.execute(command);}
         }
         if(currentFrame!=null && (currentFrame.dispatched
                 || currentFrame.tableUploaded
                 || currentFrame.slot.submission!=null && currentFrame.slot.submission.used
                 || currentFrame.timing()!=null && currentFrame.timing().hasQueries())) {
             currentFrame.slot.statsReady=currentFrame.feedbackWritten;
+            currentFrame.slot.submitIndex=VulkanCommandEncoderAccess.currentSubmitIndex(encoder);
             currentFrame.slot.fence=RenderSystem.getDevice().createCommandEncoder().createFence();
         }
-        currentFrame=null; poll();
+        currentFrame=null;
     }
     List<LodNodeKey> drainStreamingRequests() {
         return drainStreamingRequests(Integer.MAX_VALUE);
@@ -1058,13 +1091,33 @@ final class VulkanVisibility implements AutoCloseable {
     List<LodNodeKey> drainStreamingRequests(int maximum) {
         return feedback.drainWithPriority(Math.max(0,maximum),REQUEST_CAPACITY);
     }
-    private void poll() {
-        for(Slot slot:slots) if(slot!=null && slot.fence!=null && slot.fence.awaitCompletion(0)) {
+    int drainStreamingRequestsPacked(int maximum,
+                                     java.util.function.LongConsumer packedConsumer,
+                                     java.util.function.Consumer<LodNodeKey> overflowConsumer) {
+        return drainStreamingRequestsPacked(maximum, REQUEST_CAPACITY, packedConsumer, overflowConsumer);
+    }
+    int drainStreamingRequestsPacked(int maximum, int highMaximum,
+                                     java.util.function.LongConsumer packedConsumer,
+                                     java.util.function.Consumer<LodNodeKey> overflowConsumer) {
+        return feedback.drainWithPriorityPacked(Math.max(0, maximum), Math.max(0, highMaximum), packedConsumer, overflowConsumer);
+    }
+    private void poll(boolean allowSyscall) {
+        long completed=allowSyscall?-1L:VulkanCommandEncoderAccess.completedSubmitIndex(encoder);
+        long pendingThreshold=Long.MAX_VALUE;
+        for(Slot slot:slots) if(slot!=null && slot.fence!=null) {
+            if(shouldSkipFencePoll(allowSyscall,slot.submitIndex,completed,pendingThreshold)) continue;
+            if(!slot.fence.awaitCompletion(0)) {
+                if(slot.submitIndex>=0L && slot.submitIndex<pendingThreshold) {
+                    pendingThreshold=slot.submitIndex;
+                }
+                continue;
+            }
             if(submissions!=null&&slot.submission!=null)submissions.completed(slot.submission);
             if(slot.statsReady) readFeedback(slot);
             if(timings!=null) timings.complete(slot.timing);
             slot.timing=null;
             slot.statsReady=false;
+            slot.submitIndex=-1L;
             slot.fence.close(); slot.fence=null;
         }
     }
@@ -1116,7 +1169,7 @@ final class VulkanVisibility implements AutoCloseable {
         int drawn=(int)Math.min(drawFeedbackTotal,slot.nodeCapacity);
         long reqPtr=slot.requests.mappedAddress();
         if(requested>0&&slot.requestsReady)streamingActiveUntil=System.nanoTime()+2_000_000_000L;
-        if(requested>0&&slot.requestsReady) {
+        if(requested>0&&slot.requestsReady&&!(motionActive&&feedback.size()>=2048)) {
             if(reqPtr!=0L) {
                 for(int i=0;i<requested;i++)recordRequestedId(slot,MemoryUtil.memGetInt(reqPtr+(long)i*4L));
             } else try(var mapped=slot.requests.map(0,requested*4L,true,false)) {
@@ -1125,7 +1178,9 @@ final class VulkanVisibility implements AutoCloseable {
             }
         }
         slot.requestsReady=false;
-        long now=System.nanoTime();if(now-lastDrawFeedback<250_000_000L)return;lastDrawFeedback=now;
+        long now=System.nanoTime();
+        long drawFeedbackInterval=motionActive?1_000_000_000L:250_000_000L;
+        if(now-lastDrawFeedback<drawFeedbackInterval)return;lastDrawFeedback=now;
         // Sized up front: growing from the default capacity rehashed tens of thousands of keys every 250 ms.
         var used=new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<LodNodeKey>(Math.max(16,drawn));
         if(drawn>0) {
@@ -1235,7 +1290,8 @@ final class VulkanVisibility implements AutoCloseable {
         try {
             if(growVisibility) nextVisibility=NativeBuffer.create(device,visibilityBytes,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);
             if(growHistory) nextHistory=NativeBuffer.create(device,capacity*48L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);
-            VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+            VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+            VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
             try(MemoryStack stack=MemoryStack.stackPush()){
                 barrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_MEMORY_WRITE_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
@@ -1257,9 +1313,9 @@ final class VulkanVisibility implements AutoCloseable {
                 }
                 barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,stack);
-                check(vkEndCommandBuffer(command),"initialize handoff history and visibility");
+                if(shared==null)check(vkEndCommandBuffer(command),"initialize handoff history and visibility");
             }
-            encoder.execute(command);
+            if(shared==null)encoder.execute(command);
         }catch(RuntimeException|Error failure){
             if(nextVisibility!=null&&nextVisibility!=previousVisibility)nextVisibility.close();
             if(nextHistory!=null&&nextHistory!=previousHistory)nextHistory.close();
@@ -1393,12 +1449,13 @@ final class VulkanVisibility implements AutoCloseable {
     }
     private void flushPendingTableUploadStandalone() {
         if(!pendingTableCopy) return;
-        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
         try(MemoryStack stack=MemoryStack.stackPush()) {
             recordPendingTableUpload(command,stack);
-            check(vkEndCommandBuffer(command),"upload GPU visibility tables");
+            if(shared==null)check(vkEndCommandBuffer(command),"upload GPU visibility tables");
         }
-        encoder.execute(command);
+        if(shared==null)encoder.execute(command);
         clearPendingTableUpload();
     }
     private boolean uploadSharedTables(Slot slot) {
@@ -1485,6 +1542,7 @@ final class VulkanVisibility implements AutoCloseable {
         int submittedOrderCount;
         final OrderedDrawCache orderedCache=new OrderedDrawCache();
         GpuFence fence;
+        long submitIndex=-1L;
         boolean statsReady,requestsReady;
         VulkanGpuTimings.Ticket timing;
         final SubmittedNodes submitted=new SubmittedNodes();
@@ -1609,7 +1667,7 @@ final class VulkanVisibility implements AutoCloseable {
             lateValid=false;fullSubmittedUpload=true;
             nodeCapacity=partCapacity=batchCapacity=0;
         }
-        @Override public void close(){if(fence!=null){fence.close();fence=null;}closeBuffers();}
+        @Override public void close(){if(fence!=null){fence.close();fence=null;}submitIndex=-1L;closeBuffers();}
     }
     /**
      * Serialized node, candidate, part and root tables shared by every slot. A changed record is written
@@ -1677,12 +1735,13 @@ final class VulkanVisibility implements AutoCloseable {
     }
 
     /** Storage usage is missing in the public API; this native buffer adds only that usage bit. */
-    static final class NativeBuffer extends VulkanGpuBuffer {
+    static final class NativeBuffer extends VulkanGpuBuffer implements VulkanTexelViewAccess {
         private final VulkanDevice device;
         private final long allocation;
         private final long bda;
         private final long mappedPtr;
         private final java.nio.IntBuffer mappedInts;
+        private TexelBufferViews views;
         private boolean closed;
         private NativeBuffer(VulkanDevice device, long handle, long allocation, long size, int usage, long bda, long mappedPtr) {
             super(handle, usage, size); this.device = device; this.allocation = allocation; this.bda = bda;
@@ -1776,9 +1835,16 @@ final class VulkanVisibility implements AutoCloseable {
                 return new GpuBufferSlice.MappedView(slice(offset, length), data, () -> Vma.vmaUnmapMemory(device.vma(), allocation));
             }
         }
+        @Override public TexelBufferViews farfield$texelViews() { if (views == null) views = new TexelBufferViews(); return views; }
         @Override public boolean isClosed() { return closed; }
         @Override public void close() { if (!closed) { closed = true; device.createCommandEncoder().queueForDestroy(this); } }
-        @Override public void destroy() { Vma.vmaDestroyBuffer(device.vma(), vkBuffer(), allocation); }
+        @Override public void destroy() {
+            if (views != null) views.destroy(handle -> {
+                VK12.vkDestroyBufferView(device.vkDevice(), handle, null);
+                TexelBufferViews.destroyed();
+            });
+            Vma.vmaDestroyBuffer(device.vma(), vkBuffer(), allocation);
+        }
     }
 
     static final class ComputePipeline {

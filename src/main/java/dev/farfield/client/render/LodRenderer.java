@@ -18,6 +18,8 @@ import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.api.vertex.VertexFormat;
 import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.farfield.FarField;
 import dev.farfield.client.SodiumBridge;
 import dev.farfield.client.material.MaterialResolver;
@@ -460,7 +462,7 @@ public final class LodRenderer implements AutoCloseable {
         }
     }
 
-    static final long READINESS_MOTION_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.motionReadinessIntervalMs", 32L)) * 1_000_000L;
+    static final long READINESS_MOTION_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.motionReadinessIntervalMs", 50L)) * 1_000_000L;
     static final long STREAMING_DRAIN_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.liveStreamingDrainMs", 32L)) * 1_000_000L;
 
     static boolean shouldDeferReadinessPoll(boolean motionActive, boolean sourceChanged,
@@ -546,6 +548,7 @@ public final class LodRenderer implements AutoCloseable {
     private float lastGpuViewThresholdPx, lastGpuViewZoom = 1.0f;
     private final Matrix4f lastGpuViewRot = new Matrix4f();
     private final Matrix4f lastGpuViewProj = new Matrix4f();
+    private long lastResidencyViewUpdateNanos;
     private FrameNode getLiveFrameNode(int index) {
         return index >= 0 && index < liveFrameNodeCount ? liveFrameNodes[index] : null;
     }
@@ -1635,6 +1638,18 @@ public final class LodRenderer implements AutoCloseable {
         }
     }
 
+    private void drainEvictionAwareRequest(LodNodeKey key, boolean known) {
+        if (debugEvicted.remove(key)) {
+            RenderTile tile = input.tileMap().get(key);
+            if (tile != null) { pendingSceneUploads.put(key, tile); pendingUploads = true; }
+            else {
+                byte emptyFlags = input.emptyMap().get(key);
+                if (emptyFlags != 0) putEmptyKey(key, emptyFlags);
+            }
+        }
+        if (known) streamingFeedback.add(key);
+    }
+
     private void beginFrameWork(RenderFrameEvent.Pre event) {
         long drainAcc = 0L, pagedAcc = 0L;
         transitionUploadNanos=0;
@@ -1707,24 +1722,29 @@ public final class LodRenderer implements AutoCloseable {
         }
         long tReq = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
         long nowDrain = System.nanoTime();
-        boolean drainStreaming = !liveCoalesce || STREAMING_DRAIN_INTERVAL_NANOS <= 0L
-                || lastStreamingDrainNanos == 0L || (nowDrain - lastStreamingDrainNanos) >= STREAMING_DRAIN_INTERVAL_NANOS;
+        long drainInterval = (moving && streamingFeedback.size() >= 256)
+                ? Math.max(STREAMING_DRAIN_INTERVAL_NANOS, 64_000_000L)
+                : STREAMING_DRAIN_INTERVAL_NANOS;
+        boolean drainStreaming = !liveCoalesce || drainInterval <= 0L
+                || lastStreamingDrainNanos == 0L || (nowDrain - lastStreamingDrainNanos) >= drainInterval;
         if (moving && streamingFeedback.size() >= 1024) drainStreaming = false;
         int drainLimit = hotRestoreUploads
                 ? Math.min(streamingFeedback.remaining(), 2048)
                 : (liveCoalesce ? Math.min(streamingFeedback.remaining(), moving ? 256 : 512) : streamingFeedback.remaining());
         if (gpuVisibility != null && drainStreaming && drainLimit > 0) {
             lastStreamingDrainNanos = nowDrain;
-            for (LodNodeKey key : gpuVisibility.drainStreamingRequests(drainLimit)) {
-                if (debugEvicted.remove(key)) {
-                    RenderTile tile=input.tileMap().get(key);
-                    if(tile!=null){pendingSceneUploads.put(key,tile);pendingUploads=true;}
-                    else {
-                        byte emptyFlags = input.emptyMap().get(key);
-                        if (emptyFlags != 0) putEmptyKey(key, emptyFlags);
-                    }
-                }
-                if (input.knownDiskKeys().contains(key)) streamingFeedback.add(key);
+            int highDrainLimit = moving ? drainLimit : VulkanVisibility.REQUEST_CAPACITY;
+            PersistentKeySet knownDisk = input.knownDiskKeys();
+            if (debugEvicted.isEmpty()) {
+                gpuVisibility.drainStreamingRequestsPacked(drainLimit, highDrainLimit, pk -> {
+                    if (knownDisk.containsPacked(pk)) streamingFeedback.add(LodNodeKey.unpack(pk));
+                }, key -> {
+                    if (knownDisk.contains(key)) streamingFeedback.add(key);
+                });
+            } else {
+                gpuVisibility.drainStreamingRequestsPacked(drainLimit, highDrainLimit,
+                        pk -> drainEvictionAwareRequest(LodNodeKey.unpack(pk), knownDisk.containsPacked(pk)),
+                        key -> drainEvictionAwareRequest(key, knownDisk.contains(key)));
             }
         }
         if (GPU_DIAGNOSTICS) {
@@ -3077,6 +3097,7 @@ public final class LodRenderer implements AutoCloseable {
         GpuBufferSlice transform = RenderSystem.getDynamicUniforms()
                 .writeTransform(view);
         float zoomFactor = useGpuCulling ? (gpuDriven && lastGpuViewValid ? lastGpuViewZoom : computeZoomFactor(camera)) : 1.0f;
+        if (useGpuCulling) gpuVisibility.setMotionActive(motionActive());
         event.getLevelRenderState().setRenderData(PREPARED, new PreparedFrame(snapshot.generation(), snapshot.revision(), stream,
                 commandBytes, instanceBytes, transform, readiness, materialBuffer, visibleCount, coarseCount, coveredChunks,
                 texturedQuads, detailQuads, cutoutQuads, translucentQuads, cornerAttributeTiles,
@@ -3124,6 +3145,10 @@ public final class LodRenderer implements AutoCloseable {
                 if (timing != null) timing.endGraphics(composite, VulkanGpuTimings.Stage.SSAO_COMPOSITE);
             }
         }
+    }
+
+    static boolean shouldSkipRefinedPostSsao(boolean captured, boolean canReuseSsao) {
+        return captured && canReuseSsao;
     }
 
     private void draw(RenderLevelStageEvent.AfterOpaqueBlocks event) {
@@ -3205,16 +3230,23 @@ public final class LodRenderer implements AutoCloseable {
                             long t2 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
                             gpuVisibility.dispatchFinal(frame.gpuFrame(),passDepth,projection,frame.transform());
                             if (GPU_DIAGNOSTICS) recordRenderPhase(10, System.nanoTime() - t2);
-                            long t3 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
-                            boolean ssaoOk = captured&&ssao.dispatch(passDepth,projection,ssaoStrength/100.0f,timing,true);
-                            if (GPU_DIAGNOSTICS && captured) recordRenderPhase(11, System.nanoTime() - t3);
-                            if(ssaoOk) {
-                                ssaoPath="refined-composite";
+                            if (shouldSkipRefinedPostSsao(captured, ssao.reuse(passDepth, true))) {
+                                ssaoPath="refined-reused-composite";
                                 long t4 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
                                 compositeSsao(descriptor,frame);
                                 if (GPU_DIAGNOSTICS) recordRenderPhase(12, System.nanoTime() - t4);
                             } else {
-                                ssaoPath="dispatch-skipped";
+                                long t3 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
+                                boolean ssaoOk = captured&&ssao.dispatch(passDepth,projection,ssaoStrength/100.0f,timing,true);
+                                if (GPU_DIAGNOSTICS && captured) recordRenderPhase(11, System.nanoTime() - t3);
+                                if(ssaoOk) {
+                                    ssaoPath="refined-composite";
+                                    long t4 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
+                                    compositeSsao(descriptor,frame);
+                                    if (GPU_DIAGNOSTICS) recordRenderPhase(12, System.nanoTime() - t4);
+                                } else {
+                                    ssaoPath="dispatch-skipped";
+                                }
                             }
                         } else if(captured&&ssao.reuse(passDepth,true)) {
                             ssaoPath="reused-composite";
@@ -3923,10 +3955,19 @@ public final class LodRenderer implements AutoCloseable {
                         surface == SurfacePass.PRE_DEPTH
                                 ? INDEXED_SOLID_PRE_DEPTH
                                 : (ssaoActive ? INDEXED_SOLID_OPAQUE : INDEXED_SOLID_OPAQUE_NO_SSAO));
+                var mc = Minecraft.getInstance();
+                var blockAtlasView = mc.getAtlasManager().getAtlasOrThrow(AtlasIds.BLOCKS).getTextureView();
+                var blockSampler = terrainSampler();
+                var samplerCache = RenderSystem.getSamplerCache();
+                var bakedSampler = samplerCache.getClampToEdge(FilterMode.NEAREST, true);
+                var lightmapView = mc.gameRenderer.levelLightmap();
+                var lightmapSampler = samplerCache.getClampToEdge(FilterMode.LINEAR);
+                bindCommonSurfaceBuffers(pass, frame, gpuCommands, true);
                 if (timeSplit) timing.beginGraphics(pass, VulkanGpuTimings.Stage.OPAQUE_SOLID);
                 try {
                     pass.setPipeline(solidPipeline);
-                    bindCommonSurfaceState(pass, frame, surface, null, gpuCommands, ssaoActive, true);
+                    bindCommonSurfaceUniforms(pass, frame, surface, null, ssaoActive,
+                            blockAtlasView, blockSampler, bakedSampler, lightmapView, lightmapSampler);
                     for (int batchIndex = 0; batchIndex < frame.batches().size(); batchIndex++) {
                         Batch batch = frame.batches().get(batchIndex);
                         if ((batch.layerMask() & 1) == 0) continue;
@@ -3941,7 +3982,8 @@ public final class LodRenderer implements AutoCloseable {
                 if (timeSplit) timing.beginGraphics(pass, VulkanGpuTimings.Stage.OPAQUE_DISCARD);
                 try {
                     pass.setPipeline(pipeline);
-                    bindCommonSurfaceState(pass, frame, surface, null, gpuCommands, ssaoActive, true);
+                    bindCommonSurfaceUniforms(pass, frame, surface, null, ssaoActive,
+                            blockAtlasView, blockSampler, bakedSampler, lightmapView, lightmapSampler);
                     for (int batchIndex = 0; batchIndex < frame.batches().size(); batchIndex++) {
                         Batch batch = frame.batches().get(batchIndex);
                         if ((batch.layerMask() & 1) == 0) continue;
@@ -4073,7 +4115,21 @@ public final class LodRenderer implements AutoCloseable {
 
     private GpuBufferSlice bindCommonSurfaceState(RenderPass pass, PreparedFrame frame, SurfacePass surface,
             ShaderPackBridge.Program program, boolean gpuCommands, boolean ssaoActive, boolean indexedQuads) {
-        if (indexedQuads) gpuVisibility.bindQuadIndices(pass);
+        var mc = Minecraft.getInstance();
+        var atlas = mc.getAtlasManager().getAtlasOrThrow(AtlasIds.BLOCKS);
+        var samplerCache = RenderSystem.getSamplerCache();
+        bindCommonSurfaceUniforms(pass, frame, surface, program, ssaoActive,
+                atlas.getTextureView(), terrainSampler(),
+                samplerCache.getClampToEdge(FilterMode.NEAREST, true),
+                mc.gameRenderer.levelLightmap(),
+                samplerCache.getClampToEdge(FilterMode.LINEAR));
+        return bindCommonSurfaceBuffers(pass, frame, gpuCommands, indexedQuads);
+    }
+
+    private void bindCommonSurfaceUniforms(RenderPass pass, PreparedFrame frame, SurfacePass surface,
+            ShaderPackBridge.Program program, boolean ssaoActive,
+            GpuTextureView blockAtlasView, GpuSampler blockSampler, GpuSampler bakedSampler,
+            GpuTextureView lightmapView, GpuSampler lightmapSampler) {
         if (pagedGeometry != null) pagedGeometry.resetBindings();
         RenderSystem.bindDefaultUniforms(pass);
         pass.setUniform("DynamicTransforms", frame.transform());
@@ -4085,12 +4141,15 @@ public final class LodRenderer implements AutoCloseable {
         pass.setUniform("LodAo", ssaoActive ? ssao.data(true) : disabledAo);
         if (surface == SurfacePass.OPAQUE_HDR || surface == SurfacePass.PRE_DEPTH_HDR || surface == SurfacePass.TRANSLUCENT_HDR)
             pass.setUniform("DistantFrame", distantFrameUniform);
-        var mc = Minecraft.getInstance();
-        var atlas = mc.getAtlasManager().getAtlasOrThrow(AtlasIds.BLOCKS);
-        pass.setUniform("BlockAtlas", atlas.getTextureView(), terrainSampler());
-        pass.setUniform("ModelBakeAtlas", materials.bakedTexture(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST, true));
-        pass.setUniform("Lightmap", mc.gameRenderer.levelLightmap(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
+        pass.setUniform("BlockAtlas", blockAtlasView, blockSampler);
+        pass.setUniform("ModelBakeAtlas", materials.bakedTexture(), bakedSampler);
+        pass.setUniform("Lightmap", lightmapView, lightmapSampler);
         if (program != null) program.bind().accept(pass);
+    }
+
+    private GpuBufferSlice bindCommonSurfaceBuffers(RenderPass pass, PreparedFrame frame,
+            boolean gpuCommands, boolean indexedQuads) {
+        if (indexedQuads) gpuVisibility.bindQuadIndices(pass);
         // OIT passes already carry DepthBoundsSampler/Coeff bindings from
         // OitRenderPassProvider; retain those game-owned targets and passes.
         pass.setVertexBuffer(1, frame.stream().slice(frame.commandBytes(), frame.instanceBytes()));
@@ -4179,7 +4238,7 @@ public final class LodRenderer implements AutoCloseable {
             var target=alphaOrder;var layout=frame.layout();var nodes=frame.frameNodes();
             double x=frame.cameraX(),y=frame.cameraY(),z=frame.cameraZ();
             if(alphaSorter==null)alphaSorter=java.util.concurrent.Executors.newSingleThreadExecutor(task->{
-                var thread=new Thread(task,"FarField alpha order");thread.setDaemon(true);return thread;});
+                var thread=new Thread(task,"FarField alpha order");thread.setDaemon(true);thread.setPriority(Thread.NORM_PRIORITY-1);return thread;});
             alphaSortJob=java.util.concurrent.CompletableFuture.supplyAsync(()->sortAlpha(target,layout,nodes,x,y,z,capacity),alphaSorter);
         }
         if(!adopted&&indexedAlphaLayout==frame.layout()&&translucentPlan!=null){translucentPlanHits++;return translucentPlan;}
@@ -5503,18 +5562,25 @@ public final class LodRenderer implements AutoCloseable {
         if(!sameCam){
             float zoom=computeZoomFactor(camera);
             lastGpuViewZoom=zoom;
-            lastGpuViewValid=camera!=null&&camera.pos!=null&&camera.viewRotationMatrix!=null&&camera.projectionMatrix!=null;
-            if(lastGpuViewValid){
-                lastGpuViewX=camera.pos.x;lastGpuViewY=camera.pos.y;lastGpuViewZ=camera.pos.z;
-                lastGpuViewW=viewW;lastGpuViewH=viewH;lastGpuViewFovOpt=fovOpt;
-                lastGpuViewThresholdPx=thresholdPx;
-                lastGpuViewRot.set(camera.viewRotationMatrix);
-                lastGpuViewProj.set(camera.projectionMatrix);
-            }
             if(zoom>1.5f)lastZoomNanos=now;
-            var next=new dev.farfield.lod.selection.ScreenSpaceView(camera.pos.x,camera.pos.y,camera.pos.z,
-                    camera.viewRotationMatrix,camera.projectionMatrix,viewW,viewH,thresholdPx,zoom);
-            if(!next.similar(residencyView)){residencyView=next;residencyViewEpoch++;}
+            boolean throttleMotionView = motionActive() && residencyView != null
+                    && viewW == lastGpuViewW && viewH == lastGpuViewH && fovOpt == lastGpuViewFovOpt
+                    && Float.compare(thresholdPx, lastGpuViewThresholdPx) == 0
+                    && lastResidencyViewUpdateNanos != 0L && (now - lastResidencyViewUpdateNanos) < 40_000_000L;
+            if(!throttleMotionView){
+                lastGpuViewValid=camera!=null&&camera.pos!=null&&camera.viewRotationMatrix!=null&&camera.projectionMatrix!=null;
+                if(lastGpuViewValid){
+                    lastGpuViewX=camera.pos.x;lastGpuViewY=camera.pos.y;lastGpuViewZ=camera.pos.z;
+                    lastGpuViewW=viewW;lastGpuViewH=viewH;lastGpuViewFovOpt=fovOpt;
+                    lastGpuViewThresholdPx=thresholdPx;
+                    lastGpuViewRot.set(camera.viewRotationMatrix);
+                    lastGpuViewProj.set(camera.projectionMatrix);
+                }
+                lastResidencyViewUpdateNanos=now;
+                var next=new dev.farfield.lod.selection.ScreenSpaceView(camera.pos.x,camera.pos.y,camera.pos.z,
+                        camera.viewRotationMatrix,camera.projectionMatrix,viewW,viewH,thresholdPx,zoom);
+                if(!next.similar(residencyView)){residencyView=next;residencyViewEpoch++;}
+            }
         }else if(lastGpuViewZoom>1.5f){
             lastZoomNanos=now;
         }
@@ -6111,7 +6177,7 @@ public final class LodRenderer implements AutoCloseable {
         stableFrameNodes=SceneList.empty();stableInstances=SceneList.empty();readinessIndex.clear();
         liveFrameNodes=new FrameNode[0];liveFrameNodeCount=0;liveInstances=new LayoutPart[0];liveInstanceCount=0;
         liveOrder=new LodNodeKey[0];liveOrderCount=0;liveResidentOrder=new ResidentMesh[0];liveResidentOrderCount=0;
-        lastGpuViewValid=false;lastGpuViewZoom=1.0f;
+        lastGpuViewValid=false;lastGpuViewZoom=1.0f;lastResidencyViewUpdateNanos=0L;
         clearFreeMaskRanges();nodeMaskCapacity.clear();nearMaskNodes.clear();nearMaskNodes.trim(1024);nextNearMaskNodes.clear();nextNearMaskNodes.trim(1024);maskSpan=READINESS_HEADER_TEXELS;
         readinessPatchLog.clear();readinessColumnPatches=readinessColumnSkips=texelPatchesApplied=underlayTexelPatches=0;
         allReadinessDirty=true;

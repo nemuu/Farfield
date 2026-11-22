@@ -134,7 +134,8 @@ public final class VulkanSubmission implements AutoCloseable {
         if(Math.max(slot.sortCapacity,capacity(count))*80L+4+slot.shadowCapacity*80L+slot.batchCapacity*4L>SLOT_BUDGET){budgetFallbacks++;return false;}
         slot.ensureSort(count);
         if(slot.centerVersion!=centers){upload(slot.centers,centers);slot.centerVersion=centers;}
-        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
         try(var stack=MemoryStack.stackPush()) {
             begin(command,stack);
             vkCmdFillBuffer(command,slot.sortCount.vkBuffer(),0,4,0);transferReady(command,stack);
@@ -166,9 +167,10 @@ public final class VulkanSubmission implements AutoCloseable {
                 barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT,stack);
                 slot.checkCenters=centers;slot.checkCount=count;slot.checkView=new Matrix4f(view);slot.checkX=x;slot.checkY=y;slot.checkZ=z;
             }
-            check(vkEndCommandBuffer(command),"finish transparent sort");
+            if(shared==null)check(vkEndCommandBuffer(command),"finish transparent sort");
         }
-        encoder.execute(command);slot.used=true;sorts++;return true;
+        if(shared==null)encoder.execute(command);
+        slot.used=true;sorts++;return true;
     }
     /** {@code exclusion}: casters whose horizontal extent lies within this radius of the camera are skipped (0 = none). */
     boolean shadow(Slot slot,NativeBuffer candidates,long candidateVersion,SceneList<Caster> casters,int count,int batches,AABB bounds,
@@ -194,7 +196,8 @@ public final class VulkanSubmission implements AutoCloseable {
             }
             slot.casterVersion=casters;
         }
-        VkCommandBuffer command=encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
         try(var stack=MemoryStack.stackPush()) {
             begin(command,stack);
             vkCmdFillBuffer(command,slot.shadowCounts.vkBuffer(),0,batches*4L,0);
@@ -208,9 +211,10 @@ public final class VulkanSubmission implements AutoCloseable {
             vkCmdPushConstants(command,shadow.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,push);
             dispatch(command,(count+63)/64);drawReady(command,stack);
             if(timing!=null)timing.endCompute(command,VulkanGpuTimings.Stage.SHADOW_COMMANDS);
-            check(vkEndCommandBuffer(command),"finish shadow commands");
+            if(shared==null)check(vkEndCommandBuffer(command),"finish shadow commands");
         }
-        encoder.execute(command);slot.used=true;slot.shadowBounds=bounds;slot.shadowCandidateVersion=candidateVersion;
+        if(shared==null)encoder.execute(command);
+        slot.used=true;slot.shadowBounds=bounds;slot.shadowCandidateVersion=candidateVersion;
         slot.shadowExclusion=exclusion;slot.shadowCameraX=cameraX;slot.shadowCameraZ=cameraZ;shadowDispatches++;return true;
     }
     private NativeBuffer readback(NativeBuffer previous,long bytes) {

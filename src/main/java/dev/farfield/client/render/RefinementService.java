@@ -9,7 +9,7 @@ import java.util.concurrent.*;
 final class RefinementService implements AutoCloseable {
     record Result(long revision, long budget, RefinementPlanner.Plan plan, GeometryCachePlan.Retention residency, List<LodNodeKey> uploadOrder, List<LodNodeKey> retirementOrder, Set<LodNodeKey> ready,
                   ScreenSpaceView view, long nanos) {}
-    private final ExecutorService worker=Executors.newSingleThreadExecutor(task->{var t=new Thread(task,"FarField refinement planning");t.setDaemon(true);return t;});
+    private final ExecutorService worker=Executors.newSingleThreadExecutor(task->{var t=new Thread(task,"FarField refinement planning");t.setDaemon(true);t.setPriority(Thread.NORM_PRIORITY-1);return t;});
     private final RefinementPlanner planner=new RefinementPlanner(GpuHierarchy.ROOT_LEVEL);
     private Map<LodNodeKey,Long> changes=new HashMap<>();
     private Map<LodNodeKey,Integer> errorChanges=new HashMap<>();

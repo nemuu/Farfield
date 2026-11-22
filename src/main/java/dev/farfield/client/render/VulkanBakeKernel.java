@@ -172,7 +172,8 @@ public final class VulkanBakeKernel implements AutoCloseable {
             var data=mapped.data().order(ByteOrder.nativeOrder()).asLongBuffer();
             for(var item:batch)data.put(window(item),0,WINDOW);
         }
-        var command=encoder.allocateAndBeginTransientCommandBuffer();
+        VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+        var command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
         try(MemoryStack stack=MemoryStack.stackPush()){
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
             var writes=VkWriteDescriptorSet.calloc(3,stack);
@@ -185,7 +186,9 @@ public final class VulkanBakeKernel implements AutoCloseable {
             vkCmdDispatch(command,batch.size()*CELLS/256,1,1);
             VulkanVisibility.barrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT,stack);
         }
-        VulkanVisibility.check(vkEndCommandBuffer(command),"finish bake kernel");encoder.execute(command);
+        if(shared==null){
+            VulkanVisibility.check(vkEndCommandBuffer(command),"finish bake kernel");encoder.execute(command);
+        }
         slot.fence=RenderSystem.getDevice().createCommandEncoder().createFence();slot.batch=batch;slot.frames=0;
         DISPATCHES.increment();RECORD_NANOS.add(System.nanoTime()-started);
     }

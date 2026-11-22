@@ -108,9 +108,10 @@ public final class TerrainWorkExecutor {
         }
     }
     private static void updateActiveLimitLocked(){
+        int floor=(sodiumBusyThreads>0&&externalReserve>=5)?1:2;
         int memoryCap=memoryPressured?Math.max(2,WORKERS/2):WORKERS;
-        int cpuBudget=Math.max(2,Runtime.getRuntime().availableProcessors()-2-sodiumBusyThreads-externalReserve);
-        int target=Math.clamp(Math.min(memoryCap,cpuBudget),2,WORKERS);
+        int cpuBudget=Math.max(floor,Runtime.getRuntime().availableProcessors()-2-sodiumBusyThreads-externalReserve);
+        int target=Math.clamp(Math.min(memoryCap,cpuBudget),floor,WORKERS);
         if(target!=currentActiveLimit){
             currentActiveLimit=target;
             POOL.setActiveLimit(target);

@@ -59,8 +59,8 @@ public final class VulkanIdMesher implements AutoCloseable {
     static final int SLOTS = 4;
     static final long COALESCE_NANOS = 1_500_000L;
     static final long LIVE_COALESCE_NANOS = Math.max(COALESCE_NANOS, Long.getLong("farfield.idMeshLiveCoalesceMs", 12L) * 1_000_000L);
-    static final long MOTION_POLL_INTERVAL_NANOS = Math.max(LIVE_POLL_INTERVAL_NANOS, Long.getLong("farfield.idMeshMotionPollMs", 50L) * 1_000_000L);
-    static final long MOTION_SUBMIT_INTERVAL_NANOS = Math.max(LIVE_COALESCE_NANOS, Long.getLong("farfield.idMeshMotionSubmitMs", 32L) * 1_000_000L);
+    static final long MOTION_POLL_INTERVAL_NANOS = Math.max(LIVE_POLL_INTERVAL_NANOS, Long.getLong("farfield.idMeshMotionPollMs", 64L) * 1_000_000L);
+    static final long MOTION_SUBMIT_INTERVAL_NANOS = Math.max(LIVE_COALESCE_NANOS, Long.getLong("farfield.idMeshMotionSubmitMs", 48L) * 1_000_000L);
     public static final int WINDOW34_INTS = 39_304;
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
@@ -218,16 +218,30 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     private static final class SharedFence {
         private final GpuFence fence;
+        private final long submitIndex;
         private int refs;
         private boolean signaled;
 
-        SharedFence(GpuFence fence, int refs) {
+        SharedFence(GpuFence fence, long submitIndex, int refs) {
             this.fence = fence;
+            this.submitIndex = submitIndex;
             this.refs = refs;
         }
 
         boolean isReady() {
             if (!signaled && fence.awaitCompletion(0)) {
+                signaled = true;
+            }
+            return signaled;
+        }
+
+        boolean isReady(VulkanCommandEncoder encoder, boolean allowSyscall) {
+            if (signaled) return true;
+            if (VulkanVisibility.shouldSkipFencePoll(allowSyscall, submitIndex,
+                    VulkanCommandEncoderAccess.completedSubmitIndex(encoder))) {
+                return false;
+            }
+            if (fence.awaitCompletion(0)) {
                 signaled = true;
             }
             return signaled;
@@ -708,6 +722,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         this.packExecutor = SYNC_PACK ? null : Executors.newSingleThreadExecutor(task -> {
             var thread = new Thread(task, "FarField GPU mesh packer");
             thread.setDaemon(true);
+            thread.setPriority(Thread.NORM_PRIORITY - 1);
             return thread;
         });
         asyncQueueActive = asyncQueue;
@@ -776,8 +791,10 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     void pollFinished(LodRenderer renderer, boolean liveCoalesce, boolean motionActive) {
         if (closed) return;
-        releaseFinishedCopying(slots);
-        releaseFinishedCopying(coarseSlots);
+        releaseFinishedCopying(slots, false);
+        if (findFreeSlot(slots) == null) releaseFinishedCopying(slots, true);
+        releaseFinishedCopying(coarseSlots, false);
+        if (findFreeSlot(coarseSlots) == null) releaseFinishedCopying(coarseSlots, true);
         boolean ringFull = findFreeSlot(slots) == null || findFreeSlot(coarseSlots) == null;
         boolean pacedMotion = liveCoalesce && motionActive && !DISABLE_MOTION_COALESCE;
         boolean effectiveRingFull = !pacedMotion && ringFull;
@@ -788,15 +805,22 @@ public final class VulkanIdMesher implements AutoCloseable {
             return;
         }
         final VkCommandBuffer[] copyCmd = {null};
+        final boolean[] sharedCopyCmd = {false};
         Supplier<VkCommandBuffer> copyCmdSupplier = () -> {
             if (copyCmd[0] == null) {
-                copyCmd[0] = encoder.allocateAndBeginTransientCommandBuffer();
+                VkCommandBuffer shared = VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+                if (shared != null) {
+                    copyCmd[0] = shared;
+                    sharedCopyCmd[0] = true;
+                } else {
+                    copyCmd[0] = encoder.allocateAndBeginTransientCommandBuffer();
+                }
             }
             return copyCmd[0];
         };
         try {
-            boolean drained = pollSlotRing(renderer, slots, false, copyCmdSupplier);
-            drained |= pollSlotRing(renderer, coarseSlots, true, copyCmdSupplier);
+            boolean drained = pollSlotRing(renderer, slots, false, copyCmdSupplier, pacedMotion);
+            drained |= pollSlotRing(renderer, coarseSlots, true, copyCmdSupplier, pacedMotion);
             if (drained) lastLivePollDrainNanos = now;
             if (copyCmd[0] != null) {
                 try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -808,11 +832,13 @@ public final class VulkanIdMesher implements AutoCloseable {
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                             stack);
                 }
-                VulkanVisibility.check(vkEndCommandBuffer(copyCmd[0]), "finish id_mesh geometry copy");
-                encoder.execute(copyCmd[0]);
+                if (!sharedCopyCmd[0]) {
+                    VulkanVisibility.check(vkEndCommandBuffer(copyCmd[0]), "finish id_mesh geometry copy");
+                    encoder.execute(copyCmd[0]);
+                }
             }
         } catch (RuntimeException | Error error) {
-            if (copyCmd[0] != null) {
+            if (copyCmd[0] != null && !sharedCopyCmd[0]) {
                 vkEndCommandBuffer(copyCmd[0]);
             }
             failure = error.toString();
@@ -822,9 +848,9 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
-    private static void releaseFinishedCopying(Slot[] ring) {
+    private void releaseFinishedCopying(Slot[] ring, boolean allowSyscall) {
         for (var slot : ring) {
-            if (slot.state == SlotState.COPYING && slot.fence != null && slot.fence.isReady()) {
+            if (slot.state == SlotState.COPYING && slot.fence != null && slot.fence.isReady(encoder, allowSyscall)) {
                 slot.fence.release();
                 slot.fence = null;
                 slot.state = SlotState.FREE;
@@ -832,7 +858,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
-    private boolean pollSlotRing(LodRenderer renderer, Slot[] ring, boolean coarse, Supplier<VkCommandBuffer> copyCmdSupplier) {
+    private boolean pollSlotRing(LodRenderer renderer, Slot[] ring, boolean coarse, Supplier<VkCommandBuffer> copyCmdSupplier, boolean singleSlot) {
         boolean drainedAny = false;
         int outWords = coarse ? COARSE_OUT_WORDS : JOB_OUT_WORDS;
         int headerInts = coarse ? COARSE_HEADER_INTS : HEADER_INTS;
@@ -965,6 +991,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             } else {
                 slot.state = SlotState.FREE;
             }
+            if (singleSlot) break;
         }
         return drainedAny;
     }
@@ -1135,7 +1162,8 @@ public final class VulkanIdMesher implements AutoCloseable {
         for (var slot : slots) if (needsFrameFence(slot)) needFence++;
         for (var slot : coarseSlots) if (needsFrameFence(slot)) needFence++;
         if (needFence == 0) return;
-        var shared = new SharedFence(RenderSystem.getDevice().createCommandEncoder().createFence(), needFence);
+        long submitIndex = VulkanCommandEncoderAccess.currentSubmitIndex(encoder);
+        var shared = new SharedFence(RenderSystem.getDevice().createCommandEncoder().createFence(), submitIndex, needFence);
         for (var slot : slots) if (needsFrameFence(slot)) slot.fence = shared;
         for (var slot : coarseSlots) if (needsFrameFence(slot)) slot.fence = shared;
     }
@@ -1300,6 +1328,7 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     private void recordAndSubmitCompute(Slot slot, List<? extends BaseWork> batch, long inputBytes, VulkanVisibility.ComputePipeline targetPipeline) {
         VkCommandBuffer command;
+        VkCommandBuffer sharedGraphicsCmd = null;
         if (asyncQueue) {
             VulkanVisibility.check(vkResetFences(device.vkDevice(), slot.computeFence), "reset id_mesh fence");
             command = slot.computeCmd;
@@ -1311,7 +1340,8 @@ public final class VulkanIdMesher implements AutoCloseable {
                 VulkanVisibility.check(vkBeginCommandBuffer(command, beginInfo), "begin id_mesh compute");
             }
         } else {
-            command = encoder.allocateAndBeginTransientCommandBuffer();
+            sharedGraphicsCmd = VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
+            command = sharedGraphicsCmd != null ? sharedGraphicsCmd : encoder.allocateAndBeginTransientCommandBuffer();
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VulkanVisibility.barrier(
@@ -1382,7 +1412,9 @@ public final class VulkanIdMesher implements AutoCloseable {
                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
                     stack);
         }
-        VulkanVisibility.check(vkEndCommandBuffer(command), "finish id_mesh dispatch");
+        if (sharedGraphicsCmd == null) {
+            VulkanVisibility.check(vkEndCommandBuffer(command), "finish id_mesh dispatch");
+        }
         if (asyncQueue) {
             try (MemoryStack submitStack = MemoryStack.stackPush()) {
                 var submit = VkSubmitInfo.calloc(submitStack)
@@ -1390,7 +1422,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                         .pCommandBuffers(submitStack.pointers(command));
                 VulkanVisibility.check(vkQueueSubmit(computeQueue.vkQueue(), submit, slot.computeFence), "submit id_mesh compute");
             }
-        } else {
+        } else if (sharedGraphicsCmd == null) {
             encoder.execute(command);
         }
         slot.batch = batch;
@@ -1521,7 +1553,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
 
         if (idTableBuf == null || totalStates > idTableCap) {
-            int nextCap = Math.max(1024, Math.max(idTableCap, Integer.highestOneBit(Math.max(1, totalStates - 1)) << 1));
+            int nextCap = Math.max(2048, Math.max(idTableCap, Integer.highestOneBit(Math.max(1, totalStates - 1)) << 1));
             if (idTableBuf != null) {
                 waitComputeIdle();
                 idTableBuf.close();

@@ -130,7 +130,7 @@ public final class SceneInputService implements AutoCloseable {
         }
     }
     private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
-        Thread thread = new Thread(task,"FarField scene publication"); thread.setDaemon(true); return thread;
+        Thread thread = new Thread(task,"FarField scene publication"); thread.setDaemon(true); thread.setPriority(Thread.NORM_PRIORITY - 1); return thread;
     });
     private volatile State published = State.empty(0);
     private final IncrementalCoverage coverage = new IncrementalCoverage();

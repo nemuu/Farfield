@@ -24,24 +24,42 @@ public final class ResourceCacheIdentity {
     private static final String[] RESOURCE_DIRECTORIES = {
             "models", "blockstates", "textures", "atlases", "fluids", "fluidstates", "colormaps", "tint_sources"
     };
+    private record SignatureCache(String base, int blend, boolean el, boolean pa, boolean ao, String suffix, String result) {}
     private static volatile String current = "unloaded-" + UUID.randomUUID();
+    private static volatile SignatureCache cachedSignature;
     private static volatile long reloads;
     private ResourceCacheIdentity() {}
 
     public static String current() {
-        var options=Minecraft.getInstance().options;
-        int blend=options==null?0:Math.clamp(options.biomeBlendRadius().get(),0,7);
-        var lighting=net.neoforged.neoforge.client.config.NeoForgeClientConfig.INSTANCE;
-        return current+"-blend"+blend+"-el"+(lighting.enhancedLighting.getAsBoolean()?1:0)
-                +"-pa"+(lighting.handleAmbientOcclusionPerPart.getAsBoolean()?1:0)
-                +"-ao"+(options!=null && options.ambientOcclusion().get()?1:0)
-                +"-baker"+dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA+ModelBakeMode.cacheSuffix()
+        var options = Minecraft.getInstance().options;
+        int blend = options == null ? 0 : Math.clamp(options.biomeBlendRadius().get(), 0, 7);
+        var lighting = net.neoforged.neoforge.client.config.NeoForgeClientConfig.INSTANCE;
+        return resolveSignature(current, blend,
+                lighting.enhancedLighting.getAsBoolean(),
+                lighting.handleAmbientOcclusionPerPart.getAsBoolean(),
+                options != null && options.ambientOcclusion().get(),
+                ModelBakeMode.cacheSuffix());
+    }
+
+    static String resolveSignature(String base, int blend, boolean el, boolean pa, boolean ao, String suffix) {
+        var cached = cachedSignature;
+        if (cached != null && java.util.Objects.equals(cached.base(), base) && cached.blend() == blend
+                && cached.el() == el && cached.pa() == pa && cached.ao() == ao
+                && java.util.Objects.equals(cached.suffix(), suffix)) {
+            return cached.result();
+        }
+        String formatted = base + "-blend" + blend + "-el" + (el ? 1 : 0)
+                + "-pa" + (pa ? 1 : 0)
+                + "-ao" + (ao ? 1 : 0)
+                + "-baker" + dev.farfield.lod.hierarchy.RocksDerivedStorage.BAKER_SCHEMA + suffix
                 // Fast appearance changes colours: its tiles never mix with exact ones.
-                +(dev.farfield.lod.facts.FastAppearance.ENABLED?"-fa":"")
+                + (dev.farfield.lod.facts.FastAppearance.ENABLED ? "-fa" : "")
                 // ID-source facts carry no payloads: their derived records never mix with the facts mode's.
-                +(dev.farfield.lod.ids.IdSource.ENABLED?"-ids":"")
+                + (dev.farfield.lod.ids.IdSource.ENABLED ? "-ids" : "")
                 // Direct-L0 omits RocksDerivedStorage L0 entries; keep its GeometryPageStore stamps isolated.
-                +(dev.farfield.lod.ids.IdSource.DIRECT_L0?"-dl0":"");
+                + (dev.farfield.lod.ids.IdSource.DIRECT_L0 ? "-dl0" : "");
+        cachedSignature = new SignatureCache(base, blend, el, pa, ao, suffix, formatted);
+        return formatted;
     }
     public static long reloads() { return reloads; }
 
