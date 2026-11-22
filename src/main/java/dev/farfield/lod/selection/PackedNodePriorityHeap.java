@@ -25,6 +25,7 @@ public final class PackedNodePriorityHeap {
     private int size, allocatedIds, freeHead = -1;
     private StreamingWindow scoreWindow;
     private double bx, by, bz;
+    private boolean dirty;
 
     public PackedNodePriorityHeap(StreamingWindow window, int expected) {
         this.scoreWindow = Objects.requireNonNull(window);
@@ -50,6 +51,14 @@ public final class PackedNodePriorityHeap {
         return packed == LodNodeKey.UNPACKED ? overflowMembers.containsKey(key) : members.containsKey(packed);
     }
 
+    public void markDirty() {
+        dirty = true;
+    }
+
+    public boolean isDirty() {
+        return dirty;
+    }
+
     public void clear() {
         members.clear();
         overflowMembers.clear();
@@ -63,10 +72,12 @@ public final class PackedNodePriorityHeap {
         costs = new double[0];
         size = allocatedIds = 0;
         freeHead = -1;
+        dirty = false;
     }
 
     public LodNodeKey last() {
         if (size == 0) throw new NoSuchElementException();
+        if (dirty) reorderRanked(scoreWindow);
         return keyOfSlot(heap[0]);
     }
 
@@ -94,6 +105,11 @@ public final class PackedNodePriorityHeap {
         } else {
             tokens[id] = packed;
             members.put(packed, id);
+        }
+        if (dirty) {
+            heap[size] = id;
+            positions[id] = size++;
+            return true;
         }
         rank(id);
         heap[size] = id;
@@ -127,8 +143,10 @@ public final class PackedNodePriorityHeap {
         if (index < size) {
             heap[index] = replacement;
             positions[replacement] = index;
-            if (index > 0 && compare(replacement, heap[(index - 1) >>> 1]) > 0) up(index);
-            else down(index);
+            if (!dirty) {
+                if (index > 0 && compare(replacement, heap[(index - 1) >>> 1]) > 0) up(index);
+                else down(index);
+            }
         }
         tokens[id] = EMPTY_SLOT;
         positions[id] = freeHead;
@@ -146,6 +164,7 @@ public final class PackedNodePriorityHeap {
             if (tokens[id] != EMPTY_SLOT) rank(id);
         });
         for (int i = (size >>> 1) - 1; i >= 0; i--) down(i);
+        dirty = false;
     }
 
     /** Scans slot array sequentially without allocating/dereferencing an {@code Object[]}. */

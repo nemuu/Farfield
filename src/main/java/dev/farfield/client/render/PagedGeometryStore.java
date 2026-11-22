@@ -8,10 +8,13 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VkBufferCopy;
 
 /** Four bound slabs per bank, immutable per-frame page tables and fence-delayed range recycling. */
 final class PagedGeometryStore implements AutoCloseable {
@@ -92,6 +95,10 @@ final class PagedGeometryStore implements AutoCloseable {
     private long liveBytes,pendingBytes,movedBytes,uploadedBytes,uploadCalls,binds,stagingPeakBytes,mappingWrittenBytes;
     private RenderPass boundPass;
     private GpuBuffer boundToken;
+    private boolean batching;
+    private long[] queuedDstBuffers=new long[128],queuedSrcOffsets=new long[128],queuedDstOffsets=new long[128],queuedSizes=new long[128];
+    private int queuedCopyCount;
+    private long[] uniqueDstScratch=new long[16];
 
     PagedGeometryStore(long budget,int maximumSlabBytes){
         capacity=GeometryCapacity.create(budget,maximumSlabBytes);
@@ -111,9 +118,20 @@ final class PagedGeometryStore implements AutoCloseable {
         return repack;
     }
     boolean migrationRequired(Allocation allocation){return allocation.bank.draining;}
+    void beginBatch(){if(!batching){poll();batching=true;}}
+    void endBatch(){batching=false;}
     Allocation allocate(int bytes){return allocate(bytes,0);}
     Allocation allocate(int bytes,int layerMask){
+        if(!batching){
+            poll();
+            return allocateInternal(bytes,layerMask);
+        }
+        Allocation alloc=allocateInternal(bytes,layerMask);
+        if(alloc!=null)return alloc;
         poll();
+        return allocateInternal(bytes,layerMask);
+    }
+    private Allocation allocateInternal(int bytes,int layerMask){
         int affinity=!LAYER_BANKS||layerMask==0?0:layerMask==2?2:1;
         long current=0;for(Bank bank:banks)if(!bank.draining)current+=bank.table.usedBytes();
         if(current+bytes>capacity.dataBytes())return null;
@@ -139,6 +157,76 @@ final class PagedGeometryStore implements AutoCloseable {
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(allocation.bank.buffer(slab).slice(at,n),data.slice(source,n));
             offset+=n;source+=n;left-=n;uploadedBytes+=n;uploadCalls++;
         }
+    }
+    boolean hasQueuedCopies(){return queuedCopyCount>0;}
+    void discardQueuedCopies(){queuedCopyCount=0;}
+    void queueCopyFromBuffer(VulkanVisibility.NativeBuffer src,long srcOffset,Allocation dst){
+        int left=dst.range.bytes(),offset=dst.range.offset(),slabBytes=dst.bank.slabBytes;
+        if(srcOffset<0||srcOffset+left>src.size())throw new IllegalArgumentException("GPU geometry copy out of bounds");
+        long copied=0;
+        while(left>0){
+            int page=offset/GeometryPageTable.PAGE_BYTES,inPage=offset%GeometryPageTable.PAGE_BYTES;
+            int n=Math.min(left,GeometryPageTable.PAGE_BYTES-inPage),physical=dst.bank.table.pages().get(page).physical();
+            int slab=physical/(slabBytes/GeometryPageTable.PAGE_BYTES),at=(physical%(slabBytes/GeometryPageTable.PAGE_BYTES))*GeometryPageTable.PAGE_BYTES+inPage;
+            long dstVk=((com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer)dst.bank.buffer(slab)).vkBuffer();
+            if(queuedCopyCount==queuedDstBuffers.length){
+                int nextCap=queuedDstBuffers.length*2;
+                queuedDstBuffers=Arrays.copyOf(queuedDstBuffers,nextCap);
+                queuedSrcOffsets=Arrays.copyOf(queuedSrcOffsets,nextCap);
+                queuedDstOffsets=Arrays.copyOf(queuedDstOffsets,nextCap);
+                queuedSizes=Arrays.copyOf(queuedSizes,nextCap);
+            }
+            queuedDstBuffers[queuedCopyCount]=dstVk;
+            queuedSrcOffsets[queuedCopyCount]=srcOffset+copied;
+            queuedDstOffsets[queuedCopyCount]=at;
+            queuedSizes[queuedCopyCount]=n;
+            queuedCopyCount++;
+            offset+=n;copied+=n;left-=n;uploadedBytes+=n;uploadCalls++;
+        }
+    }
+    void flushCopies(org.lwjgl.vulkan.VkCommandBuffer cmd,VulkanVisibility.NativeBuffer src,org.lwjgl.system.MemoryStack stack){
+        if(queuedCopyCount==0)return;
+        try{
+            long srcVk=src.vkBuffer();
+            int uniqueCount=0;
+            for(int i=0;i<queuedCopyCount;i++){
+                long dstVk=queuedDstBuffers[i];
+                boolean seen=false;
+                for(int u=0;u<uniqueCount;u++){if(uniqueDstScratch[u]==dstVk){seen=true;break;}}
+                if(!seen){
+                    if(uniqueCount==uniqueDstScratch.length)uniqueDstScratch=Arrays.copyOf(uniqueDstScratch,uniqueDstScratch.length*2);
+                    uniqueDstScratch[uniqueCount++]=dstVk;
+                }
+            }
+            for(int u=0;u<uniqueCount;u++){
+                long dstVk=uniqueDstScratch[u];
+                int m=0;
+                for(int i=0;i<queuedCopyCount;i++)if(queuedDstBuffers[i]==dstVk)m++;
+                if(m<=128){
+                    try(var s=stack.push()){
+                        emitCopyRegions(cmd,srcVk,dstVk,VkBufferCopy.malloc(m,s));
+                    }
+                }else{
+                    var regions=VkBufferCopy.malloc(m);
+                    try{
+                        emitCopyRegions(cmd,srcVk,dstVk,regions);
+                    }finally{
+                        regions.free();
+                    }
+                }
+            }
+        }finally{
+            queuedCopyCount=0;
+        }
+    }
+    private void emitCopyRegions(org.lwjgl.vulkan.VkCommandBuffer cmd,long srcVk,long dstVk,VkBufferCopy.Buffer regions){
+        int idx=0;
+        for(int i=0;i<queuedCopyCount;i++){
+            if(queuedDstBuffers[i]==dstVk){
+                regions.get(idx++).srcOffset(queuedSrcOffsets[i]).dstOffset(queuedDstOffsets[i]).size(queuedSizes[i]);
+            }
+        }
+        VK12.vkCmdCopyBuffer(cmd,srcVk,dstVk,regions);
     }
     void copyFromBuffer(org.lwjgl.vulkan.VkCommandBuffer cmd,
                         VulkanVisibility.NativeBuffer src,long srcOffset,Allocation dst,
@@ -258,6 +346,7 @@ final class PagedGeometryStore implements AutoCloseable {
     int bankCount(){return banks.size();}
     long transitionBytes(){long bytes=0;for(Bank bank:banks)if(bank.draining)for(var slab:bank.slabs)if(slab!=null)bytes+=slab.size();return bytes;}
     @Override public void close(){
+        queuedCopyCount=0;batching=false;
         for(var item:retired)item.fence.close();retired.clear();pending.clear();pendingMoves.clear();
         for(Bank bank:banks){for(var slab:bank.slabs)if(slab!=null)slab.close();if(bank.mappings!=null)bank.mappings.close();}
         banks.clear();tokens.clear();reservedBankBytes=0;

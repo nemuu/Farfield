@@ -281,6 +281,10 @@ public final class LodRenderer implements AutoCloseable {
     private final SceneNodeIndex<ResidentMesh> residentIndex = new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
     private SceneSet<LodNodeKey> residentKeys = SceneSet.empty();
     private SceneSet<LodNodeKey> uploadReadyKeys = SceneSet.empty();
+    private int gpuInstallBatchDepth;
+    private SceneSet.Editor<LodNodeKey> activeResidentKeysEd;
+    private SceneSet.Editor<LodNodeKey> activeUnderlayKeysEd;
+    private SceneSet.Editor<LodNodeKey> activeUploadReadyKeysEd;
     private final SceneInputService sceneInputs = new SceneInputService();
     public static boolean ownerOnlyL0() { return GpuHierarchy.OWNER_ONLY_L0; }
 
@@ -924,7 +928,7 @@ public final class LodRenderer implements AutoCloseable {
         var gpu=residents.get(tile.key());return gpu!=null&&gpu.sameSource(tile.mesh());
     }
     /** A current GPU descriptor can satisfy demand after CPU metadata eviction. */
-    public boolean geometryUploaded(LodNodeKey key){return uploadReadyKeys.contains(key);}
+    public boolean geometryUploaded(LodNodeKey key){return activeUploadReadyKeysEd != null ? activeUploadReadyKeysEd.contains(key) : uploadReadyKeys.contains(key);}
     public void setCpuGeometrySinks(java.util.function.Consumer<RenderTile> uploaded,java.util.function.Consumer<RenderTile> missing,
                                     java.util.function.Consumer<LodNodeKey> evicted){
         uploadedGeometrySink=java.util.Objects.requireNonNull(uploaded);missingCpuGeometrySink=java.util.Objects.requireNonNull(missing);
@@ -1431,6 +1435,45 @@ public final class LodRenderer implements AutoCloseable {
         };
     }
 
+    void beginGpuInstallBatch() {
+        if (gpuInstallBatchDepth++ == 0) {
+            if (pagedGeometry != null) pagedGeometry.beginBatch();
+            activeResidentKeysEd = residentKeys.edit();
+            activeUnderlayKeysEd = gpuUnderlayKeys.edit();
+            activeUploadReadyKeysEd = uploadReadyKeys.edit();
+        }
+    }
+
+    void endGpuInstallBatch() {
+        if (gpuInstallBatchDepth <= 0) return;
+        if (--gpuInstallBatchDepth == 0) {
+            var resEd = activeResidentKeysEd;
+            var undEd = activeUnderlayKeysEd;
+            var upEd = activeUploadReadyKeysEd;
+            activeResidentKeysEd = null;
+            activeUnderlayKeysEd = null;
+            activeUploadReadyKeysEd = null;
+            try {
+                if (resEd != null) residentKeys = resEd.finish();
+                if (undEd != null) gpuUnderlayKeys = undEd.finish();
+                if (upEd != null) uploadReadyKeys = upEd.finish();
+            } finally {
+                if (pagedGeometry != null) pagedGeometry.endBatch();
+            }
+        }
+    }
+
+    void flushPagedCopies(java.util.function.Supplier<org.lwjgl.vulkan.VkCommandBuffer> copyCmdSupplier,
+                          VulkanVisibility.NativeBuffer srcBuf, MemoryStack stack) {
+        if (pagedGeometry != null && pagedGeometry.hasQueuedCopies()) {
+            pagedGeometry.flushCopies(copyCmdSupplier.get(), srcBuf, stack);
+        }
+    }
+
+    void discardPagedCopies() {
+        if (pagedGeometry != null) pagedGeometry.discardQueuedCopies();
+    }
+
     RenderTile installGpuResident(
             java.util.function.Supplier<org.lwjgl.vulkan.VkCommandBuffer> copyCmdSupplier,
             VulkanVisibility.NativeBuffer srcBuf,
@@ -1443,6 +1486,7 @@ public final class LodRenderer implements AutoCloseable {
         if (closed || !PAGED) return null;
         if (pagedGeometry == null) {
             pagedGeometry = new PagedGeometryStore(maxArenaBytes, VulkanGeometryLimits.pageBytes(GeometryMode.COMPACT));
+            if (gpuInstallBatchDepth > 0) pagedGeometry.beginBatch();
         }
         LodNodeKey owner = work.owner();
         int opaqueCount = hdr.opaqueCount, rectCount = hdr.rectCount;
@@ -1547,15 +1591,22 @@ public final class LodRenderer implements AutoCloseable {
                 gpuInstallSrcOffsets[partCount++] = jobByteOffset + r2WordOffset * 4L;
             }
 
-            var cmd = copyCmdSupplier.get();
-            int stackPtr = stack.getPointer();
-            try {
+            if (gpuInstallBatchDepth > 0) {
                 for (int i = 0; i < partCount; i++) {
-                    pagedGeometry.copyFromBuffer(cmd, srcBuf, gpuInstallSrcOffsets[i], gpuInstallParts[i].paged(), stack);
+                    pagedGeometry.queueCopyFromBuffer(srcBuf, gpuInstallSrcOffsets[i], gpuInstallParts[i].paged());
                     uploadCallsTotal++;
                 }
-            } finally {
-                stack.setPointer(stackPtr);
+            } else {
+                var cmd = copyCmdSupplier.get();
+                int stackPtr = stack.getPointer();
+                try {
+                    for (int i = 0; i < partCount; i++) {
+                        pagedGeometry.copyFromBuffer(cmd, srcBuf, gpuInstallSrcOffsets[i], gpuInstallParts[i].paged(), stack);
+                        uploadCallsTotal++;
+                    }
+                } finally {
+                    stack.setPointer(stackPtr);
+                }
             }
 
             var bounds = new QuadMesh.Bounds(hdr.minX, hdr.minY, hdr.minZ, hdr.maxX, hdr.maxY, hdr.maxZ);
@@ -1568,8 +1619,7 @@ public final class LodRenderer implements AutoCloseable {
             var resident = new ResidentMesh(tile, copySmallParts(gpuInstallParts, partCount),
                     new AABB(bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ()),
                     totalBytes, hdr.texturedQuads, 0, hdr.cutoutQuads, transCount);
-            putResident(owner, resident);
-            updateUploadReady(owner, true);
+            putResident(owner, resident, true);
             if (!pendingSceneUploads.isEmpty()) pendingSceneUploads.remove(owner);
             if (!materialDeferredUploads.isEmpty()) materialDeferredUploads.remove(owner);
             residentBytes += totalBytes;
@@ -4840,6 +4890,10 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private void putResident(LodNodeKey key,ResidentMesh mesh) {
+        putResident(key, mesh, false);
+    }
+
+    private void putResident(LodNodeKey key,ResidentMesh mesh,boolean forceUploadReady) {
         var tile = mesh.tile();
         if (tile.knownEmpty()) {
             var stamp = tile.cacheStamp();
@@ -4853,19 +4907,27 @@ public final class LodRenderer implements AutoCloseable {
         var stamp = tile.cacheStamp();
         boolean underlay = RefinementService.underlay(key, stamp != null && stamp.derived() >= 1L << 62);
         boolean hasGpuSlot = gpuNodeIndices.containsKey(key);
+        boolean wasUnderlay = activeUnderlayKeysEd != null ? activeUnderlayKeysEd.contains(key) : gpuUnderlayKeys.contains(key);
         if (previous != null && previous.bytes() == 0 && mesh.bytes() == 0 && !hasGpuSlot
-                && sameEmptyResidentFlags(previous.tile(), tile, gpuUnderlayKeys.contains(key), underlay)) {
+                && sameEmptyResidentFlags(previous.tile(), tile, wasUnderlay, underlay)) {
             residents.put(key, mesh);
             residentIndex.put(key, mesh);
-            var source = preparedScene.tileMap().get(key);
-            updateUploadReady(key, source != null ? mesh.sameSource(source.mesh()) : uploadReadyKeys.contains(key));
+            if (forceUploadReady) {
+                updateUploadReady(key, true);
+            } else {
+                var source = preparedScene.tileMap().get(key);
+                boolean curReady = activeUploadReadyKeysEd != null ? activeUploadReadyKeysEd.contains(key) : uploadReadyKeys.contains(key);
+                updateUploadReady(key, source != null ? mesh.sameSource(source.mesh()) : curReady);
+            }
             return;
         }
         geometryRetirement.changed();
         long packedKey=key.packed();
         if(residents.put(key,mesh)==null)residentRootReferences.addTo(packedKey!=LodNodeKey.UNPACKED?rootOfPacked(packedKey):rootOf(key),1);
-        residentIndex.put(key,mesh);residentKeys=residentKeys.with(key);
-        gpuUnderlayKeys=underlay?gpuUnderlayKeys.with(key):gpuUnderlayKeys.without(key);
+        residentIndex.put(key,mesh);
+        if(activeResidentKeysEd!=null)activeResidentKeysEd.add(key);else residentKeys=residentKeys.with(key);
+        if(activeUnderlayKeysEd!=null){if(underlay)activeUnderlayKeysEd.add(key);else activeUnderlayKeysEd.remove(key);}
+        else gpuUnderlayKeys=underlay?gpuUnderlayKeys.with(key):gpuUnderlayKeys.without(key);
         if(packedKey!=LodNodeKey.UNPACKED){if(underlay)gpuUnderlayPacked.add(packedKey);else gpuUnderlayPacked.remove(packedKey);}
         // A resource reload can consume a cut before its new GPU residency arrives.
         // Restore that selected key even when the worker coalesces away the empty-ready state.
@@ -4880,12 +4942,26 @@ public final class LodRenderer implements AutoCloseable {
             dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);
             dev.farfield.diagnostics.DisplayTrace.gpuReady(key);
         }
-        var source=preparedScene.tileMap().get(key);
-        updateUploadReady(key,source!=null?mesh.sameSource(source.mesh()):uploadReadyKeys.contains(key));
-        if(source!=null&&!gpuDrivenMode())updateRefinementCost(source);
+        if(forceUploadReady){
+            updateUploadReady(key,true);
+            if(!gpuDrivenMode()){
+                var source=preparedScene.tileMap().get(key);
+                if(source!=null)updateRefinementCost(source);
+            }
+        }else{
+            var source=preparedScene.tileMap().get(key);
+            boolean curReady=activeUploadReadyKeysEd!=null?activeUploadReadyKeysEd.contains(key):uploadReadyKeys.contains(key);
+            updateUploadReady(key,source!=null?mesh.sameSource(source.mesh()):curReady);
+            if(source!=null&&!gpuDrivenMode())updateRefinementCost(source);
+        }
         uploadedGeometrySink.accept(tile);
     }
     private void updateUploadReady(LodNodeKey key,boolean ready){
+        if(activeUploadReadyKeysEd!=null){
+            if(!gpuDrivenMode()&&activeUploadReadyKeysEd.contains(key)!=ready)refinementDirty=true;
+            if(ready)activeUploadReadyKeysEd.add(key);else activeUploadReadyKeysEd.remove(key);
+            return;
+        }
         var next=ready?uploadReadyKeys.with(key):uploadReadyKeys.without(key);
         if(next!=uploadReadyKeys){uploadReadyKeys=next;if(!gpuDrivenMode())refinementDirty=true;}
     }
@@ -4895,8 +4971,11 @@ public final class LodRenderer implements AutoCloseable {
             geometryRetirement.changed();
             updateUploadReady(key,false);
             if(!gpuDrivenMode()&&!preparedScene.containsNode(key))forgetRefinementCost(key);
-            residentIndex.remove(key);residentKeys=residentKeys.without(key);gpuReadyKeys=gpuReadyKeys.without(key);
-            gpuUnderlayKeys=gpuUnderlayKeys.without(key);maskedUnderlayKeys=maskedUnderlayKeys.without(key);
+            residentIndex.remove(key);
+            if(activeResidentKeysEd!=null)activeResidentKeysEd.remove(key);else residentKeys=residentKeys.without(key);
+            gpuReadyKeys=gpuReadyKeys.without(key);
+            if(activeUnderlayKeysEd!=null)activeUnderlayKeysEd.remove(key);else gpuUnderlayKeys=gpuUnderlayKeys.without(key);
+            maskedUnderlayKeys=maskedUnderlayKeys.without(key);
             long packedKey=key.packed();if(packedKey!=LodNodeKey.UNPACKED)gpuUnderlayPacked.remove(packedKey);
             var root=packedKey!=LodNodeKey.UNPACKED?rootOfPacked(packedKey):rootOf(key);
             if(residentRootReferences.addTo(root,-1)<=1)residentRootReferences.removeInt(root);
@@ -5178,6 +5257,7 @@ public final class LodRenderer implements AutoCloseable {
         transitionUploads.clear();transitionUploadNanos=0;
         geometryMigrations.clear();uploadDebtNanos=uploadOverruns=migratedGeometryBytes=0;
         if(pagedGeometry!=null){pagedGeometry.close();pagedGeometry=null;}
+        activeResidentKeysEd=null;activeUnderlayKeysEd=null;activeUploadReadyKeysEd=null;gpuInstallBatchDepth=0;
         opaqueBankBatchKeys.clear();transBankBatchKeys.clear();
         RenderSystem.assertOnRenderThread();
         if (gpuVisibility != null) { gpuVisibility.close(); gpuVisibility = null; }

@@ -55,16 +55,32 @@ public final class ResidentBudget {
     }
     /** retainedBytes is CPU metadata that can survive a cache eviction while its GPU mesh remains. */
     public void put(LodNodeKey key,long bytes,boolean empty,int errorCode,long retainedBytes){
+        putInternal(key,bytes,empty,errorCode,retainedBytes,false,false);
+    }
+    public void put(LodNodeKey key,long bytes,boolean empty,int errorCode,long retainedBytes,boolean gpuBacked){
+        putInternal(key,bytes,empty,errorCode,retainedBytes,true,gpuBacked);
+    }
+    private void putInternal(LodNodeKey key,long bytes,boolean empty,int errorCode,long retainedBytes,boolean setGpuBacked,boolean gpuBacked){
         if(bytes<0||retainedBytes<0||retainedBytes>bytes)throw new IllegalArgumentException("Invalid resident cost");
         error(key,errorCode);
         var entry=entries.get(key);
-        if(entry!=null){subtract(entry);}else{
+        if(entry!=null){
+            subtract(entry);
+            if(setGpuBacked&&entry.gpuBacked!=gpuBacked){
+                entry.gpuBacked=gpuBacked;
+                if(entry.ancestors==0){
+                    if(gpuBacked)addCovered(entry);else removeCovered(entry);
+                }
+            }
+        }else{
             var groupKey=groupKey(key);var group=groups.get(groupKey);
-            if(group==null){group=new Group(groupKey,rank(groupKey));groups.put(groupKey,group);}
-            entry=new Entry(key,group);entries.put(key,entry);group.members.add(entry);order.add(entry);
+            if(group==null){group=new Group(groupKey,orderDirty?0.0:rank(groupKey));groups.put(groupKey,group);}
+            entry=new Entry(key,group);entry.gpuBacked=setGpuBacked&&gpuBacked;
+            entries.put(key,entry);group.members.add(entry);
+            if(orderDirty)order.addUnordered(entry);else order.add(entry);
             entry.ancestors=entries.ancestors(key);
-            if(entry.ancestors>0)coveredOrder.add(entry);
-            entries.under(key,false,(ignored,child)->{if(child.ancestors++==0&&!child.gpuBacked)coveredOrder.add(child);});
+            if(entry.ancestors>0||entry.gpuBacked)addCovered(entry);
+            entries.under(key,false,(ignored,child)->{if(child.ancestors++==0&&!child.gpuBacked)addCovered(child);});
         }
         entry.bytes=bytes;entry.empty=empty;entry.retainedBytes=retainedBytes;
         this.bytes+=bytes;if(empty)this.empty++;else nonEmpty++;
@@ -72,10 +88,15 @@ public final class ResidentBudget {
     public void remove(LodNodeKey key){
         error(key,0);errors.removeInt(key);
         var entry=entries.remove(key);if(entry==null)return;
-        subtract(entry);order.remove(entry);coveredOrder.remove(entry);entry.group.members.remove(entry);
+        subtract(entry);
+        if(orderDirty)order.removeUnordered(entry);else order.remove(entry);
+        removeCovered(entry);
+        entry.group.members.remove(entry);
         if(entry.group.members.isEmpty())groups.remove(entry.group.key);
-        entries.under(key,false,(ignored,child)->{if(--child.ancestors==0&&!child.gpuBacked)coveredOrder.remove(child);});
+        entries.under(key,false,(ignored,child)->{if(--child.ancestors==0&&!child.gpuBacked)removeCovered(child);});
     }
+    private void addCovered(Entry entry){if(orderDirty)coveredOrder.addUnordered(entry);else coveredOrder.add(entry);}
+    private void removeCovered(Entry entry){if(orderDirty)coveredOrder.removeUnordered(entry);else coveredOrder.remove(entry);}
     private void subtract(Entry entry){bytes-=entry.bytes;if(entry.empty)empty--;else nonEmpty--;}
     public void clear(){
         entries.clear();groups.clear();order.clear();coveredOrder.clear();incomingPriorities.clear();errors.clear();lastPlanExamined=0;
@@ -87,10 +108,15 @@ public final class ResidentBudget {
     public void gpuBacked(LodNodeKey key,boolean present){
         var entry=entries.get(key);if(entry==null||entry.gpuBacked==present)return;
         entry.gpuBacked=present;
-        if(entry.ancestors==0){if(present)coveredOrder.add(entry);else coveredOrder.remove(entry);}
+        if(entry.ancestors==0){if(present)addCovered(entry);else removeCovered(entry);}
     }
     private void error(LodNodeKey key,int code){
         if(errors.getInt(key)==code)return;
+        if(orderDirty){
+            if(code==0)errors.removeInt(key);else errors.put(key,code);
+            incomingPriorities.removeDouble(key);
+            return;
+        }
         var group=groups.get(key);
         // Remove under the old comparator before changing a group's cached rank.
         if(group!=null)removeOrder(group);
@@ -147,16 +173,15 @@ public final class ResidentBudget {
         if(bytes<0||externalCredit<0||externalCredit>externalBytes)throw new IllegalArgumentException("Invalid admission cost");
         var old=entries.get(key);
         if(old==null||this.bytes+externalBytes-externalCredit+bytes-old.bytes>byteLimit)byteLimit=ResidencyAdmission.fillLimit(byteLimit);
-        return plan(key,true,bytes,empty,byteLimit,solidLimit,emptyLimit,false,false,externalCredit);
+        return plan(key,old,true,bytes,empty,byteLimit,solidLimit,emptyLimit,false,false,externalCredit);
     }
     /** Explicit budget reduction must fit the new cap; discard detail before coarse coverage. */
-    public List<LodNodeKey> trim(long byteLimit,int solidLimit,int emptyLimit){return plan(null,false,0L,false,byteLimit,solidLimit,emptyLimit,true,false,0L);}
-    public List<LodNodeKey> trimPreservingCoverage(long byteLimit,int solidLimit,int emptyLimit){return plan(null,false,0L,false,byteLimit,solidLimit,emptyLimit,true,true,0L);}
-    private List<LodNodeKey> plan(LodNodeKey requested,boolean hasIncoming,long incomingBytes,boolean incomingEmpty,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve,long externalCredit){
+    public List<LodNodeKey> trim(long byteLimit,int solidLimit,int emptyLimit){return plan(null,null,false,0L,false,byteLimit,solidLimit,emptyLimit,true,false,0L);}
+    public List<LodNodeKey> trimPreservingCoverage(long byteLimit,int solidLimit,int emptyLimit){return plan(null,null,false,0L,false,byteLimit,solidLimit,emptyLimit,true,true,0L);}
+    private List<LodNodeKey> plan(LodNodeKey requested,Entry old,boolean hasIncoming,long incomingBytes,boolean incomingEmpty,long byteLimit,int solidLimit,int emptyLimit,boolean force,boolean preserve,long externalCredit){
         lastPlanExamined=0;
         long total=bytes+externalBytes-externalCredit;int solids=nonEmpty,empties=empty;
         if(hasIncoming){
-            var old=entries.get(requested);
             if(old!=null){total-=old.bytes;if(old.empty)empties--;else solids--;}
             total+=incomingBytes;if(incomingEmpty)empties++;else solids++;
         }

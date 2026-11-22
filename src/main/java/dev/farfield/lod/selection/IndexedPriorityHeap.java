@@ -46,6 +46,15 @@ public final class IndexedPriorityHeap<E> {
         else {id=allocatedIds++;ensureCapacity(allocatedIds);}
         keys[id]=key;rank(id);members.put(key,id);heap[size]=id;positions[id]=size;up(size++);version++;return true;
     }
+    /** Inserts without ranking or sifting; caller must invoke {@link #reorder()} before reading priority order. */
+    public boolean addUnordered(E key){
+        Objects.requireNonNull(key);
+        if(members.containsKey(key))return false;
+        int id;
+        if(freeHead>=0){id=freeHead;freeHead=positions[id];}
+        else {id=allocatedIds++;ensureCapacity(allocatedIds);}
+        keys[id]=key;members.put(key,id);heap[size]=id;positions[id]=size++;version++;return true;
+    }
     public boolean remove(E key){
         int id=members.removeInt(key);if(id<0)return false;
         int index=positions[id],replacement=heap[--size];
@@ -54,6 +63,14 @@ public final class IndexedPriorityHeap<E> {
             if(index>0&&compare(replacement,heap[(index-1)>>>1])>0)up(index);
             else down(index);
         }
+        keys[id]=null;positions[id]=freeHead;freeHead=id;
+        version++;return true;
+    }
+    /** Removes in O(1) without sifting; caller must invoke {@link #reorder()} before reading priority order. */
+    public boolean removeUnordered(E key){
+        int id=members.removeInt(key);if(id<0)return false;
+        int index=positions[id],replacement=heap[--size];
+        if(index<size){heap[index]=replacement;positions[replacement]=index;}
         keys[id]=null;positions[id]=freeHead;freeHead=id;
         version++;return true;
     }

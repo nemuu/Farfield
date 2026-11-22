@@ -1878,6 +1878,7 @@ final class TerrainCache {
         indexReady=false;indexScanComplete=false;nextIndexTick=ticks;indexFailures=0;indexFailedRegions=0;indexLastError="";
         factsIndexReady=false;nextFactsIndexTick=Long.MAX_VALUE;
         windowCatchUp=CATCH_UP_PENDING|CATCH_UP_DISK|CATCH_UP_PRIORITY|CATCH_UP_FACTS;windowCatchUpAfter=ticks;
+        diskPriorityDirty=true;diskPriority.markDirty();
         resetPendingCleanup();staleDiskScanning=false;staleDiskScanCursor=staleDiskScanEnd=staleDiskCleanupStep=0;factsReordering=false;
         loadRetries.retain(next::includes);
         pass=windowPass(5,pass);
@@ -2048,6 +2049,7 @@ final class TerrainCache {
             // Preserve the member index across partition crossings and defer the O(N) heapify
             // until disk-key eviction actually needs current-window priority ordering.
             diskPriorityDirty=true;
+            diskPriority.markDirty();
             diskChanged();windowPass(2,started);return true;
         }
         if(!factsReordering){knownFactKeys.beginWindow(window);factsReordering=true;}
@@ -7424,7 +7426,7 @@ final class TerrainCache {
         return true;
     }
     private void reorderDiskPriorityIfNeeded() {
-        if (!diskPriorityDirty || diskPriority == null || window == null) return;
+        if ((!diskPriorityDirty && (diskPriority == null || !diskPriority.isDirty())) || diskPriority == null || window == null) return;
         diskPriority.reorderRanked(window);
         diskPriorityDirty = false;
     }
@@ -7915,12 +7917,12 @@ final class TerrainCache {
         }
         var previous = residentPut(key, tile);syncActiveL0Watch(key);dev.farfield.diagnostics.DisplayTrace.mark(key,dev.farfield.diagnostics.DisplayTrace.Stage.RESIDENT);if(tile.artifact()!=null&&tile.artifact().sourceReceipt()!=null)tile.artifact().sourceReceipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.CPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.CPU_RESIDENT);
         residentPayloads.replace(previous,tile,previous==null?0L:residentTileBytes(previous),cost);
-        if(installingPreview){if(previous!=null||prevWasEmpty)checkpointIndex.remove(key);previewResident.add(key);previewInstalled.incrementAndGet();}
-        else if(empty&&(dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()||gpuDrivenActive())){if(previous!=null||prevWasEmpty)checkpointIndex.remove(key);previewResident.remove(key);}
-        else{checkpointIndex.put(tile);previewResident.remove(key);}
+        if(installingPreview){if((previous!=null||prevWasEmpty)&&checkpointIndex.bytes()>0)checkpointIndex.remove(key);previewResident.add(key);previewInstalled.incrementAndGet();}
+        else if(!geometryCacheActive(session)||(empty&&(dev.farfield.lod.facts.WorldFactsStorage.idOnlyStorage()||gpuDrivenActive()))){if((previous!=null||prevWasEmpty)&&checkpointIndex.bytes()>0)checkpointIndex.remove(key);if(!previewResident.isEmpty())previewResident.remove(key);}
+        else{checkpointIndex.put(tile);if(!previewResident.isEmpty())previewResident.remove(key);}
         completedNodeLoads++;
-        residentBudget.put(key,cost,empty,tile.lodCode(),dev.farfield.client.render.CpuResidentCost.retainedAfterEviction(tile));
-        residentBudget.gpuBacked(key,renderer.geometryUploaded(key)&&renderer.geometryUploaded(tile));
+        boolean isGpuBacked=renderer.geometryUploaded(key)&&renderer.geometryUploaded(tile);
+        residentBudget.put(key,cost,empty,tile.lodCode(),dev.farfield.client.render.CpuResidentCost.retainedAfterEviction(tile),isGpuBacked);
         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.resident(key,tile.lodCode(),cost);
         dirtyRenderNodes.add(key);
         if (previous == null) {
@@ -7949,7 +7951,7 @@ final class TerrainCache {
         if(gpuBacked)gpuOnlyResidentKeys.add(key);
         syncActiveL0Watch(key);
         if(previous!=null)desiredResidency.changed(key,true,gpuBacked);
-        checkpointIndex.remove(key);
+        if(checkpointIndex.bytes()>0)checkpointIndex.remove(key);
         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN){
             if(gpuBacked)preloadService.resident(key,previous.lodCode(),dev.farfield.client.render.CpuResidentCost.GPU_ONLY_STATE_BYTES);else preloadService.missing(key);
         }
@@ -7975,7 +7977,7 @@ final class TerrainCache {
         boolean removed=emptyResidents.remove(key)!=0;
         nodeStates.clearBit(key,dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_EMPTY_RESIDENT);
         if(!removed)return;
-        checkpointIndex.remove(key);
+        if(checkpointIndex.bytes()>0)checkpointIndex.remove(key);
         desiredResidency.changed(key,true,false);
         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.missing(key);
         markEmptyDirty(key);
@@ -8007,7 +8009,7 @@ final class TerrainCache {
                     cpuReleaseChecks.remove(key);
                     if(emptyResidents.removePacked(pk)!=0){
                         nodeStates.clearBitPacked(pk,dev.farfield.lod.hierarchy.PackedNodeStateTable.BIT_EMPTY_RESIDENT);
-                        checkpointIndex.remove(key);
+                        if(checkpointIndex.bytes()>0)checkpointIndex.remove(key);
                         desiredResidency.changed(key,true,false);
                         if(!dev.farfield.client.ExecutionDefaults.GPU_DRIVEN)preloadService.missing(key);
                         dirtyEmptyNodes.add(pk);

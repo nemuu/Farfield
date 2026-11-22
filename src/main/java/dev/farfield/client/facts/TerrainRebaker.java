@@ -1165,11 +1165,13 @@ public final class TerrainRebaker {
         }
     }
 
+    private static final dev.farfield.lod.hierarchy.LodNodeKey ZERO_L0_KEY = new dev.farfield.lod.hierarchy.LodNodeKey(0, 0, 0, 0);
+
     public int resolveGpuTint(dev.farfield.lod.ids.IdPalette palette, int id, int biomeId, boolean fluid) {
         var r = resources;
         if (r == null || palette == null || r.generation != MaterialResolver.generation()) return -1;
         var t = idBakeTable(r, palette);
-        return idTinted(t, r, palette, id, biomeId, fluid, new dev.farfield.lod.hierarchy.LodNodeKey(0, 0, 0, 0)).tint();
+        return idTinted(t, r, palette, id, biomeId, fluid, ZERO_L0_KEY).tint();
     }
 
     public record CoarseGpuView(int[] flags, int[] fLayerOcc, boolean deferUnwarmed, List<String> unwarmedStates) {}

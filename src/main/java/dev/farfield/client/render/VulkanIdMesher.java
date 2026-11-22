@@ -592,6 +592,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     private int[] batchUniqueCols = new int[64];
     private final BitSet batchSeenCols = new BitSet();
     private final BitSet pendingStates = new BitSet();
+    private final int[] syncMatsScratch = new int[6];
     private int lastPendingResourcesVersion = -1;
     private long lastPendingPublishedProjections = -1L;
     private int pendingPauseFrames;
@@ -810,6 +811,9 @@ public final class VulkanIdMesher implements AutoCloseable {
             if (batch != null && !batch.isEmpty()) {
                 slot.outputHeaders.getInts(0, hostHeaders, 0, batch.size() * headerInts);
                 try (MemoryStack copyStack = MemoryStack.stackPush()) {
+                renderer.beginGpuInstallBatch();
+                boolean batchFlushed = false;
+                try {
                 for (int j = 0; j < batch.size(); j++) {
                     BaseWork job = batch.get(j);
                     if (coarse) COARSE_WORK_IN_FLIGHT.decrementAndGet();
@@ -898,6 +902,18 @@ public final class VulkanIdMesher implements AutoCloseable {
                         FALLBACK_REASONS[reason < FALLBACK_REASONS.length ? reason : 0].increment();
                         fallbackWork((Work) job, -1);
                     }
+                }
+                if (anyCopy) {
+                    long flushStart = System.nanoTime();
+                    renderer.flushPagedCopies(copyCmdSupplier, slot.outputGeometries, copyStack);
+                    long flushNanos = System.nanoTime() - flushStart;
+                    if (coarse) COARSE_COPY_NANOS.add(flushNanos);
+                    else COPY_NANOS.add(flushNanos);
+                }
+                batchFlushed = true;
+                } finally {
+                    if (!batchFlushed) renderer.discardPagedCopies();
+                    renderer.endGpuInstallBatch();
                 }
                 }
             }
@@ -1397,10 +1413,15 @@ public final class VulkanIdMesher implements AutoCloseable {
 
         boolean canPatchExisting = !anySlotComputing();
         if (canPatchExisting) {
-            lastPendingResourcesVersion = rebaker.resourcesVersion();
-            lastPendingPublishedProjections = MaterialResolver.publishedProjections();
+            boolean needsPump = MaterialResolver.needsPump();
+            if (needsPump && !pendingStates.isEmpty()) MaterialResolver.pumpWarmup();
+            int rv = rebaker.resourcesVersion();
+            long pp = MaterialResolver.publishedProjections();
+            boolean pendingChanged = rv != lastPendingResourcesVersion || pp != lastPendingPublishedProjections || needsPump;
+            lastPendingResourcesVersion = rv;
+            lastPendingPublishedProjections = pp;
             pendingPauseFrames = 0;
-            if (!pendingStates.isEmpty()) {
+            if (pendingChanged && !pendingStates.isEmpty()) {
                 for (int id = pendingStates.nextSetBit(0); id >= 0 && id < syncedStates; id = pendingStates.nextSetBit(id + 1)) {
                     if (syncOneState(materials, rebaker, palette, id)) {
                         idDirtyMin = Math.min(idDirtyMin, id);
@@ -1430,7 +1451,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
 
         if (idTableBuf == null || totalStates > idTableCap) {
-            int nextCap = Math.max(64, Math.max(idTableCap, Integer.highestOneBit(Math.max(1, totalStates - 1)) << 1));
+            int nextCap = Math.max(1024, Math.max(idTableCap, Integer.highestOneBit(Math.max(1, totalStates - 1)) << 1));
             if (idTableBuf != null) {
                 waitComputeIdle();
                 idTableBuf.close();
@@ -1463,7 +1484,7 @@ public final class VulkanIdMesher implements AutoCloseable {
 
         int neededTintWords = Math.max(16, tintRowCount * biomeStride);
         if (tintTableBuf == null || (long) neededTintWords * 4L > tintTableBuf.size()) {
-            int capWords = Math.max(256 * biomeStride, Integer.highestOneBit(Math.max(1, neededTintWords - 1)) << 1);
+            int capWords = Math.max(512 * biomeStride, Integer.highestOneBit(Math.max(1, neededTintWords - 1)) << 1);
             if (tintTableBuf != null) {
                 waitComputeIdle();
                 tintTableBuf.close();
@@ -1523,7 +1544,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         int sDiscardFree = sLayer == 0 ? 0x3f : 0;
         int fDiscardFree = fLayer == 0 ? 0x3f : 0;
         boolean sMicroDecor = false;
-        int[] matsTmp = new int[6];
+        int[] matsTmp = syncMatsScratch;
 
         if (!unsupported && solid && !proxy && !stateScratch.solidKey.isEmpty()) {
             int resolved = resolveSixFaceMaterials(materials, stateScratch.solidKey, sLayer, matsTmp);
