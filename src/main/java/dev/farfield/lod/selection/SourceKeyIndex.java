@@ -26,6 +26,8 @@ public final class SourceKeyIndex {
     private StreamingWindow window;
     private final NodeWindowBounds bounds = new NodeWindowBounds();
     private int filterRead = -1, filterWrite, heapCursor = -1;
+    private boolean heapValid;
+    private boolean boundsValid = true;
     /** Hints added while a change is pending: in membership sets at once, in the heap when complete. */
     private final List<LodNodeKey> deferred = new ArrayList<>();
 
@@ -63,6 +65,8 @@ public final class SourceKeyIndex {
         size = 0;
         window = null;
         filterRead = heapCursor = -1;
+        heapValid = false;
+        boundsValid = true;
         deferred.clear();
     }
 
@@ -79,7 +83,8 @@ public final class SourceKeyIndex {
     public boolean beginWindow(StreamingWindow next) {
         Objects.requireNonNull(next);
         if (next.equals(window)) return false;
-        if (filterRead >= 0) {
+        boolean wasFiltering = filterRead >= 0;
+        if (wasFiltering) {
             // Compact any skipped filter gap in O(N) instead of finishing distance scoring and heapifying an abandoned window.
             int tail = size - filterRead;
             if (tail > 0 && filterWrite != filterRead) {
@@ -89,6 +94,7 @@ public final class SourceKeyIndex {
             filterRead = -1;
         }
         heapCursor = -1;
+        heapValid = false;
         if (!deferred.isEmpty()) {
             deferred.removeIf(key -> {
                 if (next.includes(key)) return false;
@@ -97,7 +103,12 @@ public final class SourceKeyIndex {
             });
         }
         window = next;
+        if (!wasFiltering && boundsValid && bounds.allIncluded(next)) {
+            filterRead = -1;
+            return true;
+        }
         bounds.clear();
+        boundsValid = false;
         filterRead = filterWrite = 0;
         return true;
     }
@@ -109,8 +120,7 @@ public final class SourceKeyIndex {
             for (int i = filterRead; i < end; i++) {
                 long token = worstFirst[i];
                 if (includesWindow(window, token)) {
-                    worstFirst[filterWrite] = token;
-                    distances[filterWrite++] = distance(token);
+                    worstFirst[filterWrite++] = token;
                     addBounds(token);
                 } else {
                     removeTokenMembership(token);
@@ -120,7 +130,7 @@ public final class SourceKeyIndex {
             if (end == size) {
                 size = filterWrite;
                 filterRead = -1;
-                heapCursor = (size >>> 1) - 1;
+                boundsValid = true;
             }
             if (reordering() && System.nanoTime() >= deadline) return false;
         }
@@ -154,10 +164,23 @@ public final class SourceKeyIndex {
         return insertNow(key);
     }
 
+    private void rebuildHeap() {
+        for (int i = 0; i < size; i++) distances[i] = distance(worstFirst[i]);
+        for (int i = (size >>> 1) - 1; i >= 0; i--) down(i);
+        heapValid = true;
+    }
+
     private boolean insertNow(LodNodeKey key) {
         long token = tokenForAdd(key);
-        double dist = distance(token);
+        if (size < worstFirst.length && !heapValid) {
+            addTokenMembership(token, key);
+            addBounds(token);
+            worstFirst[size++] = token;
+            return true;
+        }
         if (size == worstFirst.length) {
+            if (!heapValid) rebuildHeap();
+            double dist = distance(token);
             if (compare(token, dist, worstFirst[0], distances[0]) >= 0) return false;
             removeTokenMembership(worstFirst[0]);
             addTokenMembership(token, key);
@@ -167,6 +190,7 @@ public final class SourceKeyIndex {
             down(0);
             return true;
         }
+        double dist = distance(token);
         addTokenMembership(token, key);
         addBounds(token);
         int child = size++;

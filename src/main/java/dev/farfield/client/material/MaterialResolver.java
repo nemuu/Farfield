@@ -331,6 +331,13 @@ public final class MaterialResolver {
             }
             return new CaptureMaterial(capturedKey,tint,(byte)layer,occlusion);
         }
+        /** Direct single-channel tint evaluation without CaptureMaterial allocation; matches {@link #capture} .tint(). */
+        public int captureTint(BlockState state,BlockAndTintGetter world,BlockPos pos) {
+            if(tintIndices.length>1 && tintIndices.length<=TintMaterialKey.MAX_TINTS) return -1;
+            if(fluid!=null && fluid.fluidTintSource()!=null) return fluid.fluidTintSource().colorInWorld(state.getFluidState(),state,world,pos);
+            var source=source(tintIndex);
+            return source!=null?source.colorInWorld(state,world,pos):-1;
+        }
     }
     public static CaptureTemplate snapshot(BlockState state) {
         requireClientThread();var cached=CAPTURE_TEMPLATES.get(state);if(cached!=null)return cached;

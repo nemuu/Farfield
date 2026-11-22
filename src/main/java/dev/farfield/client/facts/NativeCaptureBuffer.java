@@ -24,6 +24,7 @@ public final class NativeCaptureBuffer {
     private ObjectLinkedOpenHashSet<LodNodeKey> unpackedDirty,unpackedClean;
     private long version,accepted,reused,persisted,failures,superseded;
     private int active;
+    private volatile int dirtyCount;
     private boolean retiring;
     private final class Owned {
         final NativeSectionSnapshot core;int references=1;
@@ -53,13 +54,16 @@ public final class NativeCaptureBuffer {
     private boolean isDirty(LodNodeKey key,long pk){
         return pk!=LodNodeKey.UNPACKED?dirty.contains(pk):(unpackedDirty!=null&&unpackedDirty.contains(key));
     }
+    private void syncDirtyCount(){dirtyCount=dirty.size()+(unpackedDirty==null?0:unpackedDirty.size());}
     private void addDirty(LodNodeKey key,long pk){
         if(pk!=LodNodeKey.UNPACKED)dirty.add(pk);
         else{if(unpackedDirty==null)unpackedDirty=new ObjectLinkedOpenHashSet<>(8,0.75f);unpackedDirty.add(key);}
+        syncDirtyCount();
     }
     private void removeDirty(LodNodeKey key,long pk){
         if(pk!=LodNodeKey.UNPACKED)dirty.remove(pk);
         else if(unpackedDirty!=null)unpackedDirty.remove(key);
+        syncDirtyCount();
     }
     private void addClean(LodNodeKey key,long pk){
         if(pk!=LodNodeKey.UNPACKED)clean.add(pk);
@@ -129,7 +133,7 @@ public final class NativeCaptureBuffer {
             if(npk!=LodNodeKey.UNPACKED){e=entries.get(npk);}
             else{key=new LodNodeKey(0,nx,ny,nz);e=unpackedEntries==null?null:unpackedEntries.get(key);}
             if(e!=null&&e.valid){
-                if(npk!=LodNodeKey.UNPACKED){if(!dirty.contains(npk))e.firstDirty=now;e.changedAt=now;e.revision=++version;dirty.add(npk);clean.remove(npk);}
+                if(npk!=LodNodeKey.UNPACKED){if(!dirty.contains(npk))e.firstDirty=now;e.changedAt=now;e.revision=++version;dirty.add(npk);clean.remove(npk);syncDirtyCount();}
                 else{if(!isDirty(key,npk))e.firstDirty=now;e.changedAt=now;e.revision=++version;addDirty(key,npk);removeClean(key,npk);}
             }
         }
@@ -187,7 +191,22 @@ public final class NativeCaptureBuffer {
             }
         }
     }
-    public synchronized boolean pending(LodNodeKey key){return isDirty(key,key.packed());}
+    public boolean pending(LodNodeKey key){
+        if(dirtyCount==0)return false;
+        synchronized(this){return isDirty(key,key.packed());}
+    }
+    public boolean anyPendingInGroup(int ox,int oy,int oz){
+        if(dirtyCount==0)return false;
+        synchronized(this){
+            for(int o=0;o<8;o++){
+                int x=ox+(o&1),y=oy+((o>>>1)&1),z=oz+((o>>>2)&1);
+                long pk=LodNodeKey.pack(0,x,y,z);
+                if(pk!=LodNodeKey.UNPACKED){if(dirty.contains(pk))return true;}
+                else if(unpackedDirty!=null&&unpackedDirty.contains(new LodNodeKey(0,x,y,z)))return true;
+            }
+            return false;
+        }
+    }
     public synchronized Stats stats(){
         int pendingCount=dirty.size()+(unpackedDirty==null?0:unpackedDirty.size());
         return new Stats(accepted,reused,persisted,pendingCount,active,budget.used(),budget.limit(),failures,superseded);
@@ -207,6 +226,7 @@ public final class NativeCaptureBuffer {
         if(unpackedEntries!=null){unpackedEntries.values().forEach(e->e.owned.release());unpackedEntries.clear();}
         if(unpackedDirty!=null)unpackedDirty.clear();
         if(unpackedClean!=null)unpackedClean.clear();
+        dirtyCount=0;
     }
     public synchronized void trimClean(){
         for(var it=clean.iterator();it.hasNext();){

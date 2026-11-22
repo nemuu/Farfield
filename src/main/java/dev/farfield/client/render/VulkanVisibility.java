@@ -202,6 +202,7 @@ final class VulkanVisibility implements AutoCloseable {
     private long lastFullDispatchNanos,cachedFrames,streamingActiveUntil,progressiveRefreshes,cachedCutRefinements;
     private long reuseMissSlot,reuseMissHandoff,reuseMissRefresh,reuseMissViewport;
     private long orderedCompactions, orderedGatherDispatches, orderedGatherCopyCalls, orderedIndexUploads, orderedIndexBytes,orderedGatherReuses;
+    private final GpuHierarchy.Changes scratchHierarchyChanges=new GpuHierarchy.Changes(new BitSet(),new BitSet(),new BitSet());
     private final int[] statScratch=new int[STAT_BYTES/4];
     private Counts counts=new Counts(0,0,0,0,0,0,0,0);
     private String preparationFailure="";
@@ -408,7 +409,7 @@ final class VulkanVisibility implements AutoCloseable {
             knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
             long topologyStarted=System.nanoTime();
             recordPrepBreakdown(1,topologyStarted-ksStart);
-            var changes=topology.update(SceneSet.copyOf(ready),emptyReady,knownStep,owners);
+            var changes=topology.updateInto(SceneSet.copyOf(ready),emptyReady,knownStep,owners,scratchHierarchyChanges);
             cachedEmpty=emptyReady;
             long topologyNanos=System.nanoTime()-topologyStarted;topologyUpdateMaxNanos=Math.max(topologyUpdateMaxNanos,topologyNanos);
             if(baseStep>0)adaptiveKnownStep=nextAdaptiveKnownStep(adaptiveKnownStep,baseStep,topologyNanos,knownLagging);

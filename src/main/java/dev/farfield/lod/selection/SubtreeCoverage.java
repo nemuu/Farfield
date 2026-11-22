@@ -72,17 +72,14 @@ public final class SubtreeCoverage {
     public void setPacked(long cur, boolean present, java.util.function.LongConsumer onParentMaskChanged) {
         int level = LodNodeKey.unpackLevel(cur);
         if (level > maxLevel) throw new IllegalArgumentException("Coverage level exceeds tree");
-        boolean before = coversPacked(cur);
         boolean changed = present ? directPacked.add(cur) : directPacked.remove(cur);
-        if (!changed) return;
-        boolean after = coversPacked(cur);
-        if (before != after && level < maxLevel) {
-            int oct = LodNodeKey.childOctantPacked(cur);
-            if (ownerOnlyL0 && level == 0 && oct != 0) return;
-            long parent = LodNodeKey.parentPacked(cur);
-            if (parent != LodNodeKey.UNPACKED) {
-                propagatePackedAncestors(parent, (ownerOnlyL0 && level == 0) ? 0xFF : (1 << oct), after, onParentMaskChanged);
-            }
+        if (!changed || level >= maxLevel) return;
+        if (level > 0 && (masksPacked.get(cur) & 255) == 255) return;
+        int oct = LodNodeKey.childOctantPacked(cur);
+        if (ownerOnlyL0 && level == 0 && oct != 0) return;
+        long parent = LodNodeKey.parentPacked(cur);
+        if (parent != LodNodeKey.UNPACKED) {
+            propagatePackedAncestors(parent, (ownerOnlyL0 && level == 0) ? 0xFF : (1 << oct), present, onParentMaskChanged);
         }
     }
 
@@ -134,17 +131,18 @@ public final class SubtreeCoverage {
                                           java.util.function.LongConsumer onParentMaskChanged) {
         int level = LodNodeKey.unpackLevel(curParent);
         while (true) {
-            boolean before = coversPacked(curParent);
             int mask = masksPacked.get(curParent) & 255;
             int nextMask = childCovered ? (mask | childBit) : (mask & ~childBit);
             if (nextMask == mask) return;
             if (nextMask == 0) masksPacked.remove(curParent);
             else masksPacked.put(curParent, (byte) nextMask);
             if (onParentMaskChanged != null) onParentMaskChanged.accept(curParent);
-            boolean after = coversPacked(curParent);
-            if (before == after || level >= maxLevel) return;
+            if (level >= maxLevel) return;
+            boolean beforeFull = mask == 255;
+            boolean afterFull = nextMask == 255;
+            if (beforeFull == afterFull || directPacked.contains(curParent)) return;
             childBit = 1 << LodNodeKey.childOctantPacked(curParent);
-            childCovered = after;
+            childCovered = afterFull;
             curParent = LodNodeKey.parentPacked(curParent);
             if (curParent == LodNodeKey.UNPACKED) return;
             level++;

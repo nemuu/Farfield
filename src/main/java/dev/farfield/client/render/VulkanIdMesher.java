@@ -1468,15 +1468,13 @@ public final class VulkanIdMesher implements AutoCloseable {
                 int fromRow = tintSync.beginColumn(col, tintRowCount);
                 if (fromRow >= tintRowCount) continue;
                 int biomeId = batchUniqueBiomes[i];
+                int needed = dirtyTintCellCount + (tintRowCount - fromRow);
+                if (needed > dirtyTintCells.length) {
+                    dirtyTintCells = Arrays.copyOf(dirtyTintCells, Math.max(needed, dirtyTintCells.length * 2));
+                }
+                rebaker.resolveGpuTintsForBiome(palette, tintRowStateChan, fromRow, tintRowCount, biomeId, cpuTintTable, col, biomeStride);
                 for (int row = fromRow; row < tintRowCount; row++) {
-                    int sc = tintRowStateChan[row];
-                    int resolvedTint = rebaker.resolveGpuTint(palette, sc >>> 1, biomeId, (sc & 1) != 0);
-                    int cellIdx = row * biomeStride + col;
-                    cpuTintTable[cellIdx] = resolvedTint;
-                    if (dirtyTintCellCount == dirtyTintCells.length) {
-                        dirtyTintCells = Arrays.copyOf(dirtyTintCells, dirtyTintCells.length * 2);
-                    }
-                    dirtyTintCells[dirtyTintCellCount++] = cellIdx;
+                    dirtyTintCells[dirtyTintCellCount++] = row * biomeStride + col;
                 }
                 tintSync.finishColumn(col, tintRowCount);
             }

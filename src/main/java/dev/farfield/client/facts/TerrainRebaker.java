@@ -1166,12 +1166,82 @@ public final class TerrainRebaker {
     }
 
     private static final dev.farfield.lod.hierarchy.LodNodeKey ZERO_L0_KEY = new dev.farfield.lod.hierarchy.LodNodeKey(0, 0, 0, 0);
+    private static final BlockPos ZERO_CENTER_POS = new BlockPos(8, 8, 8);
+    private final FastBiomeTintWorld gpuTintWorld;
+    private MaterialResolver.CaptureTemplate[] gpuTintTemplates = new MaterialResolver.CaptureTemplate[0];
+    private BlockState[] gpuTintStates = new BlockState[0];
 
     public int resolveGpuTint(dev.farfield.lod.ids.IdPalette palette, int id, int biomeId, boolean fluid) {
         var r = resources;
         if (r == null || palette == null || r.generation != MaterialResolver.generation()) return -1;
         var t = idBakeTable(r, palette);
         return idTinted(t, r, palette, id, biomeId, fluid, ZERO_L0_KEY).tint();
+    }
+
+    /** Resolves all dirty single-tint rows for one biome column without per-cell CaptureMaterial/World allocations. */
+    public void resolveGpuTintsForBiome(
+            dev.farfield.lod.ids.IdPalette palette,
+            int[] rowStateChan,
+            int fromRow,
+            int toRow,
+            int biomeId,
+            int[] outTints,
+            int outOffset,
+            int outStride) {
+        int count = toRow - fromRow;
+        if (count <= 0) return;
+        var r = resources;
+        if (r == null || palette == null || r.generation != MaterialResolver.generation()) {
+            for (int row = fromRow; row < toRow; row++) outTints[row * outStride + outOffset] = -1;
+            return;
+        }
+        var t = idBakeTable(r, palette);
+        if (!dev.farfield.lod.facts.FastAppearance.ENABLED) {
+            for (int row = fromRow; row < toRow; row++) {
+                int sc = rowStateChan[row];
+                outTints[row * outStride + outOffset] = idTinted(t, r, palette, sc >>> 1, biomeId, (sc & 1) != 0, ZERO_L0_KEY).tint();
+            }
+            return;
+        }
+        Biome resolvedBiome;
+        if (biomeId < 0) {
+            resolvedBiome = fallback;
+        } else {
+            String bName = palette.biomeName(biomeId);
+            Biome b = bName == null ? null : r.biomes().get(bName);
+            resolvedBiome = b == null ? fallback : b;
+        }
+        if (gpuTintTemplates.length < count) {
+            int nextCap = Math.max(count, Math.max(64, gpuTintTemplates.length * 2));
+            gpuTintTemplates = new MaterialResolver.CaptureTemplate[nextCap];
+            gpuTintStates = new BlockState[nextCap];
+        }
+        synchronized (t) {
+            for (int i = 0; i < count; i++) {
+                int sc = rowStateChan[fromRow + i];
+                int id = sc >>> 1;
+                if ((sc & 1) != 0) {
+                    gpuTintTemplates[i] = id < t.fTemplate.length ? t.fTemplate[id] : null;
+                    gpuTintStates[i] = id < t.legacy.length ? t.legacy[id] : null;
+                } else {
+                    gpuTintTemplates[i] = id < t.template.length ? t.template[id] : null;
+                    gpuTintStates[i] = id < t.state.length ? t.state[id] : null;
+                }
+            }
+        }
+        gpuTintWorld.setBiome(resolvedBiome);
+        try {
+            for (int i = 0; i < count; i++) {
+                var tpl = gpuTintTemplates[i];
+                var st = gpuTintStates[i];
+                gpuTintTemplates[i] = null;
+                gpuTintStates[i] = null;
+                outTints[(fromRow + i) * outStride + outOffset] =
+                        (tpl != null && st != null) ? tpl.captureTint(st, gpuTintWorld, ZERO_CENTER_POS) : -1;
+            }
+        } finally {
+            gpuTintWorld.setBiome(null);
+        }
     }
 
     public record CoarseGpuView(int[] flags, int[] fLayerOcc, boolean deferUnwarmed, List<String> unwarmedStates) {}
@@ -1509,12 +1579,31 @@ public final class TerrainRebaker {
         @Override public int getHeight(){return height;}
         @Override public int getMinY(){return minY;}
     }
+    private static final class FastBiomeTintWorld implements BlockAndTintGetter {
+        private final CardinalLighting cardinal;
+        private Biome biome;
+        FastBiomeTintWorld(CardinalLighting cardinal) { this.cardinal = cardinal; }
+        void setBiome(Biome biome) { this.biome = biome; }
+        @Override public int getBlockTint(BlockPos pos, ColorResolver resolver) {
+            return resolver.getColor(biome, pos.getX(), pos.getZ());
+        }
+        @Override public CardinalLighting cardinalLighting() { return cardinal; }
+        @Override public LevelLightEngine getLightEngine() { return LevelLightEngine.EMPTY; }
+        @Override public int getBrightness(LightLayer layer, BlockPos pos) { return layer == LightLayer.SKY ? 15 : 0; }
+        @Override public int getRawBrightness(BlockPos pos, int darkening) { return Math.max(0, 15 - darkening); }
+        @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
+        @Override public BlockState getBlockState(BlockPos pos) { return Blocks.AIR.defaultBlockState(); }
+        @Override public FluidState getFluidState(BlockPos pos) { return Blocks.AIR.defaultBlockState().getFluidState(); }
+        @Override public int getHeight() { return 16; }
+        @Override public int getMinY() { return 0; }
+    }
     public static long[] bakeStageNanos(){var out=new long[6];for(int i=0;i<6;i++)out[i]=BAKE_STAGE_NANOS.get(i);return out;}
     private static final Class<?> WATER_TINT=FluidTintSources.water().getClass();
     private static final Class<?> CONSTANT_FLUID_TINT=FluidTintSources.constant(0).getClass();
 
     public TerrainRebaker(ClientLevel environment) {
         requireClientThread(); cardinal=environment.cardinalLighting();
+        gpuTintWorld=new FastBiomeTintWorld(cardinal);
         blend=Math.clamp(Minecraft.getInstance().options.biomeBlendRadius().get(),0,7);
         ambientOcclusion=Minecraft.getInstance().options.ambientOcclusion().get();
         var registry=environment.registryAccess().lookupOrThrow(Registries.BIOME);

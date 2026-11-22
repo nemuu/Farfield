@@ -24,7 +24,7 @@ public final class LoadRetry {
             if(value.at()>tick)return value;ready.add(key);return new Failure(value.attempts(),Long.MAX_VALUE);
         });return ready;
     }
-    public void forget(LodNodeKey key){failures.remove(key);}
+    public void forget(LodNodeKey key){if(failures.isEmpty())return;failures.remove(key);}
     public void retain(Predicate<LodNodeKey> wanted){failures.keySet().removeIf(k->!wanted.test(k));}
     public int size(){return failures.size();}
     public void clear(){failures.clear();}

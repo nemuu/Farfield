@@ -19,7 +19,7 @@ public final class DesiredResidency<K> {
         desired=next;missing=absent;
     }
     public void changed(K key,boolean before,boolean after) {
-        if(before==after||!desired.contains(key))return;
+        if(before==after||desired.isEmpty()||!desired.contains(key))return;
         missing+=after?-1:1;
         if(missing<0||missing>desired.size())throw new IllegalStateException("Unbalanced residency update");
     }

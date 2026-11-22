@@ -108,8 +108,12 @@ public final class PackedNodeStateTable {
         return true;
     }
 
-    private boolean hasPacked(long packed, int mask) {
+    public boolean hasPacked(long packed, int mask) {
         return (packedFlags.get(packed) & mask) != 0;
+    }
+
+    public int flagsPacked(long packed) {
+        return packedFlags.get(packed);
     }
 
     public void set(LodNodeKey key, int bit, boolean present) {
