@@ -226,26 +226,25 @@ bool visible(Node n,out float screenArea) {
         if(tightEnabled && (p.options.x&65536u)==0u && nodeHasTightBounds(n)) {
             vec3 tMin,tMax;
             unpackTightBounds(n,base,groupSpan,tMin,tMax);
-            vec3 bMax=base+vec3(groupSpan);
-            vec3 tCenter=(tMin+tMax)*0.5;
-            vec3 tSpan=max(tMax-tMin,vec3(groupSpan*0.25));
-            tMin=clamp(tCenter-tSpan*0.5,base,bMax-tSpan);
-            tMax=tMin+tSpan;
-            vec3 relMin=(tMin-base)/groupSpan;
-            vec3 relExt=tSpan/groupSpan;
-            vec4 tc0=c0+dx*relMin.x+dy*relMin.y+dz*relMin.z;
-            vec4 tdx=dx*relExt.x,tdy=dy*relExt.y,tdz=dz*relExt.z;
-            vec4 tc1=tc0+tdx,tc2=tc0+tdy,tc3=tc1+tdy;
-            vec4 tc4=tc0+tdz,tc5=tc4+tdx,tc6=tc4+tdy,tc7=tc5+tdy;
-            vec4 tClips[8]=vec4[8](tc0,tc1,tc2,tc3,tc4,tc5,tc6,tc7);
+            // Keep full groupSpan^3 voxel scale so sparse/corner geometry never under-splits,
+            // while shifting to the occupied bounds center so empty front/upper air does not
+            // pull the reference box closer to the camera.
+            vec3 relShift=((tMin+tMax)*0.5-(base+vec3(groupSpan*0.5)))/groupSpan;
+            vec4 shift=dx*relShift.x+dy*relShift.y+dz*relShift.z;
             vec2 tc[8];
-            for(uint i=0u;i<8u;i++) tc[i]=(tClips[i].xy/max(tClips[i].w,0.0001))*0.5+0.5;
-            screenArea=(faceArea(tc[0],tc[1],tc[3],tc[2])
-                       +faceArea(tc[4],tc[5],tc[7],tc[6])
-                       +faceArea(tc[0],tc[1],tc[5],tc[4])
-                       +faceArea(tc[2],tc[3],tc[7],tc[6])
-                       +faceArea(tc[0],tc[2],tc[6],tc[4])
-                       +faceArea(tc[1],tc[3],tc[7],tc[5]))*.5;
+            bool shiftedCrossesEye=false;
+            for(uint i=0u;i<8u;i++) {
+                vec4 sc=clips[i]+shift;
+                if(sc.w<=0.0001 || sc.z>sc.w) { shiftedCrossesEye=true; break; }
+                tc[i]=(sc.xy/sc.w)*0.5+0.5;
+            }
+            screenArea=shiftedCrossesEye ? 1e20
+                    : (faceArea(tc[0],tc[1],tc[3],tc[2])
+                      +faceArea(tc[4],tc[5],tc[7],tc[6])
+                      +faceArea(tc[0],tc[1],tc[5],tc[4])
+                      +faceArea(tc[2],tc[3],tc[7],tc[6])
+                      +faceArea(tc[0],tc[2],tc[6],tc[4])
+                      +faceArea(tc[1],tc[3],tc[7],tc[5]))*.5;
         } else {
             screenArea=(faceArea(corners[0],corners[1],corners[3],corners[2])
                        +faceArea(corners[4],corners[5],corners[7],corners[6])
