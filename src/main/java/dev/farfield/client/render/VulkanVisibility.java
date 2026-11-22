@@ -1715,6 +1715,17 @@ final class VulkanVisibility implements AutoCloseable {
                 view.data().order(ByteOrder.nativeOrder()).asIntBuffer().put(src, srcOffset, length);
             }
         }
+        void getInts(int srcWordOffset, int[] dst, int dstOffset, int length) {
+            if (length <= 0) return;
+            if (closed) throw new IllegalStateException("NativeBuffer is closed");
+            if (mappedInts != null) {
+                mappedInts.get(srcWordOffset, dst, dstOffset, length);
+                return;
+            }
+            try (var view = map((long) srcWordOffset * 4L, (long) length * 4L, true, false)) {
+                view.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(dst, dstOffset, length);
+            }
+        }
         @Override public GpuBufferSlice.MappedView map(long offset, long length, boolean read, boolean write) {
             if (closed || offset < 0 || length < 0 || offset + length > size() || length > Integer.MAX_VALUE
                     || (!read && !write) || (read && (usage() & USAGE_MAP_READ) == 0) || (write && (usage() & USAGE_MAP_WRITE) == 0))

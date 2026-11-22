@@ -24,7 +24,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
@@ -47,6 +51,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             && !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdCoarseMesh"));
     public static final int COARSE_CHECK_EVERY = Integer.getInteger("farfield.gpuIdCoarseMeshCheck", CHECK_EVERY);
     public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 192));
+    private static final boolean SYNC_PACK = Boolean.getBoolean("farfield.syncIdMeshPack");
 
     static final int BATCH = 16;
     static final int SLOTS = 4;
@@ -204,7 +209,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
-    private enum SlotState { FREE, COMPUTING, COPYING }
+    private enum SlotState { FREE, PACKING, COMPUTING, COPYING }
 
     private static final class SharedFence {
         private final GpuFence fence;
@@ -240,6 +245,13 @@ public final class VulkanIdMesher implements AutoCloseable {
         SharedFence fence;
         VkCommandBuffer computeCmd;
         long computeFence;
+        TerrainRebaker packRebaker;
+        IdPalette packPalette;
+        long packCopyBytes;
+        boolean packCoarse;
+        volatile boolean packDone;
+        volatile Throwable packError;
+        Future<?> packFuture;
     }
 
     private static final ConcurrentLinkedQueue<Work> WORK = new ConcurrentLinkedQueue<>();
@@ -265,6 +277,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     private static final LongAdder COPY_BYTES = new LongAdder();
     private static final LongAdder COPY_NANOS = new LongAdder();
     private static final LongAdder TABLE_SYNC_NANOS = new LongAdder();
+    private static final LongAdder ASYNC_PACKED_BATCHES = new LongAdder();
     private static final LongAdder CHECKED = new LongAdder();
     private static final LongAdder CHECK_MISMATCHED = new LongAdder();
     private static final LongAdder[] FALLBACK_REASONS = new LongAdder[16];
@@ -457,6 +470,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         map.put("copyBytes", COPY_BYTES.sum());
         map.put("copyNanos", COPY_NANOS.sum());
         map.put("tableSyncNanos", TABLE_SYNC_NANOS.sum());
+        map.put("asyncPackedBatches", ASYNC_PACKED_BATCHES.sum());
         if (CHECK_EVERY > 0) {
             map.put("checked", CHECKED.sum());
             map.put("checkMismatched", CHECK_MISMATCHED.sum());
@@ -529,6 +543,10 @@ public final class VulkanIdMesher implements AutoCloseable {
     private final int[] hostHeaders = new int[Math.max(BATCH * HEADER_INTS, COARSE_BATCH * COARSE_HEADER_INTS)];
     private final ResultHeader headerScratch = new ResultHeader();
     private final TerrainRebaker.GpuStateOut stateScratch = new TerrainRebaker.GpuStateOut();
+    private final int[] syncTailScratch = new int[BIOME_QUARTS_INTS + 8];
+    private final int[] asyncTailScratch = new int[BIOME_QUARTS_INTS + 8];
+    private final long[] copiedOutScratch = new long[1];
+    private final ExecutorService packExecutor;
 
     static final class TintSyncTracker {
         private int[] colMaterializedRows = new int[256];
@@ -669,6 +687,11 @@ public final class VulkanIdMesher implements AutoCloseable {
             throw error;
         }
         this.coarsePipeline = builtCoarse;
+        this.packExecutor = SYNC_PACK ? null : Executors.newSingleThreadExecutor(task -> {
+            var thread = new Thread(task, "FarField GPU mesh packer");
+            thread.setDaemon(true);
+            return thread;
+        });
         asyncQueueActive = asyncQueue;
         FarField.LOGGER.info("FarField GPU ID mesher initialized: asyncComputeQueue={} (computeFamily={}, graphicsFamily={}), coarseEnabled={}",
                 asyncQueue, computeFamily, graphicsFamily, COARSE_ENABLED);
@@ -785,9 +808,8 @@ public final class VulkanIdMesher implements AutoCloseable {
             slot.batch = null;
             boolean anyCopy = false;
             if (batch != null && !batch.isEmpty()) {
-                try (var mapped = slot.outputHeaders.map(0, (long) batch.size() * headerBytes, true, false)) {
-                    mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(hostHeaders, 0, batch.size() * headerInts);
-                }
+                slot.outputHeaders.getInts(0, hostHeaders, 0, batch.size() * headerInts);
+                try (MemoryStack copyStack = MemoryStack.stackPush()) {
                 for (int j = 0; j < batch.size(); j++) {
                     BaseWork job = batch.get(j);
                     if (coarse) COARSE_WORK_IN_FLIGHT.decrementAndGet();
@@ -824,7 +846,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                         if (coarse) headerScratch.unpackCoarse(hostHeaders, hBase);
                         else headerScratch.unpack(hostHeaders, hBase);
                         long copyStart = System.nanoTime();
-                        long[] copiedOut = {0L};
+                        copiedOutScratch[0] = 0L;
                         RenderTile tile = renderer.installGpuResident(
                                 copyCmdSupplier,
                                 slot.outputGeometries,
@@ -832,10 +854,11 @@ public final class VulkanIdMesher implements AutoCloseable {
                                 headerScratch,
                                 job,
                                 coarse,
-                                copiedOut);
+                                copiedOutScratch,
+                                copyStack);
                         if (tile != null) {
                             if (coarse) {
-                                COARSE_COPY_BYTES.add(copiedOut[0]);
+                                COARSE_COPY_BYTES.add(copiedOutScratch[0]);
                                 COARSE_COPY_NANOS.add(System.nanoTime() - copyStart);
                                 COARSE_COMPLETED.increment();
                                 anyCopy = true;
@@ -845,7 +868,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                                 }
                                 releaseCoarseInput(cw.inputWords());
                             } else {
-                                COPY_BYTES.add(copiedOut[0]);
+                                COPY_BYTES.add(copiedOutScratch[0]);
                                 COPY_NANOS.add(System.nanoTime() - copyStart);
                                 COMPLETED.increment();
                                 anyCopy = true;
@@ -876,6 +899,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                         fallbackWork((Work) job, -1);
                     }
                 }
+                }
             }
             if (anyCopy) {
                 slot.fence = null;
@@ -899,6 +923,8 @@ public final class VulkanIdMesher implements AutoCloseable {
                     return;
                 }
             }
+            flushPackedSlots(renderer, slots, false);
+            flushPackedSlots(renderer, coarseSlots, true);
             submitL0Pending(renderer);
             submitCoarsePending(renderer);
         } catch (RuntimeException | Error error) {
@@ -1043,12 +1069,65 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
-    private void dispatchBatch(LodRenderer renderer, Slot slot, List<Work> batch, TerrainRebaker rebaker, IdPalette palette) {
-        long syncStart = System.nanoTime();
-        syncTables(renderer.materialTable(), rebaker, palette, batch);
-        TABLE_SYNC_NANOS.add(System.nanoTime() - syncStart);
+    static void packL0Tail(int[] biomes512, boolean sky, int jobFlags, int[] tailOut) {
+        for (int i = 0; i < BIOME_QUARTS_INTS; i++) {
+            tailOut[i] = biomeCol(biomes512[i]);
+        }
+        tailOut[BIOME_QUARTS_INTS] = sky ? (jobFlags | 1) : (jobFlags & ~1);
+        for (int p = 1; p < 8; p++) tailOut[BIOME_QUARTS_INTS + p] = 0;
+    }
 
-        long dispatchStart = System.nanoTime();
+    private static void packL0BatchToStaging(VulkanVisibility.NativeBuffer staging, List<Work> batch, int jobFlags, int[] tailScratch) {
+        for (int j = 0, n = batch.size(); j < n; j++) {
+            Work job = batch.get(j);
+            int base = j * JOB_INPUT_WORDS;
+            staging.putInts(base, job.window34(), 0, WINDOW34_INTS);
+            packL0Tail(job.biomeQuarts512(), job.sky(), jobFlags, tailScratch);
+            staging.putInts(base + WINDOW34_INTS, tailScratch, 0, BIOME_QUARTS_INTS + 8);
+        }
+    }
+
+    private static void packCoarseBatchToStaging(VulkanVisibility.NativeBuffer staging, List<CoarseWork> batch) {
+        for (int j = 0, n = batch.size(); j < n; j++) {
+            staging.putInts(j * COARSE_INPUT_WORDS, batch.get(j).inputWords(), 0, COARSE_INPUT_WORDS);
+        }
+    }
+
+    private void flushPackedSlots(LodRenderer renderer, Slot[] ring, boolean coarse) {
+        for (var slot : ring) {
+            if (slot.state != SlotState.PACKING || !slot.packDone) continue;
+            slot.packFuture = null;
+            slot.packDone = false;
+            Throwable error = slot.packError;
+            slot.packError = null;
+            if (error != null) {
+                slot.packRebaker = null;
+                slot.packPalette = null;
+                if (error instanceof RuntimeException rt) throw rt;
+                if (error instanceof Error err) throw err;
+                throw new RuntimeException(error);
+            }
+            var rebaker = slot.packRebaker;
+            var palette = slot.packPalette;
+            slot.packRebaker = null;
+            slot.packPalette = null;
+            var batch = slot.batch;
+            long syncStart = System.nanoTime();
+            syncTables(renderer.materialTable(), rebaker, palette, batch);
+            TABLE_SYNC_NANOS.add(System.nanoTime() - syncStart);
+            long dispatchStart = System.nanoTime();
+            recordAndSubmitCompute(slot, batch, slot.packCopyBytes, coarse ? coarsePipeline : pipeline);
+            if (coarse) {
+                COARSE_DISPATCHES.increment();
+                COARSE_DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
+            } else {
+                DISPATCHES.increment();
+                DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
+            }
+        }
+    }
+
+    private void dispatchBatch(LodRenderer renderer, Slot slot, List<Work> batch, TerrainRebaker rebaker, IdPalette palette) {
         int jobFlags = packJobFlags(
                 true,
                 TileMesher.usesGridBoundaryCover(),
@@ -1057,44 +1136,77 @@ public final class VulkanIdMesher implements AutoCloseable {
                 OpaqueFaceGroups.ENABLED,
                 VoxelTile.MERGE_IGNORE_TINT,
                 VoxelTile.MERGE_IGNORE_LIGHT);
-
         long copyBytes = (long) batch.size() * JOB_INPUT_WORDS * 4L;
-        try (var mapped = slot.inputStaging.map(0, copyBytes, false, true)) {
-            var ints = mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer();
-            for (int j = 0; j < batch.size(); j++) {
-                Work job = batch.get(j);
-                int base = j * JOB_INPUT_WORDS;
-                ints.position(base);
-                ints.put(job.window34(), 0, WINDOW34_INTS);
-                int[] biomes = job.biomeQuarts512();
-                for (int i = 0; i < BIOME_QUARTS_INTS; i++) {
-                    ints.put(biomeCol(biomes[i]));
+
+        if (!SYNC_PACK && packExecutor != null && slot.inputStaging.mappedAddress() != 0L) {
+            long dispatchStart = System.nanoTime();
+            slot.batch = batch;
+            slot.packRebaker = rebaker;
+            slot.packPalette = palette;
+            slot.packCopyBytes = copyBytes;
+            slot.packCoarse = false;
+            slot.packDone = false;
+            slot.packError = null;
+            slot.state = SlotState.PACKING;
+            final VulkanVisibility.NativeBuffer staging = slot.inputStaging;
+            slot.packFuture = packExecutor.submit(() -> {
+                try {
+                    packL0BatchToStaging(staging, batch, jobFlags, asyncTailScratch);
+                    ASYNC_PACKED_BATCHES.increment();
+                } catch (Throwable error) {
+                    slot.packError = error;
+                } finally {
+                    slot.packDone = true;
                 }
-                ints.put(job.sky() ? (jobFlags | 1) : (jobFlags & ~1));
-                for (int p = 0; p < 7; p++) ints.put(0);
-            }
+            });
+            DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
+            return;
         }
 
+        long syncStart = System.nanoTime();
+        syncTables(renderer.materialTable(), rebaker, palette, batch);
+        TABLE_SYNC_NANOS.add(System.nanoTime() - syncStart);
+
+        long dispatchStart = System.nanoTime();
+        packL0BatchToStaging(slot.inputStaging, batch, jobFlags, syncTailScratch);
         recordAndSubmitCompute(slot, batch, copyBytes, pipeline);
         DISPATCHES.increment();
         DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
     }
 
     private void dispatchCoarseBatch(LodRenderer renderer, Slot slot, List<CoarseWork> batch, TerrainRebaker rebaker, IdPalette palette) {
+        long copyBytes = (long) batch.size() * COARSE_INPUT_WORDS * 4L;
+        if (!SYNC_PACK && packExecutor != null && slot.inputStaging.mappedAddress() != 0L) {
+            long dispatchStart = System.nanoTime();
+            slot.batch = batch;
+            slot.packRebaker = rebaker;
+            slot.packPalette = palette;
+            slot.packCopyBytes = copyBytes;
+            slot.packCoarse = true;
+            slot.packDone = false;
+            slot.packError = null;
+            slot.state = SlotState.PACKING;
+            final VulkanVisibility.NativeBuffer staging = slot.inputStaging;
+            slot.packFuture = packExecutor.submit(() -> {
+                try {
+                    packCoarseBatchToStaging(staging, batch);
+                    ASYNC_PACKED_BATCHES.increment();
+                } catch (Throwable error) {
+                    slot.packError = error;
+                } finally {
+                    slot.packDone = true;
+                }
+            });
+            COARSE_DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
+            return;
+        }
+
         long syncStart = System.nanoTime();
         syncTables(renderer.materialTable(), rebaker, palette, batch);
         TABLE_SYNC_NANOS.add(System.nanoTime() - syncStart);
 
         long dispatchStart = System.nanoTime();
-        long copyBytes = (long) batch.size() * COARSE_INPUT_WORDS * 4L;
-        try (var mapped = slot.inputStaging.map(0, copyBytes, false, true)) {
-            var ints = mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer();
-            for (int j = 0; j < batch.size(); j++) {
-                ints.position(j * COARSE_INPUT_WORDS);
-                ints.put(batch.get(j).inputWords(), 0, COARSE_INPUT_WORDS);
-            }
-        }
-
+        packCoarseBatchToStaging(slot.inputStaging, batch);
         recordAndSubmitCompute(slot, batch, copyBytes, coarsePipeline);
         COARSE_DISPATCHES.increment();
         COARSE_DISPATCH_NANOS.add(System.nanoTime() - dispatchStart);
@@ -1746,7 +1858,29 @@ public final class VulkanIdMesher implements AutoCloseable {
         work.onFallbackCpu(work.coarseInputs());
     }
 
+    private void waitPackingRing(Slot[] ring) {
+        for (var slot : ring) {
+            if (slot == null) continue;
+            Future<?> future = slot.packFuture;
+            if (future != null) {
+                try {
+                    future.get();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException ignored) {
+                }
+                slot.packFuture = null;
+            }
+            slot.packDone = false;
+            slot.packError = null;
+            slot.packRebaker = null;
+            slot.packPalette = null;
+        }
+    }
+
     private void abandonAll() {
+        waitPackingRing(slots);
+        waitPackingRing(coarseSlots);
         waitComputeIdle();
         for (var slot : slots) {
             if (slot.fence != null) {
@@ -1788,6 +1922,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         active = false;
         asyncQueueActive = false;
         abandonAll();
+        if (packExecutor != null) packExecutor.shutdownNow();
         destroySlotRing(slots);
         destroySlotRing(coarseSlots);
         if (computeCommandPool != 0L) {
