@@ -92,6 +92,10 @@ public final class ResidentCostHints {
         return token==LodNodeKey.UNPACKED?-1L:costs.get(token);
     }
 
+    public long getEncodedPacked(long packed){
+        return costs.get(packed);
+    }
+
     public Cost get(LodNodeKey key){
         long encoded=getEncoded(key);
         return encoded<0L?null:new Cost(bytesOf(encoded),emptyOf(encoded));

@@ -9,9 +9,10 @@ import org.lwjgl.system.MemoryUtil;
  * instead of dirtying whole coarse tiles and diffing 128 KB arrays.
  */
 final class ReadinessTexelPatchLog {
-    static final int CAPACITY = 65536;
+    static final int CAPACITY = 131072;
     private static final int MASK = CAPACITY - 1;
     private static final int HEADER_TEXELS = 2;
+    private static final boolean LITTLE_ENDIAN = java.nio.ByteOrder.nativeOrder() == java.nio.ByteOrder.LITTLE_ENDIAN;
 
     private final int[] texel = new int[CAPACITY];
     private final int[] w0 = new int[CAPACITY];
@@ -65,16 +66,29 @@ final class ReadinessTexelPatchLog {
             throw new IllegalStateException("Readiness patch log overflowed fromSeq=" + fromSeq + " seq=" + seq);
         }
         int applied = 0;
-        for (long s = fromSeq; s < seq; s++) {
-            int slot = (int) (s & MASK);
-            int t = texel[slot];
-            if (t < HEADER_TEXELS || t >= maxTexels) continue;
-            long addr = dstBaseAddr + (long) t * 16L;
-            MemoryUtil.memPutInt(addr, w0[slot]);
-            MemoryUtil.memPutInt(addr + 4L, w1[slot]);
-            MemoryUtil.memPutInt(addr + 8L, w2[slot]);
-            MemoryUtil.memPutInt(addr + 12L, w3[slot]);
-            applied++;
+        int[] tArr = this.texel, a0 = this.w0, a1 = this.w1, a2 = this.w2, a3 = this.w3;
+        if (LITTLE_ENDIAN) {
+            for (long s = fromSeq; s < seq; s++) {
+                int slot = (int) (s & MASK);
+                int t = tArr[slot];
+                if (t < HEADER_TEXELS || t >= maxTexels) continue;
+                long addr = dstBaseAddr + (long) t * 16L;
+                MemoryUtil.memPutLong(addr, (a0[slot] & 0xffffffffL) | ((long) a1[slot] << 32));
+                MemoryUtil.memPutLong(addr + 8L, (a2[slot] & 0xffffffffL) | ((long) a3[slot] << 32));
+                applied++;
+            }
+        } else {
+            for (long s = fromSeq; s < seq; s++) {
+                int slot = (int) (s & MASK);
+                int t = tArr[slot];
+                if (t < HEADER_TEXELS || t >= maxTexels) continue;
+                long addr = dstBaseAddr + (long) t * 16L;
+                MemoryUtil.memPutInt(addr, a0[slot]);
+                MemoryUtil.memPutInt(addr + 4L, a1[slot]);
+                MemoryUtil.memPutInt(addr + 8L, a2[slot]);
+                MemoryUtil.memPutInt(addr + 12L, a3[slot]);
+                applied++;
+            }
         }
         return applied;
     }

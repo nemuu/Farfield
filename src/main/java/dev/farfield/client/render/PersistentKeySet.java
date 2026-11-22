@@ -27,11 +27,13 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
     private static final class Branch implements Node {
         final Object owner;
         int nodeMap;
+        int size;
         Node[] children;
 
-        Branch(Object owner, int nodeMap, Node[] children) {
+        Branch(Object owner, int nodeMap, int size, Node[] children) {
             this.owner = owner;
             this.nodeMap = nodeMap;
+            this.size = size;
             this.children = children;
         }
     }
@@ -354,24 +356,19 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
         return new PersistentKeySet(nextRoot, nextOverflow, nextSize);
     }
 
-    private static int countKeysUpTo(Node node, int cap) {
+    private static int nodeSize(Node node) {
         if (node == null) return 0;
-        if (node instanceof Leaf leaf) return leaf.len;
-        Branch branch = (Branch) node;
-        int sum = 0;
-        for (Node child : branch.children) {
-            sum += countKeysUpTo(child, cap - sum);
-            if (sum > cap) return sum;
-        }
-        return sum;
+        return node instanceof Leaf leaf ? leaf.len : ((Branch) node).size;
     }
 
     private static Branch promoteLeaf(Leaf leaf, int shift) {
-        Node branch = new Branch(STEP_OWNER, 0, EMPTY_NODES);
         Object owner = new Object();
+        Node branch = new Branch(owner, 0, 0, EMPTY_NODES);
+        boolean[] addedOut = new boolean[1];
         for (int i = 0; i < leaf.len; i++) {
             long ek = leaf.keys[i];
-            branch = addFresh(branch, ek, mix64(ek), shift, owner);
+            addedOut[0] = false;
+            branch = addNode(branch, ek, mix64(ek), shift, owner, addedOut);
         }
         return (Branch) branch;
     }
@@ -379,7 +376,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
     private static Node stepMerge(Node target, Node cur, int shift, int[] left, int[] sizeDelta) {
         if (target == cur || left[0] <= 0) return cur;
         if (cur == null) {
-            int cnt = countKeysUpTo(target, left[0]);
+            int cnt = nodeSize(target);
             if (cnt <= left[0]) {
                 left[0] -= cnt;
                 sizeDelta[0] += cnt;
@@ -392,7 +389,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 return new Leaf(STEP_OWNER, take, Arrays.copyOf(lt.keys, Leaf.nextCap(take)));
             }
             Branch bt = (Branch) target;
-            int outMap = 0, outCount = 0;
+            int outMap = 0, outCount = 0, outSize = 0;
             Node[] tmp = new Node[bt.children.length];
             int bits = bt.nodeMap;
             int idx = 0;
@@ -404,6 +401,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 Node merged = stepMerge(ca, null, shift + SHIFT_STEP, left, sizeDelta);
                 if (merged != null) {
                     outMap |= bit;
+                    outSize += nodeSize(merged);
                     tmp[outCount++] = merged;
                 }
                 if (merged != ca) matchesTarget = false;
@@ -412,10 +410,10 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             if (matchesTarget) return bt;
             if (outCount == 0) return null;
             if (outCount == 1 && tmp[0] instanceof Leaf) return tmp[0];
-            return new Branch(STEP_OWNER, outMap, Arrays.copyOf(tmp, outCount));
+            return new Branch(STEP_OWNER, outMap, outSize, Arrays.copyOf(tmp, outCount));
         }
         if (target == null) {
-            int cnt = countKeysUpTo(cur, left[0]);
+            int cnt = nodeSize(cur);
             if (cnt <= left[0]) {
                 left[0] -= cnt;
                 sizeDelta[0] -= cnt;
@@ -431,7 +429,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 return new Leaf(STEP_OWNER, keep, nks);
             }
             Branch bc = (Branch) cur;
-            int outMap = 0, outCount = 0;
+            int outMap = 0, outCount = 0, outSize = 0;
             Node[] tmp = new Node[bc.children.length];
             int bits = bc.nodeMap;
             int idx = 0;
@@ -443,6 +441,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 Node merged = left[0] > 0 ? stepMerge(null, cb, shift + SHIFT_STEP, left, sizeDelta) : cb;
                 if (merged != null) {
                     outMap |= bit;
+                    outSize += nodeSize(merged);
                     tmp[outCount++] = merged;
                 }
                 if (merged != cb) matchesCur = false;
@@ -450,7 +449,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             if (matchesCur) return bc;
             if (outCount == 0) return null;
             if (outCount == 1 && tmp[0] instanceof Leaf) return tmp[0];
-            return new Branch(STEP_OWNER, outMap, Arrays.copyOf(tmp, outCount));
+            return new Branch(STEP_OWNER, outMap, outSize, Arrays.copyOf(tmp, outCount));
         }
         if (target instanceof Leaf lt && cur instanceof Leaf lc) {
             long[] ka = lt.keys, kb = lc.keys;
@@ -502,17 +501,19 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             if (mLen <= MAX_LEAF || shift > MAX_SHIFT) {
                 return new Leaf(STEP_OWNER, mLen, Arrays.copyOf(merged, Leaf.nextCap(mLen)));
             }
-            Node split = new Branch(STEP_OWNER, 0, EMPTY_NODES);
             Object splitOwner = new Object();
+            Node split = new Branch(splitOwner, 0, 0, EMPTY_NODES);
+            boolean[] addedOut = new boolean[1];
             for (int p = 0; p < mLen; p++) {
                 long ek = merged[p];
-                split = addFresh(split, ek, mix64(ek), shift, splitOwner);
+                addedOut[0] = false;
+                split = addNode(split, ek, mix64(ek), shift, splitOwner, addedOut);
             }
             return split;
         }
         if (target instanceof Branch bt && cur instanceof Branch bc) {
             int union = bt.nodeMap | bc.nodeMap;
-            int outMap = 0, outCount = 0;
+            int outMap = 0, outCount = 0, outSize = 0;
             Node[] tmp = new Node[Integer.bitCount(union)];
             int ia = 0, ib = 0;
             boolean matchesTarget = true, matchesCur = true;
@@ -524,6 +525,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 Node merged = (ca == cb || left[0] <= 0) ? cb : stepMerge(ca, cb, shift + SHIFT_STEP, left, sizeDelta);
                 if (merged != null) {
                     outMap |= bit;
+                    outSize += nodeSize(merged);
                     tmp[outCount++] = merged;
                     if (merged != ca) matchesTarget = false;
                     if (merged != cb) matchesCur = false;
@@ -536,7 +538,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             if (matchesCur) return bc;
             if (outCount == 0) return null;
             if (outCount == 1 && tmp[0] instanceof Leaf) return tmp[0];
-            return new Branch(STEP_OWNER, outMap, Arrays.copyOf(tmp, outCount));
+            return new Branch(STEP_OWNER, outMap, outSize, Arrays.copyOf(tmp, outCount));
         }
         if (target instanceof Branch bt && cur instanceof Leaf lc) {
             return stepMerge(bt, promoteLeaf(lc, shift), shift, left, sizeDelta);
@@ -754,12 +756,14 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 }
                 return new Leaf(owner, len + 1, nks);
             }
-            Branch split = new Branch(owner, 0, EMPTY_NODES);
+            Branch split = new Branch(owner, 0, 0, EMPTY_NODES);
+            boolean[] splitAdded = new boolean[1];
             for (int i = 0; i < len; i++) {
                 long ek = ks[i];
-                split = (Branch) addFresh(split, ek, mix64(ek), shift, owner);
+                splitAdded[0] = false;
+                split = (Branch) addNode(split, ek, mix64(ek), shift, owner, splitAdded);
             }
-            return addFresh(split, key, hash, shift, owner);
+            return addNode(split, key, hash, shift, owner, addedOut);
         }
         Branch branch = (Branch) node;
         int slot = (int) ((hash >>> shift) & MASK_32);
@@ -777,21 +781,23 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             }
             if (branch.owner == owner) {
                 branch.nodeMap |= bit;
+                branch.size++;
                 branch.children = nextChildren;
                 return branch;
             }
-            return new Branch(owner, branch.nodeMap | bit, nextChildren);
+            return new Branch(owner, branch.nodeMap | bit, branch.size + 1, nextChildren);
         }
         Node oldChild = branch.children[idx];
         Node newChild = addNode(oldChild, key, hash, shift + SHIFT_STEP, owner, addedOut);
-        if (newChild == oldChild) return branch;
+        if (!addedOut[0]) return branch;
         if (branch.owner == owner) {
-            branch.children[idx] = newChild;
+            branch.size++;
+            if (newChild != oldChild) branch.children[idx] = newChild;
             return branch;
         }
         Node[] nextChildren = branch.children.clone();
         nextChildren[idx] = newChild;
-        return new Branch(owner, branch.nodeMap, nextChildren);
+        return new Branch(owner, branch.nodeMap, branch.size + 1, nextChildren);
     }
 
     private static Node removeNode(Node node, long key, long hash, int shift, Object owner, boolean[] removedOut) {
@@ -830,7 +836,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
         int idx = Integer.bitCount(branch.nodeMap & (bit - 1));
         Node oldChild = branch.children[idx];
         Node newChild = removeNode(oldChild, key, hash, shift + SHIFT_STEP, owner, removedOut);
-        if (newChild == oldChild) return branch;
+        if (!removedOut[0]) return branch;
         if (newChild == null) {
             int nextMap = branch.nodeMap ^ bit;
             if (nextMap == 0) return null;
@@ -846,19 +852,21 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             }
             if (branch.owner == owner) {
                 branch.nodeMap = nextMap;
+                branch.size--;
                 branch.children = nextChildren;
                 return branch;
             }
-            return new Branch(owner, nextMap, nextChildren);
+            return new Branch(owner, nextMap, branch.size - 1, nextChildren);
         }
         if (branch.children.length == 1 && newChild instanceof Leaf) return newChild;
         if (branch.owner == owner) {
-            branch.children[idx] = newChild;
+            branch.size--;
+            if (newChild != oldChild) branch.children[idx] = newChild;
             return branch;
         }
         Node[] nextChildren = branch.children.clone();
         nextChildren[idx] = newChild;
-        return new Branch(owner, branch.nodeMap, nextChildren);
+        return new Branch(owner, branch.nodeMap, branch.size - 1, nextChildren);
     }
 
     /** Single-owner mutable builder producing immutable HAMT snapshots via O(1) epoch bump. */

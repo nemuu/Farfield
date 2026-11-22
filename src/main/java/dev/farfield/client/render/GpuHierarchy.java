@@ -1046,34 +1046,28 @@ final class GpuHierarchy {
             return true;
         }
 
-        private int computeChildrenMask(int id, int level) {
-            if (level <= 0) return 0;
-            int childBase = id * 8;
+        private int computeChildrenMaskPacked(int id, long pk, int level) {
+            if (level <= 0 || slotCoverage[id] == 0) return 0;
             if (ownerOnlyL0 && level == 1) {
-                int cid = slotChildren[childBase];
+                int cid = slotChildren[id * 8];
                 return (cid >= 0 && (slotMeta[cid] & META_READY) != 0) ? 0xFF : 0;
             }
-            int mask = 0;
-            for (int i = 0; i < 8; i++) {
-                int cid = slotChildren[childBase + i];
-                if (cid < 0) continue;
-                if ((slotMeta[cid] & META_READY) != 0) {
-                    mask |= 1 << i;
-                } else if (level > 1) {
-                    long cp = slotPacked[cid];
-                    boolean desc = cp != LodNodeKey.UNPACKED
-                            ? coverageProof.descendantsCoverPacked(cp)
-                            : coverageProof.descendantsCover(slotUnpacked[cid]);
-                    if (desc) mask |= 1 << i;
-                }
+            return coverageProof.childMaskPacked(pk);
+        }
+
+        private int computeChildrenMaskOverflow(int id, LodNodeKey key, int level) {
+            if (level <= 0 || slotCoverage[id] == 0) return 0;
+            if (ownerOnlyL0 && level == 1) {
+                int cid = slotChildren[id * 8];
+                return (cid >= 0 && (slotMeta[cid] & META_READY) != 0) ? 0xFF : 0;
             }
-            return mask;
+            return coverageProof.childMaskOverflow(key);
         }
 
         private void updateSlotRecordPacked(int id, long pk, BitSet dirtyNodes) {
             int level = LodNodeKey.unpackLevel(pk);
             boolean recordChanged = (slotMeta[id] & (META_HAS_RECORD | META_CHILDREN_DIRTY)) != META_HAS_RECORD;
-            int mask = computeChildrenMask(id, level);
+            int mask = computeChildrenMaskPacked(id, pk, level);
             boolean groupOwner = dev.farfield.lod.MeshGroups.isOwnerPacked(pk)
                     || (ownerOnlyL0 && level == 0 && (pk & ((1L << 50) | (1L << 25) | 1L)) == 0L);
             finalizeSlotRecord(id, groupOwner, mask, recordChanged, dirtyNodes);
@@ -1081,7 +1075,7 @@ final class GpuHierarchy {
 
         private void updateSlotRecordOverflow(int id, LodNodeKey key, BitSet dirtyNodes) {
             boolean recordChanged = (slotMeta[id] & (META_HAS_RECORD | META_CHILDREN_DIRTY)) != META_HAS_RECORD;
-            int mask = computeChildrenMask(id, key.level());
+            int mask = computeChildrenMaskOverflow(id, key, key.level());
             boolean groupOwner = dev.farfield.lod.MeshGroups.isOwner(key)
                     || (ownerOnlyL0 && key.level() == 0 && (key.x() & 1) == 0 && (key.y() & 1) == 0 && (key.z() & 1) == 0);
             finalizeSlotRecord(id, groupOwner, mask, recordChanged, dirtyNodes);

@@ -395,18 +395,23 @@ final class VulkanVisibility implements AutoCloseable {
         if(readyChanged || knownChanged || partsChanged || emptyChanged) {
             if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; invalidateSharedTables(); }
             long ksStart=System.nanoTime();
-            var knownTarget=PersistentKeySet.copyOf(known);var knownStep=knownTarget;
-            // Adaptive budgeted stepping keeps disk-only known-key catch-up under ~2.5 ms/frame while ready geometry stays immediate.
-            int baseStep=knownStep();
-            if(baseStep>0){
-                if(adaptiveKnownStep<=0||adaptiveKnownStep>baseStep)adaptiveKnownStep=baseStep;
-                int gap=Math.abs(knownTarget.size()-topology.known().size());
-                int limit=(firstTopology||gap>KNOWN_CATCH_UP)?Math.min(adaptiveKnownStep*2,baseStep*2):adaptiveKnownStep;
-                if(knownTarget!=topology.known()){
-                    knownStep=topology.known().stepToward(knownTarget,limit);
+            int baseStep=knownChanged?knownStep():0;
+            PersistentKeySet knownStep;
+            if(!knownChanged){
+                knownStep=topology.known();
+            }else{
+                var knownTarget=PersistentKeySet.copyOf(known);knownStep=knownTarget;
+                // Adaptive budgeted stepping keeps disk-only known-key catch-up under ~2.5 ms/frame while ready geometry stays immediate.
+                if(baseStep>0){
+                    if(adaptiveKnownStep<=0||adaptiveKnownStep>baseStep)adaptiveKnownStep=baseStep;
+                    int gap=Math.abs(knownTarget.size()-topology.known().size());
+                    int limit=(firstTopology||gap>KNOWN_CATCH_UP)?Math.min(adaptiveKnownStep*2,baseStep*2):adaptiveKnownStep;
+                    if(knownTarget!=topology.known()){
+                        knownStep=topology.known().stepToward(knownTarget,limit);
+                    }
                 }
+                knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
             }
-            knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
             long topologyStarted=System.nanoTime();
             recordPrepBreakdown(1,topologyStarted-ksStart);
             var changes=topology.updateInto(SceneSet.copyOf(ready),emptyReady,knownStep,owners,scratchHierarchyChanges);
@@ -434,10 +439,13 @@ final class VulkanVisibility implements AutoCloseable {
                 }
             }
             if(!changes.empty() || !changedCandidates.isEmpty()) {
-                for(Slot pending:slots) if(pending!=null) pending.markSubmitted(changes.nodes(),changedCandidates);
+                BitSet changedNodes=changes.nodes(),changedParts=changes.parts(),changedRoots=changes.roots();
+                for(Slot pending:slots) if(pending!=null) pending.markSubmitted(changedNodes,changedCandidates);
                 image.mark(changes,changedCandidates);
-                gpuDirtyNodes.or(changes.nodes());gpuDirtyParts.or(changes.parts());gpuDirtyRoots.or(changes.roots());
-                gpuDirtyCandidates.or(changedCandidates);
+                if(!changedNodes.isEmpty())gpuDirtyNodes.or(changedNodes);
+                if(!changedParts.isEmpty())gpuDirtyParts.or(changedParts);
+                if(!changedRoots.isEmpty())gpuDirtyRoots.or(changedRoots);
+                if(!changedCandidates.isEmpty())gpuDirtyCandidates.or(changedCandidates);
                 tableVersion++;
             }
             if(partsChanged)cachedCandidates=candidates;
@@ -1086,7 +1094,8 @@ final class VulkanVisibility implements AutoCloseable {
         int[] st=statScratch;
         long statsPtr=slot.stats.mappedAddress();
         if(statsPtr!=0L) {
-            for(int i=0;i<st.length;i++)st[i]=MemoryUtil.memGetInt(statsPtr+i*4L);
+            int statWords=diagnosticsEnabled?st.length:17;
+            for(int i=0;i<statWords;i++)st[i]=MemoryUtil.memGetInt(statsPtr+i*4L);
         } else try(var mapped=slot.stats.map(0,STAT_BYTES,true,false)) {
             mapped.data().order(ByteOrder.nativeOrder()).asIntBuffer().get(st,0,st.length);
         }
@@ -1411,13 +1420,13 @@ final class VulkanVisibility implements AutoCloseable {
             gpuTableFull=false;fullTableUploads++;
         } else partialTableUploads++;
         int[] cursor={0,0};
-        int nNodes=collectDirtySpans(gpuDirtyNodes,image.nodeSpan,TableImage.NODE_WORDS,4,0,cursor);
+        int nNodes=gpuDirtyNodes.isEmpty()?0:collectDirtySpans(gpuDirtyNodes,image.nodeSpan,TableImage.NODE_WORDS,4,0,cursor);
         int s1=cursor[0];
-        int nCands=collectDirtySpans(gpuDirtyCandidates,image.candidateCount,TableImage.CANDIDATE_WORDS,8,1,cursor);
+        int nCands=gpuDirtyCandidates.isEmpty()?0:collectDirtySpans(gpuDirtyCandidates,image.candidateCount,TableImage.CANDIDATE_WORDS,8,1,cursor);
         int s2=cursor[0];
-        int nParts=collectDirtySpans(gpuDirtyParts,image.partSpan,1,64,2,cursor);
+        int nParts=gpuDirtyParts.isEmpty()?0:collectDirtySpans(gpuDirtyParts,image.partSpan,1,64,2,cursor);
         int s3=cursor[0];
-        collectDirtySpans(gpuDirtyRoots,image.rootCount,1,64,3,cursor);
+        if(!gpuDirtyRoots.isEmpty())collectDirtySpans(gpuDirtyRoots,image.rootCount,1,64,3,cursor);
         int spanCount=cursor[0],totalWords=cursor[1];
         NativeBuffer oldNodes=null,oldCandidates=null,oldParts=null,oldRoots=null;
         boolean growNodes=gpuNodes==null||gpuNodeCapacity<image.nodeSpan;
@@ -1426,7 +1435,7 @@ final class VulkanVisibility implements AutoCloseable {
         boolean growRoots=gpuRoots==null||gpuRootCapacity<image.rootCount;
         boolean anyOldCopy=(growNodes&&gpuNodes!=null)||(growCands&&gpuCandidates!=null)||(growParts&&gpuParts!=null)||(growRoots&&gpuRoots!=null);
         if(totalWords==0&&!anyOldCopy&&!growNodes&&!growCands&&!growParts&&!growRoots) {
-            gpuDirtyNodes.clear();gpuDirtyCandidates.clear();gpuDirtyParts.clear();gpuDirtyRoots.clear();
+            clearGpuDirtyBits();
             return false;
         }
         try {
@@ -1456,8 +1465,14 @@ final class VulkanVisibility implements AutoCloseable {
             pendingOldNodes=oldNodes;pendingOldCandidates=oldCandidates;pendingOldParts=oldParts;pendingOldRoots=oldRoots;
             pendingS1=s1;pendingS2=s2;pendingS3=s3;pendingSpanCount=spanCount;pendingTotalWords=totalWords;
         }
-        gpuDirtyNodes.clear();gpuDirtyCandidates.clear();gpuDirtyParts.clear();gpuDirtyRoots.clear();
+        clearGpuDirtyBits();
         return anyOldCopy||totalWords>0;
+    }
+    private void clearGpuDirtyBits() {
+        if(!gpuDirtyNodes.isEmpty())gpuDirtyNodes.clear();
+        if(!gpuDirtyCandidates.isEmpty())gpuDirtyCandidates.clear();
+        if(!gpuDirtyParts.isEmpty())gpuDirtyParts.clear();
+        if(!gpuDirtyRoots.isEmpty())gpuDirtyRoots.clear();
     }
     private final class Slot implements AutoCloseable {
         VulkanSubmission.Slot submission;
@@ -1481,8 +1496,8 @@ final class VulkanVisibility implements AutoCloseable {
         float cachedDecorCullPx=Float.NaN,cachedZoomFactor=Float.NaN,cachedDistantFadeMs=Float.NaN;
         int nodeCapacity,partCapacity,batchCapacity;
         void markSubmitted(BitSet changedNodes,BitSet changedCandidates) {
-            dirtyNodes.or(changedNodes);
-            dirtyCandidates.or(changedCandidates);
+            if(!changedNodes.isEmpty())dirtyNodes.or(changedNodes);
+            if(!changedCandidates.isEmpty())dirtyCandidates.or(changedCandidates);
         }
         void ensureUploadStaging(long bytes) {
             long needed=Math.max(4096L,bytes);
@@ -1571,14 +1586,19 @@ final class VulkanVisibility implements AutoCloseable {
                 fullSubmittedUpload=false;
             }
             submitted.resize(image.nodeSpan);
-            for(int start=dirtyNodes.nextSetBit(0);start>=0&&start<image.nodeSpan;) {
-                int end=Math.min(image.nodeSpan,dirtyNodes.nextClearBit(start));
-                submitted.copyFrom(image.submitted,start,end);start=dirtyNodes.nextSetBit(end);
+            if(!dirtyNodes.isEmpty()) {
+                for(int start=dirtyNodes.nextSetBit(0);start>=0&&start<image.nodeSpan;) {
+                    int end=Math.min(image.nodeSpan,dirtyNodes.nextClearBit(start));
+                    submitted.copyFrom(image.submitted,start,end);start=dirtyNodes.nextSetBit(end);
+                }
+                dirtyNodes.clear();
             }
-            for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<image.candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
-                int node=image.candidateNodes[i];if(node>=0&&node<image.nodeSpan)submitted.receipt(node,image.submitted.receipt(node));
+            if(!dirtyCandidates.isEmpty()) {
+                for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<image.candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
+                    int node=image.candidateNodes[i];if(node>=0&&node<image.nodeSpan)submitted.receipt(node,image.submitted.receipt(node));
+                }
+                dirtyCandidates.clear();
             }
-            dirtyNodes.clear(); dirtyCandidates.clear();
         }
         void closeBuffers() {
             submittedOrder=null;
@@ -1605,8 +1625,11 @@ final class VulkanVisibility implements AutoCloseable {
         long version=-1;
         int nodeSpan,candidateCount,partSpan,rootCount;
         void mark(GpuHierarchy.Changes changes,BitSet changedCandidates) {
-            dirtyNodes.or(changes.nodes()); dirtyParts.or(changes.parts()); dirtyRoots.or(changes.roots());
-            dirtyCandidates.or(changedCandidates);
+            BitSet nodes=changes.nodes(),parts=changes.parts(),roots=changes.roots();
+            if(!nodes.isEmpty())dirtyNodes.or(nodes);
+            if(!parts.isEmpty())dirtyParts.or(parts);
+            if(!roots.isEmpty())dirtyRoots.or(roots);
+            if(!changedCandidates.isEmpty())dirtyCandidates.or(changedCandidates);
         }
         void invalidate(){full=true;version=-1;}
         private static int[] fit(int[] array,int count,int floor){
@@ -1622,23 +1645,34 @@ final class VulkanVisibility implements AutoCloseable {
             nodes=fit(nodes,nodeSpan*NODE_WORDS,4096*NODE_WORDS);candidates=fit(candidates,candidateCount*CANDIDATE_WORDS,4096*CANDIDATE_WORDS);
             candidateNodes=fit(candidateNodes,candidateCount,4096);parts=fit(parts,partSpan,4096);roots=fit(roots,rootCount,64);
             submitted.resize(nodeSpan);
-            for(int i=dirtyNodes.nextSetBit(0);i>=0&&i<nodeSpan;i=dirtyNodes.nextSetBit(i+1)) {
-                data.writeTableNode(i, nodes, i * NODE_WORDS, submitted);
+            if(!dirtyNodes.isEmpty()) {
+                for(int i=dirtyNodes.nextSetBit(0);i>=0&&i<nodeSpan;i=dirtyNodes.nextSetBit(i+1)) {
+                    data.writeTableNode(i, nodes, i * NODE_WORDS, submitted);
+                }
+                dirtyNodes.clear();
             }
-            for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
-                Candidate c=draws.get(i);int at=i*CANDIDATE_WORDS;
-                if(c==null){Arrays.fill(candidates,at,at+CANDIDATE_WORDS,0);candidateNodes[i]=-1;continue;}
-                int node=data.id(c.key());candidateNodes[i]=node;if(node>=0)submitted.receipt(node,c.sourceReceipt());
-                candidates[at]=c.vertexCount;candidates[at+1]=c.faces==null?1:c.faces.first();
-                candidates[at+2]=c.faces==null?c.firstVertex:c.faces.second();candidates[at+3]=c.instance;
-                int modeBits=c.solidMode==SOLID_ALWAYS?0x80000000:(c.solidMode==SOLID_DECOR_CULL?0x40000000:0);
-                candidates[at+4]=(c.batch&0x3fffffff)|modeBits;
-                candidates[at+5]=c.batchFirst;candidates[at+6]=c.batchCapacity;
-                candidates[at+7]=c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG;
+            if(!dirtyCandidates.isEmpty()) {
+                for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
+                    Candidate c=draws.get(i);int at=i*CANDIDATE_WORDS;
+                    if(c==null){Arrays.fill(candidates,at,at+CANDIDATE_WORDS,0);candidateNodes[i]=-1;continue;}
+                    int node=data.id(c.key());candidateNodes[i]=node;if(node>=0)submitted.receipt(node,c.sourceReceipt());
+                    candidates[at]=c.vertexCount;candidates[at+1]=c.faces==null?1:c.faces.first();
+                    candidates[at+2]=c.faces==null?c.firstVertex:c.faces.second();candidates[at+3]=c.instance;
+                    int modeBits=c.solidMode==SOLID_ALWAYS?0x80000000:(c.solidMode==SOLID_DECOR_CULL?0x40000000:0);
+                    candidates[at+4]=(c.batch&0x3fffffff)|modeBits;
+                    candidates[at+5]=c.batchFirst;candidates[at+6]=c.batchCapacity;
+                    candidates[at+7]=c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG;
+                }
+                dirtyCandidates.clear();
             }
-            for(int i=dirtyParts.nextSetBit(0);i>=0&&i<partSpan;i=dirtyParts.nextSetBit(i+1))parts[i]=data.part(i);
-            for(int i=dirtyRoots.nextSetBit(0);i>=0&&i<rootCount;i=dirtyRoots.nextSetBit(i+1))roots[i]=data.root(i);
-            dirtyNodes.clear();dirtyCandidates.clear();dirtyParts.clear();dirtyRoots.clear();
+            if(!dirtyParts.isEmpty()) {
+                for(int i=dirtyParts.nextSetBit(0);i>=0&&i<partSpan;i=dirtyParts.nextSetBit(i+1))parts[i]=data.part(i);
+                dirtyParts.clear();
+            }
+            if(!dirtyRoots.isEmpty()) {
+                for(int i=dirtyRoots.nextSetBit(0);i>=0&&i<rootCount;i=dirtyRoots.nextSetBit(i+1))roots[i]=data.root(i);
+                dirtyRoots.clear();
+            }
         }
     }
 

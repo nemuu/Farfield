@@ -61,8 +61,16 @@ public final class SubtreeCoverage {
         return LodNodeKey.unpackLevel(packed) > 0 && (masksPacked.get(packed) & 255) == 255;
     }
 
+    public int childMaskPacked(long packed) {
+        return LodNodeKey.unpackLevel(packed) > 0 ? (masksPacked.get(packed) & 255) : 0;
+    }
+
     private boolean descendantsCoverOverflow(LodNodeKey key) {
         return key.level() > 0 && overflowMasks != null && (overflowMasks.getByte(key) & 255) == 255;
+    }
+
+    public int childMaskOverflow(LodNodeKey key) {
+        return key.level() > 0 && overflowMasks != null ? (overflowMasks.getByte(key) & 255) : 0;
     }
 
     public void setPacked(long cur, boolean present) {

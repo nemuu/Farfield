@@ -29,13 +29,14 @@ final class StableSceneSlots<K,P,B> {
     private final IntAVLTreeSet freeNodes = new IntAVLTreeSet(), freeBuckets = new IntAVLTreeSet();
     private final Map<B,IntAVLTreeSet> available = new Object2ObjectOpenHashMap<>();
     private final ArrayList<Allocation<B>> allocations = new ArrayList<>();
+    private final BitSet dirtyBuckets = new BitSet();
+    private boolean batchActive;
     private SceneList<K> nodes = SceneList.empty();
     private SceneList<Part<P>> parts = SceneList.empty();
     private SceneList<Bucket<B>> buckets = SceneList.empty();
     private SceneMap<K,List<Integer>> owners = SceneMap.empty();
     private SceneList.Editor<K> nodesEd;
     private SceneList.Editor<Part<P>> partsEd;
-    private SceneList.Editor<Bucket<B>> bucketsEd;
     private SceneMap.Editor<K,List<Integer>> ownersEd;
     private int liveParts;
 
@@ -46,32 +47,45 @@ final class StableSceneSlots<K,P,B> {
     }
 
     void beginBatch() {
-        if (nodesEd != null) throw new IllegalStateException("Scene slot batch already active");
+        if (batchActive) throw new IllegalStateException("Scene slot batch already active");
+        batchActive = true;
         nodesEd = nodes.edit();
         partsEd = parts.edit();
-        bucketsEd = buckets.edit();
-        ownersEd = owners.edit();
     }
 
     void endBatch() {
-        if (nodesEd == null) return;
+        if (!batchActive) return;
+        batchActive = false;
+        if (!dirtyBuckets.isEmpty()) {
+            var bucketsEd = buckets.edit();
+            for (int b = dirtyBuckets.nextSetBit(0); b >= 0; b = dirtyBuckets.nextSetBit(b + 1)) {
+                Allocation<B> a = b < allocations.size() ? allocations.get(b) : null;
+                bucketsEd.set(b, (a == null || a.count == 0) ? null : new Bucket<>(a.key, a.count));
+            }
+            dirtyBuckets.clear();
+            buckets = bucketsEd.finish();
+        }
         nodes = nodesEd.finish();
         parts = partsEd.finish();
-        buckets = bucketsEd.finish();
-        owners = ownersEd.finish();
+        if (ownersEd != null) owners = ownersEd.finish();
         nodesEd = null;
         partsEd = null;
-        bucketsEd = null;
         ownersEd = null;
     }
 
     private int nodesSize() { return nodesEd != null ? nodesEd.size() : nodes.size(); }
     private void setNode(int index, K value) { if (nodesEd != null) nodesEd.set(index, value); else nodes = nodes.with(index, value); }
     private void setPart(int index, Part<P> value) { if (partsEd != null) partsEd.set(index, value); else parts = parts.with(index, value); }
-    private void setBucket(int index, Bucket<B> value) { if (bucketsEd != null) bucketsEd.set(index, value); else buckets = buckets.with(index, value); }
+    private void setBucket(int index, Bucket<B> value) { if (batchActive) dirtyBuckets.set(index); else buckets = buckets.with(index, value); }
     private List<Integer> getOwner(K key) { return ownersEd != null ? ownersEd.get(key) : owners.get(key); }
-    private void putOwner(K key, List<Integer> value) { if (ownersEd != null) ownersEd.put(key, value); else owners = owners.with(key, value); }
-    private void removeOwner(K key) { if (ownersEd != null) ownersEd.remove(key); else owners = owners.without(key); }
+    private void putOwner(K key, List<Integer> value) {
+        if (batchActive) { if (ownersEd == null) ownersEd = owners.edit(); ownersEd.put(key, value); }
+        else owners = owners.with(key, value);
+    }
+    private void removeOwner(K key) {
+        if (batchActive) { if (ownersEd == null) ownersEd = owners.edit(); ownersEd.remove(key); }
+        else owners = owners.without(key);
+    }
 
     boolean replace(K key, List<P> next) {
         if (next.isEmpty()) { remove(key); return true; }
@@ -82,17 +96,35 @@ final class StableSceneSlots<K,P,B> {
             nodeIds.put(key,node); setNode(node,key);
         }
         List<Integer> old = getOwner(key);
-        // Keep compatible part slots; a changed shape only touches this owner's records.
-        var result = new ArrayList<Integer>(next.size());
-        for (int i = 0; i < next.size(); i++) {
-            P part = next.get(i); B batch = Objects.requireNonNull(batchOf.apply(part));
-            int slot = old != null && i < old.size() ? old.get(i) : -1;
+        if (next.size() == 1) {
+            P part = next.get(0);
+            B batch = Objects.requireNonNull(batchOf.apply(part));
+            int prevSlot = old != null && !old.isEmpty() ? old.get(0) : -1;
+            int slot = prevSlot;
             if (slot >= 0 && !batch.equals(allocations.get(slot / bucketCapacity).key)) { release(slot); slot = -1; }
             if (slot < 0) slot = allocate(batch);
-            setPart(slot,new Part<>(node,part)); result.add(slot);
+            setPart(slot, new Part<>(node, part));
+            if (old != null) for (int i = 1; i < old.size(); i++) release(old.get(i));
+            if (old == null || old.size() != 1 || prevSlot != slot) putOwner(key, List.of(slot));
+            return true;
+        }
+        // Keep compatible part slots; a changed shape only touches this owner's records.
+        boolean slotsChanged = old == null || old.size() != next.size();
+        int[] result = new int[next.size()];
+        for (int i = 0; i < next.size(); i++) {
+            P part = next.get(i); B batch = Objects.requireNonNull(batchOf.apply(part));
+            int prevSlot = old != null && i < old.size() ? old.get(i) : -1;
+            int slot = prevSlot;
+            if (slot >= 0 && !batch.equals(allocations.get(slot / bucketCapacity).key)) { release(slot); slot = -1; }
+            if (slot < 0) { slot = allocate(batch); slotsChanged = true; }
+            setPart(slot,new Part<>(node,part)); result[i] = slot;
         }
         if (old != null) for (int i = next.size(); i < old.size(); i++) release(old.get(i));
-        putOwner(key,List.copyOf(result));
+        if (slotsChanged) {
+            var list = new ArrayList<Integer>(result.length);
+            for (int slot : result) list.add(slot);
+            putOwner(key, List.copyOf(list));
+        }
         return true;
     }
 
