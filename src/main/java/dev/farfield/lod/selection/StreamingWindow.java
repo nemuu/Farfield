@@ -7,6 +7,8 @@ import java.util.Comparator;
 public record StreamingWindow(int centerChunkX, int centerSectionY, int centerChunkZ, int nearChunks,
                               int distanceChunks, int minY, int height, int maxLevel) {
     public static final int MAX_KNOWN_NODES = 262144;
+    public static final int MAX_DISK_KNOWN_NODES = Math.clamp(
+            Integer.getInteger("farfield.maxDiskKnownNodes", 1_048_576), MAX_KNOWN_NODES, 1_572_864);
     public static StreamingWindow of(HierarchySelector.View view,int minY,int height) {
         return new StreamingWindow(Math.floorDiv((int)Math.floor(view.x()),256)*16+8,
                 Math.floorDiv((int)Math.floor(view.y()),256)*16+8,

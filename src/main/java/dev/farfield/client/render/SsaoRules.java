@@ -2,11 +2,16 @@ package dev.farfield.client.render;
 
 /** Bounded SSAO sizing and contact sampling parameters, independent of a GPU. */
 final class SsaoRules {
-    static final int HEADER_RECORDS = 5, MAX_PIXELS = 1_048_576, SAMPLES = 12;
+    static final int HEADER_RECORDS = 5, FILTERED_HEADER_RECORDS = 10, MAX_PIXELS = 1_048_576, SAMPLES = 12;
     // Distant LOD geometry begins beyond native render distance, so scale contact radius smoothly with distance.
     static final float MIN_RADIUS = 2.0f, MAX_RADIUS = 24.0f, DISTANCE_SCALE = 0.018f, BIAS_SCALE = .025f;
     record Plan(int width, int height, int downsample) {
         long bytesPerBuffer() { return ((long) width * height + HEADER_RECORDS) * 16; }
+        long filteredBytes() {
+            long tilesX = (width + 7L) >> 3;
+            long tilesY = (height + 7L) >> 3;
+            return (tilesX * tilesY * 64L + FILTERED_HEADER_RECORDS) * 8L;
+        }
     }
     private SsaoRules() {}
 

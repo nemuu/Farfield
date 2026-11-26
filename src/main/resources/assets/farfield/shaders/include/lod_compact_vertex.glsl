@@ -5,6 +5,9 @@
 #include <minecraft:sample_lightmap.glsl>
 #endif
 #include <farfield:lod_varying_locations.glsl>
+#if defined(FARFIELD_ABI_LIBRARY) && defined(LOD_EARLY_Z_SOLID)
+#define LOD_PACK_SOLID_COMPACT_IO
+#endif
 #ifndef FARFIELD_ABI_LIBRARY
 invariant gl_Position;
 #endif
@@ -85,10 +88,30 @@ layout(std140) uniform DistantFrame { vec4 DistantFrameData; vec4 DistantOrigin;
 #endif
 
 #ifdef LOD_SOLID_COMPACT_IO
+#define LOD_COMPACT_IO_ACTIVE
+#elif defined(LOD_CUTOUT_COMPACT_IO)
+#define LOD_COMPACT_IO_ACTIVE
+#elif defined(LOD_CLASSIC_COMPACT_IO)
+#define LOD_COMPACT_IO_ACTIVE
+#endif
+#ifdef LOD_COMPACT_IO_ACTIVE
 #ifndef LOD_DEPTH_ONLY
 layout(location = LOD_LOC_0) out vec4 lodSolidCoordFog;
 layout(location = LOD_LOC_1) flat out uvec2 lodSolidMeta;
 #endif
+#elif defined(LOD_PACK_SOLID_COMPACT_IO)
+layout(location = LOD_LOC_0) out vec2 lodPackSolidUv;
+layout(location = LOD_LOC_1) flat out uvec2 lodPackSolidMeta;
+#else
+#ifdef FARFIELD_ABI_LIBRARY
+layout(location = LOD_LOC_0) out vec4 lodColor;
+layout(location = LOD_LOC_1) out vec3 lodLocalPosition;
+layout(location = LOD_LOC_2) flat out uvec2 maskInfo;
+layout(location = LOD_LOC_3) flat out uvec3 materialInfo;
+layout(location = LOD_LOC_4) out vec2 detailCorner;
+layout(location = LOD_LOC_5) flat out uint lodTransition;
+layout(location = LOD_LOC_6) flat out ivec3 lodTileOrigin;
+vec3 lodVertexLight;
 #else
 layout(location = LOD_LOC_0) out vec4 lodColor;
 layout(location = LOD_LOC_1) out float lodDistance;
@@ -100,13 +123,14 @@ layout(location = LOD_LOC_6) out vec2 detailCorner;
 layout(location = LOD_LOC_7) flat out uint lodTransition;
 layout(location = LOD_LOC_8) out vec3 lodVertexLight;
 layout(location = LOD_LOC_9) flat out ivec3 lodTileOrigin;
+#endif
 #include <farfield:corner_lighting.glsl>
 #endif
 
 const int TRIANGLE_CORNERS[6] = int[6](0, 1, 2, 0, 2, 3);
 const vec2 CORNER_UV[4] = vec2[4](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,1));
 
-#if defined(LOD_SOLID_COMPACT_IO) && !defined(LOD_DEPTH_ONLY)
+#if ((defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)) && !defined(LOD_DEPTH_ONLY)) || defined(LOD_PACK_SOLID_COMPACT_IO)
 vec2 solidFaceCoordinates(uint face, vec3 p) {
     if (face == 0u) return p.zy;
     if (face == 1u) return vec2(-p.z, p.y);
@@ -114,6 +138,36 @@ vec2 solidFaceCoordinates(uint face, vec3 p) {
     if (face == 3u) return p.zx;
     if (face == 4u) return vec2(-p.x, p.y);
     return p.xy;
+}
+#endif
+#if (defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)) && !defined(LOD_DEPTH_ONLY)
+vec3 gridFacePosUv(vec3 base, float u, float v, uint face, int corner, out vec2 uv) {
+    vec2 st = CORNER_UV[corner];
+    if (face == 0u) {
+        vec3 p = vec3(base.x, base.y + st.y * u, base.z + st.x * v);
+        uv = p.zy;
+        return p;
+    } else if (face == 1u) {
+        vec3 p = vec3(base.x, base.y + st.y * u, base.z + (1.0 - st.x) * v);
+        uv = vec2(-p.z, p.y);
+        return p;
+    } else if (face == 2u) {
+        vec3 p = vec3(base.x + st.y * v, base.y, base.z + (1.0 - st.x) * u);
+        uv = vec2(-p.z, p.x);
+        return p;
+    } else if (face == 3u) {
+        vec3 p = vec3(base.x + st.y * v, base.y, base.z + st.x * u);
+        uv = p.zx;
+        return p;
+    } else if (face == 4u) {
+        vec3 p = vec3(base.x + (1.0 - st.x) * u, base.y + st.y * v, base.z);
+        uv = vec2(-p.x, p.y);
+        return p;
+    } else {
+        vec3 p = vec3(base.x + st.x * u, base.y + st.y * v, base.z);
+        uv = p.xy;
+        return p;
+    }
 }
 #endif
 
@@ -246,6 +300,172 @@ void main() {
     uint format=GeometryInfo.y&127u;
 #if !defined(LOD_SHADER_PACK) && !defined(FARFIELD_ABI_LIBRARY)
     if(format==82u||format==114u){
+        bool directPhys=(GeometryInfo.x&0x80000000u)!=0u;
+        uint physSlab=(GeometryInfo.x>>29u)&3u;
+        uint physAddr=(GeometryInfo.x&0x1fffffffu)+uint(quadIndex)*2u;
+        uvec4 pairTexel=directPhys?physicalGeometryTexel(physSlab,physAddr):geometryTexel(GeometryInfo.x+uint(quadIndex)*2u);
+        uvec2 record=(physAddr&2u)==0u?pairTexel.xy:pairTexel.zw;
+        uint expBits=(GeometryInfo.y>>8u)&15u;
+        uint grid=(record.x&0x1ffffffu)|(expBits<<25u);
+        uint metadata=record.y&0x1fffffffu;
+        uint face=(metadata>>24u)&7u;
+        float scale=float(1u<<expBits)*0.0625;
+        uvec4 camera=lodCameraBits();
+        vec3 fraction=uintBitsToFloat(lodCameraOptions().xyz);
+        vec3 tileOffset=vec3(TileOrigin-ivec3(camera.xyz))-fraction;
+#ifndef LOD_TRANSLUCENT
+        if(face<6u&&((TransitionInfo&(1024u|131072u))==0u||((TransitionInfo>>(11u+(face^1u)))&1u)!=0u)){
+            int axis=int(face>>1u);
+            float baseCoord=float((grid>>(uint(axis)*5u))&31u)+(format==114u?float(face&1u):0.0);
+            float relAxis=baseCoord*scale+tileOffset[axis];
+            float bfPad=max(float(MaskInfo.y&0x1fffffffu),2.0)+0.05;
+            if(((face&1u)==0u&&relAxis<-bfPad)||((face&1u)!=0u&&relAxis>bfPad)){
+                gl_Position=vec4(0.0,0.0,0.0,-1.0);
+                return;
+            }
+        }
+#endif
+        vec3 gBase=vec3(grid&31u,(grid>>5u)&31u,(grid>>10u)&31u);
+        if(format==114u)gBase[int(face>>1u)]+=float(face&1u);
+#if (defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)) && !defined(LOD_DEPTH_ONLY)
+        vec2 uv;
+        vec3 cellPos=gridFacePosUv(gBase,float(((grid>>15u)&31u)+1u),float(((grid>>20u)&31u)+1u),face,corner,uv);
+#else
+        vec3 cellPos=rectangleVertex(gBase,float(((grid>>15u)&31u)+1u),float(((grid>>20u)&31u)+1u),1.0,face,corner);
+#endif
+        vec3 position=cellPos*scale;
+        uint matId=metadata&16383u;
+        if((metadata&16384u)!=0u){
+            uvec4 model=texelFetch(MaterialFaces,int(matId)*7+4);
+            if((model.x&33554432u)!=0u){
+                float inwardScale=(model.x&67108864u)!=0u?1.0:float(MaskInfo.y&0x1fffffffu);
+                float inward=uintBitsToFloat(model.w)*inwardScale;
+                position[int(face>>1u)]+=(face&1u)==0u?inward:-inward;
+            }
+        }
+        vec3 relativePosition=position+tileOffset;
+        vec3 viewPosition=mat3(ModelViewMat)*relativePosition+ModelViewMat[3].xyz;
+        gl_Position=ProjMat*vec4(viewPosition,1.0);
+#if defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)
+#ifndef LOD_DEPTH_ONLY
+        uint color=0xffffffffu;
+        if(corner==0){
+            uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
+            if(tintIdx!=0u&&(GeometryInfo.y&128u)==0u){
+                uint tintWord=(GeometryInfo.x&0x1fffffffu)+(GeometryInfo.y>>12u)+tintIdx-1u;
+                color=directPhys?physicalGeometryTexel(physSlab,tintWord)[tintWord&3u]
+                        :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+            }
+        }
+        uint cellScaleU=MaskInfo.y&0x1fffffffu;
+        if(expBits<4u||(1u<<(expBits-4u))!=cellScaleU) uv*=scale/float(cellScaleU);
+        float xz2=dot(relativePosition.xz,relativePosition.xz);
+        float sphDist=all(equal(ModelViewMat[3].xyz,vec3(0.0)))
+                ?sqrt(xz2+relativePosition.y*relativePosition.y)
+                :length(viewPosition);
+        lodSolidCoordFog=vec4(uv,sphDist,max(sqrt(xz2),abs(relativePosition.y)));
+        lodSolidMeta=uvec2(color,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u));
+#endif
+        return;
+#else
+        uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
+        uint color=0xffffffffu;
+        if(tintIdx!=0u&&(GeometryInfo.y&128u)==0u){
+            uint tintWord=(GeometryInfo.x&0x1fffffffu)+(GeometryInfo.y>>12u)+tintIdx-1u;
+            color=directPhys?physicalGeometryTexel(physSlab,tintWord)[tintWord&3u]
+                    :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+        }
+        lodColor=vec4((color>>16u)&255u,(color>>8u)&255u,color&255u,color>>24u)/255.0;
+        lodLocalPosition=position;
+        lodTileOrigin=TileOrigin;
+        maskInfo=uvec2(MaskInfo.x,MaskInfo.y&0x3fffffffu);
+        materialInfo=uvec3(matId,face,((metadata>>16u)&255u)|(((metadata>>27u)&3u)<<8u));
+        detailCorner=CORNER_UV[corner];
+        lodTransition=TransitionInfo;
+#ifdef LOD_DEPTH_ONLY
+        lodDistance=0.0;
+        lodCylindricalDistance=0.0;
+#else
+        float xz2=dot(relativePosition.xz,relativePosition.xz);
+        lodDistance=all(equal(ModelViewMat[3].xyz,vec3(0.0)))
+                ?sqrt(xz2+relativePosition.y*relativePosition.y)
+                :length(viewPosition);
+        lodCylindricalDistance=max(sqrt(xz2),abs(relativePosition.y));
+#endif
+        lodVertexLight=vec3(0.0);
+        return;
+#endif
+    }else if(format==1u){
+        uint address=GeometryInfo.x+uint(quadIndex)*4u;
+        uvec4 record=geometryFour(address);
+        uint metadata=record.z;
+        uint face=(metadata>>24u)&7u;
+        uvec4 camera=lodCameraBits();
+        vec3 fraction=uintBitsToFloat(lodCameraOptions().xyz);
+        vec3 tileOffset=vec3(TileOrigin-ivec3(camera.xyz))-fraction;
+#ifndef LOD_TRANSLUCENT
+        if(face<6u&&((TransitionInfo&(1024u|131072u))==0u||((TransitionInfo>>(11u+(face^1u)))&1u)!=0u)){
+            int axis=int(face>>1u);
+            float rScale=float(1u<<((record.y>>18u)&15u))*0.0625;
+            float baseCoord=float((record.x>>(uint(axis)*10u))&1023u);
+            float relAxis=baseCoord*rScale+tileOffset[axis];
+            float bfPad=max(float(MaskInfo.y&0x1fffffffu),2.0)+0.05;
+            if(((face&1u)==0u&&relAxis<-bfPad)||((face&1u)!=0u&&relAxis>bfPad)){
+                gl_Position=vec4(0.0,0.0,0.0,-1.0);
+                return;
+            }
+        }
+#endif
+        vec3 position=rectanglePosition(record,face,corner);
+        uint matId=metadata&16383u;
+        if((metadata&16384u)!=0u&&(metadata&(1u<<29u))==0u){
+            uvec4 model=texelFetch(MaterialFaces,int(matId)*7+4);
+            if((model.x&33554432u)!=0u){
+                float scale=(model.x&67108864u)!=0u?1.0:float(MaskInfo.y&0x1fffffffu);
+                float inward=uintBitsToFloat(model.w)*scale;
+                position[int(face>>1u)]+=(face&1u)==0u?inward:-inward;
+            }
+        }
+        vec3 relativePosition=position+tileOffset;
+        vec3 viewPosition=mat3(ModelViewMat)*relativePosition+ModelViewMat[3].xyz;
+        gl_Position=ProjMat*vec4(viewPosition,1.0);
+#if defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)
+#ifndef LOD_DEPTH_ONLY
+        float invCellScale=1.0/float(MaskInfo.y&0x1fffffffu);
+        lodSolidCoordFog=vec4(
+                solidFaceCoordinates(face,position)*invCellScale,
+                length(viewPosition),
+                max(length(relativePosition.xz),abs(relativePosition.y)));
+        lodSolidMeta=uvec2(record.w,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u));
+#endif
+        return;
+#else
+        uint color=record.w;
+        lodColor=vec4((color>>16u)&255u,(color>>8u)&255u,color&255u,color>>24u)/255.0;
+        lodLocalPosition=position;
+        lodTileOrigin=TileOrigin;
+        maskInfo=uvec2(MaskInfo.x,MaskInfo.y&0x3fffffffu);
+        materialInfo=uvec3(matId,face,
+                ((metadata>>16u)&255u)|(((metadata>>27u)&3u)<<8u)
+                |(((metadata>>29u)&1u)<<10u)|(((metadata>>30u)&1u)<<11u));
+        detailCorner=CORNER_UV[corner];
+        lodTransition=TransitionInfo;
+#ifdef LOD_DEPTH_ONLY
+        lodDistance=0.0;
+        lodCylindricalDistance=0.0;
+        lodVertexLight=vec3(0.0);
+#else
+        lodDistance=length(viewPosition);
+        lodCylindricalDistance=max(length(relativePosition.xz),abs(relativePosition.y));
+        if((metadata&0x60000000u)!=0u)applyCornerLighting((metadata>>16u)&255u);
+        else lodVertexLight=vec3(0.0);
+#endif
+        return;
+#endif
+    }
+#endif
+#if defined(LOD_PACK_SOLID_COMPACT_IO)
+    if(format==82u||format==114u){
         uint address=GeometryInfo.x+uint(quadIndex)*2u;
         uvec2 record=geometryPair(address);
         uint expBits=(GeometryInfo.y>>8u)&15u;
@@ -265,22 +485,75 @@ void main() {
         uvec4 camera=lodCameraBits();
         vec3 fraction=uintBitsToFloat(lodCameraOptions().xyz);
         vec3 relativePosition=position+vec3(TileOrigin-ivec3(camera.xyz))-fraction;
-        vec3 viewPosition=mat3(ModelViewMat)*relativePosition+ModelViewMat[3].xyz;
-        gl_Position=ProjMat*vec4(viewPosition,1.0);
-#ifdef LOD_SOLID_COMPACT_IO
-#ifndef LOD_DEPTH_ONLY
         uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
         uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
                 :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
         float cellScale=float(MaskInfo.y&0x1fffffffu);
-        lodSolidCoordFog=vec4(
-                solidFaceCoordinates(face,position)/cellScale,
-                length(viewPosition),
-                max(length(relativePosition.xz),abs(relativePosition.y)));
-        lodSolidMeta=uvec2(color,matId|(((metadata>>16u)&255u)<<14u));
-#endif
-        return;
-#else
+        lodPackSolidUv=solidFaceCoordinates(face,position)/cellScale;
+        lodPackSolidMeta=uvec2(color,matId);
+        uint light=(metadata>>16u)&255u;
+        FarfieldVertex result;
+        result.relative=relativePosition+DistantOrigin.xyz;
+        result.normal=FARFIELD_FACE_NORMALS[min(face,5u)];
+        result.light=vec2(float(light&15u),float((light>>4u)&15u))/15.0;
+        result.shade=FARFIELD_FACE_SHADE[min(face,5u)];
+        result.stateId=0u;
+        result.flags=0u;
+        result.spriteCenter=vec2(0);
+        if(matId!=0u){
+            int base=int(matId)*7;
+            uvec4 identity=texelFetch(MaterialFaces,base+5);
+            result.stateId=identity.z;
+            result.flags=identity.w;
+        }
+        return result;
+    }
+#elif defined(FARFIELD_ABI_LIBRARY) && !defined(LOD_PACK_SHADOW)
+    if(format==82u||format==114u){
+        uint address=GeometryInfo.x+uint(quadIndex)*2u;
+        uvec2 record=geometryPair(address);
+        uint expBits=(GeometryInfo.y>>8u)&15u;
+        uint grid=(record.x&0x1ffffffu)|(expBits<<25u);
+        uint metadata=record.y&0x1fffffffu;
+        uint face=(metadata>>24u)&7u;
+        uint matId=metadata&16383u;
+        vec3 position=format==114u?gridCellPosition(grid,face,corner):gridPosition(grid,face,corner);
+        vec3 inwardShift=vec3(0.0);
+        if((metadata&16384u)!=0u){
+            uvec4 model=texelFetch(MaterialFaces,int(matId)*7+4);
+            if((model.x&33554432u)!=0u){
+                float scale=(model.x&67108864u)!=0u?1.0:float(MaskInfo.y&0x1fffffffu);
+                float inward=uintBitsToFloat(model.w)*scale;
+                float signedInward=(face&1u)==0u?inward:-inward;
+                position[int(face>>1u)]+=signedInward;
+                inwardShift[int(face>>1u)]=signedInward;
+            }
+        }
+        if(DistantFrameData.w>0.5&&farfieldQuadMayBeDiscarded(position)){
+            int opposite=corner^2;
+            vec3 point=(format==114u?gridCellPosition(grid,face,opposite):gridPosition(grid,face,opposite))+inwardShift;
+            if(farfieldQuadDiscarded(min(position,point),max(position,point))){
+                lodColor=vec4(1.0);
+                lodLocalPosition=vec3(0.0);
+                lodTileOrigin=ivec3(0);
+                maskInfo=uvec2(0u);
+                materialInfo=uvec3(0u);
+                detailCorner=vec2(0.0);
+                lodTransition=0u;
+                FarfieldVertex result;
+                result.relative=vec3(0.0,-1.0e7,0.0)+DistantOrigin.xyz;
+                result.normal=FARFIELD_FACE_NORMALS[min(face,5u)];
+                result.light=vec2(0.0);
+                result.shade=1.0;
+                result.stateId=0u;
+                result.flags=0u;
+                result.spriteCenter=vec2(0.0);
+                return result;
+            }
+        }
+        uvec4 camera=lodCameraBits();
+        vec3 fraction=uintBitsToFloat(lodCameraOptions().xyz);
+        vec3 relativePosition=position+vec3(TileOrigin-ivec3(camera.xyz))-fraction;
         uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
         uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
                 :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
@@ -291,16 +564,22 @@ void main() {
         materialInfo=uvec3(matId,face,((metadata>>16u)&255u)|(((metadata>>27u)&3u)<<8u));
         detailCorner=CORNER_UV[corner];
         lodTransition=TransitionInfo;
-#ifdef LOD_DEPTH_ONLY
-        lodDistance=0.0;
-        lodCylindricalDistance=0.0;
-#else
-        lodDistance=length(viewPosition);
-        lodCylindricalDistance=max(length(relativePosition.xz),abs(relativePosition.y));
-#endif
-        lodVertexLight=vec3(0.0);
-        return;
-#endif
+        uint light=(metadata>>16u)&255u;
+        FarfieldVertex result;
+        result.relative=relativePosition+DistantOrigin.xyz;
+        result.normal=FARFIELD_FACE_NORMALS[min(face,5u)];
+        result.light=vec2(float(light&15u),float((light>>4u)&15u))/15.0;
+        result.shade=FARFIELD_FACE_SHADE[min(face,5u)];
+        result.stateId=0u;
+        result.flags=0u;
+        result.spriteCenter=vec2(0.0);
+        if(matId!=0u){
+            int base=int(matId)*7;
+            uvec4 identity=texelFetch(MaterialFaces,base+5);
+            result.stateId=identity.z;
+            result.flags=identity.w;
+        }
+        return result;
     }
 #endif
     uint kind=format&3u;
@@ -351,29 +630,36 @@ void main() {
     vec3 inwardShift = vec3(0);
     uint matId = metadata & 16383u;
     if ((metadata & 16384u) != 0u && (metadata & (1u << 29u)) == 0u) {
-        uvec4 model = texelFetch(MaterialFaces, int(matId) * 7 + 4);
-        if ((model.x & 33554432u) != 0u) {
+        uvec4 cachedModel = texelFetch(MaterialFaces, int(matId) * 7 + 4);
+        if ((cachedModel.x & 33554432u) != 0u) {
             uint face = (metadata >> 24u) & 7u;
-            float scale = (model.x & 67108864u) != 0u ? 1.0 : float(MaskInfo.y & 0x1fffffffu);
-            float inward = uintBitsToFloat(model.w) * scale;
+            float scale = (cachedModel.x & 67108864u) != 0u ? 1.0 : float(MaskInfo.y & 0x1fffffffu);
+            float inward = uintBitsToFloat(cachedModel.w) * scale;
             position[int(face / 2u)] += (face & 1u) == 0u ? inward : -inward;
             inwardShift[int(face / 2u)] = (face & 1u) == 0u ? inward : -inward;
         }
     }
-#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW)
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW) && !defined(LOD_EARLY_Z_SOLID)
     bool rejected = false;
     if (DistantFrameData.w > 0.5 && farfieldQuadMayBeDiscarded(position)) {
         vec3 low = position, high = position;
-        for (int other = 0; other < 4; other++) {
-            if (other == corner) continue;
+        if (rectangle) {
+            int opposite = corner ^ 2;
             vec3 point;
 #ifdef LOD_PAGED_GEOMETRY
-            if(kind==2u)point=format==114u?gridCellPosition(gridGeometry,(metadata>>24u)&7u,other):gridPosition(gridGeometry,(metadata>>24u)&7u,other);else
+            if(kind==2u)point=format==114u?gridCellPosition(gridGeometry,(metadata>>24u)&7u,opposite):gridPosition(gridGeometry,(metadata>>24u)&7u,opposite);else
 #endif
-            point=rectangle?rectanglePosition(first,(metadata>>24u)&7u,other):(metadata&(1u<<29u))!=0u
-                ?precisePosition(first,second,other):normalPosition(first,second,other);
+            point=rectanglePosition(first,(metadata>>24u)&7u,opposite);
             point += inwardShift;
             low = min(low, point);high = max(high, point);
+        } else {
+            for (int other = 0; other < 4; other++) {
+                if (other == corner) continue;
+                vec3 point = (metadata&(1u<<29u))!=0u
+                    ?precisePosition(first,second,other):normalPosition(first,second,other);
+                point += inwardShift;
+                low = min(low, point);high = max(high, point);
+            }
         }
         rejected = farfieldQuadDiscarded(low, high);
     }
@@ -381,20 +667,17 @@ void main() {
     uvec4 camera = lodCameraBits();
     vec3 fraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relativePosition = position + vec3(TileOrigin - ivec3(camera.xyz)) - fraction;
-#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW)
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW) && !defined(LOD_EARLY_Z_SOLID)
     // Every corner of a rejected quad lands on one point far below the camera: no area, beyond the far plane.
     if (rejected) relativePosition = vec3(0.0, -1.0e7, 0.0);
 #endif
-#ifdef FARFIELD_ABI_LIBRARY
-    // The pack's own vertex program projects; rotation-only view space keeps the same length.
-    lodDistance = length(relativePosition);
-#else
+#ifndef FARFIELD_ABI_LIBRARY
     vec4 viewPosition = ModelViewMat * vec4(relativePosition, 1.0);
     gl_Position = ProjMat * viewPosition;
 #ifdef LOD_SHADER_PACK
     gl_Position.xy += DistantFrameData.xy * gl_Position.w;
 #endif
-#ifdef LOD_SOLID_COMPACT_IO
+#if defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)
 #ifndef LOD_DEPTH_ONLY
     uint face = (metadata >> 24u) & 7u;
     uint color = second.w;
@@ -408,7 +691,7 @@ void main() {
             solidFaceCoordinates(face, position) / cellScale,
             length(viewPosition.xyz),
             max(length(relativePosition.xz), abs(relativePosition.y)));
-    lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u));
+    lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u));
 #endif
     return;
 #else
@@ -419,16 +702,18 @@ void main() {
 #endif
 #endif
 #endif
-#ifndef LOD_SOLID_COMPACT_IO
+#if !defined(LOD_SOLID_COMPACT_IO) && !defined(LOD_CUTOUT_COMPACT_IO) && !defined(LOD_CLASSIC_COMPACT_IO) && !defined(LOD_PACK_SOLID_COMPACT_IO)
     lodColor = vec4((second.w >> 16u) & 255u, (second.w >> 8u) & 255u,
         second.w & 255u, second.w >> 24u) / 255.0;
     lodLocalPosition = position;
     lodTileOrigin = TileOrigin;
     maskInfo = uvec2(MaskInfo.x, MaskInfo.y & 0x3fffffffu);
-#if !defined(FARFIELD_ABI_LIBRARY) && defined(LOD_DEPTH_ONLY)
+#ifndef FARFIELD_ABI_LIBRARY
+#ifdef LOD_DEPTH_ONLY
     lodCylindricalDistance = 0.0;
 #else
     lodCylindricalDistance = max(length(relativePosition.xz), abs(relativePosition.y));
+#endif
 #endif
     materialInfo = uvec3(matId, (metadata >> 24u) & 7u,
         ((metadata >> 16u) & 255u) | (((metadata >> 27u) & 3u) << 8u)
@@ -453,7 +738,8 @@ void main() {
     }
 #endif
 #ifdef FARFIELD_ABI_LIBRARY
-    applyCornerLighting(light);
+    if ((metadata & (1u << 29u)) != 0u) applyCornerLighting(light);
+    else lodVertexLight = vec3(0.0);
 #elif defined(LOD_DEPTH_ONLY)
     lodVertexLight = vec3(0.0);
 #else
@@ -462,6 +748,43 @@ void main() {
 #endif
 #endif
 #ifdef FARFIELD_ABI_LIBRARY
+#ifdef LOD_PACK_SOLID_COMPACT_IO
+    uint face = (metadata >> 24u) & 7u;
+    uint color = second.w;
+    uint light = (metadata >> 16u) & 255u;
+#ifdef LOD_PAGED_GEOMETRY
+    if (kind == 3u || (format & 4u) != 0u) {
+        color = geometryCornerColor(address, format, baseWords, uint(corner), second.w);
+    }
+    if (kind == 3u || (format & 8u) != 0u) {
+        uint at = kind == 3u ? 12u : baseWords + colorWords;
+        light = (geometryWord(address + at) >> uint(corner * 8)) & 255u;
+    }
+#else
+    if (detailAttributes) {
+        color = texelFetch(QuadRecords, record + 2)[corner];
+        light = (texelFetch(QuadRecords, record + 3).x >> uint(corner * 8)) & 255u;
+    }
+#endif
+    float cellScale = float(MaskInfo.y & 0x1fffffffu);
+    lodPackSolidUv = solidFaceCoordinates(face, position) / cellScale;
+    lodPackSolidMeta = uvec2(color, matId);
+    FarfieldVertex result;
+    result.relative = relativePosition + DistantOrigin.xyz;
+    result.normal = FARFIELD_FACE_NORMALS[min(face, 5u)];
+    result.light = vec2(float(light & 15u), float((light >> 4u) & 15u)) / 15.0;
+    result.shade = (metadata & (1u << 29u)) != 0u ? 1.0 : FARFIELD_FACE_SHADE[min(face, 5u)];
+    result.stateId = 0u;
+    result.flags = 0u;
+    result.spriteCenter = vec2(0);
+    if (matId != 0u) {
+        int base = int(matId) * 7;
+        uvec4 identity = texelFetch(MaterialFaces, base + 5);
+        result.stateId = identity.z;
+        result.flags = identity.w;
+    }
+    return result;
+#else
     FarfieldVertex result;
     uint face = materialInfo.y;
     bool detail = (materialInfo.z & (1u << 10u)) != 0u;
@@ -474,14 +797,11 @@ void main() {
     result.spriteCenter = vec2(0);
     if (materialInfo.x != 0u) {
         int base = int(materialInfo.x) * 7;
-        if (!detail) result.shade = uintBitsToFloat(texelFetch(MaterialFaces, base + 4).y);
         uvec4 identity = texelFetch(MaterialFaces, base + 5);
         result.stateId = identity.z;
         result.flags = identity.w;
-        vec4 cornersA = uintBitsToFloat(texelFetch(MaterialFaces, base));
-        vec4 cornersB = uintBitsToFloat(texelFetch(MaterialFaces, base + 1));
-        result.spriteCenter = (cornersA.xy + cornersA.zw + cornersB.xy + cornersB.zw) * 0.25;
     }
     return result;
+#endif
 #endif
 }

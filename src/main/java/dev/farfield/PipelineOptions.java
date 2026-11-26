@@ -42,6 +42,14 @@ public final class PipelineOptions {
             new Option("farfield.idFastSingleTint", false, false, "appearance"),
             new Option("farfield.fluidSeams", true, true, "appearance"),
             new Option("farfield.emptyFaceCulling", true, true, "appearance"),
+            new Option("farfield.gpuIdMesh", true, true, "appearance"),
+            new Option("farfield.gpuIdCoarseMesh", true, true, "appearance"),
+            new Option("farfield.packMeshShader", true, true, "appearance"),
+            new Option("farfield.packMeshletTable", true, true, "appearance"),
+            new Option("farfield.packMeshSubpixelCull", true, true, "appearance"),
+            new Option("farfield.packMeshQuadCull", true, true, "appearance"),
+            new Option("farfield.packVisibilityBuffer", true, true, "appearance"),
+            new Option("farfield.packComputeRaster", true, true, "appearance"),
             // Integrated server streaming.
             new Option("farfield.server.localDirect", true, true, "server"),
             new Option("farfield.server.localFastStream", true, true, "server"),
@@ -54,8 +62,44 @@ public final class PipelineOptions {
             "farfield.idDirectL0", "farfield.meshGroups", "farfield.gpuDriven",
             "farfield.idCoarseOnDemand", "farfield.idFactsLite", "farfield.idOnlyStorage",
             "farfield.dbFastMeta", "farfield.sodiumBorrow",
+            "farfield.gpuIdMesh", "farfield.gpuIdCoarseMesh",
+            "farfield.packMeshShader", "farfield.packMeshletTable",
+            "farfield.packMeshSubpixelCull", "farfield.packMeshQuadCull",
+            "farfield.packVisibilityBuffer", "farfield.packComputeRaster",
             "farfield.server.localDirect", "farfield.server.localFastStream",
             "farfield.server.disableCoarse", "farfield.server.viewGateOverlap");
+
+    public static final List<String> PACK_MESH_SUB_OPTIONS = List.of(
+            "farfield.packMeshletTable",
+            "farfield.packMeshSubpixelCull",
+            "farfield.packMeshQuadCull",
+            "farfield.packVisibilityBuffer",
+            "farfield.packComputeRaster");
+
+    /**
+     * When {@code farfield.packMeshShader} transitions from off to on, automatically enables
+     * the companion Task/Mesh culling & meshlet table sub-options unless fixed by JVM or
+     * explicitly overridden in {@code explicitKeys}.
+     */
+    public static boolean syncPackMeshEnable(Map<String, Boolean> previous,
+                                             Map<String, Boolean> target,
+                                             Set<String> explicitKeys) {
+        if (Boolean.TRUE.equals(previous.get("farfield.packMeshShader"))
+                || !Boolean.TRUE.equals(target.get("farfield.packMeshShader"))) {
+            return false;
+        }
+        boolean changed = false;
+        for (var option : OPTIONS) {
+            String prop = option.property();
+            if (!PACK_MESH_SUB_OPTIONS.contains(prop) || fixedByJvm(option)) continue;
+            if (explicitKeys != null && explicitKeys.contains(prop)) continue;
+            if (!Boolean.TRUE.equals(target.get(prop))) {
+                target.put(prop, true);
+                changed = true;
+            }
+        }
+        return changed;
+    }
 
     private static final Set<String> JVM_SET = new HashSet<>();
     private static final Map<String, Boolean> APPLIED = new HashMap<>();
@@ -147,6 +191,19 @@ public final class PipelineOptions {
         apply();
         String value = System.getProperty(property);
         return value == null || !"false".equalsIgnoreCase(value.trim());
+    }
+
+    /** Current effective value: respects JVM -D override first, then latest saved config value, then default. */
+    public static synchronized boolean liveEnabled(String property, boolean fallback) {
+        apply();
+        if (JVM_SET.contains(property)) {
+            return APPLIED.getOrDefault(property, fallback);
+        }
+        Boolean saved = SAVED.get(property);
+        if (saved != null) return saved;
+        String sys = System.getProperty(property);
+        if (sys != null) return !"false".equalsIgnoreCase(sys.trim());
+        return fallback;
     }
 
     public static Map<String, Boolean> recommendedMap() {

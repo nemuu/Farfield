@@ -140,6 +140,8 @@ bool visible(Node n,out float screenArea) {
     vec3 minimum,maximum;
     if(tightEnabled && nodeHasTightBounds(n) && (lv==0 || p.options.y!=0u)) {
         unpackTightBounds(n,base,groupSpan,minimum,maximum);
+        minimum-=vec3(0.5);
+        maximum+=vec3(0.5);
     } else if(tightEnabled && lv>0 && p.options.y==0u) {
         minimum=base;
         maximum=base+vec3(groupSpan);
@@ -152,14 +154,18 @@ bool visible(Node n,out float screenArea) {
         diagnostic(1u); return false;
     }
     mat4 viewProjection=sViewProjection;
+    vec2 extent=max(vec2(p.dimensions.yz),vec2(1.0));
+    vec2 frustumPad=4.0/extent;
     // Reject whole bricks with a conservative clip-space AABB before projecting
     // eight corners. The exact corner/Hi-Z test below still decides survivors.
     vec3 center=(minimum+maximum)*.5, radius=(maximum-minimum)*.5;
     vec4 clipCenter=viewProjection*vec4(center,1.0);
-    if(clipCenter.w+clipCenter.x+dot(sAbsPlanes[0],radius)<0.0
-        || clipCenter.w-clipCenter.x+dot(sAbsPlanes[1],radius)<0.0
-        || clipCenter.w+clipCenter.y+dot(sAbsPlanes[2],radius)<0.0
-        || clipCenter.w-clipCenter.y+dot(sAbsPlanes[3],radius)<0.0
+    float cwx=clipCenter.w+abs(clipCenter.w)*frustumPad.x;
+    float cwy=clipCenter.w+abs(clipCenter.w)*frustumPad.y;
+    if(cwx+clipCenter.x+dot(sAbsPlanes[0],radius)<0.0
+        || cwx-clipCenter.x+dot(sAbsPlanes[1],radius)<0.0
+        || cwy+clipCenter.y+dot(sAbsPlanes[2],radius)<0.0
+        || cwy-clipCenter.y+dot(sAbsPlanes[3],radius)<0.0
         || clipCenter.z+dot(sAbsPlanes[4],radius)<0.0
         || clipCenter.w-clipCenter.z+dot(sAbsPlanes[5],radius)<0.0) {
         diagnostic(1u); return false;
@@ -180,14 +186,15 @@ bool visible(Node n,out float screenArea) {
     uint allOut=63u;
     vec2 low=vec2(1e30),high=vec2(-1e30),corners[8];
     float nearest=0.0;
-    vec2 extent=vec2(p.dimensions.yz);
     bool crossesEye=false;
     for(uint i=0u;i<8u;i++) {
         vec4 clip=clips[i];
-        uint oc=(clip.x < -clip.w ? 1u : 0u)
-                |(clip.x > clip.w ? 2u : 0u)
-                |(clip.y < -clip.w ? 4u : 0u)
-                |(clip.y > clip.w ? 8u : 0u)
+        float wx=clip.w+abs(clip.w)*frustumPad.x;
+        float wy=clip.w+abs(clip.w)*frustumPad.y;
+        uint oc=(clip.x < -wx ? 1u : 0u)
+                |(clip.x > wx ? 2u : 0u)
+                |(clip.y < -wy ? 4u : 0u)
+                |(clip.y > wy ? 8u : 0u)
                 |(clip.z < 0.0 ? 16u : 0u)
                 |(clip.z > clip.w ? 32u : 0u);
         allOut&=oc;
@@ -201,7 +208,10 @@ bool visible(Node n,out float screenArea) {
         diagnostic(1u); return false;
     }
     if(crossesEye) return true;
-    float uvPad=tightEnabled?(p.options.y!=0u?0.5:1.0):2.0;
+    bool nearEdge=low.x<=3.0/extent.x || high.x>=1.0-3.0/extent.x
+            || low.y<=3.0/extent.y || high.y>=1.0-3.0/extent.y;
+    float basePad=(p.options.y==1u&&tightEnabled)?0.5:(tightEnabled?1.5:2.0);
+    float uvPad=nearEdge?max(basePad,p.options.y==1u?1.0:2.5):basePad;
     low=clamp(low-uvPad/extent,vec2(0),vec2(1));
     high=clamp(high+uvPad/extent,vec2(0),vec2(1));
     float span=max((high.x-low.x)*extent.x,(high.y-low.y)*extent.y);
@@ -282,15 +292,13 @@ void emit(uint id,Node node,uint blend) {
     vec3 boxCenter=(tMin+tMax)*0.5;
     float dist=max(length(boxCenter),1.0);
     float pxPerBlock=sFocalPixels/dist;
-    uint sortBucket=lv==0
-            ?min(uint((dist/max(p.pixelPolicy.z,1.0))*(1.0/64.0)),27u)
-            :min(28u+uint(lv-1),31u);
+    uint sortBucket=min(uint(max(log2(max(dist/max(p.pixelPolicy.z,1.0),16.0))-4.0,0.0)*3.0),31u);
     bool nodeDiscardFree=p.range.w>=0.0
             &&((node.data.z&16u)==0u||(blend&WHOLE)!=0u)
             &&(blend&ACTIVE)==0u;
     if(nodeDiscardFree) {
-        vec3 bMin=lv==0?tMin:relative;
-        vec3 bMax=lv==0?tMax:relative+vec3(size);
+        vec3 bMin=lv==0?tMin:(tMin-vec3(1.0));
+        vec3 bMax=lv==0?tMax:(tMax+vec3(1.0));
         vec2 nearH=max(max(bMin.xz,-bMax.xz),vec2(0.0));
         float nearY=max(max(bMin.y,-bMax.y),0.0);
         if(dot(nearH,nearH)<=p.range.w*p.range.w && nearY<=p.range.w) nodeDiscardFree=false;
@@ -301,7 +309,9 @@ void emit(uint id,Node node,uint blend) {
     for(uint j=0u;j<partCount;j++) {
         uint index=parts[node.data.x+j];
         Candidate c=candidates[index];
-        if((c.batch.x&0x40000000u)!=0u && p.pixelPolicy.x>0.0 && pxPerBlock<=p.pixelPolicy.x) continue;
+        uint modeBits=c.batch.x&0xE0000000u;
+        if(modeBits==0x40000000u && p.pixelPolicy.x>0.0 && pxPerBlock<=p.pixelPolicy.x) continue;
+        if((p.options.x&262144u)!=0u && (modeBits==0xA0000000u || modeBits==0x60000000u || modeBits==0xC0000000u)) continue;
         uvec4 draw=c.draw;uint transition=blend;uvec3 faceCounts=uvec3(0u);
         if((c.batch.w&0x80000000u)!=0u){
             uint mask=63u;
@@ -312,26 +322,51 @@ void emit(uint id,Node node,uint blend) {
             if(tMax.z < -margin)mask&=~16u;
             if(tMin.z > margin)mask&=~32u;
             if((p.options.x&4u)!=0u)mask=63u;
-            uvec3 packedCounts=uvec3(c.draw.yz,c.batch.w);uint quads=0u;
-            for(uint face=0u;face<6u;face++)if((mask&(1u<<face))!=0u)
-                quads+=(packedCounts[face>>1u]>>((face&1u)*15u))&32767u;
+            uvec3 packedCounts=uvec3(c.draw.yz,c.batch.w);uint quads=0u,firstQuad=0u,runEnd=0u,prefix=0u;
+            uint runCount=0u,rEnd0=32767u,rOff0=0u,rEnd1=32767u,rOff1=0u,rOff2=0u;
+            for(uint face=0u;face<6u;face++){
+                uint n=(packedCounts[face>>1u]>>((face&1u)*15u))&32767u;
+                if(n!=0u&&(mask&(1u<<face))!=0u){
+                    if(quads==0u){firstQuad=prefix;rOff0=prefix;runCount=1u;}
+                    else if(prefix!=runEnd){
+                        if(runCount==1u){rEnd0=quads;rOff1=prefix-quads;}
+                        else{rEnd1=quads;rOff2=prefix-quads;}
+                        runCount++;
+                    }
+                    quads+=n;runEnd=prefix+n;
+                }
+                prefix+=n;
+            }
             if(quads==0u)continue;
-            draw=uvec4(quads*6u,1u,0u,c.draw.w);
-            if(mask!=63u){transition|=1024u|(mask<<11u);faceCounts=packedCounts;}
+            bool allowVertexOffset=(p.options.x&131072u)==0u;
+            if(runCount==1u&&(firstQuad==0u||allowVertexOffset)){
+                draw=uvec4(quads*6u,1u,firstQuad*6u,c.draw.w);
+                if(mask!=63u)transition|=131072u|(mask<<11u);
+            }else{
+                draw=uvec4(quads*6u,1u,0u,c.draw.w);
+                if(mask!=63u){
+                    transition|=1024u|(mask<<11u);
+                    faceCounts=uvec3(rEnd0|(rOff0<<15u),rEnd1|(rOff1<<15u),rOff2);
+                }
+            }
         }
-        uint batchIdx=c.batch.x&0x3fffffffu;
-        bool partSolid=nodeDiscardFree&&(c.batch.x&0x80000000u)!=0u;
+        uint batchIdx=c.batch.x&0x1fffffffu;
+        bool partSolid=nodeDiscardFree&&(modeBits==0x80000000u||modeBits==0xA0000000u);
+        bool partCompactCutout=nodeDiscardFree&&(modeBits==0x20000000u||modeBits==0x40000000u||modeBits==0x60000000u);
+        bool partCompactTranslucent=nodeDiscardFree&&(modeBits==0xE0000000u||modeBits==0xC0000000u);
+        float pxPerBrick=pxPerBlock*size;
+        bool softRaster=partSolid&&p.pixelPolicy.y>0.0&&pxPerBrick<=p.pixelPolicy.y;
         // The late stage counts into its own block; its dispatch binds the late command buffer at binding 5.
         uint late=p.options.y==2u?uint(p.range.z):0u;
         uint local=atomicAdd(control[((p.options.x>>8u)&255u)*4u+late+batchIdx],1u);
         // Each part is emitted at most once per stage; batch capacity is exact.
         if(local<c.batch.z) {
             commands[c.batch.y+local]=draw;
-            commandKeys[c.batch.y+local]=sortBucket|(partSolid?32u:0u);
+            commandKeys[c.batch.y+local]=sortBucket|(partSolid?32u:0u)|(softRaster?64u:0u)|(partCompactCutout?128u:0u);
         }
         // Diagnostic submitted quads per stage (first, final, late).
         if((p.options.x&1u)!=0u) atomicAdd(stats[17u+min(p.options.y,2u)],draw.x/6u);
-        if((p.options.x&2u)!=0u) ordered[index]=draw;
+        if((p.options.x&2u)!=0u) ordered[index]=uvec4(draw.x,(partCompactTranslucent&&(p.options.x&524288u)!=0u)?3u:draw.y,draw.z,draw.w);
         transitions[c.draw.w]=uvec4(transition,faceCounts);
         diagnostic(10u);
     }

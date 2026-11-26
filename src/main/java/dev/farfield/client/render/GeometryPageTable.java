@@ -37,10 +37,30 @@ final class GeometryPageTable {
         // smallest fitting interval; physical-page availability is still checked.
         for(var entry:freeBySize.tailMap(bytes,true).entrySet())for(int start:entry.getValue()) {
             lastAllocationChecks++;
-            int first=start/pageBytes,last=(start+bytes-1)/pageBytes,missing=0;
+            int holeBytes=entry.getKey();
+            int first=start/pageBytes,last=(start+bytes-1)/pageBytes;
+            // Keep sub-page uploads within a single 64 KiB page when room exists so shaders use direct physical addressing.
+            if(pageBytes==PAGE_BYTES&&bytes<=pageBytes&&first!=last){
+                int alignedStart=(first+1)*pageBytes,pad=alignedStart-start;
+                int alignedPage=first+1;
+                int alignedMissing=references.containsKey(alignedPage)?0:1;
+                if(holeBytes>=pad+bytes&&allocated+alignedMissing<=physicalLimit){
+                    removeFree(start);
+                    addFree(start,pad);
+                    int tail=holeBytes-pad-bytes;
+                    if(tail!=0)addFree(alignedStart+bytes,tail);
+                    if(alignedMissing!=0){
+                        int slot=physical.nextClearBit(0);physical.set(slot);allocated++;
+                        pages=pages.with(alignedPage,new Page(slot,(int)++generation));
+                    }
+                    references.merge(alignedPage,1,Integer::sum);
+                    Range result=new Range(alignedStart,bytes,++generation);live.put(alignedStart,result);used+=bytes;return result;
+                }
+            }
+            int missing=0;
             for(int p=first;p<=last;p++)if(!references.containsKey(p))missing++;
             if(allocated+missing>physicalLimit)continue;
-            int remainder=entry.getKey()-bytes;removeFree(start);if(remainder!=0)addFree(start+bytes,remainder);
+            int remainder=holeBytes-bytes;removeFree(start);if(remainder!=0)addFree(start+bytes,remainder);
             for(int p=first;p<=last;p++){
                 if(!references.containsKey(p)){
                     int slot=physical.nextClearBit(0);physical.set(slot);allocated++;

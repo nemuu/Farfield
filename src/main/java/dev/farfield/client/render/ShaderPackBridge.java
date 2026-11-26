@@ -22,9 +22,9 @@ import net.minecraft.world.phys.AABB;
  * varyings and defines {@code bool farfieldDiscards()} and {@code vec4 farfieldAlbedo()} (unlit, may discard).
  */
 public final class ShaderPackBridge {
-    public static final int API_VERSION = 5;
+    public static final int API_VERSION = 8;
     /** Interface locations FarField's varyings occupy after the caller's base location. */
-    public static final int VARYINGS = 10;
+    public static final int VARYINGS = 7;
     private static volatile BooleanSupplier orderedTransparencyOwner = () -> false;
     private static boolean nativeWorldFrame;
     private static volatile String status = "shader loader unavailable";
@@ -48,11 +48,24 @@ public final class ShaderPackBridge {
      */
     public record Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
                           CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
-                          CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual, Consumer<RenderPass> bind) {
+                          CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual,
+                          CompiledRenderPipeline indexedSolid, Consumer<RenderPass> bind,
+                          String meshSolidSource, String meshDiscardSource) {
         public Program { Objects.requireNonNull(pipeline); Objects.requireNonNull(bind); }
         public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
+                       CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
+                       CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual,
+                       CompiledRenderPipeline indexedSolid, Consumer<RenderPass> bind) {
+            this(pipeline, depth, indexed, indexedDepth, equal, indexedEqual, indexedSolid, bind, null, null);
+        }
+        public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
+                       CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
+                       CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual, Consumer<RenderPass> bind) {
+            this(pipeline, depth, indexed, indexedDepth, equal, indexedEqual, null, bind, null, null);
+        }
+        public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
                        CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth, Consumer<RenderPass> bind) {
-            this(pipeline, depth, indexed, indexedDepth, null, null, bind);
+            this(pipeline, depth, indexed, indexedDepth, null, null, null, bind, null, null);
         }
         public Program(CompiledRenderPipeline pipeline, Consumer<RenderPass> bind) { this(pipeline, null, null, null, bind); }
         Program depthOnly() { return depth == null ? null : new Program(depth, null, indexedDepth, null, bind); }
@@ -72,13 +85,15 @@ public final class ShaderPackBridge {
     public static String shadowDefine() { return "LOD_PACK_SHADOW"; }
     /** Pipeline define for the indexed variants of opaque programs, or null when FarField has no indexed quads. */
     public static String indexedDefine() { return LodRenderer.indexedQuadsAvailable() ? "LOD_INDEXED_QUADS" : null; }
+    /** API 7: Pipeline define for the zero-discard early-Z solid indexed opaque variant, or null when unavailable. */
+    public static String solidDefine() { return LodRenderer.indexedQuadsAvailable() ? "LOD_EARLY_Z_SOLID" : null; }
     /** Pipeline define for programs that draw the translucent layer. */
     public static String translucentDefine() { return "LOD_TRANSLUCENT"; }
     public static String vertexLibrary(int base) { return library(base, "lod_compact_vertex.glsl"); }
     public static String fragmentLibrary(int base) { return library(base, "lod_surface.glsl"); }
     /** A complete fragment program for the depth pass that pairs with an adapted vertex program. */
     public static String depthFragmentSource(int base) {
-        return "#version 450\n" + locations(base) + "#define LOD_DEPTH_ONLY\n#include <farfield:lod_surface.glsl>\n";
+        return "#version 450\n" + locations(base) + "#define LOD_PACK_DEPTH_ONLY\n#define LOD_DEPTH_ONLY\n#include <farfield:lod_surface.glsl>\n";
     }
     private static String library(int base, String file) {
         return "#define FARFIELD_ABI_LIBRARY\n" + locations(base) + "#include <farfield:" + file + ">\n";
@@ -158,5 +173,89 @@ public final class ShaderPackBridge {
             FarField.LOGGER.info("FarField distant geometry drawn into the shader pack's shadow map");
         }
         return drawn;
+    }
+
+    /** API 6: prepare opaque Hi-Z visibility outside a render pass before drawing into a loader-owned pass. */
+    public static Object prepareOpaque(LevelRenderState state, RenderTarget target, Program program) {
+        if (!nativeWorldFrame || renderer == null || program == null) return null;
+        return renderer.prepareShaderPackOpaque(state, target, program);
+    }
+
+    /** API 6: draw previously prepared opaque geometry directly into an open loader-owned RenderPass. */
+    public static boolean drawOpaqueInto(LevelRenderState state, RenderPass pass, RenderTarget target, Object prepared) {
+        if (!nativeWorldFrame || renderer == null || pass == null || prepared == null) return false;
+        boolean drawn = renderer.drawShaderPackOpaqueInto(state, pass, prepared);
+        status = drawn ? "native opaque drawn" : "native pass invoked; no distant draw yet";
+        if (drawn && !reportedDraw) {
+            reportedDraw = true;
+            FarField.LOGGER.info("FarField distant geometry drawn with the shader pack's terrain program: {}x{}",
+                    target.width, target.height);
+        }
+        return drawn;
+    }
+
+    /** API 6: prepare ordered translucent GPU commands outside a render pass. */
+    public static Object prepareTranslucent(LevelRenderState state, RenderTarget target) {
+        if (!nativeWorldFrame || renderer == null) return null;
+        return renderer.prepareShaderPackTranslucent(state, target);
+    }
+
+    /** API 6: draw previously prepared translucent geometry directly into an open loader-owned RenderPass. */
+    public static boolean drawTranslucentInto(LevelRenderState state, RenderPass pass, Object prepared, Program program) {
+        if (!nativeWorldFrame || renderer == null || pass == null || prepared == null || program == null) return false;
+        boolean drawn = renderer.drawShaderPackTranslucentInto(state, pass, prepared, program);
+        if (drawn) status = "native opaque and translucent drawn";
+        if (drawn && !reportedTranslucent) {
+            reportedTranslucent = true;
+            FarField.LOGGER.info("FarField translucent geometry drawn with the shader pack's program");
+        }
+        return drawn;
+    }
+
+    /** API 6: prepare light-space shadow commands outside a render pass before opening/joining the shadow pass. */
+    public static Object prepareShadow(LevelRenderState state, RenderTarget target, AABB bounds,
+                                       double originX, double originY, double originZ) {
+        if (!nativeWorldFrame || renderer == null) return null;
+        return renderer.prepareShaderPackShadow(state, target, bounds, originX, originY, originZ);
+    }
+
+    /** API 6: draw previously prepared shadow casters directly into an open loader-owned shadow RenderPass. */
+    public static boolean drawShadowInto(LevelRenderState state, RenderPass pass, Object prepared, Program program) {
+        if (!nativeWorldFrame || renderer == null || pass == null || prepared == null || program == null) return false;
+        boolean drawn = renderer.drawShaderPackShadowInto(state, pass, prepared, program);
+        if (drawn && !reportedShadow) {
+            reportedShadow = true;
+            FarField.LOGGER.info("FarField distant geometry drawn into the shader pack's shadow map");
+        }
+        return drawn;
+    }
+
+    /** Diagnostic ABBA toggle for the persistent DistantFrame UBO ring. */
+    public static void setPersistentDistantFrameRingForProbe(boolean enabled) {
+        LodRenderer.setPersistentDistantFrameRingForProbe(enabled);
+    }
+
+    /** API 7: attempt zero-compute visibility reuse before native-terrain opens its render pass. Returns null on miss. */
+    public static Object tryPrepareReusedOpaque(LevelRenderState state, RenderTarget target, Program program) {
+        if (!nativeWorldFrame || renderer == null || program == null) return null;
+        return renderer.tryPrepareShaderPackReusedOpaque(state, target, program);
+    }
+
+    /** Returns true when a prepared opaque draw needs post-pass late culling or final own-depth refinement. */
+    public static boolean needsOpaqueFinish(Object prepared) {
+        if (!nativeWorldFrame || renderer == null || prepared == null) return false;
+        return renderer.needsShaderPackOpaqueFinish(prepared);
+    }
+
+    /** Runs post-pass late culling (and late draws via host) or final self-occlusion refinement after opaque depth is published. */
+    public static boolean finishOpaque(LevelRenderState state, RenderTarget target, Object prepared,
+                                       Consumer<Consumer<RenderPass>> latePassHost) {
+        if (!nativeWorldFrame || renderer == null || target == null || prepared == null) return false;
+        return renderer.finishShaderPackOpaque(state, target, prepared, latePassHost);
+    }
+
+    /** API 7 diagnostic ABBA toggle for shader-pack solid/discard early-Z split. */
+    public static void setPackEarlyZSolidForProbe(boolean enabled) {
+        LodRenderer.setPackEarlyZSolidForProbe(enabled);
     }
 }

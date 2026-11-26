@@ -162,7 +162,7 @@ public final class WorldFactsStorage implements AutoCloseable {
             if(key.level()==0)synchronized(knownAirProofs){air=knownAirProofs.get(packed);}
             if(rev<0)metaKeys.add(revisionKey(key));
             if(stamp<0)metaKeys.add(WorldDatabase.nodeStampKey(key));
-            if(key.level()==0&&air<0)metaKeys.add(airProofKey(key));
+            if(key.level()==0&&air<0&&!(rev>0&&idOnlyStorage()&&idSourceEnabled()))metaKeys.add(airProofKey(key));
         }
         if(!metaKeys.isEmpty())database.prefetchMetadata(metaKeys);
     }
@@ -187,7 +187,10 @@ public final class WorldFactsStorage implements AutoCloseable {
     private final dev.farfield.lod.LongLongMap knownRevisions=new dev.farfield.lod.LongLongMap(),
             knownAirProofs=new dev.farfield.lod.LongLongMap(),knownNodeStamps=new dev.farfield.lod.LongLongMap(),knownCoreHashes=new dev.farfield.lod.LongLongMap();
     private volatile boolean coldAbsentKnown;
-    private static final int KNOWN_LIMIT=2_000_000;
+    private static final int DEFAULT_KNOWN_LIMIT = Runtime.getRuntime().maxMemory() >= (8L << 30)
+            ? 16_000_000
+            : (Runtime.getRuntime().maxMemory() >= (4L << 30) ? 8_000_000 : 2_000_000);
+    private static final int KNOWN_LIMIT = Math.clamp(Integer.getInteger("farfield.factsKnownLimit", DEFAULT_KNOWN_LIMIT), 65_536, 32_000_000);
     private void remember(dev.farfield.lod.LongLongMap map,long packed,long value){
         synchronized(map){if(map.size()>=KNOWN_LIMIT){coldAbsentKnown=false;map.clear();}map.put(packed,value);}
     }
@@ -232,12 +235,20 @@ public final class WorldFactsStorage implements AutoCloseable {
                 knownRevisions.put(packed,revision);
             }
         }
+        boolean sparseAir=idOnlyStorage()&&idSourceEnabled();
         synchronized(knownAirProofs){
             for(var key:keys){
                 long packed=key.packed();
                 if(packed==LodNodeKey.UNPACKED)continue;
-                if(knownAirProofs.size()>=KNOWN_LIMIT){coldAbsentKnown=false;knownAirProofs.clear();}
-                knownAirProofs.put(packed,air.test(key)?revision:0L);
+                if(air.test(key)){
+                    if(knownAirProofs.size()>=KNOWN_LIMIT){coldAbsentKnown=false;knownAirProofs.clear();}
+                    knownAirProofs.put(packed,revision);
+                }else if(sparseAir){
+                    knownAirProofs.remove(packed);
+                }else{
+                    if(knownAirProofs.size()>=KNOWN_LIMIT){coldAbsentKnown=false;knownAirProofs.clear();}
+                    knownAirProofs.put(packed,0L);
+                }
             }
         }
     }
@@ -252,9 +263,14 @@ public final class WorldFactsStorage implements AutoCloseable {
         if(packed!=LodNodeKey.UNPACKED)synchronized(knownAirProofs){proof=knownAirProofs.get(packed);}
         if(proof<0){
             if(coldAbsentKnown)return false;
+            boolean sparseAir=idOnlyStorage()&&idSourceEnabled();
+            if(packed!=LodNodeKey.UNPACKED&&sparseAir){
+                long knownRev;synchronized(knownRevisions){knownRev=knownRevisions.get(packed);}
+                if(knownRev>0)return false;
+            }
             byte[] bytes=database.get(Family.META,airProofKey(key));
             proof=bytes==null||bytes.length!=8?0:ByteBuffer.wrap(bytes).getLong();
-            if(packed!=LodNodeKey.UNPACKED&&proof>=0)remember(knownAirProofs,packed,proof);
+            if(packed!=LodNodeKey.UNPACKED&&proof>=0&&!(proof==0&&sparseAir))remember(knownAirProofs,packed,proof);
         }
         if(proof<=0)return false;
         long revision=storedRevision(key);return revision!=0&&proof==revision;
@@ -939,15 +955,43 @@ public final class WorldFactsStorage implements AutoCloseable {
     public void importWarmState(WarmState state){
         ensureOpen();
         if(state==null)return;
-        synchronized(knownRevisions){
-            knownRevisions.importPairs(state.revisions(),false);
-            if(state.epoch()>epoch)epoch=state.epoch();
-            if(state.coreSections()>coreSections)coreSections=state.coreSections();
-            if(state.coreCompleteColumns()>coreCompleteColumns)coreCompleteColumns=state.coreCompleteColumns();
+        long totalLen=state.revisions().length+(long)state.airProofs().length+state.nodeStamps().length
+                +(state.coreHashes()==null?0L:state.coreHashes().length);
+        Runnable loadRev=()->{
+            synchronized(knownRevisions){
+                knownRevisions.importPairs(state.revisions(),false);
+                if(state.epoch()>epoch)epoch=state.epoch();
+                if(state.coreSections()>coreSections)coreSections=state.coreSections();
+                if(state.coreCompleteColumns()>coreCompleteColumns)coreCompleteColumns=state.coreCompleteColumns();
+            }
+        };
+        Runnable loadAir=()->{synchronized(knownAirProofs){knownAirProofs.importPairs(state.airProofs(),false);}};
+        Runnable loadStamps=()->{synchronized(knownNodeStamps){knownNodeStamps.importPairs(state.nodeStamps(),false);}};
+        Runnable loadHashes=()->{
+            if(state.coreHashes()!=null&&state.coreHashes().length>0){
+                synchronized(knownCoreHashes){knownCoreHashes.importPairs(state.coreHashes(),false);}
+            }
+        };
+        if(totalLen>=262_144L){
+            var fAir=java.util.concurrent.CompletableFuture.runAsync(loadAir);
+            var fStamps=java.util.concurrent.CompletableFuture.runAsync(loadStamps);
+            var fHashes=java.util.concurrent.CompletableFuture.runAsync(loadHashes);
+            try{
+                loadRev.run();
+                fAir.join();
+                fStamps.join();
+                fHashes.join();
+            }finally{
+                fAir.handle((v,e)->null).join();
+                fStamps.handle((v,e)->null).join();
+                fHashes.handle((v,e)->null).join();
+            }
+            return;
         }
-        synchronized(knownAirProofs){knownAirProofs.importPairs(state.airProofs(),false);}
-        synchronized(knownNodeStamps){knownNodeStamps.importPairs(state.nodeStamps(),false);}
-        if(state.coreHashes()!=null&&state.coreHashes().length>0)synchronized(knownCoreHashes){knownCoreHashes.importPairs(state.coreHashes(),false);}
+        loadRev.run();
+        loadAir.run();
+        loadStamps.run();
+        loadHashes.run();
     }
     /** Fast in-memory check without RocksDB fallback. */
     public boolean hasInMemoryKnownAirProof(LodNodeKey key){

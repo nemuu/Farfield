@@ -1275,6 +1275,15 @@ public final class TerrainRebaker {
         return new CoarseGpuView(v.flags(), v.fLayerOcc(), false, List.of());
     }
 
+    /** Non-blocking read of already-materialized palette state flags, or null if not yet initialized. */
+    public int[] peekCoarseStateFlags(dev.farfield.lod.ids.IdPalette palette) {
+        var r = resources;
+        if (r == null || palette == null || r.generation != MaterialResolver.generation()) return null;
+        var table = idBakeTable;
+        if (table == null || table.generation != r.generation || table.palette != palette) return null;
+        return table.view.flags();
+    }
+
     public static boolean nodeHasAnyFlag(dev.farfield.lod.ids.IdNode node, int[] flags, int mask) {
         if (node == null || flags == null || mask == 0) return false;
         int palSize = node.paletteSize();

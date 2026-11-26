@@ -68,6 +68,17 @@ final class PreviewOverlay implements AutoCloseable {
             var below=descendants.get(parent);if(below!=null){below.remove(key);if(below.isEmpty())descendants.remove(parent);}if(parent.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;}}
         return removed;
     }
+    Set<LodNodeKey> forgetCovered(Collection<LodNodeKey> covered){
+        var removed=new HashSet<LodNodeKey>();
+        for(var key:covered){
+            var below=descendants.get(key);if(below!=null)removed.addAll(below);
+            if(keys.contains(key))removed.add(key);
+        }
+        if(removed.isEmpty())return Set.of();
+        for(var key:removed){keys.remove(key);for(var parent=key;;parent=parent.parent()){
+            var below=descendants.get(parent);if(below!=null){below.remove(key);if(below.isEmpty())descendants.remove(parent);}if(parent.level()==HierarchyStorage.DEFAULT_MAX_LEVEL)break;}}
+        return removed;
+    }
     void retire(Set<LodNodeKey> removed)throws IOException{records.commit(Map.of(),removed);for(var key:removed){var cost=costs.remove(key);if(cost!=null)bytes-=cost;}}
     @Override public void close()throws IOException{try{records.clearResource();}finally{records.close();keys.clear();descendants.clear();costs.clear();bytes=0;}}
 }

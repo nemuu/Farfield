@@ -10,7 +10,7 @@ final class ColumnOrder {
     private ColumnOrder() {}
 
     static List<Long> around(int x, int z, int radius, int nativeRadius, float yaw) {
-        if (radius < 1 || radius > 65) throw new IllegalArgumentException("Invalid radius");
+        if (radius < 1 || radius > StreamRadius.MAX + 1) throw new IllegalArgumentException("Invalid radius");
         double angle = Math.toRadians(Float.isFinite(yaw) ? yaw : 0);
         double forwardX = -Math.sin(angle), forwardZ = Math.cos(angle);
         int distance = Math.min(radius - 1, Math.max(1, nativeRadius + 3));

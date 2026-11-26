@@ -4,7 +4,10 @@ package dev.farfield.server;
 public final class NativeSourceWindow {
     private NativeSourceWindow(){}
     public static boolean includes(int centerX,int centerZ,int radius,int x,int z,boolean halo){
-        int bound=Math.min(64,radius)+(halo?1:0);
+        return includes(centerX,centerZ,radius,64,x,z,halo);
+    }
+    public static boolean includes(int centerX,int centerZ,int radius,int nativeLimit,int x,int z,boolean halo){
+        int bound=Math.min(nativeLimit,radius)+(halo?1:0);
         return Math.abs((long)x-centerX)<=bound&&Math.abs((long)z-centerZ)<=bound;
     }
 }

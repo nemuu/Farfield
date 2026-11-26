@@ -58,8 +58,16 @@ public final class FarFieldServer {
     public static final java.util.concurrent.atomic.AtomicLongArray CHANGES=new java.util.concurrent.atomic.AtomicLongArray(3);
     public static final int LIGHT=0,BLOCK=1,SAVE=2;
     public static void changed(ServerLevel level,int x,int z,int source){CHANGES.incrementAndGet(source);changed(level,x,z);}
-    public static void trackedSave(ServerLevel level,int x,int z){var owner=instance;if(owner!=null){var streams=owner.streams;if(streams!=null)streams.trackedSave(level,x,z);}}
-    public static void saved(ServerLevel level,int x,int z){var owner=instance;if(owner!=null){var streams=owner.streams;if(streams!=null)streams.saved(level,x,z);}}
+    public static void trackedSave(ServerLevel level,int x,int z){
+        var s=level.getServer();
+        if(!s.isSameThread()){if(!s.isStopped())s.execute(()->{if(s.isSameThread())trackedSave(level,x,z);});return;}
+        var owner=instance;if(owner!=null){var streams=owner.streams;if(streams!=null)streams.trackedSave(level,x,z);}
+    }
+    public static void saved(ServerLevel level,int x,int z){
+        var s=level.getServer();
+        if(!s.isSameThread()){if(!s.isStopped())s.execute(()->{if(s.isSameThread())saved(level,x,z);});return;}
+        var owner=instance;if(owner!=null){var streams=owner.streams;if(streams!=null)streams.saved(level,x,z);}
+    }
     private void payloads(RegisterPayloadHandlersEvent event){
         var registrar=event.registrar("1").optional();
         registrar.playToServer(Packets.PregenQuery.TYPE,Packets.PregenQuery.CODEC,(packet,context)->{

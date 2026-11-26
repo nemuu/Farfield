@@ -18,10 +18,12 @@ public final class RegionPresence {
         long now=clock.getAsLong();var entry=entries.get(path);
         if(entry==null||entry.epoch!=epoch||entry.change!=change||now>=entry.expires){
             var occupied=new BitSet(1024);reads++;
-            try(var file=new RandomAccessFile(path.toFile(),"r")){
-                if(file.length()>=8192){byte[] raw=new byte[4096];file.readFully(raw);var header=ByteBuffer.wrap(raw);
-                    for(int i=0;i<1024;i++)if(header.getInt()!=0)occupied.set(i);}
-            }catch(FileNotFoundException missing){if(Files.exists(path))throw missing;}
+            if(Files.isRegularFile(path)){
+                try(var file=new RandomAccessFile(path.toFile(),"r")){
+                    if(file.length()>=8192){byte[] raw=new byte[4096];file.readFully(raw);var header=ByteBuffer.wrap(raw);
+                        for(int i=0;i<1024;i++)if(header.getInt()!=0)occupied.set(i);}
+                }catch(FileNotFoundException missing){if(Files.exists(path))throw missing;}
+            }
             entry=new Entry(epoch,change,now+1_000_000_000L,occupied);entries.put(path,entry);
             while(entries.size()>limit)entries.pollFirstEntry();
         }else hits++;

@@ -21,7 +21,9 @@ void main() {
         if(dot(far,far)<double(p.exclusion)*double(p.exclusion)) return;
     }
     Candidate candidate=candidates[index];
-    uint slot=atomicAdd(counts[candidate.batch.x],1u);
+    uint modeBits=candidate.batch.x&0xE0000000u;
+    if(modeBits==0xA0000000u || modeBits==0x60000000u || modeBits==0xC0000000u) return;
+    uint slot=atomicAdd(counts[candidate.batch.x&0x1fffffffu],1u);
     // Shadow direction differs from the main view. Restore the complete sorted part.
     commands[candidate.batch.y+slot]=(candidate.batch.w&0x80000000u)!=0u
         ?uvec4(candidate.draw.x,1u,0u,candidate.draw.w):candidate.draw;

@@ -1,7 +1,7 @@
 #version 450
 layout(local_size_x=8,local_size_y=8) in;
 layout(std430,set=0,binding=1) readonly buffer RawAo { uvec4 rawAo[]; };
-layout(std430,set=0,binding=2) writeonly buffer FilteredAo { uvec4 filteredAo[]; };
+layout(std430,set=0,binding=2) writeonly buffer FilteredAo { uvec2 filteredAo[]; };
 layout(push_constant) uniform Params {
     ivec4 size;
     vec4 radius;
@@ -14,27 +14,37 @@ vec3 octDecode(uint packed) {
     if(n.z<0.0)n.xy=(1.0-abs(n.yx))*mix(vec2(-1),vec2(1),greaterThanEqual(n.xy,vec2(0)));
     return normalize(n);
 }
+shared uvec4 sTile[100];
 void main() {
+    ivec2 baseOrigin=ivec2(gl_WorkGroupID.xy)*8-ivec2(1);
+    uint lIdx=gl_LocalInvocationIndex;
+    for(uint k=lIdx;k<100u;k+=64u) {
+        ivec2 g=baseOrigin+ivec2(int(k%10u),int(k/10u));
+        sTile[k]=(g.x<0||g.y<0||g.x>=p.size.x||g.y>=p.size.y)?uvec4(0u):rawAo[5u+uint(g.y*p.size.x+g.x)];
+    }
+    barrier();
     ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(xy,p.size.xy))) return;
-    uint index=5u+uint(xy.y*p.size.x+xy.x);
-    if(index==5u) {
-        filteredAo[0]=uvec4(p.size.xy,1,int(p.options.y));
-        filteredAo[1]=rawAo[1];
-        filteredAo[2]=rawAo[2];
-        filteredAo[3]=rawAo[3];
-        filteredAo[4]=rawAo[4];
+    if(xy.x==0&&xy.y==0) {
+        filteredAo[0]=uvec2(uint(p.size.x),uint(p.size.y));
+        filteredAo[1]=uvec2(1u,uint(int(p.options.y)));
+        filteredAo[2]=rawAo[1].xy; filteredAo[3]=rawAo[1].zw;
+        filteredAo[4]=rawAo[2].xy; filteredAo[5]=rawAo[2].zw;
+        filteredAo[6]=rawAo[3].xy; filteredAo[7]=rawAo[3].zw;
+        filteredAo[8]=rawAo[4].xy; filteredAo[9]=rawAo[4].zw;
     }
-    uvec4 center=rawAo[index];
-    if(center.y==0u) { filteredAo[index]=uvec4(floatBitsToUint(1.0),0,0,0); return; }
+    uint tilesX=uint((p.size.x+7)>>3);
+    uint tileIdx=10u+(gl_WorkGroupID.y*tilesX+gl_WorkGroupID.x)*64u
+            +gl_LocalInvocationID.y*8u+gl_LocalInvocationID.x;
+    uvec4 center=sTile[(gl_LocalInvocationID.y+1u)*10u+(gl_LocalInvocationID.x+1u)];
+    if(center.y==0u) { filteredAo[tileIdx]=uvec2(0u,65535u); return; }
     float viewDepth=uintBitsToFloat(center.z);
     float worldRadius=clamp(viewDepth*p.radius.z,p.radius.x,p.radius.y);
     vec3 normal=octDecode(center.w);
-    float sum=0.0,weights=0.0;
+    float sum=uintBitsToFloat(center.x)*4.0,weights=4.0;
     for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) {
-        ivec2 q=xy+ivec2(x,y);
-        if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,p.size.xy)))continue;
-        uvec4 neighbour=rawAo[5+q.y*p.size.x+q.x];
+        if(x==0&&y==0)continue;
+        uvec4 neighbour=sTile[(gl_LocalInvocationID.y+1u+uint(y))*10u+(gl_LocalInvocationID.x+1u+uint(x))];
         if(neighbour.y==0u)continue;
         float depthWeight=exp(-abs(uintBitsToFloat(neighbour.z)-viewDepth)/max(worldRadius*.2,.05));
         // Integer exponent: three squarings avoid a general-purpose power.
@@ -50,5 +60,7 @@ void main() {
     int scale=int(p.options.y);
     ivec2 unclamped=xy*scale+scale/2;
     uvec2 edgeOffset=uvec2(max(unclamped-(p.size.zw-1),ivec2(0)));
-    filteredAo[index]=uvec4(floatBitsToUint(ao),center.yz,edgeOffset.x|(edgeOffset.y<<16u));
+    uint aoU16=uint(round(ao*65535.0));
+    uint packed=aoU16|((edgeOffset.x&255u)<<16u)|((edgeOffset.y&255u)<<24u);
+    filteredAo[tileIdx]=uvec2(center.y,packed);
 }

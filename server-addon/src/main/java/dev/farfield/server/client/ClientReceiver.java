@@ -59,9 +59,9 @@ public final class ClientReceiver {
     static final boolean CORE_INTAKE=OFFER_CORES!=null&&!"false".equalsIgnoreCase(System.getProperty("farfield.server.coreIntake"));
     private static final int CORE_IN_FLIGHT=Math.max(1,Integer.getInteger("farfield.server.coreInFlight",32)),
             CORE_PER_TICK=Math.max(1,Integer.getInteger("farfield.server.corePerTick",24)),
-            LOCAL_CORE_IN_FLIGHT=Math.max(CORE_IN_FLIGHT,Integer.getInteger("farfield.server.localCoreInFlight",192)),
-            LOCAL_CORE_PER_TICK=Math.max(CORE_PER_TICK,Integer.getInteger("farfield.server.localCorePerTick",128)),
-            LOCAL_COMPLETIONS_PER_DRAIN=Math.max(32,Integer.getInteger("farfield.server.localCompletionsPerDrain",256));
+            LOCAL_CORE_IN_FLIGHT=Math.max(CORE_IN_FLIGHT,Integer.getInteger("farfield.server.localCoreInFlight",1024)),
+            LOCAL_CORE_PER_TICK=Math.max(CORE_PER_TICK,Integer.getInteger("farfield.server.localCorePerTick",1024)),
+            LOCAL_COMPLETIONS_PER_DRAIN=Math.max(32,Integer.getInteger("farfield.server.localCompletionsPerDrain",1024));
     private static java.lang.reflect.Method optionalMethod(String name,Class<?>... parameters){
         try{return FarFieldRemoteAccess.class.getMethod(name,parameters);}catch(NoSuchMethodException olderApi){return null;}
     }
@@ -212,7 +212,7 @@ public final class ClientReceiver {
         boolean localHints=LocalColumnBridge.isLocalSession(s.world.nonce())&&CACHED_COLUMN_STATE!=null;
         if(localHints&&offset==0&&cachedColumnState(s,hx,hz)==-1)return;
         s.hintsBusy=true;
-        submit(s,()->{var page=s.files.hints(s.world.dimension(),hx,hz,Math.min(64,s.world.radius())+1,offset);complete(s,()->{
+        submit(s,()->{var page=s.files.hints(s.world.dimension(),hx,hz,Math.min(128,s.world.radius())+1,offset);complete(s,()->{
             s.hintsBusy=false;s.hintsOffset=page.next();s.hintsDone=page.done();
             // Raw cache presence is not proof that facts were ever committed. Check
             // only this bounded window, without trusting it over existing local facts.
@@ -224,7 +224,8 @@ public final class ClientReceiver {
                     s.cachedRestore.clear();s.cachedRestore.addAll(ordered);
                 }
             }
-            if(page.done()&&localHints){
+            if(page.done()&&localHints&&!s.localHintsDone){
+                s.localHintsDone=true;
                 int r=Math.min(64,s.world.radius())+1;
                 var extra=new ArrayList<Long>();
                 for(int cz=hz-r;cz<=hz+r;cz++)for(int cx=hx-r;cx<=hx+r;cx++){
@@ -417,9 +418,14 @@ public final class ClientReceiver {
         try{
             var identity=new RemoteWorldIdentity(world.server(),world.world(),world.epoch(),world.dimension(),world.zoomSeed(),world.minY(),world.height());
             if(state!=null&&state.world.nonce().equals(world.nonce()))return;
-            close();var token=FarFieldRemoteAccess.open(identity);var s=new State(mc.level,world,token,slots,v2,receivePool);state=s;assemblyAllowance=s.budget.remaining();
+            close();var token=FarFieldRemoteAccess.open(identity);
+            boolean localSession=mc.hasSingleplayerServer()||LocalColumnBridge.isLocalSession(world.nonce());
+            int effectiveSlots=v2?dev.farfield.server.ServerStreams.effectiveNativeSlots(
+                    localSession,true,LOCAL_FAST_STREAM,LocalColumnBridge.ENABLED):slots;
+            var s=new State(mc.level,world,token,effectiveSlots,v2,receivePool);state=s;assemblyAllowance=s.budget.remaining();
             var cache=mc.gameDirectory.toPath().resolve("farfield-server-cache").resolve(ColumnCodec.hash((identity.sourceKey()+":"+world.dimension()+":"+world.zoomSeed()+":"+world.minY()+":"+world.height()).getBytes(StandardCharsets.UTF_8)));
-            if(world.radius()>64)s.coarse=new CoarseReceiver(world,token,cache,s.window);
+            if(world.radius()>64)s.coarse=new CoarseReceiver(world,token,cache,
+                    dev.farfield.server.FastDefaults.supply()?new TransferBudget(new TransferBudget.Pool(TransferBudget.PLAYER_BYTES),32,TransferBudget.PLAYER_BYTES):s.window);
             submit(s,()->{var files=new ColumnFiles(cache,256L*1024*1024);cacheWrites.watch(files);complete(s,()->{
                 s.files=files;s.reads=HELD_RECEIVED?new ColumnReadCache(files,HELD_BYTES,32768):new ColumnReadCache(files,8L*1024*1024,512);FarFieldServer.LOGGER.info("FarField remote world ready {}",world.dimension());
                 var waiting=List.copyOf(s.earlyOffers);s.earlyOffers.clear();for(var offer:waiting)receiveOffer(s,offer);
@@ -462,6 +468,9 @@ public final class ClientReceiver {
         if(localDirect!=null){
             if(localDirect.x!=offer.x()||localDirect.z!=offer.z()||localDirect.minY!=s.world.minY()||localDirect.height!=s.world.height()||localDirect.sky!=s.world.sky()){
                 errors++;receipt(s,offer,2);return;
+            }
+            if(!outsideCenter(s,key)&&(s.localColumns.size()>=12288||s.localColumnBytes>=LOCAL_COLUMNS_MAX_BYTES*3/4)){
+                receipt(s,offer,2);return;
             }
             boolean existed=s.applied.containsKey(key)||s.cachedNative.contains(key);
             if(!outsideCenter(s,key))s.putLocalColumn(key,new LocalNative(offer.revision(),localDirect));
@@ -840,8 +849,8 @@ public final class ClientReceiver {
     public dev.farfield.monitor.Pregeneration.Reception reception(dev.farfield.monitor.Pregeneration.Supply supply){
         var s=state;if(s==null||supply==null||!s.world.nonce().equals(supply.nonce()))return null;
         var detail=AssemblyProgress.snapshot(s.frontier,s.pending,s.refresh,s.edits,s.resumes.keySet(),s.applied.keySet(),busy(s).processingKey,busy(s).work!=null&&busy(s).work.cursor>0,s.finishedColumns,s.finishedSections);
-        return new dev.farfield.monitor.Pregeneration.Reception(s.received,s.validatedCache,detail.total(),s.applied.size(),s.coarse==null?0:s.coarse.appliedNodes(),receivePool.used(),detail,
-                new dev.farfield.monitor.Pregeneration.Recovery(Math.min(64,s.world.radius()),s.detailSections.size(),s.sourceRepairs.size(),s.detailRequestsSent,s.sourceRepairs.repaired(),s.sourceRepairs.overflow()));
+        return new dev.farfield.monitor.Pregeneration.Reception(s.received,s.validatedCache,detail.total(),Math.min(17161,s.applied.size()),s.coarse==null?0:s.coarse.appliedNodes(),Math.min(8L*1024*1024,receivePool.used()),detail,
+                new dev.farfield.monitor.Pregeneration.Recovery(Math.min(64,s.world.radius()),Math.min(1024,s.detailSections.size()),Math.min(1024,s.sourceRepairs.size()),s.detailRequestsSent,s.sourceRepairs.repaired(),s.sourceRepairs.overflow()));
     }
     private void reject(State s,Incoming in){in.cancelled=true;if(current(s,in)){s.incoming.remove(in.offer.transfer());in.bytes=null;in.lease.close();receipt(s,in.offer,2);}}
     private static void receipt(State s,Packets.Offer offer,int result){
@@ -849,8 +858,8 @@ public final class ClientReceiver {
         if(!s.closed&&s.level==mc.level&&s.connection==mc.getConnection()&&s.connection!=null)
             ClientPacketDistributor.sendToServer(new Packets.Receipt(s.world.nonce(),offer.transfer(),result));
     }
-    private static boolean outside(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),true);}
-    private static boolean outsideCenter(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),false);}
+    private static boolean outside(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),true);}
+    private static boolean outsideCenter(State s,long key){return !dev.farfield.server.NativeSourceWindow.includes(s.x,s.z,s.world.radius(),s.world.radius(),ChunkPos.getX(key),ChunkPos.getZ(key),false);}
     /**
      * -Dfarfield.displayTrace=true: per received column, the wait from arrival in the client cache until core intake
      * starts it (queues and intake bounds), and from that start to its cores entering the client pipeline (cache read,
@@ -921,7 +930,7 @@ public final class ClientReceiver {
         final SourceRepairQueue sourceRepairs=new SourceRepairQueue();long detailRequestsSent;
         final Map<Long,Set<Integer>> detailSections=new LinkedHashMap<>();long lastDetailTick=-100;
         final Map<Long,Set<Integer>> priorities=new HashMap<>();int urgentAdmissions;long ordinaryAdmissions;
-        boolean hintsStarted,hintsBusy,hintsDone;int hintsX,hintsZ,hintsOffset;
+        boolean hintsStarted,hintsBusy,hintsDone,localHintsDone;int hintsX,hintsZ,hintsOffset;
         long received,validatedCache,finishedColumns,finishedSections,unchangedHalos,resumedUnchangedHalos,fusedPrepareBatches;
         long idleSince=-1,readySent=-1,readyTick=-1000;final Set<Long> acceptedKeys=new HashSet<>();int lastFrontier=-1;
         long recoveryColumns,recoverySectionsDone;

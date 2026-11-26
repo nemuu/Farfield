@@ -37,8 +37,13 @@ final class PagedGeometryStore implements AutoCloseable {
         Bank(int bytes,int slabBytes){this(bytes,slabBytes,0);}
         Bank(int bytes,int slabBytes,int affinity){capacity=bytes;this.slabBytes=slabBytes;this.affinity=affinity;table=new GeometryPageTable(bytes);}
         GpuBuffer buffer(int slot){
-            if(slabs[slot]==null)slabs[slot]=RenderSystem.getDevice().createBuffer(()->"FarField paged geometry",
-                    GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC,slabBytes);
+            if(slabs[slot]==null){
+                if(RenderSystem.getDevice() instanceof FrontendDeviceAccessor access&&access.farfield$backend() instanceof VulkanDevice vd){
+                    VulkanBda.isEnabled(vd);
+                }
+                slabs[slot]=RenderSystem.getDevice().createBuffer(()->"FarField paged geometry",
+                        GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER|GpuBuffer.USAGE_COPY_DST|GpuBuffer.USAGE_COPY_SRC,slabBytes);
+            }
             return slabs[slot];
         }
         GpuBuffer token(){return buffer(0);}

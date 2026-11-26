@@ -12,6 +12,8 @@
     "FrontendCommandEncoderMixin",
     "FrontendRenderPassMixin",
     "VulkanFeaturesMixin",
+    "VulkanBackendBdaMixin",
+    "VulkanBufferUsageBdaMixin",
     "VulkanDeviceAccessor",
     "VulkanCommandEncoderMixin",
     "VulkanRenderPipelineAccessor",

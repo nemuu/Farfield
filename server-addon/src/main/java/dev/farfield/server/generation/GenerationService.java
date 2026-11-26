@@ -35,6 +35,9 @@ public final class GenerationService implements AutoCloseable {
     private final Map<Key, Job> jobs = new HashMap<>();
     private final SharedRequests<Key,VersionedColumn> requests = new SharedRequests<>(this::abandon);
     private final LinkedHashMap<Key,VersionedColumn> verified=new LinkedHashMap<>(16,.75f,true);
+    private final Map<Key,NativeColumn> recentColumns=Collections.synchronizedMap(new LinkedHashMap<Key,NativeColumn>(256,.75f,true){
+        @Override protected boolean removeEldestEntry(Map.Entry<Key,NativeColumn> eldest){return size()>512;}
+    });
     private final VerifiedSources<Key> verifiedSources=new VerifiedSources<>(32768,4096);
     private long verifiedDiskHits,verifiedDiskMisses,savedReadHits,savedReadFallbacks;
     private long verifiedBytes;
@@ -66,18 +69,28 @@ public final class GenerationService implements AutoCloseable {
      * Manual pregeneration still generates real chunks.
      */
     public static final boolean FAST_TERRAIN=dev.farfield.server.FastDefaults.terrain();
+    /**
+     * farfield.server.autoGenerate (default off): passive streaming reads only already-saved or currently-loaded
+     * chunks up to the configured display limit; it never forces background chunk generation unless a manual
+     * pregeneration task is running or -Dfarfield.server.autoGenerate=true is explicitly set.
+     */
+    public static final boolean AUTO_GENERATE=Boolean.getBoolean("farfield.server.autoGenerate");
+    public static final class UnsavedColumnException extends IOException {
+        public UnsavedColumnException(){super("Column is not saved on disk");}
+        @Override public synchronized Throwable fillInStackTrace(){return this;}
+    }
     /** With fast terrain, native columns go only this far (farfield.server.fastNativeRadius); coarse nodes cover the rest. */
     public static final int FAST_NATIVE_RADIUS=Math.clamp(Integer.getInteger("farfield.server.fastNativeRadius",32),8,64);
     private static final java.util.concurrent.atomic.AtomicLong FAST_SEQUENCE=new java.util.concurrent.atomic.AtomicLong();
     /**
-     * farfield.server.aheadInFlight (default 64 with fast supply, 0: off): real chunks queued ahead of each player's
+     * farfield.server.aheadInFlight (default 0 unless autoGenerate is enabled): real chunks queued ahead of each player's
      * stream in its own neighbourhood order, without waiting for client acknowledgements. Online requests used to be the
      * only demand, and the stream refills them only as the client acknowledges transfers, so generation averaged 5-10
      * jobs in flight and used under one core. Ahead work fills its own slots on top of the base concurrency, so online
      * and manual work always keep theirs; the client still pulls at its own pace and then finds verified sources.
      */
     public static final int AHEAD_IN_FLIGHT=Math.clamp(Integer.getInteger("farfield.server.aheadInFlight",
-            LOCAL_FAST_STREAM&&LocalColumnBridge.ENABLED?256:(dev.farfield.server.FastDefaults.supply()?64:0)),0,512);
+            !AUTO_GENERATE?0:(LOCAL_FAST_STREAM&&LocalColumnBridge.ENABLED?256:(dev.farfield.server.FastDefaults.supply()?64:0))),0,512);
     /**
      * farfield.server.drainSaves (default on): once a chunk is serialized and its ticket released, its job waits only for
      * the save copy and the encode, so it gives its generation slot back (up to this many jobs).
@@ -151,9 +164,9 @@ public final class GenerationService implements AutoCloseable {
         // Settling columns wait in the drained state, so they add to the drain bound and the shared capacity.
         int settling=SETTLE.enabled()?SETTLE.limit():0;
         int concurrencyBase=LOCAL_FAST_STREAM&&LocalColumnBridge.ENABLED
-                ?Math.clamp(Integer.getInteger("farfield.server.localGenerationConcurrency",192),8,512)
+                ?Math.clamp(Integer.getInteger("farfield.server.localGenerationConcurrency",512),8,1024)
                 :Math.clamp(Integer.getInteger("farfield.server.generationConcurrency",8),1,32);
-        queue=new GenerationQueue<>(512+settling,(dev.farfield.server.FastDefaults.supply()
+        queue=new GenerationQueue<>(Math.max(1024,concurrencyBase*2)+settling,(dev.farfield.server.FastDefaults.supply()
                 ?Math.max(settings.concurrent(),concurrencyBase):settings.concurrent())+AHEAD_IN_FLIGHT,DRAIN_LIMIT+settling);
         identity = SourceIdentity.open(FMLPaths.CONFIGDIR.get(), root);
         store = new ServerSourceStore(root, identity, UUID.randomUUID().toString());
@@ -205,10 +218,33 @@ public final class GenerationService implements AutoCloseable {
     }
     public void changed(ServerLevel level,int x,int z){
         requireOwner();var key=new Key(level,x,z);var old=verified.remove(key);if(old!=null){verifiedBytes-=old.data().wireBytes();LocalColumnBridge.release(old.data().hash());}
+        recentColumns.remove(key);
+        ((TrackedChunkSave)level.getChunkSource().chunkMap).farfield$clearDirectSnapshot(ChunkPos.pack(x,z));
         verifiedSources.remove(key);
         var job=jobs.get(key);if(job!=null&&(job.saving||job.readingSaved)){job.changed=true;changedWhileRunning++;}
     }
-    public void invalidateAll(){for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();verifiedSources.clear();verifiedBytes=0;for(var job:jobs.values())if(job.saving||job.readingSaved)job.changed=true;}
+    public void invalidateAll(){for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();recentColumns.clear();verifiedSources.clear();verifiedBytes=0;for(var job:jobs.values())if(job.saving||job.readingSaved)job.changed=true;}
+    private void rememberColumn(Key key,NativeColumn column){if(column!=null)recentColumns.put(key,column);}
+    /** Any thread: returns a recently captured or decoded column if still in memory. */
+    public NativeColumn recentColumn(ServerLevel level,int x,int z){return recentColumns.get(new Key(level,x,z));}
+    /** Any thread: drops a recently captured column from the short-lived handoff cache once delivered. */
+    public void releaseRecentColumn(ServerLevel level,int x,int z){recentColumns.remove(new Key(level,x,z));}
+    /** Any thread: captures a currently loaded, lit chunk on the server thread if available. */
+    public NativeColumn captureLoadedColumn(ServerLevel level,int x,int z){
+        var key=new Key(level,x,z);
+        var recent=recentColumns.get(key);if(recent!=null)return recent;
+        if(closed)return null;
+        try{
+            return server.submit(()->{
+                if(closed)return null;
+                var live=level.getChunkSource().getChunkNow(x,z);
+                if(live==null||!live.isLightCorrect())return null;
+                var captured=directCapture.capture(level,live);
+                rememberColumn(key,captured);
+                return captured;
+            }).get(2,TimeUnit.SECONDS);
+        }catch(Exception ignored){return null;}
+    }
 
     public enum Ahead{
         /** Already verified, queued or running: nothing to do. */ COVERED,
@@ -278,7 +314,7 @@ public final class GenerationService implements AutoCloseable {
         int completed = 0;
         for (Runnable completion; (completion = completions.poll()) != null;) {
             completion.run();
-            if (++completed >= 16 && System.nanoTime() - tickStart >= TICK_BUDGET_NANOS) break;
+            if (++completed >= 256 && System.nanoTime() - tickStart >= TICK_BUDGET_NANOS) break;
         }
         for(var key:lingering.expire(ticks))releaseLinger(key);
         for(Runnable task;io.getQueue().remainingCapacity()>8&&(task=deferredIo.pollFirst())!=null;)
@@ -350,19 +386,37 @@ public final class GenerationService implements AutoCloseable {
     private void savedOrLoad(Job job){
         var key=job.key;requireOwner();
         try{
-        if(Boolean.getBoolean("farfield.server.forceChunkValidation")||key.level.getChunkSource().getChunkNow(key.x,key.z)!=null){load(job);return;}
+        if(!Boolean.getBoolean("farfield.server.forceChunkValidation")&&!AUTO_GENERATE&&job.task==null){
+            var live=key.level.getChunkSource().getChunkNow(key.x,key.z);
+            if(live!=null&&live.isLightCorrect()){job.loaded=true;job.loadedAt=System.nanoTime();snapshot(job);return;}
+            NativeColumn recent=recentColumns.get(key);
+            if(recent!=null&&LocalColumnBridge.canBypassEncode()){
+                try{
+                    job.reused=true;job.fromSaved=true;job.loadedAt=job.saveStartedAt=job.persistedAt=System.nanoTime();
+                    job.result=new VersionedColumn(clock.next(),encodeOrLocal(recent));
+                    finish(job,null);return;
+                }catch(IOException ignored){job.reused=false;job.fromSaved=false;}
+            }
+        }else if(Boolean.getBoolean("farfield.server.forceChunkValidation")||key.level.getChunkSource().getChunkNow(key.x,key.z)!=null){load(job);return;}
         validateArea(key.level,new GenerationArea(key.x,key.z,0));job.readingSaved=true;
         int version=net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version();
         key.level.getChunkSource().chunkMap.read(new ChunkPos(key.x,key.z)).copy().orTimeout(10,TimeUnit.SECONDS).whenComplete((saved,error)->complete(job,()->{
             job.readingSaved=false;
+            boolean allowUnlit=!AUTO_GENERATE&&job.task==null;
             // Recheck live ownership and every mutation seen while I/O was pending.
             if(error!=null||saved.isEmpty()||job.changed||key.level.getChunkSource().getChunkNow(key.x,key.z)!=null
-                    ||!SavedColumnDecoder.currentSaved(saved.get(),key.x,key.z,version)){
+                    ||!SavedColumnDecoder.currentSaved(saved.get(),key.x,key.z,version,allowUnlit)){
                 savedReadFallbacks++;
                 // Only a column that has never been completed is estimated; an outdated or unlit save is real terrain.
                 boolean absent=error==null&&(saved.isEmpty()||!saved.get().getStringOr("Status","").equals("minecraft:full"));
                 if(FAST_TERRAIN&&absent&&job.task==null&&!job.changed&&key.level.getChunkSource().getChunkNow(key.x,key.z)==null
-                        &&FastTerrain.supported(key.level))fast(job);else load(job);
+                        &&FastTerrain.supported(key.level))fast(job);
+                else if(!AUTO_GENERATE&&job.task==null){
+                    var live=key.level.getChunkSource().getChunkNow(key.x,key.z);
+                    if(live!=null&&live.isLightCorrect()){job.loaded=true;job.loadedAt=System.nanoTime();snapshot(job);}
+                    else finish(job,new UnsavedColumnException());
+                }
+                else load(job);
                 return;
             }
             job.saving=true;job.fromSaved=true;job.loadedAt=job.saveStartedAt=System.nanoTime();
@@ -450,6 +504,8 @@ public final class GenerationService implements AutoCloseable {
         if(DIRECT_SNAPSHOT&&LocalColumnBridge.canBypassEncode()&&!Boolean.getBoolean("farfield.server.snapshotProbe")){
             try{
                 var column=directCapture.capture(key.level,chunk);
+                rememberColumn(key,column);
+                ((TrackedChunkSave)key.level.getChunkSource().chunkMap).farfield$markDirectSnapshot(ChunkPos.pack(key.x,key.z));
                 job.persistedAt=System.nanoTime();
                 var data=LocalColumnBridge.park(column);
                 var result=new VersionedColumn(clock.next(),data);
@@ -517,7 +573,9 @@ public final class GenerationService implements AutoCloseable {
         if(job.cancelled||closed)throw new CancellationException();
         try{
             if(Boolean.getBoolean("farfield.server.snapshotProbe"))store.write(job.key.level.dimension().identifier().toString(),job.key.x,job.key.z,tag);
-            return encodeOrLocal(SavedColumnDecoder.decode(tag,minY,height,sky));
+            var column=SavedColumnDecoder.decode(tag,minY,height,sky,!AUTO_GENERATE&&job.task==null);
+            rememberColumn(job.key,column);
+            return encodeOrLocal(column);
         }catch(IOException failure){throw new CompletionException(failure);}
     }
     /** Cache worker, after the region writer's receipt: assign the revision and persist the cached column. */
@@ -579,6 +637,9 @@ public final class GenerationService implements AutoCloseable {
                 requests.finish(job.key,job.result,null);
                 LocalColumnBridge.release(job.result.data().hash());
                 if(!job.reused&&!job.fromSaved&&!job.fast)FarFieldServer.saved(job.key.level,job.key.x,job.key.z);
+            } else if (error instanceof UnsavedColumnException) {
+                if(job.result!=null)LocalColumnBridge.release(job.result.data().hash());
+                requests.finish(job.key,null,error);
             } else { if(job.result!=null)LocalColumnBridge.release(job.result.data().hash());failed++;requests.finish(job.key,null,error);FarFieldServer.LOGGER.warn("FarField generation failed at {}", job.key, error); }
         }
     }
@@ -716,7 +777,7 @@ public final class GenerationService implements AutoCloseable {
     @Override public void close() {
         requireOwner(); if (closed) return;
         if(!manualRecoveryBlocked)try{checkpointManual(true);}catch(IllegalArgumentException failure){FarFieldServer.LOGGER.error("Preserving previous manual checkpoint on shutdown",failure);}
-        closed = true; directCapture.clear(); for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();cancelLive(); io.shutdown();try{io.awaitTermination(2,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
+        closed = true; directCapture.clear(); recentColumns.clear(); for(var v:verified.values())LocalColumnBridge.release(v.data().hash());verified.clear();cancelLive(); io.shutdown();try{io.awaitTermination(2,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}encoders.shutdownNow();deferredIo.clear();if(fastWorkers!=null)fastWorkers.shutdownNow();
         FarFieldServer.LOGGER.info("FarField server stopped: {}", status());
     }
     private void requireOwner() { if (!server.isSameThread()) throw new IllegalStateException("Server thread required"); }

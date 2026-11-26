@@ -6,6 +6,10 @@ layout(std430,binding=2) readonly buffer VisibleCounts { uint visibleCounts[]; }
 layout(std430,binding=3) readonly buffer CommandKeys { uint commandKeys[]; };
 layout(std430,binding=4) writeonly buffer DiscardDraws { uint discardDraws[]; };
 layout(std430,binding=5) writeonly buffer SplitCounts { uint splitCounts[]; };
+layout(std430,binding=6) writeonly buffer SoftDraws { uvec2 softDraws[]; };
+layout(std430,binding=7) writeonly buffer SoftCounts { uint softCounts[]; };
+layout(std430,binding=8) writeonly buffer CutoutDraws { uint cutoutDraws[]; };
+layout(std430,binding=9) writeonly buffer CutoutCounts { uint cutoutCounts[]; };
 layout(push_constant) uniform ConvertParameters {
     uint count; uint capacity; uint counterOffset; uint batches; uint sortFlags; uint splitOffset;
 };
@@ -13,21 +17,32 @@ shared uint sSolidHist[32];
 shared uint sSolidOff[32];
 shared uint sDiscHist[32];
 shared uint sDiscOff[32];
+shared uint sSoftHist[32];
+shared uint sSoftOff[32];
+shared uint sCutHist[32];
+shared uint sCutOff[32];
 void writeSolidAt(uvec4 source,uint dst) {
     // Paged parts start at vertex zero; their geometry offset stays in the instance.
-    // The shared index sequence preserves both original triangles and all corners.
+    // Contiguous face-group slices advance vertexOffset directly to skip shader remapping.
     solidDraws[dst*5u]=source.x;
     solidDraws[dst*5u+1u]=source.y;
     solidDraws[dst*5u+2u]=0u;
-    solidDraws[dst*5u+3u]=0u;
+    solidDraws[dst*5u+3u]=(source.z/6u)*4u;
     solidDraws[dst*5u+4u]=source.w;
 }
 void writeDiscardAt(uvec4 source,uint dst) {
     discardDraws[dst*5u]=source.x;
     discardDraws[dst*5u+1u]=source.y;
     discardDraws[dst*5u+2u]=0u;
-    discardDraws[dst*5u+3u]=0u;
+    discardDraws[dst*5u+3u]=(source.z/6u)*4u;
     discardDraws[dst*5u+4u]=source.w;
+}
+void writeCutoutAt(uvec4 source,uint dst) {
+    cutoutDraws[dst*5u]=source.x;
+    cutoutDraws[dst*5u+1u]=source.y;
+    cutoutDraws[dst*5u+2u]=0u;
+    cutoutDraws[dst*5u+3u]=(source.z/6u)*4u;
+    cutoutDraws[dst*5u+4u]=source.w;
 }
 void main() {
     if(capacity==0u){
@@ -41,33 +56,47 @@ void main() {
     uint base=batch*capacity;
     uint tid=gl_LocalInvocationIndex;
     bool noSort=(sortFlags&1u)!=0u;
-    if(tid<32u){sSolidHist[tid]=0u;sDiscHist[tid]=0u;}
+    bool splitSoft=(sortFlags&2u)!=0u;
+    bool splitCutout=(sortFlags&4u)!=0u;
+    if(tid<32u){sSolidHist[tid]=0u;sDiscHist[tid]=0u;sSoftHist[tid]=0u;sCutHist[tid]=0u;}
     barrier();
     for(uint local=tid;local<n;local+=256u){
         uint key=commandKeys[base+local];
         uint bucket=noSort?0u:(key&31u);
-        if((key&32u)!=0u)atomicAdd(sSolidHist[bucket],1u);
+        if(splitSoft&&(key&96u)==96u)atomicAdd(sSoftHist[bucket],1u);
+        else if((key&32u)!=0u)atomicAdd(sSolidHist[bucket],1u);
+        else if(splitCutout&&(key&128u)!=0u)atomicAdd(sCutHist[bucket],1u);
         else atomicAdd(sDiscHist[bucket],1u);
     }
     barrier();
     if(tid==0u){
-        uint sSum=0u,dSum=0u;
+        uint sSum=0u,dSum=0u,fSum=0u,cSum=0u;
         for(uint b=0u;b<32u;b++){
             sSolidOff[b]=sSum;sSum+=sSolidHist[b];
             sDiscOff[b]=dSum;dSum+=sDiscHist[b];
+            sSoftOff[b]=fSum;fSum+=sSoftHist[b];
+            sCutOff[b]=cSum;cSum+=sCutHist[b];
         }
         uint outIdx=(splitOffset+batch)*2u;
         splitCounts[outIdx]=sSum;
         splitCounts[outIdx+1u]=dSum;
+        if(splitSoft)softCounts[splitOffset+batch]=fSum;
+        if(splitCutout)cutoutCounts[splitOffset+batch]=cSum;
     }
     barrier();
     for(uint local=tid;local<n;local+=256u){
         uint key=commandKeys[base+local];
         uint bucket=noSort?0u:(key&31u);
         uvec4 source=originalDraws[base+local];
-        if((key&32u)!=0u){
+        if(splitSoft&&(key&96u)==96u){
+            uint dst=atomicAdd(sSoftOff[bucket],1u);
+            softDraws[base+dst]=uvec2(source.x/6u,source.w);
+        }else if((key&32u)!=0u){
             uint dst=atomicAdd(sSolidOff[bucket],1u);
             writeSolidAt(source,base+dst);
+        }else if(splitCutout&&(key&128u)!=0u){
+            uint dst=atomicAdd(sCutOff[bucket],1u);
+            writeCutoutAt(source,base+dst);
         }else{
             uint dst=atomicAdd(sDiscOff[bucket],1u);
             writeDiscardAt(source,base+dst);

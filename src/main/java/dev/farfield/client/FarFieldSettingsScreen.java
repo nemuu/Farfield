@@ -170,7 +170,7 @@ public final class FarFieldSettingsScreen extends Screen {
         AppearanceScreen() { super(Component.translatable("farfield.settings.appearance")); }
         @Override protected void init() {
             int panel = Math.min(310, width - 20), gap = 6, half = (panel - gap) / 2;
-            int x = (width - panel) / 2, y = Math.max(24, height / 2 - 72);
+            int x = (width - panel) / 2, y = Math.max(20, height / 2 - 95);
             var strength = new IntSlider(x, y + 48, panel, "ssao_strength", 0, 100, ssaoStrength, value -> ssaoStrength = value);
             strength.active = ssao;
             addRenderableWidget(Button.builder(toggle("ssao", ssao), button -> {
@@ -186,6 +186,10 @@ public final class FarFieldSettingsScreen extends Screen {
             addRenderableWidget(strength);
             addRenderableWidget(new IntSlider(x, y + 72, panel, "gpu_budget", 8, FarFieldConfig.MAX_GPU_MEMORY_MIB, gpuBudget, value -> gpuBudget = value));
             addRenderableWidget(new IntSlider(x, y + 96, panel, "lod_pixels", 8, 512, lodPixels, value -> lodPixels = value));
+            addPipelineToggle(x, y + 120, half, "farfield.packMeshShader");
+            addPipelineToggle(x + half + gap, y + 120, panel - half - gap, "farfield.packMeshletTable");
+            addPipelineToggle(x, y + 142, half, "farfield.packVisibilityBuffer");
+            addPipelineToggle(x + half + gap, y + 142, panel - half - gap, "farfield.packComputeRaster");
             var def = FarFieldConfig.defaults();
             addRenderableWidget(Button.builder(Component.translatable("farfield.settings.defaults"), button -> {
                 ssao = def.ssaoEnabled();
@@ -194,12 +198,41 @@ public final class FarFieldSettingsScreen extends Screen {
                 ssaoStrength = def.ssaoStrength();
                 gpuBudget = def.gpuBudgetMiB();
                 lodPixels = def.lodPixels();
+                var pipeDef = PipelineOptions.defaultsMap();
+                Boolean packDef = pipeDef.get("farfield.packMeshShader");
+                if (packDef != null) pipelineDraft.put("farfield.packMeshShader", packDef);
+                for (String key : PipelineOptions.PACK_MESH_SUB_OPTIONS) {
+                    Boolean val = pipeDef.get(key);
+                    if (val != null) pipelineDraft.put(key, val);
+                }
                 rebuildWidgets();
-            }).bounds(x, y + 122, half, 20)
+            }).bounds(x, y + 166, half, 20)
                     .tooltip(Tooltip.create(Component.translatable("farfield.settings.defaults_hint"))).build());
             addRenderableWidget(Button.builder(Component.translatable("gui.back"), button -> onClose())
-                    .bounds(x + half + gap, y + 122, panel - half - gap, 20).build());
+                    .bounds(x + half + gap, y + 166, panel - half - gap, 20).build());
         }
+
+        private void addPipelineToggle(int bx, int by, int bw, String property) {
+            var opt = PipelineOptions.OPTIONS.stream().filter(o -> o.property().equals(property)).findFirst().orElse(null);
+            if (opt == null) return;
+            boolean locked = PipelineOptions.fixedByJvm(opt);
+            var btn = Button.builder(PipelineScreen.optionLabel(opt, pipelineDraft), button -> {
+                boolean next = !pipelineDraft.getOrDefault(opt.property(), opt.defaultValue());
+                pipelineDraft.put(opt.property(), next);
+                if (opt.property().equals("farfield.packMeshShader") && next) {
+                    PipelineOptions.syncPackMeshEnable(
+                            Map.of("farfield.packMeshShader", false),
+                            pipelineDraft,
+                            java.util.Set.of("farfield.packMeshShader"));
+                    rebuildWidgets();
+                    return;
+                }
+                button.setMessage(PipelineScreen.optionLabel(opt, pipelineDraft));
+            }).bounds(bx, by, bw, 20).tooltip(Tooltip.create(PipelineScreen.optionTooltip(opt, locked))).build();
+            btn.active = !locked;
+            addRenderableWidget(btn);
+        }
+
         @Override public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
             super.extractRenderState(graphics, mouseX, mouseY, delta);
             graphics.centeredText(font, title, width / 2, 15, 0xffffffff);
@@ -265,6 +298,14 @@ public final class FarFieldSettingsScreen extends Screen {
                 var btn = Button.builder(optionLabel(opt), b -> {
                     boolean next = !draft.getOrDefault(opt.property(), opt.defaultValue());
                     draft.put(opt.property(), next);
+                    if (opt.property().equals("farfield.packMeshShader") && next
+                            && PipelineOptions.syncPackMeshEnable(
+                                    Map.of("farfield.packMeshShader", false),
+                                    draft,
+                                    java.util.Set.of("farfield.packMeshShader"))) {
+                        rebuildWidgets();
+                        return;
+                    }
                     b.setMessage(optionLabel(opt));
                 }).bounds(bx, by, bw, 20).tooltip(Tooltip.create(optionTooltip(opt, locked))).build();
                 btn.active = !locked;
@@ -295,6 +336,10 @@ public final class FarFieldSettingsScreen extends Screen {
         }
 
         private Component optionLabel(PipelineOptions.Option opt) {
+            return optionLabel(opt, draft);
+        }
+
+        static Component optionLabel(PipelineOptions.Option opt, Map<String, Boolean> draft) {
             boolean val = draft.getOrDefault(opt.property(), opt.defaultValue());
             var state = Component.translatable(val ? "options.on" : "options.off");
             if (PipelineOptions.fixedByJvm(opt)) {
@@ -303,7 +348,7 @@ public final class FarFieldSettingsScreen extends Screen {
             return Component.translatable("farfield.pipeline.entry", Component.translatable(opt.langKey()), state);
         }
 
-        private static Component optionTooltip(PipelineOptions.Option opt, boolean locked) {
+        static Component optionTooltip(PipelineOptions.Option opt, boolean locked) {
             var defState = Component.translatable(opt.defaultValue() ? "options.on" : "options.off");
             var recState = Component.translatable(opt.recommended() ? "options.on" : "options.off");
             var base = Component.translatable("farfield.pipeline.tooltip_format",

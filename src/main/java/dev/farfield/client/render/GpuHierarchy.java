@@ -207,7 +207,7 @@ final class GpuHierarchy {
 
         private void ensureSlotCapacity(int minCap) {
             if (minCap <= slotPacked.length) return;
-            int cap = Math.min(MAX_NODES, Math.max(INITIAL_SLOTS, Integer.highestOneBit(Math.max(1, minCap - 1)) << 1));
+            int cap = Math.min(MAX_NODES, VulkanVisibility.nextTableCapacity(minCap, INITIAL_SLOTS));
             if (cap < minCap) cap = minCap;
             int oldCap = slotPacked.length;
             slotMeta = Arrays.copyOf(slotMeta, cap);

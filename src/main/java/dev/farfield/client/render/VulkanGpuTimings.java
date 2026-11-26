@@ -46,7 +46,7 @@ final class VulkanGpuTimings implements AutoCloseable {
     private String failure = "";
 
     static VulkanGpuTimings create(VulkanDevice device, int slots) {
-        if (!Boolean.getBoolean("farfield.gpuTimestamps")) return null;
+        if ("false".equalsIgnoreCase(System.getProperty("farfield.gpuTimestamps"))) return null;
         try { return new VulkanGpuTimings(device, slots); }
         catch (RuntimeException | LinkageError error) {
             FarField.LOGGER.warn("FarField GPU timestamp probe unavailable; continuing without timings", error);
@@ -194,6 +194,25 @@ final class VulkanGpuTimings implements AutoCloseable {
         }
         return Map.of("enabled", failure.isEmpty(), "failure", failure,
                 "timestampPeriodNs", nanosPerTick, "stages", stages);
+    }
+
+    String compactSummary() {
+        if (!failure.isEmpty()) return "failed=" + failure;
+        var sb = new StringBuilder(256);
+        for (Stage stage : Stage.values()) {
+            int index = stage.ordinal(), count = counts[index];
+            if (count == 0) continue;
+            long[] sorted = Arrays.copyOf(samples[index], count);
+            Arrays.sort(sorted);
+            double meanMs = Arrays.stream(sorted).average().orElse(0) / 1e6;
+            double p95Ms = percentile(sorted, .95);
+            if (!sb.isEmpty()) sb.append(", ");
+            sb.append(stage.label).append('=')
+              .append(String.format(java.util.Locale.ROOT, "%.3f", meanMs))
+              .append(" (p95=").append(String.format(java.util.Locale.ROOT, "%.3f", p95Ms))
+              .append(", n=").append(count).append(')');
+        }
+        return sb.isEmpty() ? "no-samples" : sb.toString();
     }
 
     private static double percentile(long[] values, double fraction) {

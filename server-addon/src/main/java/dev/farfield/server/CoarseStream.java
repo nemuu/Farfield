@@ -14,7 +14,7 @@ import net.neoforged.neoforge.network.PacketDistributor;
  */
 final class CoarseStream implements AutoCloseable {
     static final boolean FAST=dev.farfield.server.FastDefaults.supply();
-    private static final int MAX_TRANSFERS=FAST?8:3,MAX_PENDING=FAST?8:2,READY_CAPACITY=FAST?16:8;
+    private static final int MAX_TRANSFERS=FAST?32:3,MAX_PENDING=FAST?32:2,READY_CAPACITY=FAST?64:8;
     /** Without fastPreview, estimates fill only beyond the radius where real terrain is generated automatically. */
     private static final int PREVIEW_MIN_RADIUS=FAST?0:64;
     /** Fast mode estimates a missing fine node through its ancestor at this level: one sample set covers 16 or 64 fine nodes. */
@@ -32,7 +32,7 @@ final class CoarseStream implements AutoCloseable {
      */
     private static final boolean VIEW_FIRST=FAST&&dev.farfield.server.FastDefaults.enabled("farfield.server.previewViewFirst");
     /** The square, in chunks around the player, that native columns cover; as in ServerStreams. */
-    private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:64;
+    private static final int NATIVE_LIMIT=GenerationService.FAST_TERRAIN?GenerationService.FAST_NATIVE_RADIUS:StreamRadius.MAX;
     /**
      * Fast mode first estimates the ancestor at this coarser level (0: off), so an area is covered within a few
      * estimates and then refined at PREVIEW_MIN_LEVEL; the client keeps the coarse estimate until its subtree is ready.
@@ -57,6 +57,7 @@ final class CoarseStream implements AutoCloseable {
     private final CoarseService service;private final SeedPreviewService previews;private final ByteBudget budget,global;
     private final TransferBudget window;private final boolean v2;
     private final CoarseReadyQueue ready=new CoarseReadyQueue(READY_CAPACITY);
+    private final CoarseReadyQueue previewReady=new CoarseReadyQueue(READY_CAPACITY);
     private final CoarseProbeBudget probeBudget=new CoarseProbeBudget();
     private final Set<CoarseOrder.Key> sent=new HashSet<>(),previewSent=new HashSet<>();
     private final LinkedHashSet<CoarseOrder.Key> refresh=new LinkedHashSet<>();
@@ -88,7 +89,7 @@ final class CoarseStream implements AutoCloseable {
     void changed(int cx,int cz){changed(cx,cz,false);}
     void saved(int cx,int cz){changed(cx,cz,true);}
     private void changed(int cx,int cz,boolean saved){
-        ready.removeIf(k->k.contains(cx,cz));
+        previewReady.removeIf(k->k.contains(cx,cz));
         // A column can affect only one aligned node at each level. Scanning the
         // entire 2048-radius demand for every arriving column stalls the shared
         // integrated server and competes with client reconstruction.
@@ -96,18 +97,20 @@ final class CoarseStream implements AutoCloseable {
             // Lighting/block changes do not create saved source. Preserve a
             // negative result until a completed save, then wake within one second.
             previewSent.remove(key);var previous=retry.getOrDefault(key,Retry.NONE);
-            if(!previous.unknown)retry.remove(key);
-            else retry.put(key,new Retry(CoarseProbeBudget.changedRetry(tick,previous.due,saved),true));
-            if(sent.contains(key)||order.contains(key)||coverage.contains(key)||bootstrap.contains(key))refresh.add(key);
+            if(previous.unknown)retry.put(key,new Retry(CoarseProbeBudget.changedRetry(tick,previous.due,saved),true));
+            else if(saved&&sent.contains(key)){
+                if(refresh.add(key)||previous.due<=tick){
+                    retry.put(key,new Retry(tick+40,false));
+                }
+            }
         }
-        cancelPending(k->k.contains(cx,cz));
-        for(var t:transfers.values())if(t.key.contains(cx,cz))t.invalidated=true;
+        if(saved)for(var t:transfers.values())if(t.key.contains(cx,cz))t.invalidated=true;
     }
-    void invalidateAll(){sent.clear();fastDelivered.clear();fastCoverage.clear();fastPlanDistance=0;nextFastPlanTick=tick;previewSent.clear();previewTargets.clear();refresh.clear();retry.clear();ready.clear();cancelPending(k->true);for(var t:transfers.values())t.invalidated=true;}
+    void invalidateAll(){sent.clear();fastDelivered.clear();fastCoverage.clear();fastPlanDistance=0;nextFastPlanTick=tick;previewSent.clear();previewTargets.clear();refresh.clear();retry.clear();ready.clear();previewReady.clear();cancelPending(k->true);for(var t:transfers.values())t.invalidated=true;}
     void demand(SourceDemand next){
         if(!next.equals(demand)){
             if(demand==null||demand.preview()!=next.preview()){
-                previewSent.clear();retry.entrySet().removeIf(e->e.getValue().unknown);
+                previewSent.clear();previewReady.clear();retry.entrySet().removeIf(e->e.getValue().unknown);
                 if(!next.preview()){
                     for(var queue:List.of(pending,building,estimating))for(var it=queue.values().iterator();it.hasNext();){var p=it.next();if(p.preview!=null){it.remove();p.close();}}
                     retireTransfers(t->t.preview);
@@ -125,18 +128,32 @@ final class CoarseStream implements AutoCloseable {
     }
     void tick(long tick,boolean paused){
         this.tick=tick;if(closed)return;
+        if(radius<=NATIVE_LIMIT&&!previewEnabled())return;
         var pos=player.chunkPosition();
         int heading=ColumnOrder.direction(player.getYRot());
         int near=Math.clamp(Math.min(player.level().getServer().getPlayerList().getViewDistance(),player.requestedViewDistance())-2,0,64);
+        int orderNear=!NEAR_COARSE&&radius>NATIVE_LIMIT?Math.min(NATIVE_LIMIT,radius):near;
         if(x!=pos.x()||z!=pos.z()||direction!=heading||nativeRadius!=near||demandChanged&&tick-lastDemandTick>=4){
             if(x!=pos.x()||z!=pos.z()||nativeRadius!=near)fastPlanDistance=0;
             x=pos.x();z=pos.z();direction=heading;nativeRadius=near;demandChanged=false;lastDemandTick=tick;
             fastCoverage.clear();if(GenerationService.FAST_TERRAIN&&FAST_COARSE_LEVEL>=1&&FAST_COARSE_MIN_LEVEL<=2)fastCoverage.addAll(fastPlan(fastPlanDistance));fastCoverage.removeIf(k->!estimated(k));
-            order.clear();order.addAll(CoarseOrder.around(x,z,radius,near,player.getYRot(),demand));
-            coverage.clear();coverage.addAll(CoarseOrder.coverage(x,z,radius,near,player.getYRot()));
-            bootstrap.clear();bootstrap.addAll(CoarseOrder.bootstrap(x,z,radius,near,player.getYRot()));
-            orderFacing.clear();coverageFacing.clear();view=VIEW_FIRST&&demand!=null?demand.project(1):null;
-            if(view!=null){for(var k:order)if(view.facing(k,x,z))orderFacing.add(k);for(var k:coverage)if(view.facing(k,x,z))coverageFacing.add(k);}
+            bootstrap.clear();bootstrap.addAll(CoarseOrder.bootstrap(x,z,radius,orderNear,player.getYRot()));
+            var effectiveDemand=demand==null?null:new SourceDemand(
+                    demand.visibleRadius(),
+                    Math.max(demand.focalPixels(),demand.lodPixels()*24f),
+                    demand.aspect(),demand.viewportHeight(),demand.lodPixels(),demand.yaw(),demand.preview());
+            var targetOrder=new LinkedHashSet<CoarseOrder.Key>(CoarseOrder.around(x,z,radius,orderNear,player.getYRot(),effectiveDemand));
+            if(radius>orderNear)targetOrder.addAll(CoarseOrder.around(x,z,Math.min(radius,256),orderNear,player.getYRot(),null));
+            var chain=expandRefinementChain(targetOrder,bootstrap,x,z,radius,orderNear,player.getYRot());
+            order.clear();order.addAll(chain);
+            coverage.clear();
+            for(var k:chain)if(k.level()>=2)coverage.add(k);
+            for(var k:CoarseOrder.coverage(x,z,radius,orderNear,player.getYRot()))if(!bootstrap.contains(k)&&coverage.size()<CoarseOrder.MAX_NODES)coverage.add(k);
+            orderFacing.clear();coverageFacing.clear();view=VIEW_FIRST&&effectiveDemand!=null?effectiveDemand.project(1):null;
+            if(view!=null){
+                for(var k:order)if(view.facing(k.level()<CoarseColumn.MAX_LEVEL?k.parent():k,x,z))orderFacing.add(k);
+                for(var k:coverage)if(view.facing(k.level()<CoarseColumn.MAX_LEVEL?k.parent():k,x,z))coverageFacing.add(k);
+            }
             cancelPending(k->!demanded(k));
             previewTargets.removeIf(k->k.outside(x,z,radius));
             partial.removeIf(k->k.outside(x,z,radius)||!demanded(k));previewSent.removeIf(k->k.outside(x,z,radius));
@@ -144,6 +161,7 @@ final class CoarseStream implements AutoCloseable {
             sent.removeIf(k->!retained(k));previewSent.removeIf(k->!retained(k));
             refresh.removeIf(k->!retained(k));retry.keySet().removeIf(k->!retained(k));
             ready.removeIf(k->k.outside(x,z,radius)||!demanded(k));
+            previewReady.removeIf(k->k.outside(x,z,radius)||!demanded(k));
         }
         cancelPending(k->k.outside(x,z,radius));
         retireTransfers(t->t.key.outside(x,z,radius)||t.preview&&!demanded(t.key)||tick-t.started>1200);
@@ -157,7 +175,7 @@ final class CoarseStream implements AutoCloseable {
         }
         for(var t:transfers.values()){
             if(!t.requested)continue;
-            for(int i=0;i<2&&t.offset<t.column.data().wireBytes();i++){
+            for(int i=0;i<(FAST?16:8)&&t.offset<t.column.data().wireBytes();i++){
                 int n=Math.min(ColumnCodec.FRAGMENT_BYTES,t.column.data().wireBytes()-t.offset);long now=System.nanoTime();
                 if(!budget.available(n+128,now)||!global.available(n+128,now))break;
                 send(new Packets.CoarseFragment(nonce,t.id,t.offset,Arrays.copyOfRange(t.column.data().compressed(),t.offset,t.offset+n)));
@@ -168,7 +186,14 @@ final class CoarseStream implements AutoCloseable {
         // The ready queue and shared byte/slot leases bound every retained payload.
         // A slow root must not block a second, ready subtree. Synchronous cache hits
         // still consume this tick's admission limit, rather than draining an entire cut.
-        for(int i=0,limit=probeBudget.limit(tick,FAST);i<limit&&pending.size()<MAX_PENDING;i++){
+        while(previewEnabled()&&transfers.size()<MAX_TRANSFERS&&pending.size()<MAX_PENDING){
+            var pKey=previewReady.poll(k->!busy(k)&&!inTransfer(k)&&retry.getOrDefault(k,Retry.NONE).due<=tick);
+            if(pKey==null)break;
+            startPreview(pKey);
+        }
+        int admitLimit=probeBudget.limit(tick,FAST);
+        if(FAST&&player.connection.getConnection().isMemoryConnection())admitLimit=Math.max(admitLimit,32);
+        for(int i=0;i<admitLimit&&pending.size()<MAX_PENDING;i++){
             var key=next();if(key==null)break;probeBudget.admitted(tick,FAST);start(key);
         }
     }
@@ -188,12 +213,22 @@ final class CoarseStream implements AutoCloseable {
             if(error!=null){if(error instanceof CoarseBuild.RetryException)retries++;else errors++;retry.put(key,new Retry(this.tick+100,false));return;}
             if(key.outside(x,z,radius)||!demanded(key))return;
             if(!result.complete()){
-                unknown++;retry.put(key,new Retry(this.tick+1200,true));send(new Packets.CoarseUnknown(nonce,key.level(),key.x(),key.z(),result.knownChildren()));
-                if(key.level()>1)for(int i=0;i<4;i++)if((result.knownChildren()&(1<<i))!=0&&partial.size()<CoarseOrder.MAX_NODES)
-                    partial.add(new CoarseOrder.Key(key.level()-1,key.x()*2+(i&1),key.z()*2+(i>>1)));
-                // Fast mode also estimates partially saved nodes; the client keeps such an estimate until real terrain covers it.
-                if((FAST||result.knownChildren()==0)&&key.outside(x,z,PREVIEW_MIN_RADIUS)&&previewEnabled()){
-                    var target=key;while(target.level()<PREVIEW_MIN_LEVEL)target=target.parent();
+                unknown++;retry.put(key,new Retry(this.tick+100,true));send(new Packets.CoarseUnknown(nonce,key.level(),key.x(),key.z(),result.knownChildren()));
+                if(key.level()>1)for(int i=0;i<4;i++){
+                    var child=new CoarseOrder.Key(key.level()-1,key.x()*2+(i&1),key.z()*2+(i>>1));
+                    if((result.knownChildren()&(1<<i))!=0){
+                        if(!sent.contains(child)&&partial.size()<CoarseOrder.MAX_NODES)partial.add(child);
+                    }else{
+                        retry.put(child,new Retry(this.tick+100,true));
+                        if(result.knownChildren()!=0&&previewEnabled()&&!child.outside(x,z,radius)&&child.outside(x,z,PREVIEW_MIN_RADIUS)){
+                            if(!previewSent.contains(child)&&!busy(child)&&!inTransfer(child)&&previewTargets.size()<CoarseOrder.MAX_NODES){
+                                previewTargets.add(child);startPreview(child);
+                            }
+                        }
+                    }
+                }
+                if(result.knownChildren()==0&&key.outside(x,z,PREVIEW_MIN_RADIUS)&&previewEnabled()){
+                    var target=key;while(target.level()<PREVIEW_MIN_LEVEL&&nearest(target.parent())>NATIVE_LIMIT)target=target.parent();
                     if(PREVIEW_CHAIN){
                         // An ancestor reaching into the native square stays incomplete as real terrain: vanilla owns its
                         // centre, so the client would keep that coarse estimate on screen next to the player.
@@ -249,19 +284,75 @@ final class CoarseStream implements AutoCloseable {
     private void offer(CoarseOrder.Key key,VersionedColumn column,boolean preview){
         // The completed source is already cached. Do not retain an unbudgeted second
         // payload or exceed the transfer slots; retry from cache after a receipt.
-        if(transfers.size()>=MAX_TRANSFERS){ready.offer(key,column.data().wireBytes());retry.put(key,new Retry(this.tick+2,preview));return;}
+        var targetQueue=preview?previewReady:ready;
+        if(transfers.size()>=MAX_TRANSFERS){targetQueue.offer(key,column.data().wireBytes());retry.put(key,new Retry(this.tick+2,preview));return;}
         var lease=window.acquire(column.data().wireBytes());
-        if(lease==null){ready.offer(key,column.data().wireBytes());retry.put(key,new Retry(this.tick+2,preview));return;}
+        if(lease==null){targetQueue.offer(key,column.data().wireBytes());retry.put(key,new Retry(this.tick+2,preview));return;}
         if(!preview)retry.remove(key);var transfer=new Transfer(++ids,key,column,this.tick,lease,preview);transfers.put(transfer.id,transfer);
         var packet=new Packets.CoarseOffer(nonce,transfer.id,key.level(),key.x(),key.z(),column.revision(),column.data().hash(),column.data().rawBytes(),column.data().wireBytes());
         send(preview?new Packets.PreviewOffer(packet):packet);
         if(Boolean.getBoolean("farfield.server.trace"))FarFieldServer.LOGGER.info("FarField coarse offer preview={} nonce={} level={} x={} z={} revision={} bytes={}",preview,nonce,key.level(),key.x(),key.z(),column.revision(),column.data().wireBytes());
     }
+    private record ChainRanked(CoarseOrder.Key key,long band,long parentDistance,double priority){}
+    private static boolean insideNear(CoarseOrder.Key key,int x,int z,int near){
+        return key.minX()>=x-(long)near&&key.minX()+key.span()-1<=x+(long)near
+                &&key.minZ()>=z-(long)near&&key.minZ()+key.span()-1<=z+(long)near;
+    }
+    private static double chainPriority(CoarseOrder.Key key,int x,int z,double fx,double fz){
+        double distance=CoarseSupplyPlan.nearest(key,x,z);if(!Double.isFinite(fx))return distance;
+        double dx=key.minX()+key.span()*.5-x,dz=key.minZ()+key.span()*.5-z,length=Math.hypot(dx,dz);
+        double facing=length==0?1:Math.max(0,(fx*dx+fz*dz)/length);
+        return distance/(.25+.75*facing*facing);
+    }
+    /**
+     * Populates every intermediate octree level and all four sibling quadrants between the bootstrap floor and the
+     * target detail leaves in top-down order, so GPU traversal never stalls on an absent intermediate level.
+     */
+    private static List<CoarseOrder.Key> expandRefinementChain(
+            Collection<CoarseOrder.Key> targets,Collection<CoarseOrder.Key> bootstrapFloor,
+            int x,int z,int radius,int near,float yaw){
+        var bootstrapAndAbove=new HashSet<CoarseOrder.Key>(bootstrapFloor.size()*2);
+        for(var b:bootstrapFloor){
+            for(var curr=b;;curr=curr.parent()){
+                if(!bootstrapAndAbove.add(curr)||curr.level()==CoarseColumn.MAX_LEVEL)break;
+            }
+        }
+        var expanded=new HashSet<CoarseOrder.Key>(Math.min(CoarseOrder.MAX_NODES,targets.size()*2));
+        for(var k:targets){
+            if(bootstrapAndAbove.contains(k))continue;
+            if(expanded.size()<CoarseOrder.MAX_NODES)expanded.add(k);
+            for(var curr=k;curr.level()<CoarseColumn.MAX_LEVEL&&!bootstrapAndAbove.contains(curr);){
+                var parent=curr.parent();
+                for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++){
+                    var sibling=new CoarseOrder.Key(parent.level()-1,parent.x()*2+dx,parent.z()*2+dz);
+                    if(!sibling.outside(x,z,radius)&&!insideNear(sibling,x,z,near)&&!bootstrapAndAbove.contains(sibling)){
+                        if(expanded.size()<CoarseOrder.MAX_NODES)expanded.add(sibling);
+                    }
+                }
+                curr=parent;
+            }
+        }
+        double angle=Math.toRadians(yaw),fx=-Math.sin(angle),fz=Math.cos(angle);
+        var ordered=new ArrayList<ChainRanked>(expanded.size());
+        for(var key:expanded){
+            var group=key.level()<CoarseColumn.MAX_LEVEL?key.parent():key;
+            long parentDist=CoarseSupplyPlan.nearest(group,x,z);
+            ordered.add(new ChainRanked(key,parentDist>>6,parentDist,chainPriority(group,x,z,fx,fz)));
+        }
+        ordered.sort(Comparator.comparingInt((ChainRanked r)->r.key.level()).reversed()
+                .thenComparingDouble(ChainRanked::priority)
+                .thenComparingLong(ChainRanked::parentDistance)
+                .thenComparingInt(r->r.key.x())
+                .thenComparingInt(r->r.key.z()));
+        var result=new ArrayList<CoarseOrder.Key>(ordered.size());
+        for(var r:ordered)result.add(r.key);
+        return result;
+    }
     private CoarseOrder.Key next(){
         var completed=ready.poll(k->!busy(k)&&retry.getOrDefault(k,Retry.NONE).due<=tick);
         if(completed!=null)return completed;
         if(!ready.canStart(pending.size()+estimating.size()))return null;
-        if((admissions&3)<2){var fast=CoarseOrder.next(fastCoverage,this::admissible);if(fast!=null){admissions++;return fast;}}
+        if((admissions&3)<2){var fast=CoarseOrder.next(fastCoverage,k->admissible(k,false));if(fast!=null){admissions++;return fast;}}
         // Reserve most cold-start admissions for coverage. Details and edits keep
         // explicit turns even when a distant saved-source search is still incomplete.
         var queues=switch(CoarseOrder.lane(admissions)){
@@ -270,19 +361,34 @@ final class CoarseStream implements AutoCloseable {
             case 2 -> List.of(partial,bootstrap,coverage,refresh,order);
             default -> List.of(refresh,coverage,partial,order);
         };
-        if(view!=null&&(admissions&3)!=3)for(var queue:queues){
+        if(view!=null&&(admissions&7)!=7)for(var queue:queues){
+            boolean isRefresh=queue==refresh;
             var facing=queue==order?orderFacing:queue==coverage?coverageFacing:queue;
-            var key=CoarseOrder.next(facing,k->admissible(k)&&(facing!=queue||view.facing(k,x,z)));
+            var key=CoarseOrder.next(facing,k->admissible(k,isRefresh)&&(facing!=queue||view.facing(k.level()<CoarseColumn.MAX_LEVEL?k.parent():k,x,z)));
             if(key!=null){admissions++;return key;}
         }
         for(var queue:queues){
-            var key=CoarseOrder.next(queue,this::admissible);
+            boolean isRefresh=queue==refresh;
+            var key=CoarseOrder.next(queue,k->admissible(k,isRefresh));
             if(key!=null){admissions++;return key;}
         }
         return null;
     }
-    private boolean admissible(CoarseOrder.Key k){
-        return (!estimated(k)||estimating.size()<MAX_ESTIMATES)&&!busy(k)&&!inTransfer(k)&&!k.outside(x,z,radius)&&(!sent.contains(k)||refresh.contains(k))&&retry.getOrDefault(k,Retry.NONE).due<=tick;
+    private boolean admissible(CoarseOrder.Key k,boolean isRefresh){
+        if((estimated(k)&&estimating.size()>=MAX_ESTIMATES)||busy(k)||inTransfer(k)||k.outside(x,z,radius))return false;
+        if(isRefresh?!refresh.contains(k):sent.contains(k))return false;
+        if(retry.getOrDefault(k,Retry.NONE).due>tick)return false;
+        if(!previewEnabled()&&!estimated(k)){
+            for(var p=k;p.level()<CoarseColumn.MAX_LEVEL;){
+                p=p.parent();var r=retry.get(p);
+                if(r!=null&&r.unknown&&r.due>tick)return false;
+            }
+            if(!service.anySaved(player.level(),k)){
+                retry.put(k,new Retry(tick+40,true));
+                return false;
+            }
+        }
+        return true;
     }
     private boolean inTransfer(CoarseOrder.Key key){for(var t:transfers.values())if(t.key.equals(key))return true;return false;}
     private boolean demanded(CoarseOrder.Key key){
@@ -303,7 +409,7 @@ final class CoarseStream implements AutoCloseable {
         if(receipt.result()==1){
             if(t.requested&&t.offset!=t.column.data().wireBytes())return;
             if(t.preview){if(!t.invalidated)previewSent.add(t.key);retry.put(t.key,new Retry(t.invalidated?tick:tick+1200,true));}
-            else{sent.add(t.key);if(estimated(t.key)){fastDelivered.add(t.key);while(fastDelivered.size()>CoarseOrder.MAX_NODES)fastDelivered.removeFirst();}acks++;if(t.invalidated)refresh.add(t.key);else refresh.remove(t.key);}
+            else{sent.add(t.key);partial.remove(t.key);if(estimated(t.key)){fastDelivered.add(t.key);while(fastDelivered.size()>CoarseOrder.MAX_NODES)fastDelivered.removeFirst();}acks++;if(t.invalidated){refresh.add(t.key);retry.put(t.key,new Retry(tick+40,false));}else refresh.remove(t.key);}
         }else retry.put(t.key,new Retry(tick+100,false));
         t.lease.close();transfers.remove(t.id);
     }
@@ -325,7 +431,7 @@ final class CoarseStream implements AutoCloseable {
     long wireBytes(){return window.bytes();}
     long unknownProbes(){return unknown;}
     int unknownNodes(){int count=0;for(var entry:retry.values())if(entry.unknown)count++;return count;}
-    public void close(){closed=true;ready.clear();cancelPending(k->true);for(var t:transfers.values())t.lease.close();transfers.clear();}
+    public void close(){closed=true;ready.clear();previewReady.clear();cancelPending(k->true);for(var t:transfers.values())t.lease.close();transfers.clear();}
     private static final class Pending {final CoarseOrder.Key key;SharedRequests.Subscription<CoarseBuild.Result> subscription;SharedRequests.Subscription<VersionedColumn> preview;Pending(CoarseOrder.Key key){this.key=key;}void close(){if(subscription!=null)subscription.close();if(preview!=null)preview.close();}}
     private static final class Transfer {
         final long id;final CoarseOrder.Key key;final VersionedColumn column;final TransferBudget.Lease lease;long started;int offset;boolean requested,invalidated;final boolean preview;

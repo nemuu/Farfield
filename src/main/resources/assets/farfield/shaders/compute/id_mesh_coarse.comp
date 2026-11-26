@@ -17,15 +17,20 @@ const uint DROPS_OFF = 11272u;
 const uint BIOMES_OFF = 12296u;
 const uint JOB_INPUT_WORDS = 14344u;
 
-const uint JOB_OUT_WORDS = 24576u; // 96 KiB per job
+const uint JOB_OUT_WORDS = 36864u; // 144 KiB per job
 const uint R0_OFFSET = 0u;         // DIRECT_8B + 4-word OpaqueFaceGroups prefix
-const uint R1_OFFSET = 16384u;     // Drop opaque/cutout RECT + 4-word OpaqueFaceGroups prefix
+const uint R1_OFFSET = 16384u;     // Drop opaque/cutout RECT or DIRECT_8B + 4-word OpaqueFaceGroups prefix
 const uint R2_OFFSET = 22528u;     // Translucent RECT
-const uint MAX_OPAQUE_QUADS = 8000u;
+const uint R3_OFFSET = 24576u;     // Micro-decor cutout DIRECT_8B + 4-word OpaqueFaceGroups prefix
+const uint R4_OFFSET = 28672u;     // Camera-sky-gated subterranean solid DIRECT_8B + 4-word OpaqueFaceGroups prefix
+const uint MAX_OPAQUE_QUADS = 7000u;
 const uint MAX_RECT_QUADS = 1532u;
 const uint MAX_TRANS_QUADS = 512u;
+const uint MAX_DECOR_QUADS = 1532u;
+const uint MAX_DARK_QUADS = 3500u;
 const uint MAX_OPAQUE_TINTS = 255u;
 
+const uint JOB_SKY = 1u;
 const uint JOB_FLUID_SEAMS = 4u;
 const uint JOB_EMPTY_FACE_CULLING = 8u;
 const uint JOB_OPAQUE_FACE_GROUPS = 16u;
@@ -80,6 +85,9 @@ shared uint sSolidEmpty[256];
 shared uint sFluidPresent[256];
 shared uint sFluidEmpty[256];
 shared uint sVisible[256];
+shared uint sReachable[256];
+shared uint sSkyReach[256];
+shared uint sFloodChanged;
 shared uint sPalKeys[512];
 shared uint sPalRemap[512];
 shared uint sPalColors[256];
@@ -97,15 +105,29 @@ shared uint sSliceMask;
 
 shared uint sOpaqueCount;
 shared uint sRectCount;
+shared uint sDecorCount;
+shared uint sDarkCount;
 shared uint sTransCount;
 shared uint sPrevOpaque;
 shared uint sPrevRect;
+shared uint sPrevDecor;
+shared uint sPrevDark;
+shared uint sPrevTrans;
 shared uint sPalCount;
 shared uint sCutoutQuads;
 shared uint sTexturedQuads;
 shared uint sR0HasDiscard;
+shared uint sR1HasDiscard;
+shared uint sR1UseRect;
+shared uint sR2UseRect;
+shared uint sR1HasSky;
+shared uint sR2HasSky;
+shared uint sR3HasSky;
 shared uint sOpaqueFaces[6];
 shared uint sRectFaces[6];
+shared uint sDecorFaces[6];
+shared uint sDarkFaces[6];
+shared uint sTransFaces[6];
 
 shared uint sAllMinX;
 shared uint sAllMinY;
@@ -137,6 +159,28 @@ uint coarseFaceLight(uint own, uint nbVal) {
     if (nbVal == UNKNOWN) return own;
     uint nb = nbVal & 255u;
     return max(own & 15u, nb & 15u) | (max(own >> 4u, nb >> 4u) << 4u);
+}
+
+uint coarseQuantizeChannel(uint v, uint lv) {
+    if (v == 0u) return 0u;
+    if (lv <= 1u) return v >= 14u ? 15u : ((v + 1u) & 14u);
+    return v >= 13u ? 15u : ((v + 2u) & 12u);
+}
+
+uint coarseQuantizeLight(uint light, uint lv) {
+    return coarseQuantizeChannel(light & 15u, lv)
+         | (coarseQuantizeChannel((light >> 4u) & 15u, lv) << 4u);
+}
+
+uint coarseQuantizeTint(uint argb, uint lv) {
+    if (argb == 0xffffffffu) return argb;
+    uint step = lv <= 1u ? 8u : 16u;
+    uint halfStep = step >> 1u;
+    uint mask = ~(step - 1u);
+    uint r = min(255u, (((argb >> 16u) & 255u) + halfStep) & mask);
+    uint g = min(255u, (((argb >> 8u) & 255u) + halfStep) & mask);
+    uint b = min(255u, ((argb & 255u) + halfStep) & mask);
+    return (argb & 0xff000000u) | (r << 16u) | (g << 8u) | b;
 }
 
 uint stateFlags(uint id) {
@@ -193,6 +237,10 @@ bool stateFluidDiscardFree(uint id, uint face) {
     return ((idTable[id * 16u + 14u] >> (6u + face)) & 1u) != 0u;
 }
 
+bool stateSolidMicroDecor(uint id) {
+    return ((idTable[id * 16u + 14u] >> 12u) & 1u) != 0u;
+}
+
 uint lookupBiomeCol(uint inBase, uint cellIdx) {
     if ((sJobFlags & JOB_SINGLE_BIOME) != 0u) return sSingleBiomeCol;
     uint w = inputWords[inBase + BIOMES_OFF + (cellIdx >> 1u)];
@@ -229,6 +277,86 @@ bool solidNeighborOccludes(uint inBase, uint nx, uint ny, uint nz, uint oppBit) 
     return (occ & oppBit) != 0u;
 }
 
+bool aroundIsFullOpaque(uint inBase, uint f, uint x, uint y, uint z) {
+    uint nb = readAround(inBase, SOLID_AROUND_OFF, f, x, y, z);
+    if (nb == UNKNOWN) return false;
+    uint nbId = nb >> 8u;
+    if (nbId == EMPTY_STATE || nbId >= stateCount) return false;
+    uint nbF = stateFlags(nbId);
+    if ((nbF & FLAG_FULL_OPAQUE) != 0u) return true;
+    if ((nbF & FLAG_SOLID) != 0u && (nbF & FLAG_PROXY) == 0u) {
+        return ((stateSolidMeta1(nbId) >> 2u) & 63u) == 63u;
+    }
+    return false;
+}
+
+bool aroundHasSkyOrOpenEdge(uint inBase, uint f, uint x, uint y, uint z) {
+    if (aroundIsFullOpaque(inBase, f, x, y, z)) return false;
+    uint nb = readAround(inBase, SOLID_AROUND_OFF, f, x, y, z);
+    if (nb == UNKNOWN) {
+        if (f != 2u) return true;
+    } else if (((nb >> 4u) & 15u) != 0u) {
+        return true;
+    }
+    if (sAnyFluid != 0u) {
+        uint fnb = readAround(inBase, FLUID_AROUND_OFF, f, x, y, z);
+        if (fnb != UNKNOWN) {
+            if (((fnb >> 4u) & 15u) != 0u) return true;
+            // Multi-brick deep ocean water directly above y=15 (translucent fluid, layer==2, not opaque lava).
+            uint fid = fnb >> 8u;
+            if (f == 3u && fid != EMPTY_STATE && fid < stateCount && stateFluidFaceLayer(fid, 3u) == 2u) return true;
+        }
+    }
+    return false;
+}
+
+bool isSubterraneanSolidFace(uint inBase, uint cell, uint nb, uint x, uint y, uint z, uint f, bool boundary) {
+    if (((cell >> 4u) & 15u) != 0u) return false;
+    if (!boundary) {
+        uint nx = (f == 0u) ? (x - 1u) : ((f == 1u) ? (x + 1u) : x);
+        uint ny = (f == 2u) ? (y - 1u) : ((f == 3u) ? (y + 1u) : y);
+        uint nz = (f == 4u) ? (z - 1u) : ((f == 5u) ? (z + 1u) : z);
+        return ((sSkyReach[(ny << 4u) | nz] >> nx) & 1u) == 0u;
+    }
+    if (f != 2u && nb == UNKNOWN) return false;
+    if (nb != UNKNOWN && ((nb >> 4u) & 15u) != 0u) return false;
+    if (sAnyFluid != 0u) {
+        uint fnb = readAround(inBase, FLUID_AROUND_OFF, f, x, y, z);
+        if (fnb != UNKNOWN && (fnb >> 8u) != EMPTY_STATE) return false;
+    }
+    // Never classify sky-adjacent surface terrain skirts on horizontal boundaries as subterranean.
+    if (f != 2u && f != 3u) {
+        if (y < 15u) {
+            if (((sSkyReach[((y + 1u) << 4u) | z] >> x) & 1u) != 0u) return false;
+        } else {
+            uint upNb = readAround(inBase, SOLID_AROUND_OFF, 3u, x, 15u, z);
+            if (upNb == UNKNOWN || ((upNb >> 4u) & 15u) != 0u) return false;
+        }
+    }
+    return true;
+}
+
+bool isSubterraneanFluidFace(uint inBase, uint cell, uint nb, uint x, uint y, uint z, uint f, bool boundary) {
+    if (((cell >> 4u) & 15u) != 0u) return false;
+    if (((sSkyReach[(y << 4u) | z] >> x) & 1u) != 0u) return false;
+    if (!boundary) {
+        uint nx = (f == 0u) ? (x - 1u) : ((f == 1u) ? (x + 1u) : x);
+        uint ny = (f == 2u) ? (y - 1u) : ((f == 3u) ? (y + 1u) : y);
+        uint nz = (f == 4u) ? (z - 1u) : ((f == 5u) ? (z + 1u) : z);
+        return ((sSkyReach[(ny << 4u) | nz] >> nx) & 1u) == 0u;
+    }
+    if (f != 2u && nb == UNKNOWN) return false;
+    if (nb != UNKNOWN && ((nb >> 4u) & 15u) != 0u) return false;
+    if (f == 3u && nb != UNKNOWN) {
+        uint nid = nb >> 8u;
+        if (nid != EMPTY_STATE && nid < stateCount && stateFluidFaceLayer(nid, 3u) == 2u) return false;
+    }
+    uint snb = readAround(inBase, SOLID_AROUND_OFF, f, x, y, z);
+    if (f != 2u && snb == UNKNOWN) return false;
+    if (snb != UNKNOWN && ((snb >> 4u) & 15u) != 0u) return false;
+    return true;
+}
+
 void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, uint z, uint f, out uint outMeta, out uint outRawColor, out bool outVisible) {
     outVisible = true;
     uint id = cell >> 8u;
@@ -244,8 +372,9 @@ void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
             : inputWords[inBase + SOLID_OFF + uint(int(cellIdx) + cStep)];
 
     if ((flg & FLAG_PROXY) != 0u) {
-        uint faceLight = coarseFaceLight(cell & 255u, nb);
-        outMeta = (faceLight << 16u) | (1u << 26u);
+        uint faceLight = coarseQuantizeLight(coarseFaceLight(cell & 255u, nb), sLevel);
+        bool dark = ((sJobFlags & JOB_SKY) != 0u) && isSubterraneanSolidFace(inBase, cell, nb, x, y, z, f, boundary);
+        outMeta = (faceLight << 16u) | (1u << 26u) | (dark ? (1u << 28u) : 0u);
         outRawColor = 0xff000000u | stateSolidMapColor(id);
         return;
     }
@@ -260,12 +389,12 @@ void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
     uint tn;
     if ((flg & FLAG_SOLID_TINTED) != 0u) {
         uint tintRow = m1 >> 20u;
-        tn = readTint(tintRow, lookupBiomeCol(inBase, cellIdx));
+        tn = coarseQuantizeTint(readTint(tintRow, lookupBiomeCol(inBase, cellIdx)), sLevel);
     } else {
         tn = stateSolidStaticTint(id);
     }
 
-    if (sHasTranslucentSolid != 0u && layer == 2u && !boundary && nb != UNKNOWN && (nb >> 8u) != EMPTY_STATE) {
+    if (sHasTranslucentSolid != 0u && layer == 2u && nb != UNKNOWN && (nb >> 8u) != EMPTY_STATE) {
         uint nbId = nb >> 8u;
         if (nbId < stateCount) {
             uint nbF = stateFlags(nbId);
@@ -278,10 +407,30 @@ void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
             }
         }
     }
+    if (layer == 1u && nb != UNKNOWN) {
+        uint nbId = nb >> 8u;
+        if (nbId == id) {
+            outVisible = false;
+            return;
+        }
+        if (mat != 0u && nbId != EMPTY_STATE && nbId < stateCount) {
+            uint nbF = stateFlags(nbId);
+            if ((nbF & FLAG_SOLID) != 0u && (nbF & FLAG_PROXY) == 0u
+                    && ((sJobFlags & JOB_EMPTY_FACE_CULLING) == 0u || ((nbF >> (8u + (f ^ 1u))) & 1u) == 0u)
+                    && stateSolidFaceLayer(nbId, f ^ 1u) == 1u
+                    && stateSolidMat(nbId, f ^ 1u) == mat) {
+                outVisible = false;
+                return;
+            }
+        }
+    }
 
-    uint faceLight = coarseFaceLight(cell & 255u, nb);
+    uint faceLight = coarseQuantizeLight(coarseFaceLight(cell & 255u, nb), sLevel);
     bool df = (layer == 0u && mat == 0u) || (layer != 2u && stateSolidDiscardFree(id, f));
-    outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u);
+    bool decor = !df && (layer == 1u) && stateSolidMicroDecor(id);
+    bool dark = ((sJobFlags & JOB_SKY) != 0u) && (layer != 2u)
+            && isSubterraneanSolidFace(inBase, cell, nb, x, y, z, f, boundary);
+    outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u) | (decor ? (1u << 27u) : 0u) | (dark ? (1u << 28u) : 0u);
     outRawColor = mat == 0u ? (0xff000000u | unshaded) : tn;
 }
 
@@ -300,7 +449,7 @@ void resolveFluidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
     uint tn;
     if ((flg & FLAG_FLUID_TINTED) != 0u) {
         uint tintRow = fm1 >> 20u;
-        tn = readTint(tintRow, lookupBiomeCol(inBase, cellIdx));
+        tn = coarseQuantizeTint(readTint(tintRow, lookupBiomeCol(inBase, cellIdx)), sLevel);
     } else {
         tn = stateFluidStaticTint(id);
     }
@@ -313,9 +462,11 @@ void resolveFluidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
             ? readAround(inBase, FLUID_AROUND_OFF, f, x, y, z)
             : inputWords[inBase + FLUID_OFF + uint(int(cellIdx) + cStep)];
 
-    uint faceLight = coarseFaceLight(cell & 255u, nb);
+    uint faceLight = coarseQuantizeLight(coarseFaceLight(cell & 255u, nb), sLevel);
     bool df = (layer == 0u) && (mat == 0u || stateFluidDiscardFree(id, f));
-    outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u);
+    bool dark = ((sJobFlags & JOB_SKY) != 0u)
+            && isSubterraneanFluidFace(inBase, cell, nb, x, y, z, f, boundary);
+    outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u) | (dark ? (1u << 28u) : 0u);
     outRawColor = mat == 0u ? (0xff000000u | unshaded) : tn;
 }
 
@@ -341,12 +492,27 @@ bool fluidFaceExposed(uint inBase, uint id, uint flg, uint fm1, uint cellIdx, ui
             if (f != 3u) return false;
             uint dropHere = hasDrops ? readDrop(inBase, cellIdx) : 0u;
             if (dropHere == 0u) {
+                if (hasSolid && aroundIsFullOpaque(inBase, 3u, x, 15u, z)) return false;
                 uint above = readAround(inBase, FLUID_AROUND_OFF, 3u, x, 15u, z);
-                if (above != UNKNOWN && (above >> 8u) == id) return false;
+                if (above != UNKNOWN) {
+                    uint aid = above >> 8u;
+                    if (aid == id) return false;
+                    if (aid != EMPTY_STATE && aid < stateCount && (fm1 & 3u) == 2u) {
+                        uint af = stateFlags(aid);
+                        if ((af & FLAG_FLUID) != 0u && (stateFluidMeta1(aid) & 3u) == 2u) {
+                            uint selfMat = stateFluidMat(id, 3u);
+                            if (selfMat == stateFluidMat(aid, 3u)
+                                    && (selfMat != 0u || stateFluidMapColor(id) == stateFluidMapColor(aid))) {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
         }
         return true;
     }
+    if (sAnySolid != 0u && ((sReachable[(uint(ny) << 4u) | uint(nz)] >> uint(nx)) & 1u) == 0u) return false;
 
     uint otherIdx = uint(nx) | (uint(nz) << 4u) | (uint(ny) << 8u);
     uint oppBit = 1u << (f ^ 1u);
@@ -415,7 +581,7 @@ uint internDirectTintTemp(uint argb) {
 
 bool sameSurface(uint mA, uint cA, uint mB, uint cB) {
     uint lightMask = (sJobFlags & JOB_MERGE_IGNORE_LIGHT) != 0u ? 0x0700ffffu : 0x07ffffffu;
-    if (((mA ^ mB) & lightMask) != 0u) return false;
+    if (((mA ^ mB) & (lightMask | (1u << 27u) | (1u << 28u))) != 0u) return false;
     if ((mA & 0xffffu) == 0u || (sJobFlags & JOB_MERGE_IGNORE_TINT) == 0u) {
         return cA == cB;
     }
@@ -471,10 +637,23 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
     if (layer == 1u) gCutout++;
     updatePrivateBounds(xB, yB, zB, exB, eyB, ezB, layer);
 
+    bool dark = ((packedMeta >> 28u) & 1u) != 0u;
     if (layer == 2u) {
+        if (!dark) atomicOr(sR2HasSky, 1u);
         uint qIdx = atomicAdd(sTransCount, 1u);
         if (qIdx >= MAX_TRANS_QUADS) {
             setFallback(REASON_TRANS_OVERFLOW);
+            return;
+        }
+        if (sR2UseRect == 0u) {
+            uint tempSlot = internDirectTintTemp(finalColor);
+            if (sStatus != STATUS_OK) return;
+            uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
+            uint w0 = grid25 | ((tempSlot & 127u) << 25u);
+            uint w1 = (qMeta & 0x1fffffffu) | ((tempSlot >> 7u) << 29u);
+            uint off = outBase + R2_OFFSET + 4u + qIdx * 2u;
+            outWords[off] = w0;
+            outWords[off + 1u] = w1;
             return;
         }
         uint rx, ry, rz, rsu, rsv, expBits;
@@ -494,6 +673,38 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
     }
 
     bool df = ((packedMeta >> 26u) & 1u) != 0u;
+    bool decor = ((packedMeta >> 27u) & 1u) != 0u;
+    if (decor) {
+        if (!dark) atomicOr(sR3HasSky, 1u);
+        uint qIdx = atomicAdd(sDecorCount, 1u);
+        if (qIdx >= MAX_DECOR_QUADS) {
+            setFallback(REASON_RECT_OVERFLOW);
+            return;
+        }
+        uint tempSlot = internDirectTintTemp(finalColor);
+        if (sStatus != STATUS_OK) return;
+        uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
+        uint w0 = grid25 | ((tempSlot & 127u) << 25u);
+        uint w1 = (qMeta & 0x1fffffffu) | ((tempSlot >> 7u) << 29u);
+        uint off = outBase + R3_OFFSET + 4u + qIdx * 2u;
+        outWords[off] = w0;
+        outWords[off + 1u] = w1;
+        return;
+    }
+    if (dark && drop == 0u && df && sDarkCount < MAX_DARK_QUADS - 32u) {
+        uint qIdx = atomicAdd(sDarkCount, 1u);
+        if (qIdx < MAX_DARK_QUADS) {
+            uint tempSlot = internDirectTintTemp(finalColor);
+            if (sStatus != STATUS_OK) return;
+            uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
+            uint w0 = grid25 | ((tempSlot & 127u) << 25u);
+            uint w1 = (qMeta & 0x1fffffffu) | ((tempSlot >> 7u) << 29u);
+            uint off = outBase + R4_OFFSET + 4u + qIdx * 2u;
+            outWords[off] = w0;
+            outWords[off + 1u] = w1;
+            return;
+        }
+    }
     bool useRect = drop > 0u;
     if (!useRect && !df) {
         uint rectLimit = ((sJobFlags & JOB_HAS_DROPS) != 0u) ? (MAX_RECT_QUADS - 256u) : (MAX_RECT_QUADS - 32u);
@@ -504,9 +715,22 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
         }
     }
     if (useRect) {
+        if (!dark) atomicOr(sR1HasSky, 1u);
+        if (!df) atomicOr(sR1HasDiscard, 1u);
         uint qIdx = atomicAdd(sRectCount, 1u);
         if (qIdx >= MAX_RECT_QUADS) {
             setFallback(REASON_RECT_OVERFLOW);
+            return;
+        }
+        if (sR1UseRect == 0u) {
+            uint tempSlot = internDirectTintTemp(finalColor);
+            if (sStatus != STATUS_OK) return;
+            uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
+            uint w0 = grid25 | ((tempSlot & 127u) << 25u);
+            uint w1 = (qMeta & 0x1fffffffu) | ((tempSlot >> 7u) << 29u);
+            uint off = outBase + R1_OFFSET + 4u + qIdx * 2u;
+            outWords[off] = w0;
+            outWords[off + 1u] = w1;
             return;
         }
         uint rx, ry, rz, rsu, rsv, expBits;
@@ -630,6 +854,114 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
     }
 }
 
+void finalizeCoarseDirectRegion(uint outBase, uint regionOffset, uint quadCount, uint tid, uint f01, uint f23, uint f45) {
+    uint rBase = outBase + regionOffset + 4u;
+    if (sPalCount > 0u) {
+        for (uint q = tid; q < quadCount; q += 32u) {
+            uint off = rBase + q * 2u;
+            uint w0 = outWords[off];
+            uint w1 = outWords[off + 1u];
+            uint rawIdx = ((w0 >> 25u) & 127u) | ((w1 >> 29u) << 7u);
+            if (rawIdx != 0u) {
+                uint mapped = sPalRemap[rawIdx - 1u];
+                outWords[off] = (w0 & 0x01ffffffu) | ((mapped & 127u) << 25u);
+                outWords[off + 1u] = (w1 & 0x1fffffffu) | ((mapped >> 7u) << 29u);
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+    uint tailStart = rBase + quadCount * 2u;
+    for (uint i = tid; i < sPalCount; i += 32u) {
+        outWords[tailStart + 1u + i] = sPalColors[i];
+    }
+    uint meshletBase = tailStart + ((sPalCount + 2u) & ~1u);
+    uint meshletCount = (quadCount + 7u) >> 3u;
+    for (uint m = tid; m < meshletCount; m += 32u) {
+        uint qStart = m * 8u;
+        uint qEnd = min(qStart + 8u, quadCount);
+        uint qCount = qEnd - qStart;
+        uint minX = 32u, minY = 32u, minZ = 32u;
+        uint maxX = 0u, maxY = 0u, maxZ = 0u;
+        uint faceMask = 0u;
+        bool noInward = true;
+        bool uniformMat = true;
+        bool uniformTintZero = true;
+        uint firstMat = 0u;
+        for (uint q = qStart; q < qEnd; q++) {
+            uint w0 = outWords[rBase + q * 2u];
+            uint w1 = outWords[rBase + q * 2u + 1u];
+            uint x = w0 & 31u;
+            uint y = (w0 >> 5u) & 31u;
+            uint z = (w0 >> 10u) & 31u;
+            uint u = ((w0 >> 15u) & 31u) + 1u;
+            uint v = ((w0 >> 20u) & 31u) + 1u;
+            uint face = (w1 >> 24u) & 7u;
+            uint matId = w1 & 16383u;
+            uint tintIdx = ((w0 >> 25u) & 127u) | ((w1 >> 29u) << 7u);
+            if (q == qStart) firstMat = matId;
+            else if (matId != firstMat) uniformMat = false;
+            if (tintIdx != 0u) uniformTintZero = false;
+            bool hasInward = (w1 & 16384u) != 0u;
+            if (hasInward) noInward = false;
+            uint qx0, qy0, qz0, qx1, qy1, qz1;
+            if ((face >> 1u) == 0u) {
+                qx0 = x; qx1 = x;
+                qy0 = y; qy1 = y + u;
+                qz0 = z; qz1 = z + v;
+            } else if ((face >> 1u) == 1u) {
+                qx0 = x; qx1 = x + v;
+                qy0 = y; qy1 = y;
+                qz0 = z; qz1 = z + u;
+            } else {
+                qx0 = x; qx1 = x + u;
+                qy0 = y; qy1 = y + v;
+                qz0 = z; qz1 = z;
+            }
+            if (hasInward) {
+                qx0 = qx0 > 0u ? qx0 - 1u : 0u;
+                qy0 = qy0 > 0u ? qy0 - 1u : 0u;
+                qz0 = qz0 > 0u ? qz0 - 1u : 0u;
+                qx1 = min(32u, qx1 + 1u);
+                qy1 = min(32u, qy1 + 1u);
+                qz1 = min(32u, qz1 + 1u);
+            }
+            minX = min(minX, qx0); minY = min(minY, qy0); minZ = min(minZ, qz0);
+            maxX = max(maxX, qx1); maxY = max(maxY, qy1); maxZ = max(maxZ, qz1);
+            faceMask |= 1u << min(face, 5u);
+        }
+        uint d0 = (minX & 63u)
+                | ((minY & 63u) << 6u)
+                | ((minZ & 63u) << 12u)
+                | ((maxX & 63u) << 18u)
+                | ((maxY & 63u) << 24u)
+                | ((faceMask & 3u) << 30u);
+        uint d1 = (maxZ & 63u)
+                | (((faceMask >> 2u) & 15u) << 6u)
+                | ((qCount & 15u) << 10u)
+                | (noInward ? (1u << 14u) : 0u)
+                | (uniformMat ? (1u << 15u) : 0u)
+                | ((firstMat & 16383u) << 16u)
+                | (uniformTintZero ? (1u << 30u) : 0u)
+                | 0x80000000u;
+        outWords[meshletBase + m * 2u] = d0;
+        outWords[meshletBase + m * 2u + 1u] = d1;
+    }
+    if (tid == 0u) {
+        if ((sPalCount & 1u) == 0u) {
+            outWords[tailStart + 1u + sPalCount] = 0u;
+        }
+        uint expBits = 4u + sLevel;
+        outWords[tailStart] = (sPalCount & 0x7ffu) | (expBits << 16u) | 0x00100000u;
+        if ((sJobFlags & JOB_OPAQUE_FACE_GROUPS) != 0u && quadCount >= 8u) {
+            outWords[outBase + regionOffset + 0u] = f01;
+            outWords[outBase + regionOffset + 1u] = f23;
+            outWords[outBase + regionOffset + 2u] = f45;
+            outWords[outBase + regionOffset + 3u] = 0u;
+        }
+    }
+}
+
 void main() {
     uint job = gl_WorkGroupID.x;
     if (job >= jobCount) return;
@@ -637,7 +969,7 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint inBase = job * JOB_INPUT_WORDS;
     uint outBase = job * JOB_OUT_WORDS;
-    uint hdrBase = job * 16u;
+    uint hdrBase = job * 28u;
 
     gMinX = 0xffffffffu; gMinY = 0xffffffffu; gMinZ = 0xffffffffu;
     gMaxX = 0u; gMaxY = 0u; gMaxZ = 0u;
@@ -662,14 +994,25 @@ void main() {
         sSliceMask = 0u;
         sOpaqueCount = 0u;
         sRectCount = 0u;
+        sDecorCount = 0u;
+        sDarkCount = 0u;
         sTransCount = 0u;
         sPrevOpaque = 0u;
         sPrevRect = 0u;
+        sPrevDecor = 0u;
+        sPrevDark = 0u;
+        sPrevTrans = 0u;
         sPalCount = 0u;
         sCutoutQuads = 0u;
         sTexturedQuads = 0u;
         sR0HasDiscard = 0u;
-        for (uint f = 0u; f < 6u; f++) { sOpaqueFaces[f] = 0u; sRectFaces[f] = 0u; }
+        sR1HasDiscard = 0u;
+        sR1UseRect = 0u;
+        sR2UseRect = 0u;
+        sR1HasSky = 0u;
+        sR2HasSky = 0u;
+        sR3HasSky = 0u;
+        for (uint f = 0u; f < 6u; f++) { sOpaqueFaces[f] = 0u; sRectFaces[f] = 0u; sDecorFaces[f] = 0u; sDarkFaces[f] = 0u; sTransFaces[f] = 0u; }
         sAllMinX = 0xffffffffu; sAllMinY = 0xffffffffu; sAllMinZ = 0xffffffffu;
         sAllMaxX = 0u; sAllMaxY = 0u; sAllMaxZ = 0u;
         sTransMinX = 0xffffffffu; sTransMinY = 0xffffffffu; sTransMinZ = 0xffffffffu;
@@ -693,6 +1036,8 @@ void main() {
     uint localAnyFluid = 0u;
     uint localAnyPartial = 0u;
     uint localHasTransSolid = 0u;
+    uint localHasOpaqueFluidDrop = 0u;
+    uint localHasTransFluidDrop = 0u;
     uint localFallback = 0u;
 
     for (uint z = zStart; z < zEnd; z++) {
@@ -700,6 +1045,7 @@ void main() {
         uint pMask = 0u;
         uint fullMask = 0u;
         uint seMask = 0u;
+        uint skyMask = 0u;
         if (hasSolid && localFallback == 0u) {
             uint rowOff = SOLID_OFF + (y << 8u) + (z << 4u);
             uint prevId = 0xffffffffu;
@@ -708,6 +1054,7 @@ void main() {
             for (uint x = 0u; x < 16u; x++) {
                 uint cell = inputWords[inBase + rowOff + x];
                 if (cell == UNKNOWN) continue;
+                if (((cell >> 4u) & 15u) != 0u) skyMask |= 1u << x;
                 uint id = cell >> 8u;
                 if (id == EMPTY_STATE) {
                     seMask |= 1u << x;
@@ -767,6 +1114,7 @@ void main() {
             for (uint x = 0u; x < 16u; x++) {
                 uint cell = inputWords[inBase + rowOff + x];
                 if (cell == UNKNOWN) continue;
+                if (((cell >> 4u) & 15u) != 0u) skyMask |= 1u << x;
                 uint id = cell >> 8u;
                 if (id == EMPTY_STATE) {
                     feMask |= 1u << x;
@@ -790,12 +1138,17 @@ void main() {
                 }
                 if ((f & FLAG_FLUID) != 0u) {
                     fpMask |= 1u << x;
+                    if (hasDrops && readDrop(inBase, (y << 8u) | (z << 4u) | x) != 0u) {
+                        if ((stateFluidMeta1(id) & 3u) != 2u) localHasOpaqueFluidDrop = 1u;
+                        else localHasTransFluidDrop = 1u;
+                    }
                 }
             }
         }
         if (fpMask != 0u) localAnyFluid = 1u;
         sFluidPresent[row] = fpMask;
         sFluidEmpty[row] = feMask;
+        sSkyReach[row] = skyMask;
     }
 
     if (localFallback != 0u) setFallback(localFallback);
@@ -803,6 +1156,8 @@ void main() {
     if (localAnyFluid != 0u) atomicOr(sAnyFluid, 1u);
     if (localAnyPartial != 0u) atomicOr(sAnyPartialOcc, 1u);
     if (localHasTransSolid != 0u) atomicOr(sHasTranslucentSolid, 1u);
+    if (localHasOpaqueFluidDrop != 0u) atomicOr(sR1UseRect, 1u);
+    if (localHasTransFluidDrop != 0u) atomicOr(sR2UseRect, 1u);
     barrier();
 
     if (sStatus != STATUS_OK) {
@@ -913,6 +1268,254 @@ void main() {
     }
     if (localExposed != 0u) atomicOr(sExposed, 1u);
 
+    // Pass 1c: Flood-fill non-full-opaque cells from external open boundaries to cull sealed cavities.
+    for (uint z = zStart; z < zEnd; z++) {
+        uint row = (y << 4u) | z;
+        uint reach = 0u;
+        if (sAnySolid == 0u) {
+            reach = 0xffffu;
+        } else {
+            uint open = (~sSolidFullOpaque[row]) & 0xffffu;
+            if (open != 0u) {
+                if ((open & 1u) != 0u && !aroundIsFullOpaque(inBase, 0u, 0u, y, z)) reach |= 1u;
+                if ((open & 0x8000u) != 0u && !aroundIsFullOpaque(inBase, 1u, 15u, y, z)) reach |= 0x8000u;
+                if (y == 0u || y == 15u || z == 0u || z == 15u) {
+                    uint rem = open & ~reach;
+                    while (rem != 0u) {
+                        uint bx = uint(findLSB(rem));
+                        rem &= rem - 1u;
+                        if ((y == 0u && !aroundIsFullOpaque(inBase, 2u, bx, 0u, z))
+                                || (y == 15u && !aroundIsFullOpaque(inBase, 3u, bx, 15u, z))
+                                || (z == 0u && !aroundIsFullOpaque(inBase, 4u, bx, y, 0u))
+                                || (z == 15u && !aroundIsFullOpaque(inBase, 5u, bx, y, 15u))) {
+                            reach |= 1u << bx;
+                        }
+                    }
+                }
+            }
+        }
+        sReachable[row] = reach;
+    }
+    barrier();
+    if (sAnySolid != 0u) {
+        for (uint z = zStart; z < zEnd; z++) {
+            uint row = (y << 4u) | z;
+            uint open = (~sSolidFullOpaque[row]) & 0xffffu;
+            uint r = sReachable[row];
+            if (r != 0u && r != open) {
+                uint m1 = open & (open << 1u);
+                uint m2 = m1 & (m1 << 2u);
+                uint m3 = m2 & (m2 << 4u);
+                r |= (r << 1u) & open;
+                r |= (r << 2u) & m1;
+                r |= (r << 4u) & m2;
+                r |= (r << 8u) & m3;
+                uint n1 = open & (open >> 1u);
+                uint n2 = n1 & (n1 >> 2u);
+                uint n3 = n2 & (n2 >> 4u);
+                r |= (r >> 1u) & open;
+                r |= (r >> 2u) & n1;
+                r |= (r >> 4u) & n2;
+                r |= (r >> 8u) & n3;
+                sReachable[row] = r & open;
+            }
+        }
+        barrier();
+        bool converged = false;
+        for (uint it = 0u; it < 32u; it++) {
+            if (tid == 0u) sFloodChanged = 0u;
+            barrier();
+            uint nextRows[8];
+            uint localChanged = 0u;
+            for (uint zi = 0u; zi < 8u; zi++) {
+                uint z = zStart + zi;
+                uint row = (y << 4u) | z;
+                uint open = (~sSolidFullOpaque[row]) & 0xffffu;
+                uint prev = sReachable[row];
+                uint next = prev;
+                if (prev != open) {
+                    uint seed = (y > 0u ? sReachable[row - 16u] : 0u)
+                            | (y < 15u ? sReachable[row + 16u] : 0u)
+                            | (z > 0u ? sReachable[row - 1u] : 0u)
+                            | (z < 15u ? sReachable[row + 1u] : 0u);
+                    next = (prev | seed) & open;
+                    if (next != prev) {
+                        uint m1 = open & (open << 1u);
+                        uint m2 = m1 & (m1 << 2u);
+                        uint m3 = m2 & (m2 << 4u);
+                        next |= (next << 1u) & open;
+                        next |= (next << 2u) & m1;
+                        next |= (next << 4u) & m2;
+                        next |= (next << 8u) & m3;
+                        uint n1 = open & (open >> 1u);
+                        uint n2 = n1 & (n1 >> 2u);
+                        uint n3 = n2 & (n2 >> 4u);
+                        next |= (next >> 1u) & open;
+                        next |= (next >> 2u) & n1;
+                        next |= (next >> 4u) & n2;
+                        next |= (next >> 8u) & n3;
+                        next &= open;
+                        localChanged = 1u;
+                    }
+                }
+                nextRows[zi] = next;
+            }
+            barrier();
+            if (localChanged != 0u) {
+                for (uint zi = 0u; zi < 8u; zi++) {
+                    sReachable[(y << 4u) | (zStart + zi)] = nextRows[zi];
+                }
+                atomicOr(sFloodChanged, 1u);
+            }
+            barrier();
+            if (sFloodChanged == 0u) {
+                converged = true;
+                break;
+            }
+        }
+        if (!converged) {
+            for (uint z = zStart; z < zEnd; z++) {
+                uint row = (y << 4u) | z;
+                sReachable[row] = (~sSolidFullOpaque[row]) & 0xffffu;
+            }
+            barrier();
+        }
+    }
+
+    // Pass 1d: Propagate sky reachability (boundary sky, fluids, and 2-hop dry dilation) when dimension has sky light.
+    if ((sJobFlags & JOB_SKY) != 0u) {
+        for (uint z = zStart; z < zEnd; z++) {
+            uint row = (y << 4u) | z;
+            uint open = (~sSolidFullOpaque[row]) & 0xffffu;
+            uint sr = sSkyReach[row] & open;
+            if (open != 0u) {
+                if ((open & 1u) != 0u && (sr & 1u) == 0u && aroundHasSkyOrOpenEdge(inBase, 0u, 0u, y, z)) sr |= 1u;
+                if ((open & 0x8000u) != 0u && (sr & 0x8000u) == 0u && aroundHasSkyOrOpenEdge(inBase, 1u, 15u, y, z)) sr |= 0x8000u;
+                if (y == 0u || y == 15u || z == 0u || z == 15u) {
+                    uint rem = open & ~sr;
+                    while (rem != 0u) {
+                        uint bx = uint(findLSB(rem));
+                        rem &= rem - 1u;
+                        if ((y == 0u && aroundHasSkyOrOpenEdge(inBase, 2u, bx, 0u, z))
+                                || (y == 15u && aroundHasSkyOrOpenEdge(inBase, 3u, bx, 15u, z))
+                                || (z == 0u && aroundHasSkyOrOpenEdge(inBase, 4u, bx, y, 0u))
+                                || (z == 15u && aroundHasSkyOrOpenEdge(inBase, 5u, bx, y, 15u))) {
+                            sr |= 1u << bx;
+                        }
+                    }
+                }
+            }
+            sSkyReach[row] = sr;
+        }
+        barrier();
+
+        if (sAnyFluid != 0u) {
+            for (uint z = zStart; z < zEnd; z++) {
+                uint row = (y << 4u) | z;
+                uint fOpen = (sSkyReach[row] | (sFluidPresent[row] & (~sSolidFullOpaque[row]))) & 0xffffu;
+                uint r = sSkyReach[row];
+                if (r != 0u && r != fOpen) {
+                    uint m1 = fOpen & (fOpen << 1u);
+                    uint m2 = m1 & (m1 << 2u);
+                    uint m3 = m2 & (m2 << 4u);
+                    r |= (r << 1u) & fOpen;
+                    r |= (r << 2u) & m1;
+                    r |= (r << 4u) & m2;
+                    r |= (r << 8u) & m3;
+                    uint n1 = fOpen & (fOpen >> 1u);
+                    uint n2 = n1 & (n1 >> 2u);
+                    uint n3 = n2 & (n2 >> 4u);
+                    r |= (r >> 1u) & fOpen;
+                    r |= (r >> 2u) & n1;
+                    r |= (r >> 4u) & n2;
+                    r |= (r >> 8u) & n3;
+                    sSkyReach[row] = r & fOpen;
+                }
+            }
+            barrier();
+            bool fConv = false;
+            for (uint it = 0u; it < 16u; it++) {
+                if (tid == 0u) sFloodChanged = 0u;
+                barrier();
+                uint nextRows[8];
+                uint localChanged = 0u;
+                for (uint zi = 0u; zi < 8u; zi++) {
+                    uint z = zStart + zi;
+                    uint row = (y << 4u) | z;
+                    uint fOpen = (sSkyReach[row] | (sFluidPresent[row] & (~sSolidFullOpaque[row]))) & 0xffffu;
+                    uint prev = sSkyReach[row];
+                    uint next = prev;
+                    if (prev != fOpen) {
+                        uint seed = (y > 0u ? sSkyReach[row - 16u] : 0u)
+                                | (y < 15u ? sSkyReach[row + 16u] : 0u)
+                                | (z > 0u ? sSkyReach[row - 1u] : 0u)
+                                | (z < 15u ? sSkyReach[row + 1u] : 0u);
+                        next = (prev | seed) & fOpen;
+                        if (next != prev) {
+                            uint m1 = fOpen & (fOpen << 1u);
+                            uint m2 = m1 & (m1 << 2u);
+                            uint m3 = m2 & (m2 << 4u);
+                            next |= (next << 1u) & fOpen;
+                            next |= (next << 2u) & m1;
+                            next |= (next << 4u) & m2;
+                            next |= (next << 8u) & m3;
+                            uint n1 = fOpen & (fOpen >> 1u);
+                            uint n2 = n1 & (n1 >> 2u);
+                            uint n3 = n2 & (n2 >> 4u);
+                            next |= (next >> 1u) & fOpen;
+                            next |= (next >> 2u) & n1;
+                            next |= (next >> 4u) & n2;
+                            next |= (next >> 8u) & n3;
+                            next &= fOpen;
+                            localChanged = 1u;
+                        }
+                    }
+                    nextRows[zi] = next;
+                }
+                barrier();
+                if (localChanged != 0u) {
+                    for (uint zi = 0u; zi < 8u; zi++) {
+                        sSkyReach[(y << 4u) | (zStart + zi)] = nextRows[zi];
+                    }
+                    atomicOr(sFloodChanged, 1u);
+                }
+                barrier();
+                if (sFloodChanged == 0u) {
+                    fConv = true;
+                    break;
+                }
+            }
+            if (!fConv) {
+                for (uint z = zStart; z < zEnd; z++) {
+                    uint row = (y << 4u) | z;
+                    sSkyReach[row] = (sSkyReach[row] | (sFluidPresent[row] & (~sSolidFullOpaque[row]))) & 0xffffu;
+                }
+                barrier();
+            }
+        }
+
+        for (uint hop = 0u; hop < 2u; hop++) {
+            uint nextRows[8];
+            for (uint zi = 0u; zi < 8u; zi++) {
+                uint z = zStart + zi;
+                uint row = (y << 4u) | z;
+                uint open = (~sSolidFullOpaque[row]) & 0xffffu;
+                uint m = sSkyReach[row];
+                uint dil = m | ((m << 1u) & 0xffffu) | (m >> 1u)
+                        | (y > 0u ? sSkyReach[row - 16u] : 0u)
+                        | (y < 15u ? sSkyReach[row + 16u] : 0u)
+                        | (z > 0u ? sSkyReach[row - 1u] : 0u)
+                        | (z < 15u ? sSkyReach[row + 1u] : 0u);
+                nextRows[zi] = (m | dil) & open;
+            }
+            barrier();
+            for (uint zi = 0u; zi < 8u; zi++) {
+                sSkyReach[(y << 4u) | (zStart + zi)] = nextRows[zi];
+            }
+            barrier();
+        }
+    }
+
     // Pass 2: Extract, 16-way parallel merge, and emit faces f = 0..5.
     for (uint f = 0u; f < 6u; f++) {
         uint oppBit = 1u << (f ^ 1u);
@@ -924,6 +1527,9 @@ void main() {
         if (tid == 0u) {
             sPrevOpaque = sOpaqueCount;
             sPrevRect = sRectCount;
+            sPrevDecor = sDecorCount;
+            sPrevDark = sDarkCount;
+            sPrevTrans = sTransCount;
         }
 
         // --- Pass 2a: Solid ---
@@ -941,39 +1547,46 @@ void main() {
 
                 uint nbFull = 0u;
                 uint nbPartial = 0u;
+                uint nbUnreach = 0u;
                 if (f == 0u) {
                     nbFull = (sSolidFullOpaque[row] << 1u) & 0xffffu;
                     nbPartial = ((sSolidPresent[row] & ~sSolidFullOpaque[row]) << 1u) & 0xffffu;
+                    nbUnreach = ((~sReachable[row]) << 1u) & 0xfffeu;
                 } else if (f == 1u) {
                     nbFull = sSolidFullOpaque[row] >> 1u;
                     nbPartial = (sSolidPresent[row] & ~sSolidFullOpaque[row]) >> 1u;
+                    nbUnreach = ((~sReachable[row]) & 0xffffu) >> 1u;
                 } else if (f == 2u) {
                     if (y > 0u) {
                         uint nr = row - 16u;
                         nbFull = sSolidFullOpaque[nr];
                         nbPartial = sSolidPresent[nr] & ~nbFull;
+                        nbUnreach = (~sReachable[nr]) & 0xffffu;
                     }
                 } else if (f == 3u) {
                     if (y < 15u) {
                         uint nr = row + 16u;
                         nbFull = sSolidFullOpaque[nr];
                         nbPartial = sSolidPresent[nr] & ~nbFull;
+                        nbUnreach = (~sReachable[nr]) & 0xffffu;
                     }
                 } else if (f == 4u) {
                     if (z > 0u) {
                         uint nr = row - 1u;
                         nbFull = sSolidFullOpaque[nr];
                         nbPartial = sSolidPresent[nr] & ~nbFull;
+                        nbUnreach = (~sReachable[nr]) & 0xffffu;
                     }
                 } else {
                     if (z < 15u) {
                         uint nr = row + 1u;
                         nbFull = sSolidFullOpaque[nr];
                         nbPartial = sSolidPresent[nr] & ~nbFull;
+                        nbUnreach = (~sReachable[nr]) & 0xffffu;
                     }
                 }
 
-                uint vis = pres & ~nbFull;
+                uint vis = pres & ~nbFull & ~nbUnreach;
                 if (sAnyPartialOcc != 0u && (vis & nbPartial) != 0u) {
                     uint checkBits = vis & nbPartial;
                     while (checkBits != 0u) {
@@ -981,6 +1594,99 @@ void main() {
                         checkBits &= checkBits - 1u;
                         if (solidNeighborOccludes(inBase, uint(int(x) + sx), uint(int(y) + sy), uint(int(z) + sz), oppBit)) {
                             vis &= ~(1u << x);
+                        }
+                    }
+                }
+                if (vis != 0u) {
+                    if (f == 0u) {
+                        if ((vis & 1u) != 0u) {
+                            if (y < 15u) {
+                                if (aroundIsFullOpaque(inBase, 0u, 0u, y, z)
+                                        && ((y & 1u) != 0u
+                                                || ((sSolidFullOpaque[row + 16u] & 1u) != 0u
+                                                        && aroundIsFullOpaque(inBase, 0u, 0u, y + 1u, z)))) {
+                                    vis &= ~1u;
+                                }
+                            } else if (aroundIsFullOpaque(inBase, 3u, 0u, 15u, z)
+                                    && aroundIsFullOpaque(inBase, 0u, 0u, 15u, z)) {
+                                vis &= ~1u;
+                            }
+                        }
+                    } else if (f == 1u) {
+                        if ((vis & 0x8000u) != 0u) {
+                            if (y < 15u) {
+                                if (aroundIsFullOpaque(inBase, 1u, 15u, y, z)
+                                        && ((y & 1u) != 0u
+                                                || ((sSolidFullOpaque[row + 16u] & 0x8000u) != 0u
+                                                        && aroundIsFullOpaque(inBase, 1u, 15u, y + 1u, z)))) {
+                                    vis &= ~0x8000u;
+                                }
+                            } else if (aroundIsFullOpaque(inBase, 3u, 15u, 15u, z)
+                                    && aroundIsFullOpaque(inBase, 1u, 15u, 15u, z)) {
+                                vis &= ~0x8000u;
+                            }
+                        }
+                    } else if (f == 2u) {
+                        if (y == 0u) {
+                            uint bRem = vis;
+                            while (bRem != 0u) {
+                                uint bx = uint(findLSB(bRem));
+                                bRem &= bRem - 1u;
+                                if (aroundIsFullOpaque(inBase, 2u, bx, 0u, z)) vis &= ~(1u << bx);
+                            }
+                        }
+                    } else if (f == 3u) {
+                        if (y == 15u) {
+                            uint bRem = vis;
+                            while (bRem != 0u) {
+                                uint bx = uint(findLSB(bRem));
+                                bRem &= bRem - 1u;
+                                if (aroundIsFullOpaque(inBase, 3u, bx, 15u, z)) vis &= ~(1u << bx);
+                            }
+                        }
+                    } else if (f == 4u) {
+                        if (z == 0u && y < 15u) {
+                            uint bRem = (y & 1u) != 0u ? vis : (vis & sSolidFullOpaque[row + 16u]);
+                            while (bRem != 0u) {
+                                uint bx = uint(findLSB(bRem));
+                                bRem &= bRem - 1u;
+                                if (aroundIsFullOpaque(inBase, 4u, bx, y, 0u)
+                                        && ((y & 1u) != 0u || aroundIsFullOpaque(inBase, 4u, bx, y + 1u, 0u))) {
+                                    vis &= ~(1u << bx);
+                                }
+                            }
+                        } else if (z == 0u && y == 15u) {
+                            uint bRem = vis;
+                            while (bRem != 0u) {
+                                uint bx = uint(findLSB(bRem));
+                                bRem &= bRem - 1u;
+                                if (aroundIsFullOpaque(inBase, 3u, bx, 15u, 0u)
+                                        && aroundIsFullOpaque(inBase, 4u, bx, 15u, 0u)) {
+                                    vis &= ~(1u << bx);
+                                }
+                            }
+                        }
+                    } else {
+                        if (z == 15u && y < 15u) {
+                            uint bRem = (y & 1u) != 0u ? vis : (vis & sSolidFullOpaque[row + 16u]);
+                            while (bRem != 0u) {
+                                uint bx = uint(findLSB(bRem));
+                                bRem &= bRem - 1u;
+                                if (aroundIsFullOpaque(inBase, 5u, bx, y, 15u)
+                                        && ((y & 1u) != 0u || aroundIsFullOpaque(inBase, 5u, bx, y + 1u, 15u))) {
+                                    vis &= ~(1u << bx);
+                                }
+                            }
+                        } else if (z == 15u && y == 15u) {
+                            uint bRem = vis;
+                            while (bRem != 0u) {
+                                uint bx = uint(findLSB(bRem));
+                                bRem &= bRem - 1u;
+                                if (aroundIsFullOpaque(inBase, 3u, bx, 15u, 15u)
+                                        && aroundIsFullOpaque(inBase, 5u, bx, 15u, 15u)) {
+                                    vis &= ~(1u << bx);
+                                }
+                            }
                         }
                     }
                 }
@@ -1086,6 +1792,9 @@ void main() {
         if (tid == 0u) {
             sOpaqueFaces[f] = sOpaqueCount - sPrevOpaque;
             sRectFaces[f] = sRectCount - sPrevRect;
+            sDecorFaces[f] = sDecorCount - sPrevDecor;
+            sDarkFaces[f] = sDarkCount - sPrevDark;
+            sTransFaces[f] = sTransCount - sPrevTrans;
         }
     }
 
@@ -1094,7 +1803,7 @@ void main() {
         return;
     }
 
-    uint totalQuads = sOpaqueCount + sRectCount + sTransCount;
+    uint totalQuads = sOpaqueCount + sRectCount + sDecorCount + sDarkCount + sTransCount;
     if (totalQuads == 0u) {
         if (tid == 0u) outHeaders[hdrBase] = STATUS_EMPTY;
         return;
@@ -1114,7 +1823,7 @@ void main() {
     barrier();
 
     // Pass 3: Compact tint palette & remap temporary tint slots in parallel.
-    if (sOpaqueCount > 0u) {
+    if (sOpaqueCount > 0u || (sRectCount > 0u && sR1UseRect == 0u) || sDecorCount > 0u || sDarkCount > 0u || (sTransCount > 0u && sR2UseRect == 0u)) {
         if (tid == 0u) {
             uint cnt = 0u;
             for (uint i = 0u; i < 512u; i++) {
@@ -1136,36 +1845,38 @@ void main() {
             if (tid == 0u) outHeaders[hdrBase] = sStatus;
             return;
         }
-        uint oBase = outBase + R0_OFFSET + 4u;
-        if (sPalCount > 0u) {
-            for (uint q = tid; q < sOpaqueCount; q += 32u) {
-                uint off = oBase + q * 2u;
-                uint w0 = outWords[off];
-                uint w1 = outWords[off + 1u];
-                uint rawIdx = ((w0 >> 25u) & 127u) | ((w1 >> 29u) << 7u);
-                if (rawIdx != 0u) {
-                    uint mapped = sPalRemap[rawIdx - 1u];
-                    outWords[off] = (w0 & 0x01ffffffu) | ((mapped & 127u) << 25u);
-                    outWords[off + 1u] = (w1 & 0x1fffffffu) | ((mapped >> 7u) << 29u);
-                }
-            }
+        if (sOpaqueCount > 0u) {
+            finalizeCoarseDirectRegion(outBase, R0_OFFSET, sOpaqueCount, tid,
+                    sOpaqueFaces[0] | (sOpaqueFaces[1] << 15u),
+                    sOpaqueFaces[2] | (sOpaqueFaces[3] << 15u),
+                    sOpaqueFaces[4] | (sOpaqueFaces[5] << 15u));
         }
-        uint tailStart = oBase + sOpaqueCount * 2u;
-        for (uint i = tid; i < sPalCount; i += 32u) {
-            outWords[tailStart + 1u + i] = sPalColors[i];
+        if (sRectCount > 0u && sR1UseRect == 0u) {
+            finalizeCoarseDirectRegion(outBase, R1_OFFSET, sRectCount, tid,
+                    sRectFaces[0] | (sRectFaces[1] << 15u),
+                    sRectFaces[2] | (sRectFaces[3] << 15u),
+                    sRectFaces[4] | (sRectFaces[5] << 15u));
         }
-        if (tid == 0u) {
-            uint expBits = 4u + sLevel;
-            outWords[tailStart] = (sPalCount & 0x7ffu) | (expBits << 16u);
-            if ((sJobFlags & JOB_OPAQUE_FACE_GROUPS) != 0u && sOpaqueCount >= 24u) {
-                outWords[outBase + R0_OFFSET + 0u] = sOpaqueFaces[0] | (sOpaqueFaces[1] << 15u);
-                outWords[outBase + R0_OFFSET + 1u] = sOpaqueFaces[2] | (sOpaqueFaces[3] << 15u);
-                outWords[outBase + R0_OFFSET + 2u] = sOpaqueFaces[4] | (sOpaqueFaces[5] << 15u);
-                outWords[outBase + R0_OFFSET + 3u] = 0u;
-            }
+        if (sDecorCount > 0u) {
+            finalizeCoarseDirectRegion(outBase, R3_OFFSET, sDecorCount, tid,
+                    sDecorFaces[0] | (sDecorFaces[1] << 15u),
+                    sDecorFaces[2] | (sDecorFaces[3] << 15u),
+                    sDecorFaces[4] | (sDecorFaces[5] << 15u));
+        }
+        if (sDarkCount > 0u) {
+            finalizeCoarseDirectRegion(outBase, R4_OFFSET, sDarkCount, tid,
+                    sDarkFaces[0] | (sDarkFaces[1] << 15u),
+                    sDarkFaces[2] | (sDarkFaces[3] << 15u),
+                    sDarkFaces[4] | (sDarkFaces[5] << 15u));
+        }
+        if (sTransCount > 0u && sR2UseRect == 0u) {
+            finalizeCoarseDirectRegion(outBase, R2_OFFSET, sTransCount, tid,
+                    sTransFaces[0] | (sTransFaces[1] << 15u),
+                    sTransFaces[2] | (sTransFaces[3] << 15u),
+                    sTransFaces[4] | (sTransFaces[5] << 15u));
         }
     }
-    if (sRectCount > 0u && tid == 0u && (sJobFlags & JOB_OPAQUE_FACE_GROUPS) != 0u && sRectCount >= 24u) {
+    if (sRectCount > 0u && sR1UseRect != 0u && tid == 0u && (sJobFlags & JOB_OPAQUE_FACE_GROUPS) != 0u && sRectCount >= 8u) {
         outWords[outBase + R1_OFFSET + 0u] = sRectFaces[0] | (sRectFaces[1] << 15u);
         outWords[outBase + R1_OFFSET + 1u] = sRectFaces[2] | (sRectFaces[3] << 15u);
         outWords[outBase + R1_OFFSET + 2u] = sRectFaces[4] | (sRectFaces[5] << 15u);
@@ -1174,7 +1885,13 @@ void main() {
     if (tid == 0u) {
         outHeaders[hdrBase + 0u] = STATUS_OK
                 | (sExposed != 0u ? 0x10000u : 0u)
-                | ((sOpaqueCount > 0u && sR0HasDiscard == 0u) ? 0x20000u : 0u);
+                | ((sOpaqueCount > 0u && sR0HasDiscard == 0u) ? 0x20000u : 0u)
+                | ((sRectCount > 0u && sR1HasDiscard == 0u) ? 0x40000u : 0u)
+                | ((sRectCount > 0u && sR1UseRect == 0u) ? 0x80000u : 0u)
+                | ((sTransCount > 0u && sR2UseRect == 0u) ? 0x100000u : 0u)
+                | (((sJobFlags & JOB_SKY) != 0u && sTransCount > 0u && sR2HasSky == 0u) ? 0x200000u : 0u)
+                | (((sJobFlags & JOB_SKY) != 0u && sRectCount > 0u && sR1HasSky == 0u) ? 0x400000u : 0u)
+                | (((sJobFlags & JOB_SKY) != 0u && sDecorCount > 0u && sR3HasSky == 0u) ? 0x800000u : 0u);
         outHeaders[hdrBase + 1u] = sOpaqueCount;
         outHeaders[hdrBase + 2u] = sPalCount;
         outHeaders[hdrBase + 3u] = sOpaqueFaces[0] | (sOpaqueFaces[1] << 15u);
@@ -1185,15 +1902,41 @@ void main() {
         outHeaders[hdrBase + 8u] = sRectFaces[2] | (sRectFaces[3] << 15u);
         outHeaders[hdrBase + 9u] = sRectFaces[4] | (sRectFaces[5] << 15u);
         outHeaders[hdrBase + 10u] = sTransCount;
-        outHeaders[hdrBase + 11u] = (sAllMinX & 1023u) | ((sAllMinY & 1023u) << 10u) | ((sAllMinZ & 1023u) << 20u) | 0x80000000u;
-        outHeaders[hdrBase + 12u] = (sAllMaxX & 1023u) | ((sAllMaxY & 1023u) << 10u) | ((sAllMaxZ & 1023u) << 20u);
+        uint bShift = sLevel > 5u ? (sLevel - 5u) : 0u;
+        uint bRound = (1u << bShift) - 1u;
+        uint pMinX = (sAllMinX >> bShift) & 1023u;
+        uint pMinY = (sAllMinY >> bShift) & 1023u;
+        uint pMinZ = (sAllMinZ >> bShift) & 1023u;
+        uint pMaxX = min(1023u, (sAllMaxX + bRound) >> bShift);
+        uint pMaxY = min(1023u, (sAllMaxY + bRound) >> bShift);
+        uint pMaxZ = min(1023u, (sAllMaxZ + bRound) >> bShift);
+        outHeaders[hdrBase + 11u] = pMinX | (pMinY << 10u) | (pMinZ << 20u) | 0x80000000u;
+        outHeaders[hdrBase + 12u] = pMaxX | (pMaxY << 10u) | (pMaxZ << 20u) | ((bShift & 3u) << 30u);
         if (sTransCount > 0u) {
-            outHeaders[hdrBase + 13u] = (sTransMinX & 1023u) | ((sTransMinY & 1023u) << 10u) | ((sTransMinZ & 1023u) << 20u);
-            outHeaders[hdrBase + 14u] = (sTransMaxX & 1023u) | ((sTransMaxY & 1023u) << 10u) | ((sTransMaxZ & 1023u) << 20u);
+            uint ptMinX = (sTransMinX >> bShift) & 1023u;
+            uint ptMinY = (sTransMinY >> bShift) & 1023u;
+            uint ptMinZ = (sTransMinZ >> bShift) & 1023u;
+            uint ptMaxX = min(1023u, (sTransMaxX + bRound) >> bShift);
+            uint ptMaxY = min(1023u, (sTransMaxY + bRound) >> bShift);
+            uint ptMaxZ = min(1023u, (sTransMaxZ + bRound) >> bShift);
+            outHeaders[hdrBase + 13u] = ptMinX | (ptMinY << 10u) | (ptMinZ << 20u);
+            outHeaders[hdrBase + 14u] = ptMaxX | (ptMaxY << 10u) | (ptMaxZ << 20u) | ((bShift & 3u) << 30u);
         } else {
             outHeaders[hdrBase + 13u] = 0u;
             outHeaders[hdrBase + 14u] = 0u;
         }
         outHeaders[hdrBase + 15u] = (sCutoutQuads & 0xffffu) | ((sTexturedQuads & 0xffffu) << 16u);
+        outHeaders[hdrBase + 16u] = sDecorCount;
+        outHeaders[hdrBase + 17u] = sDecorFaces[0] | (sDecorFaces[1] << 15u);
+        outHeaders[hdrBase + 18u] = sDecorFaces[2] | (sDecorFaces[3] << 15u);
+        outHeaders[hdrBase + 19u] = sDecorFaces[4] | (sDecorFaces[5] << 15u);
+        outHeaders[hdrBase + 20u] = sDarkCount;
+        outHeaders[hdrBase + 21u] = sDarkFaces[0] | (sDarkFaces[1] << 15u);
+        outHeaders[hdrBase + 22u] = sDarkFaces[2] | (sDarkFaces[3] << 15u);
+        outHeaders[hdrBase + 23u] = sDarkFaces[4] | (sDarkFaces[5] << 15u);
+        outHeaders[hdrBase + 24u] = sTransFaces[0] | (sTransFaces[1] << 15u);
+        outHeaders[hdrBase + 25u] = sTransFaces[2] | (sTransFaces[3] << 15u);
+        outHeaders[hdrBase + 26u] = sTransFaces[4] | (sTransFaces[5] << 15u);
+        outHeaders[hdrBase + 27u] = 0u;
     }
 }

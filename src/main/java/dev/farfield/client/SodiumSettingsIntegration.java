@@ -233,9 +233,12 @@ public final class SodiumSettingsIntegration implements ConfigEntryPoint {
             try {
                 FarFieldClient.applyConfig(next);
                 if (!pipelineCopy.isEmpty()) {
-                    var merged = PipelineOptions.saved();
+                    var previous = PipelineOptions.saved();
+                    var merged = new LinkedHashMap<>(previous);
                     merged.putAll(pipelineCopy);
+                    boolean synced = PipelineOptions.syncPackMeshEnable(previous, merged, pipelineCopy.keySet());
                     PipelineOptions.save(merged);
+                    if (synced) pipelineScreenSaved();
                 }
             } catch (IOException error) {
                 FarField.LOGGER.warn("Cannot save FarField settings from Sodium; keeping the unapplied draft", error);

@@ -6,12 +6,27 @@
 #include <minecraft:sample_lightmap.glsl>
 #endif
 #include <farfield:lod_varying_locations.glsl>
+#if defined(FARFIELD_ABI_LIBRARY) && defined(LOD_EARLY_Z_SOLID)
+#define LOD_PACK_SOLID_COMPACT_IO
+#endif
 
-#ifdef LOD_SOLID_COMPACT_IO
+#if defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)
 #ifndef LOD_DEPTH_ONLY
 layout(location = LOD_LOC_0) in vec4 lodSolidCoordFog;
 layout(location = LOD_LOC_1) flat in uvec2 lodSolidMeta;
 #endif
+#elif defined(LOD_PACK_SOLID_COMPACT_IO)
+layout(location = LOD_LOC_0) in vec2 lodPackSolidUv;
+layout(location = LOD_LOC_1) flat in uvec2 lodPackSolidMeta;
+#else
+#if defined(FARFIELD_ABI_LIBRARY) || defined(LOD_PACK_DEPTH_ONLY)
+layout(location = LOD_LOC_0) in vec4 lodColor;
+layout(location = LOD_LOC_1) in vec3 lodLocalPosition;
+layout(location = LOD_LOC_2) flat in uvec2 maskInfo;
+layout(location = LOD_LOC_3) flat in uvec3 materialInfo;
+layout(location = LOD_LOC_4) in vec2 detailCorner;
+layout(location = LOD_LOC_5) flat in uint lodTransition;
+layout(location = LOD_LOC_6) flat in ivec3 lodTileOrigin;
 #else
 layout(location = LOD_LOC_0) in vec4 lodColor;
 layout(location = LOD_LOC_1) in float lodDistance;
@@ -24,6 +39,7 @@ layout(location = LOD_LOC_7) flat in uint lodTransition;
 layout(location = LOD_LOC_8) in vec3 lodVertexLight;
 layout(location = LOD_LOC_9) flat in ivec3 lodTileOrigin;
 #endif
+#endif
 #if !defined(OIT_ALPHA_ONLY) && !defined(FARFIELD_ABI_LIBRARY)
 layout(location = 0) out vec4 fragColor;
 #endif
@@ -35,9 +51,10 @@ uniform sampler2D BlockAtlas;
 uniform sampler2D Lightmap;
 #include <farfield:lod_camera.glsl>
 uniform sampler2D ModelBakeAtlas;
-#ifdef LOD_EARLY_Z_SOLID
+#if defined(LOD_EARLY_Z_SOLID) || defined(LOD_EARLY_Z_CLASSIC)
 layout(early_fragment_tests) in;
-#else
+#endif
+#if !defined(LOD_EARLY_Z_SOLID) && !defined(LOD_CUTOUT_COMPACT_IO) && !defined(LOD_CLASSIC_COMPACT_IO)
 
 bool transitionRejects() {
     if ((lodTransition & 256u) == 0u) return false;
@@ -56,7 +73,7 @@ bool transitionRejects() {
 }
 #endif
 
-#if !defined(LOD_TRANSLUCENT) && !defined(LOD_NO_SSAO)
+#if !defined(LOD_TRANSLUCENT) && !defined(LOD_NO_SSAO) && !defined(FARFIELD_ABI_LIBRARY)
 #include <farfield:ambient_visibility.glsl>
 #endif
 
@@ -74,6 +91,83 @@ vec2 faceCoordinates(uint face, vec3 p) {
 vec4 explicitTint(uint argb) {
     return vec4(float((argb >> 16u) & 255u), float((argb >> 8u) & 255u),
                 float(argb & 255u), float((argb >> 24u) & 255u)) / 255.0;
+}
+
+vec4 unpackAbgr(uint c) {
+    return vec4(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u), float(c >> 24u)) * (1.0 / 255.0);
+}
+
+vec3 unpackAbgrRgb(uint c) {
+    return vec3(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u)) * (1.0 / 255.0);
+}
+
+const float MIP4_THRESH[4] = float[](0.0, 0.0625, 0.25, 1.0);
+
+vec4 sampleBlockAtlas(vec2 uv, vec2 du, vec2 dv) {
+    vec2 pixelSize = 1.0 / vec2(textureSize(BlockAtlas, 0));
+    float minPixel = min(pixelSize.x, pixelSize.y);
+    vec2 ss2 = du * du + dv * dv;
+    uint camOpts = lodCameraOptions().w;
+    if ((camOpts & 1u) == 0u) {
+        vec2 screenSize = max(sqrt(ss2), vec2(1e-12));
+        return sampleNearest(BlockAtlas, uv, pixelSize, du, dv, screenSize);
+    }
+    vec2 screenSize = vec2(1e-12);
+    float blend = 1.0;
+    if (max(ss2.x, ss2.y) < 4.0 * minPixel * minPixel) {
+        screenSize = max(sqrt(ss2), vec2(1e-12));
+        blend = smoothstep(minPixel, 2.0 * minPixel, max(screenSize.x, screenSize.y));
+        if (blend <= 0.0) {
+            return sampleNearest(BlockAtlas, uv, pixelSize, du, dv, screenSize);
+        }
+    }
+    // Native RGSS, using unwrapped derivatives also across greedy repeats.
+    float mip = max(0.0, 0.25 * log2(max(dot(du, du) * dot(dv, dv), 1e-36)) - log2(minPixel));
+    float mipFract = fract(mip);
+#if __VERSION__ >= 430
+    float maxMip = max(0.0, float(textureQueryLevels(BlockAtlas) - 1));
+    float lowMip = min(floor(mip), maxMip);
+    bool singleMip = lowMip >= maxMip || mipFract <= 1.0e-4;
+#else
+    float lowMip = floor(mip);
+    bool singleMip = mipFract <= 1.0e-4;
+#endif
+    // Distant mip >= 1.0 already integrates >= 2x2 atlas texels per screen pixel; collapse 4-8 tap RGSS to 1-2 taps unless debug bit 16 forces full RGSS.
+    if (lowMip >= 1.0 && ((camOpts >> 24u) & 16u) == 0u) {
+        if (singleMip || (lowMip >= 2.0 && mipFract <= 0.15)) {
+            return textureLod(BlockAtlas, uv, lowMip);
+        }
+        if (lowMip >= 2.0 && mipFract >= 0.85) {
+#if __VERSION__ >= 430
+            return textureLod(BlockAtlas, uv, min(lowMip + 1.0, maxMip));
+#else
+            return textureLod(BlockAtlas, uv, lowMip + 1.0);
+#endif
+        }
+        return mix(
+            textureLod(BlockAtlas, uv, lowMip),
+            textureLod(BlockAtlas, uv, lowMip + 1.0),
+            mipFract
+        );
+    }
+    vec2 offsets[4] = vec2[](vec2(.125,.375),vec2(-.125,-.375),vec2(.375,-.125),vec2(-.375,.125));
+    vec4 rgss;
+    if (singleMip) {
+        vec4 low = vec4(0);
+        for (int i = 0; i < 4; i++) {
+            low += textureLod(BlockAtlas, uv + offsets[i] * pixelSize, lowMip);
+        }
+        rgss = low * 0.25;
+    } else {
+        vec4 low = vec4(0);
+        for (int i = 0; i < 4; i++) {
+            low += textureLod(BlockAtlas, uv + offsets[i] * pixelSize, lowMip);
+        }
+        vec4 high = textureLod(BlockAtlas, uv, lowMip + 1.0);
+        rgss = mix(low * 0.25, high, mipFract);
+    }
+    if (blend >= 1.0) return rgss;
+    return mix(sampleNearest(BlockAtlas, uv, pixelSize, du, dv, screenSize), rgss, blend);
 }
 
 vec4 sampleLayerData(vec4 first, vec4 second, vec2 coordinates, vec2 dx, vec2 dy, bool detail) {
@@ -100,21 +194,15 @@ vec4 sampleLayerData(vec4 first, vec4 second, vec2 coordinates, vec2 dx, vec2 dy
     // Differentiate the unwrapped coordinates, not fract(), to keep mip selection
     // continuous at repeats and preserve rotated/resource-pack UV quadrilaterals.
     vec2 du = alongS * dx.x + alongT * dx.y, dv = alongS * dy.x + alongT * dy.y;
-    vec2 pixelSize = 1.0 / vec2(textureSize(BlockAtlas, 0));
-    vec2 screenSize = max(sqrt(du * du + dv * dv), vec2(1e-12));
-    vec4 nearest = sampleNearest(BlockAtlas, uv, pixelSize, du, dv, screenSize);
-    if ((lodCameraOptions().w & 1u) == 0u) return nearest;
-    // Native RGSS, using unwrapped derivatives also across greedy repeats.
-    float mip = max(0.0, log2(sqrt(length(du) * length(dv)) / min(pixelSize.x, pixelSize.y)));
-    vec2 offsets[4] = vec2[](vec2(.125,.375),vec2(-.125,-.375),vec2(.375,-.125),vec2(-.375,.125));
-    vec4 low = vec4(0), high = vec4(0);
-    for (int i=0;i<4;i++) {
-        vec2 sampleUv = uv + offsets[i] * pixelSize;
-        low += textureLod(BlockAtlas, sampleUv, floor(mip));
-        high += textureLod(BlockAtlas, sampleUv, floor(mip)+1.0);
-    }
-    float blend = smoothstep(min(pixelSize.x,pixelSize.y), 2.0*min(pixelSize.x,pixelSize.y), max(screenSize.x,screenSize.y));
-    return mix(nearest, mix(low,high,fract(mip))*.25, blend);
+    return sampleBlockAtlas(uv, du, dv);
+}
+
+vec4 sampleLayerDataRect(vec2 low, vec2 high, vec2 coordinates, vec2 dx, vec2 dy) {
+    vec2 span = high - low;
+    vec2 uv = low + fract(coordinates) * span;
+    vec2 du = span * dx;
+    vec2 dv = span * dy;
+    return sampleBlockAtlas(uv, du, dv);
 }
 
 vec4 sampleLayer(int base, vec2 coordinates, vec2 dx, vec2 dy, bool detail) {
@@ -137,31 +225,25 @@ vec3 solidBaseColor() {
     return vec3(float((c >> 16u) & 255u), float((c >> 8u) & 255u), float(c & 255u)) / 255.0;
 }
 #endif
-vec3 solidSurfaceAlbedo(vec3 baseRgb, uint matId, vec2 coordinates, vec2 dx, vec2 dy, out float shade) {
+vec3 solidSurfaceAlbedo(vec3 baseRgb, uint matId, vec2 coordinates, vec2 dx, vec2 dy, uint fragDbg, out float shade) {
     vec3 rgb = baseRgb;
     shade = 1.0;
     if (matId != 0u) {
         int base = int(matId) * 7;
         uvec4 metadata = texelFetch(MaterialFaces, base + 4);
-        uint fragDbg = lodCameraOptions().w >> 24u;
-        if ((metadata.x & 1024u) != 0u && (fragDbg & 128u) == 0u) {
-            vec2 scale = 1.0 / vec2(float(1u << ((metadata.x >> 11u) & 31u)), float(1u << ((metadata.x >> 16u) & 31u)));
-            vec2 low = vec2(float(metadata.z & 65535u), float(metadata.z >> 16u)) * scale;
-            vec2 high = vec2(float(metadata.w & 65535u), float(metadata.w >> 16u)) * scale;
-            rgb = sampleLayerData(vec4(low, high.x, low.y), vec4(high, low.x, high.y), coordinates, dx, dy, false).rgb;
-            if ((metadata.x & 1u) != 0u) rgb *= baseRgb;
+        if ((metadata.x & 16u) != 0u && (fragDbg & 96u) == 0u) {
             shade = uintBitsToFloat(metadata.y);
-            return rgb;
-        }
-        uint baked = metadata.z & 16383u;
-        bool bakedColor = baked != 0u && (metadata.x & 16u) != 0u;
-        if (baked != 0u && (fragDbg & 32u) != 0u) { shade = uintBitsToFloat(metadata.y); return baseRgb; }
-        if (bakedColor && (fragDbg & 64u) == 0u) {
-            uint slot = baked - 1u;
+            if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+                if ((metadata.x & 8388608u) != 0u) return unpackAbgrRgb(metadata.w) * baseRgb;
+                vec3 baseSample = unpackAbgrRgb(metadata.w);
+                if ((metadata.x & 2097152u) != 0u) return baseSample;
+                vec3 tintSample = unpackAbgrRgb(texelFetch(MaterialFaces, base + 6).z);
+                return baseSample + tintSample * baseRgb;
+            }
+            uint slot = (metadata.z & 16383u) - 1u;
             vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
             vec2 pixel = clamp(fract(coordinates) * 16.0, vec2(0.5), vec2(15.5));
             vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
-            shade = uintBitsToFloat(metadata.y);
             if ((metadata.x & 8388608u) != 0u) {
                 vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
                 return tintSample * baseRgb;
@@ -171,6 +253,18 @@ vec3 solidSurfaceAlbedo(vec3 baseRgb, uint matId, vec2 coordinates, vec2 dx, vec
             vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
             return baseSample + tintSample * baseRgb;
         }
+        if ((metadata.x & 1024u) != 0u && (fragDbg & 128u) == 0u) {
+            vec2 scale = 1.0 / vec2(float(1u << ((metadata.x >> 11u) & 31u)), float(1u << ((metadata.x >> 16u) & 31u)));
+            vec2 low = vec2(float(metadata.z & 65535u), float(metadata.z >> 16u)) * scale;
+            vec2 high = vec2(float(metadata.w & 65535u), float(metadata.w >> 16u)) * scale;
+            rgb = sampleLayerDataRect(low, high, coordinates, dx, dy).rgb;
+            if ((metadata.x & 1u) != 0u) rgb *= baseRgb;
+            shade = uintBitsToFloat(metadata.y);
+            return rgb;
+        }
+        uint baked = metadata.z & 16383u;
+        bool bakedColor = baked != 0u && (metadata.x & 16u) != 0u;
+        if (baked != 0u && (fragDbg & 32u) != 0u) { shade = uintBitsToFloat(metadata.y); return baseRgb; }
         vec4 color = sampleLayer(base, coordinates, dx, dy, false);
         if ((metadata.x & 1u) != 0u) {
             if ((metadata.x & 128u) != 0u) color *= explicitTint(texelFetch(MaterialFaces, base + 5).x);
@@ -186,34 +280,94 @@ vec3 solidSurfaceAlbedo(vec3 baseRgb, uint matId, vec2 coordinates, vec2 dx, vec
             color.rgb = (overlay.rgb * overlay.a + color.rgb * color.a * (1.0 - overlay.a)) / max(alpha, 0.0001);
             color.a = alpha;
         }
-        uvec4 extras = texelFetch(MaterialFaces, base + 6);
-        for (uint index = 0u; index < extras.y; index++) {
-            int extraBase = int(extras.x + index * 3u);
-            vec4 next = sampleExtraLayer(extraBase, coordinates, dx, dy, false);
-            uvec4 extraMeta = texelFetch(ExtraLayers, extraBase + 2);
-            if (extraMeta.y != 0u) {
-                if ((metadata.x & 128u) != 0u) next *= explicitTint(extraMeta.x);
-                else next.rgb *= baseRgb;
+        if ((metadata.x & 134217728u) != 0u) {
+            uvec4 extras = texelFetch(MaterialFaces, base + 6);
+            for (uint index = 0u; index < extras.y; index++) {
+                int extraBase = int(extras.x + index * 3u);
+                vec4 next = sampleExtraLayer(extraBase, coordinates, dx, dy, false);
+                uvec4 extraMeta = texelFetch(ExtraLayers, extraBase + 2);
+                if (extraMeta.y != 0u) {
+                    if ((metadata.x & 128u) != 0u) next *= explicitTint(extraMeta.x);
+                    else next.rgb *= baseRgb;
+                }
+                float alpha = next.a + color.a * (1.0 - next.a);
+                color.rgb = (next.rgb * next.a + color.rgb * color.a * (1.0 - next.a)) / max(alpha, 0.0001);
+                color.a = alpha;
             }
-            float alpha = next.a + color.a * (1.0 - next.a);
-            color.rgb = (next.rgb * next.a + color.rgb * color.a * (1.0 - next.a)) / max(alpha, 0.0001);
-            color.a = alpha;
         }
         rgb = color.rgb;
         shade = uintBitsToFloat(metadata.y);
     }
     return rgb;
 }
+#if defined(LOD_SOLID_COMPACT_IO) && !defined(FARFIELD_ABI_LIBRARY)
+vec3 solidSurfaceAlbedoCompact(uint matId, vec2 coordinates, vec2 dx, vec2 dy, uint fragDbg, out float shade) {
+    shade = 1.0;
+    if (matId == 0u) return solidBaseColor();
+    int base = int(matId) * 7;
+    uvec4 metadata = texelFetch(MaterialFaces, base + 4);
+    if ((metadata.x & 16u) != 0u && (fragDbg & 96u) == 0u) {
+        shade = uintBitsToFloat(metadata.y);
+        if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+            if ((metadata.x & 8388608u) != 0u) return unpackAbgrRgb(metadata.w) * solidBaseColor();
+            vec3 baseSample = unpackAbgrRgb(metadata.w);
+            if ((metadata.x & 2097152u) != 0u) return baseSample;
+            vec3 tintSample = unpackAbgrRgb(texelFetch(MaterialFaces, base + 6).z);
+            return baseSample + tintSample * solidBaseColor();
+        }
+        uint slot = (metadata.z & 16383u) - 1u;
+        vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
+        vec2 pixel = clamp(fract(coordinates) * 16.0, vec2(0.5), vec2(15.5));
+        vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
+        if ((metadata.x & 8388608u) != 0u) {
+            vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+            return tintSample * solidBaseColor();
+        }
+        vec3 baseSample = textureGrad(ModelBakeAtlas, (origin + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+        if ((metadata.x & 2097152u) != 0u) return baseSample;
+        vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+        return baseSample + tintSample * solidBaseColor();
+    }
+    if ((metadata.x & 1024u) != 0u && (fragDbg & 128u) == 0u) {
+        vec2 scale = 1.0 / vec2(float(1u << ((metadata.x >> 11u) & 31u)), float(1u << ((metadata.x >> 16u) & 31u)));
+        vec2 low = vec2(float(metadata.z & 65535u), float(metadata.z >> 16u)) * scale;
+        vec2 high = vec2(float(metadata.w & 65535u), float(metadata.w >> 16u)) * scale;
+        vec3 rgb = sampleLayerDataRect(low, high, coordinates, dx, dy).rgb;
+        if ((metadata.x & 1u) != 0u) rgb *= solidBaseColor();
+        shade = uintBitsToFloat(metadata.y);
+        return rgb;
+    }
+    return solidSurfaceAlbedo(solidBaseColor(), matId, coordinates, dx, dy, fragDbg, shade);
+}
+#endif
+#ifdef FARFIELD_ABI_LIBRARY
+vec4 farfieldAlbedo() {
+#ifdef LOD_PACK_SOLID_COMPACT_IO
+    uint c = lodPackSolidMeta.x;
+    vec3 baseRgb = vec3(float((c >> 16u) & 255u), float((c >> 8u) & 255u), float(c & 255u)) / 255.0;
+    float shade;
+    vec3 rgb = solidSurfaceAlbedo(baseRgb, lodPackSolidMeta.y, lodPackSolidUv, dFdx(lodPackSolidUv), dFdy(lodPackSolidUv), lodCameraOptions().w >> 24u, shade);
+    return vec4(rgb, 1.0);
+#else
+    vec2 coordinates = faceCoordinates(materialInfo.y, lodLocalPosition) / float(maskInfo.y & 0x1fffffffu);
+    float shade;
+    vec3 rgb = solidSurfaceAlbedo(lodColor.rgb, materialInfo.x, coordinates, dFdx(coordinates), dFdy(coordinates), lodCameraOptions().w >> 24u, shade);
+    return vec4(rgb, 1.0);
+#endif
+}
+#else
 void main() {
     uint fragDebug = lodCameraOptions().w >> 24u;
 #ifdef LOD_SOLID_COMPACT_IO
-    vec3 baseRgb = solidBaseColor();
-    if ((fragDebug & 16u) != 0u) { fragColor = vec4(baseRgb, 1.0); return; }
+    if ((fragDebug & 16u) != 0u) { fragColor = vec4(solidBaseColor(), 1.0); return; }
     uint matId = lodSolidMeta.y & 16383u;
     uint packedLight = (lodSolidMeta.y >> 14u) & 255u;
     vec2 coordinates = lodSolidCoordFog.xy;
     float dist = lodSolidCoordFog.z;
     float cylDist = lodSolidCoordFog.w;
+    vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
+    float shade = 1.0;
+    vec3 rgb = (fragDebug & 4u) != 0u ? solidBaseColor() : solidSurfaceAlbedoCompact(matId, coordinates, dx, dy, fragDebug, shade);
 #else
     vec3 baseRgb = lodColor.rgb;
     if ((fragDebug & 16u) != 0u) { fragColor = vec4(baseRgb, 1.0); return; }
@@ -222,13 +376,12 @@ void main() {
     vec2 coordinates = faceCoordinates(materialInfo.y, lodLocalPosition) / float(maskInfo.y & 0x1fffffffu);
     float dist = lodDistance;
     float cylDist = lodCylindricalDistance;
-#endif
     vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
     float shade = 1.0;
-    vec3 rgb = (fragDebug & 4u) != 0u ? baseRgb : solidSurfaceAlbedo(baseRgb, matId, coordinates, dx, dy, shade);
+    vec3 rgb = (fragDebug & 4u) != 0u ? baseRgb : solidSurfaceAlbedo(baseRgb, matId, coordinates, dx, dy, fragDebug, shade);
+#endif
     if (matId != 0u) {
-        ivec2 light = ivec2(int(packedLight & 15u), int((packedLight >> 4u) & 15u)) * 16;
-        rgb *= shade * sample_lightmap(Lightmap, light).rgb;
+        rgb *= shade * texelFetch(Lightmap, ivec2(int(packedLight & 15u), int((packedLight >> 4u) & 15u)), 0).rgb;
     }
 #ifndef LOD_NO_SSAO
     if ((fragDebug & 2u) == 0u) rgb *= ambientVisibility();
@@ -239,6 +392,329 @@ void main() {
         FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, FogColor);
 }
 #endif
+#endif
+#elif defined(LOD_CUTOUT_COMPACT_IO)
+vec4 cutoutBaseColor() {
+    uint c = lodSolidMeta.x;
+    return vec4(float((c >> 16u) & 255u), float((c >> 8u) & 255u),
+                float(c & 255u), float(c >> 24u)) / 255.0;
+}
+
+vec4 cutoutSurfaceAlbedo(vec4 baseColor, uint matId, vec2 coordinates, vec2 dx, vec2 dy, uint fragDbg, float alphaCutoff, out float shade) {
+    vec4 color = baseColor;
+    shade = 1.0;
+    if (matId != 0u) {
+        int base = int(matId) * 7;
+        uvec4 metadata = texelFetch(MaterialFaces, base + 4);
+        if ((metadata.x & (16u | 4194304u | 16777216u | 1024u)) == (16u | 4194304u | 16777216u)
+                && (fragDbg & 96u) == 0u) {
+            shade = uintBitsToFloat(metadata.y);
+            if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+                if ((metadata.x & 8388608u) != 0u) return vec4(unpackAbgrRgb(metadata.w) * baseColor.rgb, baseColor.a);
+                vec3 baseSample = unpackAbgrRgb(metadata.w);
+                if ((metadata.x & 2097152u) != 0u) return vec4(baseSample, baseColor.a);
+                vec3 tintSample = unpackAbgrRgb(texelFetch(MaterialFaces, base + 6).z);
+                return vec4(baseSample + tintSample * baseColor.rgb, baseColor.a);
+            }
+            uint slot = (metadata.z & 16383u) - 1u;
+            vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
+            vec2 pixel = clamp(fract(coordinates) * 16.0, vec2(0.5), vec2(15.5));
+            vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
+            if ((metadata.x & 8388608u) != 0u) {
+                vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+                return vec4(tintSample * baseColor.rgb, baseColor.a);
+            }
+            vec3 baseSample = textureGrad(ModelBakeAtlas, (origin + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+            if ((metadata.x & 2097152u) != 0u) return vec4(baseSample, baseColor.a);
+            vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
+            return vec4(baseSample + tintSample * baseColor.rgb, baseColor.a);
+        }
+        if ((metadata.x & (16u | 8388608u | 16777216u | 1024u)) == (16u | 8388608u | 16777216u)
+                && (fragDbg & 96u) == 0u) {
+            if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+                vec4 tintSample = unpackAbgr(metadata.w);
+                if (tintSample.a * baseColor.a < alphaCutoff) discard;
+                shade = uintBitsToFloat(metadata.y);
+                return vec4((tintSample.rgb * baseColor.rgb) / max(tintSample.a, 0.0001), tintSample.a * baseColor.a);
+            }
+            uint slot = (metadata.z & 16383u) - 1u;
+            vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
+            vec2 pixel = clamp(fract(coordinates) * 16.0, vec2(0.5), vec2(15.5));
+            vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
+            vec2 tintUv = (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0);
+            vec4 tintSample = textureGrad(ModelBakeAtlas, tintUv, ddx, ddy);
+            float alpha = max(dot(dx, dx), dot(dy, dy)) < 0.0625
+                    ? textureLod(ModelBakeAtlas, tintUv, 0.0).a
+                    : tintSample.a;
+            if (alpha * baseColor.a < alphaCutoff) discard;
+            shade = uintBitsToFloat(metadata.y);
+            return vec4((tintSample.rgb * baseColor.rgb) / max(tintSample.a, 0.0001), alpha * baseColor.a);
+        }
+        if ((metadata.x & 1024u) != 0u && (fragDbg & 128u) == 0u) {
+            vec2 scale = 1.0 / vec2(float(1u << ((metadata.x >> 11u) & 31u)), float(1u << ((metadata.x >> 16u) & 31u)));
+            vec2 low = vec2(float(metadata.z & 65535u), float(metadata.z >> 16u)) * scale;
+            vec2 high = vec2(float(metadata.w & 65535u), float(metadata.w >> 16u)) * scale;
+            color = sampleLayerDataRect(low, high, coordinates, dx, dy);
+            if ((metadata.x & 1u) != 0u) color.rgb *= baseColor.rgb;
+            color.a *= baseColor.a;
+            shade = uintBitsToFloat(metadata.y);
+            return color;
+        }
+        uint baked = metadata.z & 16383u;
+        bool bakedColor = baked != 0u && (metadata.x & 16u) != 0u;
+        vec4 projectedBase = vec4(0.0);
+        vec3 projectedTint = vec3(0.0);
+        float projectedAlpha = 1.0;
+        if (baked != 0u && (fragDbg & 32u) != 0u) {
+            shade = uintBitsToFloat(metadata.y);
+            return vec4(baseColor.rgb, 1.0);
+        }
+        if (baked != 0u) {
+            if ((metadata.x & 64u) != 0u) discard;
+            vec2 repeated = fract(coordinates);
+            vec2 minimum = vec2((metadata.z >> 14u) & 15u, (metadata.z >> 18u) & 15u) / 16.0;
+            vec2 maximum = (vec2((metadata.z >> 22u) & 15u, (metadata.z >> 26u) & 15u) + 1.0) / 16.0;
+            if (any(lessThan(repeated, minimum)) || any(greaterThan(repeated, maximum))) discard;
+            uint slot = baked - 1u;
+            vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
+            vec2 pixel = clamp(repeated * 16.0, vec2(0.5), vec2(15.5));
+            vec2 tintUv = (origin + vec2(16, 0) + pixel) / 2048.0;
+            if (bakedColor && (metadata.x & 8388608u) != 0u && (fragDbg & 96u) == 0u) {
+                vec4 tintSample = textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0);
+                projectedAlpha = (metadata.x & 4194304u) != 0u ? 1.0
+                        : max(dot(dx, dx), dot(dy, dy)) < 0.0625 ? textureLod(ModelBakeAtlas, tintUv, 0.0).a : tintSample.a;
+                if (projectedAlpha * baseColor.a < alphaCutoff) discard;
+                projectedBase = vec4(0.0, 0.0, 0.0, tintSample.a);
+                projectedTint = tintSample.rgb;
+            } else {
+                vec2 baseUv = (origin + pixel) / 2048.0;
+                bool alphaOne = (metadata.x & 4194304u) != 0u && (fragDbg & 64u) == 0u;
+                bool nearSample = max(dot(dx, dx), dot(dy, dy)) < 0.0625;
+                if (bakedColor) {
+                    projectedBase = textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0);
+                    projectedAlpha = alphaOne ? 1.0
+                            : (nearSample ? textureLod(ModelBakeAtlas, baseUv, 0.0).a : projectedBase.a);
+                    if (projectedAlpha * baseColor.a < alphaCutoff) discard;
+                    projectedTint = (metadata.x & 2097152u) != 0u ? vec3(0.0)
+                            : textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0).rgb;
+                } else {
+                    projectedAlpha = alphaOne ? 1.0
+                            : (nearSample ? textureLod(ModelBakeAtlas, baseUv, 0.0).a
+                                    : textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0).a);
+                    if (projectedAlpha * baseColor.a < alphaCutoff) discard;
+                }
+            }
+        }
+        if (bakedColor) {
+            color = vec4((projectedBase.rgb + projectedTint * baseColor.rgb) / max(projectedBase.a, 0.0001), projectedAlpha);
+        } else {
+            color = sampleLayer(base, coordinates, dx, dy, false);
+        }
+        if (!bakedColor && (metadata.x & 1u) != 0u) {
+            if ((metadata.x & 128u) != 0u) color *= explicitTint(texelFetch(MaterialFaces, base + 5).x);
+            else color.rgb *= baseColor.rgb;
+        }
+        if (!bakedColor && (metadata.x & 2u) != 0u) {
+            vec4 overlay = sampleLayer(base + 2, coordinates, dx, dy, false);
+            if ((metadata.x & 4u) != 0u) {
+                if ((metadata.x & 128u) != 0u) overlay *= explicitTint(texelFetch(MaterialFaces, base + 5).y);
+                else overlay.rgb *= baseColor.rgb;
+            }
+            float alpha = overlay.a + color.a * (1.0 - overlay.a);
+            color.rgb = (overlay.rgb * overlay.a + color.rgb * color.a * (1.0 - overlay.a)) / max(alpha, 0.0001);
+            color.a = alpha;
+        }
+        if (!bakedColor && (metadata.x & 134217728u) != 0u) {
+            uvec4 extras = texelFetch(MaterialFaces, base + 6);
+            for (uint index = 0u; index < extras.y; index++) {
+                int extraBase = int(extras.x + index * 3u);
+                vec4 next = sampleExtraLayer(extraBase, coordinates, dx, dy, false);
+                uvec4 extraMeta = texelFetch(ExtraLayers, extraBase + 2);
+                if (extraMeta.y != 0u) {
+                    if ((metadata.x & 128u) != 0u) next *= explicitTint(extraMeta.x);
+                    else next.rgb *= baseColor.rgb;
+                }
+                float alpha = next.a + color.a * (1.0 - next.a);
+                color.rgb = (next.rgb * next.a + color.rgb * color.a * (1.0 - next.a)) / max(alpha, 0.0001);
+                color.a = alpha;
+            }
+        }
+        color.a *= baseColor.a;
+        shade = uintBitsToFloat(metadata.y);
+    }
+    return color;
+}
+
+void main() {
+    uint fragDebug = lodCameraOptions().w >> 24u;
+    vec4 baseColor = cutoutBaseColor();
+    if ((fragDebug & 16u) != 0u) { fragColor = vec4(baseColor.rgb, 1.0); return; }
+    uint matId = lodSolidMeta.y & 16383u;
+    uint packedLight = (lodSolidMeta.y >> 14u) & 255u;
+    uint layer = (lodSolidMeta.y >> 22u) & 3u;
+    vec2 coordinates = lodSolidCoordFog.xy;
+    vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
+    float shade = 1.0;
+    vec4 color = (fragDebug & 4u) != 0u
+            ? vec4(baseColor.rgb, 1.0)
+            : cutoutSurfaceAlbedo(baseColor, matId, coordinates, dx, dy, fragDebug, (layer == 1u ? 0.5 : 0.01), shade);
+    if (matId != 0u) {
+        color.rgb *= shade * texelFetch(Lightmap, ivec2(int(packedLight & 15u), int((packedLight >> 4u) & 15u)), 0).rgb;
+    }
+    if (layer == 1u && color.a < 0.5) {
+#ifdef LOD_EARLY_Z_CLASSIC
+        fragColor = vec4(0.0);
+        return;
+#else
+        discard;
+#endif
+    }
+    if (layer == 0u) color.a = 1.0;
+    if (color.a < 0.01) {
+#ifdef LOD_EARLY_Z_CLASSIC
+        fragColor = vec4(0.0);
+        return;
+#else
+        discard;
+#endif
+    }
+#ifndef LOD_NO_SSAO
+    if ((fragDebug & 2u) == 0u) color.rgb *= ambientVisibility();
+#endif
+    if ((fragDebug & 8u) != 0u) { fragColor = color; return; }
+    fragColor = apply_fog(color, lodSolidCoordFog.z, lodSolidCoordFog.w,
+        FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, FogColor);
+}
+#elif defined(LOD_CLASSIC_COMPACT_IO)
+vec4 classicBaseColor() {
+    uint c = lodSolidMeta.x;
+    return vec4(float((c >> 16u) & 255u), float((c >> 8u) & 255u),
+                float(c & 255u), float(c >> 24u)) / 255.0;
+}
+
+vec4 classicSurfaceAlbedo(vec4 baseColor, uint matId, vec2 coordinates, vec2 dx, vec2 dy, uint fragDbg, out float shade) {
+    vec4 color = baseColor;
+    shade = 1.0;
+    if (matId != 0u) {
+        int base = int(matId) * 7;
+        uvec4 metadata = texelFetch(MaterialFaces, base + 4);
+        if ((metadata.x & 1073741824u) != 0u && (fragDbg & 128u) == 0u) {
+            vec4 rect = uintBitsToFloat(texelFetch(MaterialFaces, base + 6));
+            color = sampleLayerDataRect(rect.xy, rect.zw, coordinates, dx, dy);
+            if ((metadata.x & 1u) != 0u) color.rgb *= baseColor.rgb;
+            color.a *= baseColor.a;
+            shade = uintBitsToFloat(metadata.y);
+            return color;
+        }
+        if ((metadata.x & 1024u) != 0u && (fragDbg & 128u) == 0u) {
+            vec2 scale = 1.0 / vec2(float(1u << ((metadata.x >> 11u) & 31u)), float(1u << ((metadata.x >> 16u) & 31u)));
+            vec2 low = vec2(float(metadata.z & 65535u), float(metadata.z >> 16u)) * scale;
+            vec2 high = vec2(float(metadata.w & 65535u), float(metadata.w >> 16u)) * scale;
+            color = sampleLayerDataRect(low, high, coordinates, dx, dy);
+            if ((metadata.x & 1u) != 0u) color.rgb *= baseColor.rgb;
+            color.a *= baseColor.a;
+            shade = uintBitsToFloat(metadata.y);
+            return color;
+        }
+        uint baked = metadata.z & 16383u;
+        bool bakedColor = baked != 0u && (metadata.x & 16u) != 0u;
+        vec4 projectedBase = vec4(0.0);
+        vec3 projectedTint = vec3(0.0);
+        float projectedAlpha = 1.0;
+        if (baked != 0u && (fragDbg & 32u) != 0u) {
+            shade = uintBitsToFloat(metadata.y);
+            return vec4(baseColor.rgb, 1.0);
+        }
+        if (baked != 0u && (bakedColor || (metadata.x & 268435456u) == 0u)) {
+            if ((metadata.x & 64u) != 0u) return vec4(0.0);
+            vec2 repeated = fract(coordinates);
+            vec2 minimum = vec2((metadata.z >> 14u) & 15u, (metadata.z >> 18u) & 15u) / 16.0;
+            vec2 maximum = (vec2((metadata.z >> 22u) & 15u, (metadata.z >> 26u) & 15u) + 1.0) / 16.0;
+            if (any(lessThan(repeated, minimum)) || any(greaterThan(repeated, maximum))) return vec4(0.0);
+            uint slot = baked - 1u;
+            vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
+            vec2 pixel = clamp(repeated * 16.0, vec2(0.5), vec2(15.5));
+            vec2 tintUv = (origin + vec2(16.0, 0.0) + pixel) / 2048.0;
+            if (bakedColor && (metadata.x & 8388608u) != 0u && (fragDbg & 96u) == 0u) {
+                vec4 tintSample = textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0);
+                projectedAlpha = (metadata.x & 4194304u) != 0u ? 1.0
+                        : max(dot(dx, dx), dot(dy, dy)) < 0.0625 ? textureLod(ModelBakeAtlas, tintUv, 0.0).a : tintSample.a;
+                projectedBase = vec4(0.0, 0.0, 0.0, tintSample.a);
+                projectedTint = tintSample.rgb;
+            } else {
+                vec2 baseUv = (origin + pixel) / 2048.0;
+                projectedAlpha = ((metadata.x & 4194304u) != 0u && (fragDbg & 64u) == 0u) ? 1.0
+                        : textureLod(ModelBakeAtlas, baseUv, 0.0).a;
+                if (bakedColor) {
+                    projectedBase = textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0);
+                    projectedTint = (metadata.x & 2097152u) != 0u ? vec3(0.0)
+                            : textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0).rgb;
+                }
+            }
+            if (projectedAlpha < 0.01) return vec4(0.0);
+        }
+        if (bakedColor) {
+            color = vec4((projectedBase.rgb + projectedTint * baseColor.rgb) / max(projectedBase.a, 0.0001), projectedAlpha);
+        } else {
+            color = sampleLayer(base, coordinates, dx, dy, false);
+        }
+        if (!bakedColor && (metadata.x & 1u) != 0u) {
+            if ((metadata.x & 128u) != 0u) color *= explicitTint(texelFetch(MaterialFaces, base + 5).x);
+            else color.rgb *= baseColor.rgb;
+        }
+        if (!bakedColor && (metadata.x & 2u) != 0u) {
+            vec4 overlay = sampleLayer(base + 2, coordinates, dx, dy, false);
+            if ((metadata.x & 4u) != 0u) {
+                if ((metadata.x & 128u) != 0u) overlay *= explicitTint(texelFetch(MaterialFaces, base + 5).y);
+                else overlay.rgb *= baseColor.rgb;
+            }
+            float alpha = overlay.a + color.a * (1.0 - overlay.a);
+            color.rgb = (overlay.rgb * overlay.a + color.rgb * color.a * (1.0 - overlay.a)) / max(alpha, 0.0001);
+            color.a = alpha;
+        }
+        if (!bakedColor && (metadata.x & 134217728u) != 0u) {
+            uvec4 extras = texelFetch(MaterialFaces, base + 6);
+            for (uint index = 0u; index < extras.y; index++) {
+                int extraBase = int(extras.x + index * 3u);
+                vec4 next = sampleExtraLayer(extraBase, coordinates, dx, dy, false);
+                uvec4 extraMeta = texelFetch(ExtraLayers, extraBase + 2);
+                if (extraMeta.y != 0u) {
+                    if ((metadata.x & 128u) != 0u) next *= explicitTint(extraMeta.x);
+                    else next.rgb *= baseColor.rgb;
+                }
+                float alpha = next.a + color.a * (1.0 - next.a);
+                color.rgb = (next.rgb * next.a + color.rgb * color.a * (1.0 - next.a)) / max(alpha, 0.0001);
+                color.a = alpha;
+            }
+        }
+        color.a *= baseColor.a;
+        shade = uintBitsToFloat(metadata.y);
+    }
+    return color;
+}
+
+void main() {
+    uint fragDebug = lodCameraOptions().w >> 24u;
+    vec4 baseColor = classicBaseColor();
+    uint matId = lodSolidMeta.y & 16383u;
+    uint packedLight = (lodSolidMeta.y >> 14u) & 255u;
+    vec2 coordinates = lodSolidCoordFog.xy;
+    vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
+    float shade = 1.0;
+    vec4 color = (fragDebug & 4u) != 0u
+            ? vec4(baseColor.rgb, 1.0)
+            : classicSurfaceAlbedo(baseColor, matId, coordinates, dx, dy, fragDebug, shade);
+    if (matId != 0u) {
+        color.rgb *= shade * texelFetch(Lightmap, ivec2(int(packedLight & 15u), int((packedLight >> 4u) & 15u)), 0).rgb;
+    }
+    if (color.a < 0.01) {
+        fragColor = vec4(0.0);
+        return;
+    }
+    if ((fragDebug & 8u) != 0u) { fragColor = color; return; }
+    fragColor = apply_fog(color, lodSolidCoordFog.z, lodSolidCoordFog.w,
+        FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, FogColor);
+}
 #else
 
 float sectionDistance(int section, int cameraInteger, float cameraFraction) {
@@ -322,23 +798,25 @@ bool underlayCovers() {
 
 /** Fragment-level clipping shared by every FarField surface program: range, transitions, layer and native coverage. */
 bool farfieldDiscards() {
-    // Large parent quads may cross the boundary with all corners outside it.
-    // Evaluate position per fragment, never interpolate vertex distances for clipping.
-#ifndef LOD_PACK_SHADOW
-    uvec4 viewCamera = lodCameraBits(), viewOptions = lodCameraOptions();
-    vec3 viewRelative = lodLocalPosition + vec3(lodTileOrigin - ivec3(viewCamera.xyz)) - uintBitsToFloat(viewOptions.xyz);
-    float visibleRadius = float((viewOptions.w >> 1u) & 0x7FFFFFu);
-    if (dot(viewRelative.xz,viewRelative.xz) > visibleRadius*visibleRadius || abs(viewRelative.y) > visibleRadius) return true;
-#endif
-    if ((lodCameraOptions().w >> 24u & 1u) == 0u && transitionRejects()) return true;
     uint layer = (materialInfo.z >> 8u) & 3u;
 #ifdef LOD_TRANSLUCENT
     if (layer != 2u) return true;
 #else
     if (layer == 2u) return true;
 #endif
+    // Large parent quads may cross the boundary with all corners outside it.
+    // Evaluate position per fragment, never interpolate vertex distances for clipping.
+    uvec4 viewOptions = lodCameraOptions();
+#ifndef LOD_PACK_SHADOW
+    uvec4 viewCamera = lodCameraBits();
+    vec3 viewRelative = lodLocalPosition + vec3(lodTileOrigin - ivec3(viewCamera.xyz)) - uintBitsToFloat(viewOptions.xyz);
+    float visibleRadius = float((viewOptions.w >> 1u) & 0x7FFFFFu);
+    if (dot(viewRelative.xz,viewRelative.xz) > visibleRadius*visibleRadius || abs(viewRelative.y) > visibleRadius) return true;
+#endif
+    uint fragDbg = viewOptions.w >> 24u;
+    if ((fragDbg & 1u) == 0u && transitionRejects()) return true;
     // farfield.fragDebug bit 1 (measurement only): skip the per-fragment coverage lookups.
-    if ((lodCameraOptions().w >> 24u & 1u) != 0u) return false;
+    if (maskInfo.x == 0u || (fragDbg & 1u) != 0u) return false;
     return nativeTerrainCovers() || underlayCovers();
 }
 
@@ -359,11 +837,18 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
         // skips empty check, bounds clipping, level-0 alpha fetch, and premul alpha division.
         if (!detail && (metadata.x & (16u | 4194304u | 16777216u | 1024u)) == (16u | 4194304u | 16777216u)
                 && ((lodCameraOptions().w >> 24u) & 96u) == 0u) {
+            shade = uintBitsToFloat(metadata.y);
+            if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+                if ((metadata.x & 8388608u) != 0u) return vec4(unpackAbgrRgb(metadata.w) * lodColor.rgb, lodColor.a);
+                vec3 baseSample = unpackAbgrRgb(metadata.w);
+                if ((metadata.x & 2097152u) != 0u) return vec4(baseSample, lodColor.a);
+                vec3 tintSample = unpackAbgrRgb(texelFetch(MaterialFaces, base + 6).z);
+                return vec4(baseSample + tintSample * lodColor.rgb, lodColor.a);
+            }
             uint slot = (metadata.z & 16383u) - 1u;
             vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
             vec2 pixel = clamp(fract(coordinates) * 16.0, vec2(0.5), vec2(15.5));
             vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
-            shade = uintBitsToFloat(metadata.y);
             if ((metadata.x & 8388608u) != 0u) {
                 vec3 tintSample = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), ddx, ddy).rgb;
                 return vec4(tintSample * lodColor.rgb, lodColor.a);
@@ -377,6 +862,18 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
         // reducing 3 ModelBakeAtlas fetches (mip-0 alpha + base + tint) to 1 fetch when distant (or 2 up close).
         if (!detail && (metadata.x & (16u | 8388608u | 16777216u | 1024u)) == (16u | 8388608u | 16777216u)
                 && ((lodCameraOptions().w >> 24u) & 96u) == 0u) {
+            if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+                vec4 tintSample = unpackAbgr(metadata.w);
+                if (tintSample.a < 0.01) {
+#ifdef LOD_EARLY_Z_CLASSIC
+                    return vec4(0.0);
+#else
+                    discard;
+#endif
+                }
+                shade = uintBitsToFloat(metadata.y);
+                return vec4((tintSample.rgb * lodColor.rgb) / max(tintSample.a, 0.0001), tintSample.a * lodColor.a);
+            }
             uint slot = (metadata.z & 16383u) - 1u;
             vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
             vec2 pixel = clamp(fract(coordinates) * 16.0, vec2(0.5), vec2(15.5));
@@ -386,7 +883,13 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
             float alpha = max(dot(dx, dx), dot(dy, dy)) < 0.0625
                     ? textureLod(ModelBakeAtlas, tintUv, 0.0).a
                     : tintSample.a;
-            if (alpha < 0.01) discard;
+            if (alpha < 0.01) {
+#ifdef LOD_EARLY_Z_CLASSIC
+                return vec4(0.0);
+#else
+                discard;
+#endif
+            }
             shade = uintBitsToFloat(metadata.y);
             return vec4((tintSample.rgb * lodColor.rgb) / max(tintSample.a, 0.0001), alpha * lodColor.a);
         }
@@ -396,7 +899,15 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
             vec2 scale = 1.0 / vec2(float(1u << ((metadata.x >> 11u) & 31u)), float(1u << ((metadata.x >> 16u) & 31u)));
             vec2 low = vec2(float(metadata.z & 65535u), float(metadata.z >> 16u)) * scale;
             vec2 high = vec2(float(metadata.w & 65535u), float(metadata.w >> 16u)) * scale;
-            color = sampleLayerData(vec4(low, high.x, low.y), vec4(high, low.x, high.y), coordinates, dx, dy, false);
+            color = sampleLayerDataRect(low, high, coordinates, dx, dy);
+            if ((metadata.x & 1u) != 0u) color.rgb *= lodColor.rgb;
+            color.a *= lodColor.a;
+            shade = uintBitsToFloat(metadata.y);
+            return color;
+        }
+        if (!detail && (metadata.x & 1073741824u) != 0u && ((lodCameraOptions().w >> 24u) & 128u) == 0u) {
+            vec4 rect = uintBitsToFloat(texelFetch(MaterialFaces, base + 6));
+            color = sampleLayerDataRect(rect.xy, rect.zw, coordinates, dx, dy);
             if ((metadata.x & 1u) != 0u) color.rgb *= lodColor.rgb;
             color.a *= lodColor.a;
             shade = uintBitsToFloat(metadata.y);
@@ -409,12 +920,24 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
         float projectedAlpha = 1.0;
         // farfield.fragDebug bit 32 (measurement only): projected-model faces skip their samples and draw the vertex colour.
         if (!detail && baked != 0u && ((lodCameraOptions().w >> 24u) & 32u) != 0u) { shade = uintBitsToFloat(metadata.y); return vec4(lodColor.rgb, 1.0); }
-        if (!detail && baked != 0u) {
-            if ((metadata.x & 64u) != 0u) discard;
+        if (!detail && baked != 0u && (bakedColor || (metadata.x & 268435456u) == 0u)) {
+            if ((metadata.x & 64u) != 0u) {
+#ifdef LOD_EARLY_Z_CLASSIC
+                return vec4(0.0);
+#else
+                discard;
+#endif
+            }
             vec2 repeated = fract(coordinates);
             vec2 minimum = vec2((metadata.z >> 14u) & 15u, (metadata.z >> 18u) & 15u) / 16.0;
             vec2 maximum = (vec2((metadata.z >> 22u) & 15u, (metadata.z >> 26u) & 15u) + 1.0) / 16.0;
-            if (any(lessThan(repeated, minimum)) || any(greaterThan(repeated, maximum))) discard;
+            if (any(lessThan(repeated, minimum)) || any(greaterThan(repeated, maximum))) {
+#ifdef LOD_EARLY_Z_CLASSIC
+                return vec4(0.0);
+#else
+                discard;
+#endif
+            }
             uint slot = baked - 1u;
             vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
             vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
@@ -429,14 +952,22 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
                 // MaterialTable.ALPHA_ONE: every level-0 texel is opaque, so this nearest sample would return exactly 1.0.
                 // farfield.fragDebug bit 64 (measurement only) samples it anyway.
                 projectedAlpha = (metadata.x & 4194304u) != 0u && ((lodCameraOptions().w >> 24u) & 64u) == 0u ? 1.0 : textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
-                projectedBase = textureGrad(ModelBakeAtlas, (origin + pixel) / 2048.0, dx / 128.0, dy / 128.0);
-                // MaterialTable.UNTINTED: zero tint at every mip, so skipping the sample leaves base + tint * colour unchanged.
-                projectedTint = (metadata.x & 2097152u) != 0u ? vec3(0.0)
-                        : textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0).rgb;
+                if (bakedColor) {
+                    projectedBase = textureGrad(ModelBakeAtlas, (origin + pixel) / 2048.0, dx / 128.0, dy / 128.0);
+                    // MaterialTable.UNTINTED: zero tint at every mip, so skipping the sample leaves base + tint * colour unchanged.
+                    projectedTint = (metadata.x & 2097152u) != 0u ? vec3(0.0)
+                            : textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0).rgb;
+                }
             }
             // Also required for opaque models: their projected silhouette is
             // not necessarily a full square, regardless of render layer.
-            if (projectedAlpha < .01) discard;
+            if (projectedAlpha < .01) {
+#ifdef LOD_EARLY_Z_CLASSIC
+                return vec4(0.0);
+#else
+                discard;
+#endif
+            }
         }
         if (bakedColor) color = vec4((projectedBase.rgb + projectedTint * lodColor.rgb) / max(projectedBase.a,.0001), projectedAlpha);
         else color = sampleLayer(base, coordinates, dx, dy, detail);
@@ -456,7 +987,7 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
             color.rgb = (overlay.rgb * overlay.a + color.rgb * color.a * (1.0 - overlay.a)) / max(alpha, 0.0001);
             color.a = alpha;
         }
-        if (!bakedColor) {
+        if (!bakedColor && (metadata.x & 134217728u) != 0u) {
             uvec4 extras=texelFetch(MaterialFaces,base+6);
             for(uint index=0u;index<extras.y;index++) {
                 int extraBase=int(extras.x+index*3u);
@@ -498,7 +1029,14 @@ vec4 farfieldAlbedo() {
 }
 #else
 void main() {
-    if (farfieldDiscards()) discard;
+    if (farfieldDiscards()) {
+#ifdef LOD_EARLY_Z_CLASSIC
+        fragColor = vec4(0.0);
+        return;
+#else
+        discard;
+#endif
+    }
     bool detail = (materialInfo.z & (1u << 10u)) != 0u;
     vec2 coordinates = surfaceCoordinates(detail);
     vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
@@ -516,7 +1054,8 @@ void main() {
     uint depthBaked = (depthMetadata.x & 1024u) != 0u ? 0u : depthMetadata.z & 16383u;
     bool depthBakedColor = !detail && depthBaked != 0u && (depthMetadata.x & 16u) != 0u;
     float depthProjectedAlpha = 1.0;
-    if (!detail && depthBaked != 0u && (depthMetadata.x & (4194304u | 16777216u)) != (4194304u | 16777216u)) {
+    if (!detail && depthBaked != 0u && (depthBakedColor || (depthMetadata.x & 268435456u) == 0u)
+            && (depthMetadata.x & (4194304u | 16777216u)) != (4194304u | 16777216u)) {
         if ((depthMetadata.x & 64u) != 0u) discard;
         vec2 repeated = fract(coordinates);
         vec2 minimum = vec2((depthMetadata.z >> 14u) & 15u, (depthMetadata.z >> 18u) & 15u) / 16.0;
@@ -546,7 +1085,7 @@ void main() {
                 overlay *= explicitTint(texelFetch(MaterialFaces, depthBase + 5).y).a;
             alpha = overlay + alpha * (1.0 - overlay);
         }
-        if (!depthBakedColor) {
+        if (!depthBakedColor && (depthMetadata.x & 134217728u) != 0u) {
             uvec4 extras = texelFetch(MaterialFaces, depthBase + 6);
             for (uint index=0u;index<extras.y;index++) {
                 int extraBase=int(extras.x+index*3u);
@@ -559,8 +1098,7 @@ void main() {
         }
         if (alpha * lodColor.a < 0.5) discard;
     }
-    return;
-#endif
+#else
     // farfield.fragDebug (measurement only, 0 = normal): 16 flat colour, 4 no material sampling, 2 no AO, 8 no fog.
     uint fragDebug = lodCameraOptions().w >> 24u;
 #if !defined(LOD_TRANSLUCENT) && !defined(OIT_ALPHA_ONLY)
@@ -569,13 +1107,26 @@ void main() {
     float shade = 1.0;
     vec4 color = (fragDebug & 4u) != 0u ? vec4(lodColor.rgb, 1.0) : surfaceAlbedo(coordinates, dx, dy, detail, shade);
     if (materialInfo.x != 0u) {
-        ivec2 light = ivec2(int(materialInfo.z & 15u), int((materialInfo.z >> 4u) & 15u)) * 16;
         color.rgb *= detail ? lodVertexLight : shade
-            * ((materialInfo.z & (1u << 11u)) != 0u ? lodVertexLight : sample_lightmap(Lightmap, light).rgb);
+            * ((materialInfo.z & (1u << 11u)) != 0u ? lodVertexLight : texelFetch(Lightmap, ivec2(int(materialInfo.z & 15u), int((materialInfo.z >> 4u) & 15u)), 0).rgb);
     }
-    if (layer == 1u && color.a < 0.5) discard;
+    if (layer == 1u && color.a < 0.5) {
+#ifdef LOD_EARLY_Z_CLASSIC
+        fragColor = vec4(0.0);
+        return;
+#else
+        discard;
+#endif
+    }
     if (layer == 0u) color.a = 1.0;
-    if (color.a < 0.01) discard;
+    if (color.a < 0.01) {
+#ifdef LOD_EARLY_Z_CLASSIC
+        fragColor = vec4(0.0);
+        return;
+#else
+        discard;
+#endif
+    }
 #if !defined(LOD_TRANSLUCENT) && !defined(LOD_NO_SSAO)
     // Native terrain has already been shaded. DETAIL captures native AO; only
     // shared model faces use SSAO, including level zero. Transparent passes never consume it.
@@ -593,6 +1144,7 @@ void main() {
     if ((fragDebug & 8u) != 0u) { fragColor = color; return; }
     fragColor = apply_fog(color, lodDistance, lodCylindricalDistance,
         FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, fogColor);
+#endif
 #endif
 }
 #endif

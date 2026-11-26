@@ -217,6 +217,56 @@ public final class IdNode {
         for(int s:palette)if(s==state)return true;
         return false;
     }
+    /** True when every state in the node's local palette satisfies {@code fullOpaqueFlag} (O(palette.length)). */
+    public boolean allFullOpaque(int[] stateFlags,int fullOpaqueFlag){
+        if(stateFlags==null||fullOpaqueFlag==0)return false;
+        int n=stateFlags.length;
+        for(int s:palette)if(s<0||s>=n||(stateFlags[s]&fullOpaqueFlag)==0)return false;
+        return true;
+    }
+    /**
+     * True when every cell on the touching 16x16 boundary face of a neighbour node has {@code fullOpaqueFlag}.
+     * Uses the same face index convention as {@link #copyFaceIntoWindow(int, int[], int, int, int, int, int)}:
+     * 0=-X neighbour (srcX=15), 1=+X (srcX=0), 2=-Y (srcY=15), 3=+Y (srcY=0), 4=-Z (srcZ=15), 5=+Z (srcZ=0).
+     */
+    public boolean boundaryFaceAllFullOpaque(int neighborFace,int[] stateFlags,int fullOpaqueFlag){
+        if(stateFlags==null||fullOpaqueFlag==0)return false;
+        if(allFullOpaque(stateFlags,fullOpaqueFlag))return true;
+        if(bits==0)return false;
+        int n=stateFlags.length;
+        switch(neighborFace){
+            case 0,1->{
+                int srcX=neighborFace==0?15:0;
+                for(int y=0;y<16;y++){
+                    int ySrc=(y<<8)|srcX;
+                    for(int z=0;z<16;z++){
+                        int s=state(ySrc|(z<<4));
+                        if(s<0||s>=n||(stateFlags[s]&fullOpaqueFlag)==0)return false;
+                    }
+                }
+                return true;
+            }
+            case 2,3->{
+                int yBase=(neighborFace==2?15:0)<<8;
+                for(int i=0;i<256;i++){
+                    int s=state(yBase|i);
+                    if(s<0||s>=n||(stateFlags[s]&fullOpaqueFlag)==0)return false;
+                }
+                return true;
+            }
+            default->{
+                int zBase=(neighborFace==4?15:0)<<4;
+                for(int y=0;y<16;y++){
+                    int yzBase=(y<<8)|zBase;
+                    for(int x=0;x<16;x++){
+                        int s=state(yzBase|x);
+                        if(s<0||s>=n||(stateFlags[s]&fullOpaqueFlag)==0)return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
     private int paletteIndex(int i){
         long at=(long)i*bits;int word=(int)(at>>>6),offset=(int)(at&63);
         long value=packed[word]>>>offset;
@@ -1043,7 +1093,7 @@ public final class IdNode {
         if(in.hasRemaining())throw new IllegalArgumentException("Trailing bytes in ID node");
         return new IdNode(palette,packed,bits,block,constantBlock,sky,constantSky);
     }
-    private static final int COLD_HAS_UNKNOWN=1,COLD_ONLY_EMPTY_OR_UNKNOWN=2,COLD_UNIFORM=4,COLD_RAW=8;
+    static final int COLD_HAS_UNKNOWN=1,COLD_ONLY_EMPTY_OR_UNKNOWN=2,COLD_UNIFORM=4,COLD_RAW=8;
     private static final int MAX_ENCODED_SCRATCH=32_768;
     private static final ThreadLocal<byte[]> COLD_RAW_SCRATCH=ThreadLocal.withInitial(()->new byte[MAX_ENCODED_SCRATCH]);
     private static final ThreadLocal<byte[]> COLD_ZSTD_SCRATCH=ThreadLocal.withInitial(()->new byte[(int)com.github.luben.zstd.Zstd.compressBound(MAX_ENCODED_SCRATCH)]);
@@ -1093,6 +1143,12 @@ public final class IdNode {
 
     public static boolean coldHasUnknown(byte[] blob){return (blob[0]&COLD_HAS_UNKNOWN)!=0;}
     public static boolean coldOnlyEmptyOrUnknown(byte[] blob){return (blob[0]&COLD_ONLY_EMPTY_OR_UNKNOWN)!=0;}
+    static int coldUniformState(byte[] blob){
+        if(blob==null||blob.length!=7||(blob[0]&COLD_UNIFORM)==0)return UNKNOWN;
+        return ((blob[1]&255)<<24)|((blob[2]&255)<<16)|((blob[3]&255)<<8)|(blob[4]&255);
+    }
+    static boolean coldHasUnknown(int flags){return (flags&COLD_HAS_UNKNOWN)!=0;}
+    static boolean coldOnlyEmptyOrUnknown(int flags){return (flags&COLD_ONLY_EMPTY_OR_UNKNOWN)!=0;}
 
     public static IdNode decodeCold(byte[] blob){
         if(blob==null||blob.length<1)throw new IllegalArgumentException("Empty cold IdNode payload");

@@ -326,8 +326,16 @@ public final class QuadMesh {
     public Bounds bounds() { return bounds; }
     public long contentHash() {
         if (!contentHashComputed) {
-            contentHash = records != null ? hashRecords(records, materialKeys)
-                    : hashWords(sourceWords(), materialKeys, sourceCorners());
+            if (metadataOnly) {
+                long h = 0xcbf29ce484222325L;
+                h = (h ^ quadCount) * 0x100000001b3L;
+                h = (h ^ System.identityHashCode(sourceIdentity)) * 0x100000001b3L;
+                h = (h ^ (bounds != null ? bounds.hashCode() : 0)) * 0x100000001b3L;
+                contentHash = h;
+            } else {
+                contentHash = records != null ? hashRecords(records, materialKeys)
+                        : hashWords(sourceWords(), materialKeys, sourceCorners());
+            }
             contentHashComputed = true;
         }
         return contentHash;

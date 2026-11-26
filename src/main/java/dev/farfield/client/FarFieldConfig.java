@@ -103,6 +103,9 @@ public record FarFieldConfig(int distanceChunks, int maxResidentTiles, int maxCp
     public static FarFieldConfig load() {
         try {
             var result = read(path());
+            if (!Boolean.getBoolean("farfield.autoSeedPreview") && result.seedPreview()) {
+                result = result.withSeedPreview(false);
+            }
             result.save(path());
             return result;
         } catch (IOException ex) {

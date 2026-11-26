@@ -10,7 +10,7 @@ void main() {
     if (index >= count) return;
     uvec4 source=sourceCommands[drawOrder[index]];
     uint at=index*(indexed!=0u?5u:4u);
-    sortedCommands[at]=source.x;sortedCommands[at+1u]=source.y;
-    if(indexed!=0u){sortedCommands[at+2u]=0u;sortedCommands[at+3u]=0u;sortedCommands[at+4u]=source.w;}
+    sortedCommands[at]=source.x;sortedCommands[at+1u]=source.y&1u;
+    if(indexed!=0u){sortedCommands[at+2u]=0u;sortedCommands[at+3u]=(source.z/6u)*4u;sortedCommands[at+4u]=source.w;}
     else {sortedCommands[at+2u]=source.z;sortedCommands[at+3u]=source.w;}
 }

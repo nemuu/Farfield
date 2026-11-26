@@ -9,12 +9,19 @@ public final class SavedColumnDecoder {
     private SavedColumnDecoder(){}
     /** Older/missing schemas must go through vanilla loading and data fixing before native delivery. */
     public static boolean currentSaved(CompoundTag tag,int x,int z,int version){
+        return currentSaved(tag,x,z,version,false);
+    }
+    public static boolean currentSaved(CompoundTag tag,int x,int z,int version,boolean allowUnlit){
         return tag.getIntOr("DataVersion",-1)==version&&tag.getIntOr("xPos",Integer.MAX_VALUE)==x
                 &&tag.getIntOr("zPos",Integer.MAX_VALUE)==z&&tag.getStringOr("Status","").equals("minecraft:full")
-                &&tag.getBooleanOr("isLightOn",false);
+                &&(allowUnlit||tag.getBooleanOr("isLightOn",false));
     }
     public static NativeColumn decode(CompoundTag tag,int minY,int height,boolean sky)throws IOException{
-        if(!tag.getStringOr("Status","").equals("minecraft:full")||!tag.getBooleanOr("isLightOn",false))throw new IOException("Incomplete saved source");
+        return decode(tag,minY,height,sky,false);
+    }
+    public static NativeColumn decode(CompoundTag tag,int minY,int height,boolean sky,boolean allowUnlit)throws IOException{
+        boolean lit=tag.getBooleanOr("isLightOn",false);
+        if(!tag.getStringOr("Status","").equals("minecraft:full")||(!allowUnlit&&!lit))throw new IOException("Incomplete saved source");
         int x=tag.getIntOr("xPos",Integer.MAX_VALUE),z=tag.getIntOr("zPos",Integer.MAX_VALUE);
         var list=tag.getList("sections").orElseThrow(()->new IOException("Missing sections"));
         var result=new HashMap<Integer,NativeColumn.Section>();
@@ -33,7 +40,9 @@ public final class SavedColumnDecoder {
                 if(biome!=null){var palette=biome.getList("palette").orElseThrow(()->new IOException("Missing biome palette"));biomes=new String[palette.size()];
                     for(int n=0;n<biomes.length;n++)biomes[n]=palette.getString(n).orElseThrow(()->new IOException("Invalid biome"));
                     noise=biome.getLongArray("data").orElseGet(()->new long[0]);}
-                var value=NativeColumn.Section.validatedOwned(states,blocks,biomes,noise,section.getByteArray("BlockLight").orElse(null),section.getByteArray("SkyLight").orElse(null));
+                byte[] blockLight=lit?section.getByteArray("BlockLight").orElse(null):null;
+                byte[] skyLight=lit?section.getByteArray("SkyLight").orElse(null):null;
+                var value=NativeColumn.Section.validatedOwned(states,blocks,biomes,noise,blockLight,skyLight);
                 if(result.put(y,value)!=null)throw new IOException("Duplicate saved section");
             }
             return new NativeColumn(x,z,minY,height,sky,result);

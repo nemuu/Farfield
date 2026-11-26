@@ -6,5 +6,8 @@ layout(std430,binding=2) writeonly buffer OutputCommands { uvec4 destination[]; 
 layout(push_constant) uniform Params { uint count; } p;
 void main() {
     uint index=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
-    if(index<p.count) destination[index]=keys[index].w==0xffffffffu?uvec4(0u):source[keys[index].w];
+    if(index<p.count) {
+        if(keys[index].w==0xffffffffu) destination[index]=uvec4(0u);
+        else { uvec4 s=source[keys[index].w]; destination[index]=uvec4(s.x,s.y&1u,s.z,s.w); }
+    }
 }

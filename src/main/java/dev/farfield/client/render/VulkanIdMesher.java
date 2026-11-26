@@ -45,18 +45,18 @@ import static org.lwjgl.vulkan.VK12.*;
 public final class VulkanIdMesher implements AutoCloseable {
     public static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdMesh"));
     public static final int CHECK_EVERY = Integer.getInteger("farfield.gpuIdMeshCheck", 0);
-    public static final int IN_FLIGHT_LIMIT = Math.max(16, Integer.getInteger("farfield.gpuIdMeshInFlight", 128));
+    public static final int IN_FLIGHT_LIMIT = Math.max(16, Integer.getInteger("farfield.gpuIdMeshInFlight", 256));
 
     public static final boolean COARSE_ENABLED = ENABLED
             && !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdCoarseMesh"));
     public static final int COARSE_CHECK_EVERY = Integer.getInteger("farfield.gpuIdCoarseMeshCheck", CHECK_EVERY);
-    public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 192));
+    public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 512));
     private static final boolean SYNC_PACK = Boolean.getBoolean("farfield.syncIdMeshPack");
     private static final boolean DISABLE_MOTION_COALESCE = Boolean.getBoolean("farfield.disableMotionCoalesce");
     static final long LIVE_POLL_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.idMeshLivePollMs", 32L)) * 1_000_000L;
 
     static final int BATCH = 16;
-    static final int SLOTS = 4;
+    static final int SLOTS = 6;
     static final long COALESCE_NANOS = 1_500_000L;
     static final long LIVE_COALESCE_NANOS = Math.max(COALESCE_NANOS, Long.getLong("farfield.idMeshLiveCoalesceMs", 12L) * 1_000_000L);
     static final long MOTION_POLL_INTERVAL_NANOS = Math.max(LIVE_POLL_INTERVAL_NANOS, Long.getLong("farfield.idMeshMotionPollMs", 64L) * 1_000_000L);
@@ -64,13 +64,14 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final int WINDOW34_INTS = 39_304;
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
-    static final int JOB_OUT_WORDS = 65_536;
+    static final int JOB_OUT_WORDS = 83_968;
     static final int R1_WORD_OFFSET = 34_304;
     static final int R3_WORD_OFFSET = 42_752;
     static final int R2_WORD_OFFSET = 63_232;
+    static final int R4_WORD_OFFSET = 65_536;
 
-    static final int COARSE_BATCH = 32;
-    static final int COARSE_SLOTS = 4;
+    static final int COARSE_BATCH = 64;
+    static final int COARSE_SLOTS = 6;
     static final long COARSE_COALESCE_NANOS = 1_000_000L;
     public static final int COARSE_SOLID_OFF = 8;
     public static final int COARSE_SOLID_AROUND_OFF = 4_104;
@@ -79,17 +80,20 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final int COARSE_DROPS_OFF = 11_272;
     public static final int COARSE_BIOMES_OFF = 12_296;
     public static final int COARSE_INPUT_WORDS = 14_344;
-    static final int COARSE_OUT_WORDS = 24_576;
+    static final int COARSE_OUT_WORDS = 36_864;
     static final int COARSE_R1_WORD_OFFSET = 16_384;
     static final int COARSE_R2_WORD_OFFSET = 22_528;
+    static final int COARSE_R3_WORD_OFFSET = 24_576;
+    static final int COARSE_R4_WORD_OFFSET = 28_672;
+    static final int COARSE_FLAG_SKY = 1;
     static final int COARSE_FLAG_HAS_SOLID = 128;
     static final int COARSE_FLAG_HAS_FLUID = 256;
     static final int COARSE_FLAG_HAS_DROPS = 512;
     static final int COARSE_FLAG_SINGLE_BIOME = 1024;
 
-    private static final int HEADER_INTS = 20;
+    private static final int HEADER_INTS = 28;
     private static final int HEADER_BYTES = HEADER_INTS * 4;
-    private static final int COARSE_HEADER_INTS = 16;
+    private static final int COARSE_HEADER_INTS = 28;
     private static final int COARSE_HEADER_BYTES = COARSE_HEADER_INTS * 4;
     private static final int ID_TABLE_WORDS = 16;
 
@@ -141,10 +145,17 @@ public final class VulkanIdMesher implements AutoCloseable {
     static final class ResultHeader {
         boolean exposed;
         boolean r0DiscardFree;
+        boolean r1DiscardFree;
+        boolean r1Direct;
+        boolean r2Direct;
+        boolean r1Subterranean;
+        boolean r2Subterranean;
+        boolean r3Subterranean;
         int opaqueCount, opaqueTintCount, of0, of1, of2;
         int rectCount, rf0, rf1, rf2;
         int decorCount, df0, df1, df2;
-        int transCount;
+        int darkCount, dkf0, dkf1, dkf2;
+        int transCount, tf0, tf1, tf2;
         int minX, minY, minZ, maxX, maxY, maxZ;
         int tMinX, tMinY, tMinZ, tMaxX, tMaxY, tMaxZ;
         int cutoutQuads, texturedQuads;
@@ -163,11 +174,28 @@ public final class VulkanIdMesher implements AutoCloseable {
             int packedCounts = h[base + 15];
             cutoutQuads = packedCounts & 0xffff;
             texturedQuads = packedCounts >>> 16;
+            r2Subterranean = (h[base] & 0x200000) != 0;
+            r1Subterranean = (h[base] & 0x400000) != 0;
+            r3Subterranean = (h[base] & 0x800000) != 0;
+            decorCount = h[base + 16];
+            df0 = h[base + 17];
+            df1 = h[base + 18];
+            df2 = h[base + 19];
+            darkCount = h[base + 20];
+            dkf0 = h[base + 21];
+            dkf1 = h[base + 22];
+            dkf2 = h[base + 23];
+            tf0 = h[base + 24];
+            tf1 = h[base + 25];
+            tf2 = h[base + 26];
         }
 
         void unpack(int[] h, int base) {
             exposed = false;
             r0DiscardFree = true;
+            r1DiscardFree = false;
+            r1Direct = false;
+            r2Direct = false;
             unpackCommon(h, base);
             int bMin = h[base + 11], bMax = h[base + 12];
             minX = bMin & 255;
@@ -183,34 +211,31 @@ public final class VulkanIdMesher implements AutoCloseable {
             tMaxX = tbMax & 255;
             tMaxY = (tbMax >>> 8) & 255;
             tMaxZ = (tbMax >>> 16) & 255;
-            decorCount = h[base + 16];
-            df0 = h[base + 17];
-            df1 = h[base + 18];
-            df2 = h[base + 19];
         }
 
         void unpackCoarse(int[] h, int base) {
             exposed = (h[base] & 0x10000) != 0;
             r0DiscardFree = (h[base] & 0x20000) != 0;
+            r1DiscardFree = (h[base] & 0x40000) != 0;
+            r1Direct = (h[base] & 0x80000) != 0;
+            r2Direct = (h[base] & 0x100000) != 0;
             unpackCommon(h, base);
-            decorCount = 0;
-            df0 = 0;
-            df1 = 0;
-            df2 = 0;
             int bMin = h[base + 11], bMax = h[base + 12];
-            minX = bMin & 1023;
-            minY = (bMin >>> 10) & 1023;
-            minZ = (bMin >>> 20) & 1023;
-            maxX = bMax & 1023;
-            maxY = (bMax >>> 10) & 1023;
-            maxZ = (bMax >>> 20) & 1023;
+            int bShift = bMax >>> 30;
+            minX = (bMin & 1023) << bShift;
+            minY = ((bMin >>> 10) & 1023) << bShift;
+            minZ = ((bMin >>> 20) & 1023) << bShift;
+            maxX = (bMax & 1023) << bShift;
+            maxY = ((bMax >>> 10) & 1023) << bShift;
+            maxZ = ((bMax >>> 20) & 1023) << bShift;
             int tbMin = h[base + 13], tbMax = h[base + 14];
-            tMinX = tbMin & 1023;
-            tMinY = (tbMin >>> 10) & 1023;
-            tMinZ = (tbMin >>> 20) & 1023;
-            tMaxX = tbMax & 1023;
-            tMaxY = (tbMax >>> 10) & 1023;
-            tMaxZ = (tbMax >>> 20) & 1023;
+            int tbShift = tbMax >>> 30;
+            tMinX = (tbMin & 1023) << tbShift;
+            tMinY = ((tbMin >>> 10) & 1023) << tbShift;
+            tMinZ = ((tbMin >>> 20) & 1023) << tbShift;
+            tMaxX = (tbMax & 1023) << tbShift;
+            tMaxY = ((tbMax >>> 10) & 1023) << tbShift;
+            tMaxZ = ((tbMax >>> 20) & 1023) << tbShift;
         }
     }
 
@@ -782,25 +807,34 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     void pollFinished(LodRenderer renderer) {
-        pollFinished(renderer, false, false);
+        pollFinished(renderer, false, false, false);
     }
 
     void pollFinished(LodRenderer renderer, boolean liveCoalesce) {
-        pollFinished(renderer, liveCoalesce, false);
+        pollFinished(renderer, liveCoalesce, false, false);
     }
 
     void pollFinished(LodRenderer renderer, boolean liveCoalesce, boolean motionActive) {
+        pollFinished(renderer, liveCoalesce, motionActive, false);
+    }
+
+    void pollFinished(LodRenderer renderer, boolean liveCoalesce, boolean motionActive, boolean burst) {
         if (closed) return;
         releaseFinishedCopying(slots, false);
         if (findFreeSlot(slots) == null) releaseFinishedCopying(slots, true);
         releaseFinishedCopying(coarseSlots, false);
         if (findFreeSlot(coarseSlots) == null) releaseFinishedCopying(coarseSlots, true);
         boolean ringFull = findFreeSlot(slots) == null || findFreeSlot(coarseSlots) == null;
-        boolean pacedMotion = liveCoalesce && motionActive && !DISABLE_MOTION_COALESCE;
+        boolean effectiveBurst = burst && !motionActive;
+        boolean coalesce = liveCoalesce && !effectiveBurst && !DISABLE_MOTION_COALESCE;
+        boolean pacedMotion = coalesce && motionActive;
+        boolean steadyCoalesce = coalesce && renderer.residentTileCount() >= 2048;
         boolean effectiveRingFull = !pacedMotion && ringFull;
-        long pollInterval = pacedMotion ? MOTION_POLL_INTERVAL_NANOS : LIVE_POLL_INTERVAL_NANOS;
+        long pollInterval = pacedMotion
+                ? MOTION_POLL_INTERVAL_NANOS
+                : (steadyCoalesce ? Math.max(LIVE_POLL_INTERVAL_NANOS, 48_000_000L) : LIVE_POLL_INTERVAL_NANOS);
         long now = System.nanoTime();
-        if (!shouldDrainLiveIdMesh(liveCoalesce && !DISABLE_MOTION_COALESCE, effectiveRingFull,
+        if (!shouldDrainLiveIdMesh(coalesce, effectiveRingFull,
                 now, lastLivePollDrainNanos, pollInterval)) {
             return;
         }
@@ -997,20 +1031,29 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     void submitPending(LodRenderer renderer) {
-        submitPending(renderer, false, false);
+        submitPending(renderer, false, false, false);
     }
 
     void submitPending(LodRenderer renderer, boolean liveCoalesce) {
-        submitPending(renderer, liveCoalesce, false);
+        submitPending(renderer, liveCoalesce, false, false);
     }
 
     void submitPending(LodRenderer renderer, boolean liveCoalesce, boolean motionActive) {
+        submitPending(renderer, liveCoalesce, motionActive, false);
+    }
+
+    void submitPending(LodRenderer renderer, boolean liveCoalesce, boolean motionActive, boolean burst) {
         if (closed || !failure.isEmpty()) return;
         try {
-            boolean coalesce = liveCoalesce && !DISABLE_MOTION_COALESCE;
+            boolean effectiveBurst = burst && !motionActive;
+            boolean coalesce = liveCoalesce && !effectiveBurst && !DISABLE_MOTION_COALESCE;
             boolean pacedMotion = coalesce && motionActive;
+            boolean steadyCoalesce = coalesce && renderer.residentTileCount() >= 2048;
             long now = System.nanoTime();
-            if (pacedMotion && lastLiveSubmitNanos != 0L && (now - lastLiveSubmitNanos) < MOTION_SUBMIT_INTERVAL_NANOS) {
+            long submitIntervalNs = pacedMotion
+                    ? MOTION_SUBMIT_INTERVAL_NANOS
+                    : (steadyCoalesce ? Math.max(LIVE_COALESCE_NANOS, 32_000_000L) : 16_000_000L);
+            if (pacedMotion && lastLiveSubmitNanos != 0L && (now - lastLiveSubmitNanos) < submitIntervalNs) {
                 return;
             }
             if (!pendingStates.isEmpty() && syncedRebaker != null && (!WORK.isEmpty() || !COARSE_WORK.isEmpty())) {
@@ -1025,15 +1068,25 @@ public final class VulkanIdMesher implements AutoCloseable {
             }
             boolean flushedAny = flushPackedSlots(renderer, slots, false);
             flushedAny |= flushPackedSlots(renderer, coarseSlots, true);
-            if (!pacedMotion && coalesce && (now - lastLiveSubmitNanos) < 16_000_000L
+            if (!pacedMotion && coalesce && (now - lastLiveSubmitNanos) < submitIntervalNs
                     && WORK.size() < BATCH * 2 && COARSE_WORK.size() < COARSE_BATCH * 2) {
                 if (flushedAny) lastLiveSubmitNanos = now;
                 return;
             }
-            long l0CoalesceNs = coalesce ? LIVE_COALESCE_NANOS : COALESCE_NANOS;
-            long coarseCoalesceNs = coalesce ? LIVE_COALESCE_NANOS : COARSE_COALESCE_NANOS;
-            boolean submittedAny = submitL0Pending(renderer, l0CoalesceNs);
-            submittedAny |= submitCoarsePending(renderer, coarseCoalesceNs);
+            long l0CoalesceNs = pacedMotion
+                    ? MOTION_SUBMIT_INTERVAL_NANOS
+                    : (effectiveBurst ? 250_000L : (steadyCoalesce ? submitIntervalNs : (coalesce ? LIVE_COALESCE_NANOS : COALESCE_NANOS)));
+            long coarseCoalesceNs = pacedMotion
+                    ? MOTION_SUBMIT_INTERVAL_NANOS
+                    : (effectiveBurst ? 250_000L : (steadyCoalesce ? submitIntervalNs : (coalesce ? LIVE_COALESCE_NANOS : COARSE_COALESCE_NANOS)));
+            boolean submittedAny = false;
+            if (effectiveBurst) {
+                while (submitL0Pending(renderer, l0CoalesceNs)) submittedAny = true;
+                while (submitCoarsePending(renderer, coarseCoalesceNs)) submittedAny = true;
+            } else {
+                submittedAny = submitL0Pending(renderer, l0CoalesceNs);
+                submittedAny |= submitCoarsePending(renderer, coarseCoalesceNs);
+            }
             if (flushedAny || submittedAny) lastLiveSubmitNanos = now;
         } catch (RuntimeException | Error error) {
             failure = error.toString();
@@ -1789,7 +1842,11 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     public static int packCoarseJobFlags(int level, boolean hasSolid, boolean hasFluid, boolean hasDrops, boolean singleBiome) {
-        return packCoarseJobFlags(level, hasSolid, hasFluid, hasDrops, singleBiome,
+        return packCoarseJobFlags(level, false, hasSolid, hasFluid, hasDrops, singleBiome);
+    }
+
+    public static int packCoarseJobFlags(int level, boolean sky, boolean hasSolid, boolean hasFluid, boolean hasDrops, boolean singleBiome) {
+        return packCoarseJobFlags(level, sky, hasSolid, hasFluid, hasDrops, singleBiome,
                 TileMesher.fluidSeamsEnabled(), TileMesher.emptyFaceCullingEnabled(),
                 OpaqueFaceGroups.ENABLED, VoxelTile.MERGE_IGNORE_TINT, VoxelTile.MERGE_IGNORE_LIGHT);
     }
@@ -1797,7 +1854,15 @@ public final class VulkanIdMesher implements AutoCloseable {
     static int packCoarseJobFlags(int level, boolean hasSolid, boolean hasFluid, boolean hasDrops,
                                   boolean singleBiome, boolean fluidSeams, boolean emptyFaceCulling,
                                   boolean opaqueFaceGroups, boolean mergeIgnoreTint, boolean mergeIgnoreLight) {
-        return (fluidSeams ? 4 : 0)
+        return packCoarseJobFlags(level, false, hasSolid, hasFluid, hasDrops, singleBiome,
+                fluidSeams, emptyFaceCulling, opaqueFaceGroups, mergeIgnoreTint, mergeIgnoreLight);
+    }
+
+    static int packCoarseJobFlags(int level, boolean sky, boolean hasSolid, boolean hasFluid, boolean hasDrops,
+                                  boolean singleBiome, boolean fluidSeams, boolean emptyFaceCulling,
+                                  boolean opaqueFaceGroups, boolean mergeIgnoreTint, boolean mergeIgnoreLight) {
+        return (sky ? COARSE_FLAG_SKY : 0)
+                | (fluidSeams ? 4 : 0)
                 | (emptyFaceCulling ? 8 : 0)
                 | (opaqueFaceGroups ? 16 : 0)
                 | (mergeIgnoreTint ? 32 : 0)
@@ -1883,12 +1948,12 @@ public final class VulkanIdMesher implements AutoCloseable {
 
     private static int[] extractGpuFaces(ResultHeader hdr) {
         return new int[]{
-                (hdr.of0 & 32767) + (hdr.rf0 & 32767) + (hdr.df0 & 32767),
-                ((hdr.of0 >>> 15) & 32767) + ((hdr.rf0 >>> 15) & 32767) + ((hdr.df0 >>> 15) & 32767),
-                (hdr.of1 & 32767) + (hdr.rf1 & 32767) + (hdr.df1 & 32767),
-                ((hdr.of1 >>> 15) & 32767) + ((hdr.rf1 >>> 15) & 32767) + ((hdr.df1 >>> 15) & 32767),
-                (hdr.of2 & 32767) + (hdr.rf2 & 32767) + (hdr.df2 & 32767),
-                ((hdr.of2 >>> 15) & 32767) + ((hdr.rf2 >>> 15) & 32767) + ((hdr.df2 >>> 15) & 32767)
+                (hdr.of0 & 32767) + (hdr.rf0 & 32767) + (hdr.df0 & 32767) + (hdr.dkf0 & 32767),
+                ((hdr.of0 >>> 15) & 32767) + ((hdr.rf0 >>> 15) & 32767) + ((hdr.df0 >>> 15) & 32767) + ((hdr.dkf0 >>> 15) & 32767),
+                (hdr.of1 & 32767) + (hdr.rf1 & 32767) + (hdr.df1 & 32767) + (hdr.dkf1 & 32767),
+                ((hdr.of1 >>> 15) & 32767) + ((hdr.rf1 >>> 15) & 32767) + ((hdr.df1 >>> 15) & 32767) + ((hdr.dkf1 >>> 15) & 32767),
+                (hdr.of2 & 32767) + (hdr.rf2 & 32767) + (hdr.df2 & 32767) + (hdr.dkf2 & 32767),
+                ((hdr.of2 >>> 15) & 32767) + ((hdr.rf2 >>> 15) & 32767) + ((hdr.df2 >>> 15) & 32767) + ((hdr.dkf2 >>> 15) & 32767)
         };
     }
 
@@ -1901,8 +1966,8 @@ public final class VulkanIdMesher implements AutoCloseable {
                 if (rawNoise[i] != null) noiseCopy[i] = rawNoise[i].clone();
             }
         }
-        int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.decorCount + hdr.transCount;
-        int expectedOpaque = hdr.opaqueCount + hdr.rectCount + hdr.decorCount;
+        int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.decorCount + hdr.darkCount + hdr.transCount;
+        int expectedOpaque = hdr.opaqueCount + hdr.rectCount + hdr.decorCount + hdr.darkCount;
         int expectedTrans = hdr.transCount;
         int[] gpuFaces = extractGpuFaces(hdr);
         float minX = hdr.minX, minY = hdr.minY, minZ = hdr.minZ;
@@ -1930,8 +1995,8 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     private void scheduleCoarseEquivalenceCheck(CoarseWork job, ResultHeader hdr) {
-        int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.transCount;
-        int expectedOpaque = hdr.opaqueCount + hdr.rectCount;
+        int expectedQuads = hdr.opaqueCount + hdr.rectCount + hdr.decorCount + hdr.darkCount + hdr.transCount;
+        int expectedOpaque = hdr.opaqueCount + hdr.rectCount + hdr.decorCount + hdr.darkCount;
         int expectedTrans = hdr.transCount;
         int[] gpuFaces = extractGpuFaces(hdr);
         float minX = hdr.minX, minY = hdr.minY, minZ = hdr.minZ;
@@ -2002,7 +2067,11 @@ public final class VulkanIdMesher implements AutoCloseable {
     private void abandonAll() {
         waitPackingRing(slots);
         waitPackingRing(coarseSlots);
-        waitComputeIdle();
+        try {
+            waitComputeIdle();
+        } catch (RuntimeException error) {
+            FarField.LOGGER.warn("FarField GPU ID mesher idle wait failed during abandon", error);
+        }
         for (var slot : slots) {
             if (slot.fence != null) {
                 slot.fence.release();

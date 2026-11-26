@@ -24,14 +24,14 @@ import net.neoforged.neoforge.client.network.ClientPacketDistributor;
  */
 final class CoarseReceiver implements AutoCloseable {
     private static final boolean FAST=dev.farfield.server.FastDefaults.supply();
-    /** Fast mode commits whole columns, at most two at once: coarse commits share the remote I/O lane with native facts. */
-    private static final int MAX_INCOMING=8,BATCH_TILES=FAST?16:4,MAX_COMMITS=FAST?2:Integer.MAX_VALUE;
+    /** Fast mode commits whole columns, at most four at once: coarse commits share the remote I/O lane with native facts. */
+    private static final int MAX_INCOMING=FAST?32:8,BATCH_TILES=FAST?32:4,MAX_COMMITS=FAST?12:Integer.MAX_VALUE;
     private int commitsInFlight;
     private final Packets.World world;private final RemoteSession session;
     private final TransferBudget window;
     private final ColumnWriteback writes=new ColumnWriteback(e->FarFieldServer.LOGGER.warn("Coarse cache write failed",e));
     /** One worker; its queue holds the jobs of all open transfers in fast mode. */
-    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-coarse-client",FAST?32:2,writes,()->CoarseReceiver.this.closed);
+    private final ThreadPoolExecutor worker=new ColumnIoExecutor("FarField-coarse-client",FAST?128:2,writes,()->CoarseReceiver.this.closed);
     private final ConcurrentLinkedQueue<Runnable> completions=new ConcurrentLinkedQueue<>();
     private final net.minecraft.client.multiplayer.ClientLevel level;
     private final net.minecraft.client.multiplayer.ClientPacketListener connection;
@@ -108,6 +108,11 @@ final class CoarseReceiver implements AutoCloseable {
             var tiles=new ArrayList<Map.Entry<LodNodeKey,VoxelTile>>(highest-lowest+1);
             for(int section=highest;section>=lowest;section--){
                 if(closed||in.cancelled)return;
+                if(grid.isAirSection(section)&&grid.isAirSection(section-1)&&grid.isAirSection(section+1)){
+                    tiles.add(Map.entry(new LodNodeKey(in.offer.level(),in.offer.x(),section,in.offer.z()),
+                            VoxelTile.emptyBrick(in.offer.x()*scale,in.offer.z()*scale,section*16*scale,scale)));
+                    continue;
+                }
                 var facts=assemble(grid,section);
                 var prepared=activeBaker.prepareOffThread(facts,scale);
                 if(prepared==null){
@@ -137,7 +142,7 @@ final class CoarseReceiver implements AutoCloseable {
     void frame(){
         if(closed)return;var mc=Minecraft.getInstance();
         if(mc.level!=level||mc.getConnection()!=connection){close();return;}
-        for(int i=0;i<16;i++){var done=completions.poll();if(done==null)break;done.run();}
+        for(int i=0;i<64;i++){var done=completions.poll();if(done==null)break;done.run();}
         if(!ResourceCacheIdentity.current().equals(resource)){
             // Completed representative nodes have no native facts to rebake from. Renew
             // the demand too, so the server reoffers them and the local raw cache can replay.
@@ -216,6 +221,7 @@ final class CoarseReceiver implements AutoCloseable {
     /** Only channels are rescaled. Native-detail coordinates may never be multiplied into fabricated blocks. */
     static VoxelTile rescale(VoxelTile tile,int level){
         int scale=1<<level;
+        if(tile.isKnownEmpty())return VoxelTile.emptyBrick(tile.chunkX()*scale,tile.chunkZ()*scale,tile.minY()*scale,scale);
         var result=new VoxelTile(tile.chunkX()*scale,tile.chunkZ()*scale,tile.minY()*scale,16,16,16,scale,
                 tile.colors(),tile.materialKeys(),tile.materialIds(),tile.tints(),tile.lights(),tile.layers(),new int[0],QuadMesh.empty(),tile.occlusionMasks());
         if(tile.faceLights()!=null)result=result.withFaceLights(tile.faceLights());

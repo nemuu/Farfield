@@ -12,16 +12,31 @@ layout(push_constant) uniform Params {
 } p;
 shared mat4 sInvProjection;
 
-vec3 position(ivec2 pixel,float depth,mat4 inverseProjection) {
-    vec2 uv=(vec2(pixel)+.5)/vec2(p.size.zw);
+const vec2 SSAO_KERNEL[12] = vec2[12](
+    vec2(0.0739695, 0.1902503),
+    vec2(-0.3170606, -0.1564371),
+    vec2(0.4382440, -0.1275754),
+    vec2(-0.2803885, 0.4615722),
+    vec2(-0.1191017, -0.6006786),
+    vec2(0.5456671, 0.4007253),
+    vec2(-0.7316759, 0.0794794),
+    vec2(0.5218624, -0.5938515),
+    vec2(0.0173908, 0.8414457),
+    vec2(-0.6144503, -0.6435196),
+    vec2(0.9333236, 0.0625071),
+    vec2(-0.7644180, 0.6115542)
+);
+
+vec3 position(ivec2 pixel,float depth,mat4 inverseProjection,vec2 invDepthSize) {
+    vec2 uv=(vec2(pixel)+.5)*invDepthSize;
     vec4 view=inverseProjection*vec4(uv*2.0-1.0,depth,1.0);
     return view.xyz/view.w;
 }
 float depthAt(ivec2 pixel) { return texelFetch(SceneDepth,clamp(pixel,ivec2(0),p.size.zw-1),0).r; }
-vec3 neighbour(ivec2 pixel,vec3 center,mat4 inv) {
+vec3 neighbour(ivec2 pixel,vec3 center,mat4 inv,vec2 invDepthSize) {
     pixel=clamp(pixel,ivec2(0),p.size.zw-1);
     float depth=depthAt(pixel);
-    return depth<=0.0?center:position(pixel,depth,inv);
+    return depth<=0.0?center:position(pixel,depth,inv,invDepthSize);
 }
 vec2 octEncode(vec3 n) {
     n/=abs(n.x)+abs(n.y)+abs(n.z);
@@ -49,15 +64,16 @@ void main() {
         return;
     }
     mat4 inv=sInvProjection;
-    vec3 center=position(centerPixel,centerDepth,inv);
+    vec2 invDepthSize=1.0/vec2(p.size.zw);
+    vec3 center=position(centerPixel,centerDepth,inv,invDepthSize);
     float distanceToEye=-center.z;
     if(distanceToEye<=0.0 || any(isnan(center)) || any(isinf(center))) {
         rawAo[index]=uvec4(floatBitsToUint(0.0),0,0,0); return;
     }
     // Choose the least discontinuous derivative on each axis. A foreground
     // silhouette must not create a fictitious sloping normal into the sky.
-    vec3 left=neighbour(centerPixel+ivec2(-1,0),center,inv),right=neighbour(centerPixel+ivec2(1,0),center,inv);
-    vec3 up=neighbour(centerPixel+ivec2(0,-1),center,inv),down=neighbour(centerPixel+ivec2(0,1),center,inv);
+    vec3 left=neighbour(centerPixel+ivec2(-1,0),center,inv,invDepthSize),right=neighbour(centerPixel+ivec2(1,0),center,inv,invDepthSize);
+    vec3 up=neighbour(centerPixel+ivec2(0,-1),center,inv,invDepthSize),down=neighbour(centerPixel+ivec2(0,1),center,inv,invDepthSize);
     vec3 backward=center-left,forward=right-center;
     vec3 dx=dot(backward,backward)<1e-14?forward:
             dot(forward,forward)<1e-14?backward:
@@ -78,7 +94,7 @@ void main() {
     vec3 bitangent=cross(normal,tangent);
     vec4 tClip=projection*vec4(center+tangent*worldRadius,1.0);
     vec4 bClip=projection*vec4(center+bitangent*worldRadius,1.0);
-    vec2 centerUv=(vec2(centerPixel)+.5)/vec2(p.size.zw);
+    vec2 centerUv=(vec2(centerPixel)+.5)*invDepthSize;
     vec2 tUv=tClip.w>1e-5?tClip.xy/tClip.w*.5+.5-centerUv:vec2(0);
     vec2 bUv=bClip.w>1e-5?bClip.xy/bClip.w*.5+.5-centerUv:vec2(0);
     // Bound near-camera work without inflating distant contact shadows.
@@ -86,16 +102,17 @@ void main() {
     bUv*=min(1.0,.1/max(length(bUv),1e-8));
     const int samples=12;
     float phase=fract(52.9829189*fract(dot(vec2(xy),vec2(0.06711056,0.00583715))))*6.2831853;
+    float cp=cos(phase),sp=sin(phase);
+    vec2 rT=cp*tUv+sp*bUv;
+    vec2 rB=-sp*tUv+cp*bUv;
     float occlusion=0.0;
     for(int i=0;i<samples;i++) {
-        float angle=phase+(float(i)+.5)*2.39996323;
-        float ring=sqrt((float(i)+.5)/float(samples));
-        vec2 uv=centerUv+ring*(tUv*cos(angle)+bUv*sin(angle));
+        vec2 uv=centerUv+SSAO_KERNEL[i].x*rT+SSAO_KERNEL[i].y*rB;
         if(any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1)))) continue;
         ivec2 samplePixel=ivec2(uv*vec2(p.size.zw));
         float sampleDepth=depthAt(samplePixel);
         if(sampleDepth<=0.0) continue;
-        vec3 difference=position(samplePixel,sampleDepth,inv)-center;
+        vec3 difference=position(samplePixel,sampleDepth,inv,invDepthSize)-center;
         float separation=length(difference);
         if(separation<=1e-5) continue;
         float hemisphere=max(0.0,(dot(normal,difference)-bias)/separation);

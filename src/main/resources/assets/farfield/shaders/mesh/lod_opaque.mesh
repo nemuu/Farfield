@@ -206,24 +206,12 @@ uint lodGeometryInlineTint(uvec2 record, uvec2 geomInfo) {
 
 int lodOriginalQuad(int visible, uint transition, uvec3 faceCounts) {
     if ((transition & 1024u) != 0u) {
-        uint mask = (transition >> 11u) & 63u;
-        int base = 0;
-        int n0 = int(faceCounts.x & 32767u);
-        if ((mask & 1u) != 0u) { if (visible < n0) return base + visible; visible -= n0; }
-        base += n0;
-        int n1 = int((faceCounts.x >> 15u) & 32767u);
-        if ((mask & 2u) != 0u) { if (visible < n1) return base + visible; visible -= n1; }
-        base += n1;
-        int n2 = int(faceCounts.y & 32767u);
-        if ((mask & 4u) != 0u) { if (visible < n2) return base + visible; visible -= n2; }
-        base += n2;
-        int n3 = int((faceCounts.y >> 15u) & 32767u);
-        if ((mask & 8u) != 0u) { if (visible < n3) return base + visible; visible -= n3; }
-        base += n3;
-        int n4 = int(faceCounts.z & 32767u);
-        if ((mask & 16u) != 0u) { if (visible < n4) return base + visible; visible -= n4; }
-        base += n4;
-        return base + visible;
+        uint v = uint(visible);
+        uint t0 = faceCounts.x & 32767u;
+        uint t1 = faceCounts.y & 32767u;
+        uint off = v < t0 ? ((faceCounts.x >> 15u) & 32767u)
+                 : (v < t1 ? ((faceCounts.y >> 15u) & 32767u) : (faceCounts.z & 32767u));
+        return visible + int(off);
     }
     return visible;
 }

@@ -48,6 +48,8 @@ public final class IdWorldWarmSnapshot {
 
     public record Loaded(long insertCount, IdWorld.WarmData worldData, WorldFactsStorage.WarmState factsState) {}
 
+    public record RestoreStats(int noiseCount, int solidCount, int fluidCount) {}
+
     public static final class PendingRestore {
         private final Path path;
         private final long worldOffset;
@@ -69,6 +71,58 @@ public final class IdWorldWarmSnapshot {
         public long insertCount() { return insertCount; }
         public WorldFactsStorage.WarmState factsState() { return factsState; }
 
+        /** Restores warm Zstd payload and streamed cold off-heap payload directly into {@code world} concurrently. */
+        public RestoreStats restoreInto(IdWorld world) throws IOException {
+            if (preloadedWorld != null || (version != VERSION_V4 && version != VERSION_V5 && version != VERSION_V6)) {
+                var wd = loadWorldData();
+                world.restoreWarmData(wd);
+                return new RestoreStats(wd.noiseCount(), wd.solidCount(), wd.fluidCount());
+            }
+            try (var ch = FileChannel.open(path, StandardOpenOption.READ)) {
+                ch.position(worldOffset);
+                byte[] lenBuf = new byte[4];
+                readChannelFully(ch, lenBuf);
+                int warmLen = ByteBuffer.wrap(lenBuf).getInt();
+                if (warmLen <= 0 || (long) warmLen > MAX_COMPRESSED_WORLD_BYTES) {
+                    throw new IOException("Invalid FFW4/V5/V6 warm payload length: " + warmLen);
+                }
+                final long coldOffset = worldOffset + 4L + warmLen;
+                var coldFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try (var coldCh = FileChannel.open(path, StandardOpenOption.READ)) {
+                        coldCh.position(coldOffset);
+                        var in = new DataInputStream(new BufferedInputStream(Channels.newInputStream(coldCh), 524288));
+                        int coldSolid = world.restoreColdChannelStream(IdWorld.SOLID, in, MAX_NODE_COUNT);
+                        int coldFluid = world.restoreColdChannelStream(IdWorld.FLUID, in, MAX_NODE_COUNT);
+                        return new int[]{coldSolid, coldFluid};
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                });
+                try {
+                    IdWorld.WarmData warm;
+                    try (var warmRange = new FixedRangeChannelInputStream(ch, worldOffset + 4L, warmLen);
+                         var warmBuffered = new BufferedInputStream(warmRange, 262144);
+                         var zstd = new ZstdInputStream(warmBuffered);
+                         var warmIn = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_WORLD_BYTES), 131072))) {
+                        warm = version == VERSION_V6 ? readWorldDataV6(warmIn)
+                                : (version == VERSION_V5 ? readWorldDataV5(warmIn) : readWorldData(warmIn));
+                    }
+                    world.restoreWarmData(warm);
+                    int[] coldCounts;
+                    try {
+                        coldCounts = coldFuture.join();
+                    } catch (java.util.concurrent.CompletionException ce) {
+                        if (ce.getCause() instanceof java.io.UncheckedIOException uio) throw uio.getCause();
+                        if (ce.getCause() instanceof RuntimeException rt) throw rt;
+                        throw new IOException("Warm snapshot cold stream restore failed", ce.getCause());
+                    }
+                    return new RestoreStats(warm.noiseCount(), warm.solidCount() + coldCounts[0], warm.fluidCount() + coldCounts[1]);
+                } finally {
+                    coldFuture.handle((r, e) -> null).join();
+                }
+            }
+        }
+
         public IdWorld.WarmData loadWorldData() throws IOException {
             if (preloadedWorld != null) return preloadedWorld;
             try (var ch = FileChannel.open(path, StandardOpenOption.READ)) {
@@ -77,17 +131,19 @@ public final class IdWorldWarmSnapshot {
                     byte[] lenBuf = new byte[4];
                     readChannelFully(ch, lenBuf);
                     int warmLen = ByteBuffer.wrap(lenBuf).getInt();
-                    if (warmLen <= 0 || warmLen > 512 * 1024 * 1024) {
+                    if (warmLen <= 0 || (long) warmLen > MAX_COMPRESSED_WORLD_BYTES) {
                         throw new IOException("Invalid FFW4/V5/V6 warm payload length: " + warmLen);
                     }
-                    byte[] warmBytes = new byte[warmLen];
-                    readChannelFully(ch, warmBytes);
+                    long coldOffset = worldOffset + 4L + warmLen;
                     IdWorld.WarmData warm;
-                    try (var zstd = new ZstdInputStream(new ByteArrayInputStream(warmBytes));
+                    try (var warmRange = new FixedRangeChannelInputStream(ch, worldOffset + 4L, warmLen);
+                         var warmBuffered = new BufferedInputStream(warmRange, 262144);
+                         var zstd = new ZstdInputStream(warmBuffered);
                          var warmIn = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_WORLD_BYTES), 131072))) {
                         warm = version == VERSION_V6 ? readWorldDataV6(warmIn)
                                 : (version == VERSION_V5 ? readWorldDataV5(warmIn) : readWorldData(warmIn));
                     }
+                    ch.position(coldOffset);
                     var in = new DataInputStream(new BufferedInputStream(Channels.newInputStream(ch), 524288));
                     var coldSolid = readColdNodes(in);
                     var coldFluid = readColdNodes(in);
@@ -109,10 +165,71 @@ public final class IdWorldWarmSnapshot {
         }
     }
 
-    private static final long MAX_PREFIX_BYTES = 256L << 20;
-    private static final long MAX_WORLD_BYTES = 1024L << 20;
-    private static final int MAX_LONG_TABLE = 8_000_000;
-    private static final int MAX_NODE_COUNT = 2_000_000;
+    private static void writeChannelFully(FileChannel ch, ByteBuffer src) throws IOException {
+        while (src.hasRemaining()) {
+            ch.write(src);
+        }
+    }
+
+    private static final class FixedRangeChannelInputStream extends java.io.InputStream {
+        private final FileChannel channel;
+        private long position;
+        private long remaining;
+        private final byte[] single = new byte[1];
+
+        FixedRangeChannelInputStream(FileChannel channel, long startOffset, long length) {
+            this.channel = channel;
+            this.position = startOffset;
+            this.remaining = length;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int n = read(single, 0, 1);
+            return n < 0 ? -1 : (single[0] & 0xFF);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            java.util.Objects.checkFromIndexSize(off, len, b.length);
+            if (len == 0) return 0;
+            if (remaining <= 0) return -1;
+            int toRead = (int) Math.min(len, remaining);
+            int n = channel.read(ByteBuffer.wrap(b, off, toRead), position);
+            if (n <= 0) return -1;
+            position += n;
+            remaining -= n;
+            return n;
+        }
+    }
+
+    private static final class NonClosingChannelOutputStream extends java.io.OutputStream {
+        private final FileChannel channel;
+        private final byte[] single = new byte[1];
+
+        NonClosingChannelOutputStream(FileChannel channel) {
+            this.channel = channel;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            single[0] = (byte) b;
+            writeChannelFully(channel, ByteBuffer.wrap(single, 0, 1));
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            java.util.Objects.checkFromIndexSize(off, len, b.length);
+            if (len > 0) writeChannelFully(channel, ByteBuffer.wrap(b, off, len));
+        }
+    }
+
+    private static final int MAX_COMPRESSED_PREFIX_BYTES = 256 * 1024 * 1024;
+    private static final long MAX_COMPRESSED_WORLD_BYTES = 1536L * 1024L * 1024L;
+    private static final long MAX_PREFIX_BYTES = 2048L << 20;
+    private static final long MAX_WORLD_BYTES = 8192L << 20;
+    private static final int MAX_LONG_TABLE = 64_000_000;
+    private static final int MAX_NODE_COUNT = 8_000_000;
 
     private static final class BoundedInputStream extends java.io.FilterInputStream {
         private long remaining;
@@ -196,23 +313,45 @@ public final class IdWorldWarmSnapshot {
         }
         prefixCompressed = prefixRaw.toByteArray();
 
-        var warmRaw = new ByteArrayOutputStream(65536);
-        try (var zstd = new ZstdOutputStream(warmRaw, 1);
-             var out = new DataOutputStream(new BufferedOutputStream(zstd, 65536))) {
-            writeWorldDataV6(out, worldData);
-            out.flush();
-        }
-        byte[] warmCompressed = warmRaw.toByteArray();
+        try {
+            try (FileChannel outCh = FileChannel.open(tmp,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE, StandardOpenOption.READ)) {
+                ByteBuffer hdr = ByteBuffer.allocate(8);
+                hdr.putInt(FILE_MAGIC_V6).putInt(prefixCompressed.length).flip();
+                writeChannelFully(outCh, hdr);
+                writeChannelFully(outCh, ByteBuffer.wrap(prefixCompressed));
 
-        try (var fileOut = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 262144))) {
-            fileOut.writeInt(FILE_MAGIC_V6);
-            fileOut.writeInt(prefixCompressed.length);
-            fileOut.write(prefixCompressed);
-            fileOut.writeInt(warmCompressed.length);
-            fileOut.write(warmCompressed);
-            writeColdNodes(fileOut, worldData.coldSolidNodes());
-            writeColdNodes(fileOut, worldData.coldFluidNodes());
-            fileOut.flush();
+                long warmLenPos = outCh.position();
+                ByteBuffer lenBuf = ByteBuffer.allocate(4);
+                lenBuf.putInt(0).flip();
+                writeChannelFully(outCh, lenBuf);
+
+                long warmStartPos = outCh.position();
+                var channelOut = new NonClosingChannelOutputStream(outCh);
+                try (var bufferedCompressed = new BufferedOutputStream(channelOut, 262144);
+                     var zstd = new ZstdOutputStream(bufferedCompressed, 1);
+                     var out = new DataOutputStream(new BufferedOutputStream(zstd, 65536))) {
+                    writeWorldDataV6(out, worldData);
+                    out.flush();
+                }
+                long warmEndPos = outCh.position();
+                long warmLenLong = warmEndPos - warmStartPos;
+                if (warmLenLong <= 0 || warmLenLong > MAX_COMPRESSED_WORLD_BYTES) {
+                    throw new IOException("Warm snapshot compressed payload exceeds limit: " + warmLenLong);
+                }
+                lenBuf.clear();
+                lenBuf.putInt((int) warmLenLong).flip();
+                outCh.position(warmLenPos);
+                writeChannelFully(outCh, lenBuf);
+                outCh.position(warmEndPos);
+
+                try (var coldOut = new DataOutputStream(new BufferedOutputStream(channelOut, 262144))) {
+                    writeColdNodes(coldOut, worldData.coldSolidNodes());
+                    writeColdNodes(coldOut, worldData.coldFluidNodes());
+                    coldOut.flush();
+                }
+            }
         } catch (IOException | RuntimeException err) {
             Files.deleteIfExists(tmp);
             throw err;
@@ -239,7 +378,7 @@ public final class IdWorldWarmSnapshot {
                 return legacy == null ? null : new PendingRestore(path, -1L, VERSION_V2, legacy.insertCount(), legacy.factsState(), legacy.worldData());
             }
             int prefixLen = hb.getInt();
-            if (prefixLen <= 0 || prefixLen > 64 * 1024 * 1024) return null;
+            if (prefixLen <= 0 || prefixLen > MAX_COMPRESSED_PREFIX_BYTES) return null;
             byte[] prefixCompressed = raw.readNBytes(prefixLen);
             if (prefixCompressed.length != prefixLen) return null;
             try (var zstd = new ZstdInputStream(new ByteArrayInputStream(prefixCompressed));
@@ -630,7 +769,7 @@ public final class IdWorldWarmSnapshot {
         int len = in.readInt();
         if (len < 0 || len > MAX_LONG_TABLE) throw new IOException("Invalid warm table length: " + len);
         if (len == 0) return new long[0];
-        long[] arr = new long[Math.min(len, 65_536)];
+        long[] arr = new long[Math.min(len, 1_048_576)];
         byte[] chunk = new byte[Math.min(len, 8192) * 8];
         ByteBuffer buf = ByteBuffer.wrap(chunk);
         var lview = buf.asLongBuffer();
@@ -668,7 +807,7 @@ public final class IdWorldWarmSnapshot {
         int len = in.readInt();
         if (len < 0 || len > MAX_LONG_TABLE) throw new IOException("Invalid warm int table length: " + len);
         if (len == 0) return new int[0];
-        int[] arr = new int[Math.min(len, 65_536)];
+        int[] arr = new int[Math.min(len, 1_048_576)];
         byte[] chunk = new byte[Math.min(len, 16384) * 4];
         ByteBuffer buf = ByteBuffer.wrap(chunk);
         var iview = buf.asIntBuffer();

@@ -156,7 +156,7 @@ public final class MaterialResolver {
         } catch(PendingModelException busy) { return false; }
     }
 
-    private static final int MAX_BAKED_MODELS = 4096, MAX_SHARED_FACES = 8192, MAX_TINT_VARIANTS = 1024;
+    private static final int MAX_BAKED_MODELS = 16384, MAX_SHARED_FACES = 8192, MAX_TINT_VARIANTS = 1024;
     private static final Map<ProjectedModel.Face, ProjectedModel.Face> SHARED_FACES = new HashMap<>();
     private static long bakedModels, bakeFallbacks, reusedFaces, tintVariants, tintFallbacks, animatedFaces, animatedFallbacks;
 

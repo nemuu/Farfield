@@ -15,4 +15,6 @@ public interface TrackedChunkSave {
         public static Snapshot failed(Throwable error) { return new Snapshot(CompletableFuture.failedFuture(error), CompletableFuture.failedFuture(error)); }
     }
     Snapshot farfield$saveSnapshot(LevelChunk chunk);
+    default void farfield$markDirectSnapshot(long chunkPos) {}
+    default void farfield$clearDirectSnapshot(long chunkPos) {}
 }

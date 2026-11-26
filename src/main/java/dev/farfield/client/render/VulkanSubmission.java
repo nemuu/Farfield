@@ -26,8 +26,8 @@ public final class VulkanSubmission implements AutoCloseable {
     public static final FeatureSet PRECISE_KEYS = new FeatureSet("FarField precise command keys", Set.of(),
             Set.of(new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT,"shaderFloat64")));
     private static final int SORT_MINIMUM = Math.max(1,Integer.getInteger("farfield.gpuSortMinimum",256));
-    static final int MAXIMUM_PARTS=131_072;
-    private static final long SLOT_BUDGET=16L*1024*1024; // at most 96 MiB across six visibility slots
+    static final int MAXIMUM_PARTS=1_048_576;
+    private static final long SLOT_BUDGET=128L*1024*1024; // scales lazily by capacity; avoids CPU shadow fallback on 256-chunk worlds
     private final VulkanDevice device;
     private final VulkanCommandEncoder encoder;
     private final boolean indirectCount;
@@ -201,8 +201,11 @@ public final class VulkanSubmission implements AutoCloseable {
         try(var stack=MemoryStack.stackPush()) {
             begin(command,stack);
             vkCmdFillBuffer(command,slot.shadowCounts.vkBuffer(),0,batches*4L,0);
-            // Also supports devices whose indirect draw limit splits a batch.
-            vkCmdFillBuffer(command,slot.shadowCommands.vkBuffer(),0,count*16L,0);transferReady(command,stack);
+            // Skip zeroing shadowCommands when vkCmdDrawIndirectCount bounds draws strictly by shadowCounts.
+            if(!(indirectCount&&count<=maxDraws)){
+                vkCmdFillBuffer(command,slot.shadowCommands.vkBuffer(),0,count*16L,0);
+            }
+            transferReady(command,stack);
             if(timing!=null)timing.beginCompute(command,VulkanGpuTimings.Stage.SHADOW_COMMANDS);
             bind(command,shadow,stack,slot.casters,candidates,slot.shadowCommands,slot.shadowCounts);
             ByteBuffer push=stack.malloc(72).order(ByteOrder.nativeOrder());

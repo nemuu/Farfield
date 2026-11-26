@@ -53,7 +53,7 @@ public final class CoarseOrder {
         return around(x,z,radius,nativeRadius,yaw,demand,coverage,coverage?2:1);
     }
     private static List<Key> around(int x,int z,int radius,int nativeRadius,float yaw,SourceDemand demand,boolean coverage,int minimumLevel){
-        if(radius<2||radius>2048||nativeRadius<0||nativeRadius>64)throw new IllegalArgumentException("Invalid demand bounds");
+        if(radius<2||radius>2048||nativeRadius<0||nativeRadius>2048)throw new IllegalArgumentException("Invalid demand bounds");
         Set<Key> result=null;
         for(double quality=1;;quality*=.5){
             var projection=demand==null?null:demand.project(quality);

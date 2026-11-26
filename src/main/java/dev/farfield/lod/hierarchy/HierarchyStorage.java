@@ -242,6 +242,13 @@ public final class HierarchyStorage implements AutoCloseable {
         if(previews==null)return;var removed=previews.forgetOverlapping(real);invalidatedKeys.addAll(removed);discardedKeys.addAll(removed);
         previews.retire(removed);
     }
+    public void retireCoveredPreviews(Collection<LodNodeKey> covered)throws IOException{
+        if(previews==null||covered.isEmpty())return;
+        var removed=previews.forgetCovered(covered);
+        if(removed.isEmpty())return;
+        invalidatedKeys.addAll(removed);discardedKeys.addAll(removed);
+        previews.retire(removed);
+    }
     /** Only vertical space outside the dimension is provably empty; horizontal gaps remain unknown. */
     public static boolean exterior(LodNodeKey key,int minY,int height) {
         return (long)key.originBlockY()+key.spanBlocks()<=minY||key.originBlockY()>=(long)minY+height;
@@ -270,7 +277,7 @@ public final class HierarchyStorage implements AutoCloseable {
     }
     /** Source-leaf invalidation only (when coarse LODs are served directly on demand without derived storage). */
     public void invalidateSourceLeaves(Collection<LodNodeKey> leaves)throws IOException{
-        removeOverlappingPreviews(leaves);
+        retireCoveredPreviews(leaves);
         for(var leaf:leaves){
             if(leaf.level()!=0)throw new IllegalArgumentException("Expected source leaf");
             if(remoteCoverage.contains(leaf)){refreshCoverage.add(leaf);continue;}

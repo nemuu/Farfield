@@ -9,23 +9,23 @@ import java.util.Objects;
 final class SubmittedNodes {
     private long[] packedKeys = new long[0];
     private LodNodeKey[] overflowKeys;
-    private SourceTimeline.Receipt[] receipts = new SourceTimeline.Receipt[0];
+    private SourceTimeline.Receipt[] receipts;
     private int size;
 
     void resize(int next) {
         if (next < 0 || next > (1 << 21)) throw new IllegalArgumentException("GPU node identity capacity");
         if (next > packedKeys.length) {
             int oldCap = packedKeys.length;
-            int capacity = Math.max(64, Integer.highestOneBit(Math.max(1, next - 1)) << 1);
+            int capacity = VulkanVisibility.nextTableCapacity(next, 64);
             packedKeys = Arrays.copyOf(packedKeys, capacity);
             Arrays.fill(packedKeys, oldCap, capacity, LodNodeKey.UNPACKED);
             if (overflowKeys != null) overflowKeys = Arrays.copyOf(overflowKeys, capacity);
-            receipts = Arrays.copyOf(receipts, capacity);
+            if (receipts != null) receipts = Arrays.copyOf(receipts, capacity);
         }
         if (next < size) {
             Arrays.fill(packedKeys, next, size, LodNodeKey.UNPACKED);
             if (overflowKeys != null) Arrays.fill(overflowKeys, next, size, null);
-            Arrays.fill(receipts, next, size, null);
+            if (receipts != null) Arrays.fill(receipts, next, size, null);
         }
         size = next;
     }
@@ -42,20 +42,20 @@ final class SubmittedNodes {
     void keyPacked(int index, long packed, LodNodeKey unpackedFallback) {
         check(index);
         if (packed != LodNodeKey.UNPACKED) {
-            if (packedKeys[index] != packed) receipts[index] = null;
+            if (packedKeys[index] != packed && receipts != null) receipts[index] = null;
             packedKeys[index] = packed;
             if (overflowKeys != null) overflowKeys[index] = null;
             return;
         }
         if (unpackedFallback == null) {
-            if (packedKeys[index] != LodNodeKey.UNPACKED || (overflowKeys != null && overflowKeys[index] != null)) {
+            if (receipts != null && (packedKeys[index] != LodNodeKey.UNPACKED || (overflowKeys != null && overflowKeys[index] != null))) {
                 receipts[index] = null;
             }
             packedKeys[index] = LodNodeKey.UNPACKED;
             if (overflowKeys != null) overflowKeys[index] = null;
             return;
         }
-        if (packedKeys[index] != LodNodeKey.UNPACKED || overflowKeys == null || !unpackedFallback.equals(overflowKeys[index])) {
+        if (receipts != null && (packedKeys[index] != LodNodeKey.UNPACKED || overflowKeys == null || !unpackedFallback.equals(overflowKeys[index]))) {
             receipts[index] = null;
         }
         packedKeys[index] = LodNodeKey.UNPACKED;
@@ -65,6 +65,8 @@ final class SubmittedNodes {
 
     void receipt(int index, SourceTimeline.Receipt receipt) {
         check(index);
+        if (receipt == null && receipts == null) return;
+        if (receipts == null) receipts = new SourceTimeline.Receipt[packedKeys.length];
         receipts[index] = receipt;
     }
 
@@ -75,7 +77,12 @@ final class SubmittedNodes {
         }
         int len = end - start;
         System.arraycopy(source.packedKeys, start, packedKeys, start, len);
-        System.arraycopy(source.receipts, start, receipts, start, len);
+        if (source.receipts != null) {
+            if (receipts == null) receipts = new SourceTimeline.Receipt[packedKeys.length];
+            System.arraycopy(source.receipts, start, receipts, start, len);
+        } else if (receipts != null) {
+            Arrays.fill(receipts, start, end, null);
+        }
         if (source.overflowKeys != null) {
             if (overflowKeys == null) overflowKeys = new LodNodeKey[packedKeys.length];
             System.arraycopy(source.overflowKeys, start, overflowKeys, start, len);
@@ -100,7 +107,7 @@ final class SubmittedNodes {
     }
 
     SourceTimeline.Receipt receipt(int index) {
-        return index >= 0 && index < size ? receipts[index] : null;
+        return receipts != null && index >= 0 && index < size ? receipts[index] : null;
     }
 
     private void check(int index) {

@@ -1,0 +1,150 @@
+#version 450
+#ifndef QUADS_PER_SOFT_TILE
+#define QUADS_PER_SOFT_TILE 64
+#endif
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SoftDraws {
+    uvec2 draws[];
+} softDraws;
+
+layout(std430, set = 0, binding = 1) readonly buffer SoftCounts {
+    uint counts[];
+} softCounts;
+
+layout(std430, set = 0, binding = 2) coherent buffer SoftIndirect {
+    uvec4 entries[];
+} softIndirect;
+
+layout(std430, set = 0, binding = 3) writeonly buffer SoftTiles {
+    uvec2 items[];
+} softTiles;
+
+layout(push_constant) uniform SoftExpandParameters {
+    uint capacity;
+    uint batches;
+    uint splitOffset;
+    uint maxTiles;
+} params;
+
+shared uint sReduce[256];
+shared uint sInst[256];
+shared uint sQuads[256];
+shared uint sScan[2][256];
+shared uint sBatchBase;
+shared uint sBatchLimit;
+shared uint sWriteCursor;
+
+void main() {
+    uint batch = gl_WorkGroupID.x;
+    if (batch >= params.batches) return;
+
+    uint tid = gl_LocalInvocationIndex;
+    uint slotIdx = params.splitOffset + batch;
+    uint nDraws = min(softCounts.counts[slotIdx], params.capacity);
+    if (nDraws == 0u) {
+        if (tid == 0u) {
+            softIndirect.entries[1u + slotIdx * 2u] = uvec4(0u, 1u, 1u, 0u);
+            softIndirect.entries[1u + slotIdx * 2u + 1u] = uvec4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+
+    uint baseDraw = batch * params.capacity;
+    uint localTotal = 0u;
+    for (uint d = tid; d < nDraws; d += 256u) {
+        uint quads = softDraws.draws[baseDraw + d].x;
+        localTotal += (quads + uint(QUADS_PER_SOFT_TILE) - 1u) / uint(QUADS_PER_SOFT_TILE);
+    }
+    sReduce[tid] = localTotal;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sReduce[tid] += sReduce[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint total = sReduce[0];
+        uint rawBase = total > 0u ? atomicAdd(softIndirect.entries[0].x, total) : 0u;
+        uint safeBase = min(rawBase, params.maxTiles);
+        uint safeTotal = min(total, params.maxTiles - safeBase);
+        uint gx = 0u;
+        uint gy = 1u;
+        if (safeTotal > 0u) {
+            gy = (safeTotal + 65534u) / 65535u;
+            gx = (safeTotal + gy - 1u) / gy;
+        }
+        softIndirect.entries[1u + slotIdx * 2u] = uvec4(gx, gy, 1u, 0u);
+        softIndirect.entries[1u + slotIdx * 2u + 1u] = uvec4(safeBase, safeTotal, 0u, 0u);
+        sBatchBase = safeBase;
+        sBatchLimit = safeTotal;
+        sWriteCursor = 0u;
+    }
+    barrier();
+
+    if (sBatchLimit == 0u) return;
+
+    for (uint tile = 0u; tile < nDraws; tile += 256u) {
+        if (sWriteCursor >= sBatchLimit) break;
+
+        uint d = tile + tid;
+        uint quads = 0u;
+        uint inst = 0u;
+        uint tCount = 0u;
+        if (d < nDraws) {
+            uvec2 sd = softDraws.draws[baseDraw + d];
+            quads = sd.x;
+            inst = sd.y;
+            tCount = (quads + uint(QUADS_PER_SOFT_TILE) - 1u) / uint(QUADS_PER_SOFT_TILE);
+        }
+        sInst[tid] = inst;
+        sQuads[tid] = quads;
+        sScan[0][tid] = tCount;
+        barrier();
+
+        uint src = 0u;
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint dst = 1u - src;
+            uint val = sScan[src][tid];
+            if (tid >= offset) {
+                val += sScan[src][tid - offset];
+            }
+            sScan[dst][tid] = val;
+            src = dst;
+            barrier();
+        }
+
+        uint tileTotal = sScan[src][255];
+        uint emitCount = min(tileTotal, sBatchLimit - sWriteCursor);
+        uint outBase = sBatchBase + sWriteCursor;
+
+        for (uint k = tid; k < emitCount; k += 256u) {
+            uint lo = 0u;
+            uint hi = 255u;
+            for (uint s = 0u; s < 8u; s++) {
+                uint mid = (lo + hi) >> 1u;
+                if (sScan[src][mid] > k) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1u;
+                }
+            }
+            uint prevEnd = lo == 0u ? 0u : sScan[src][lo - 1u];
+            uint m = k - prevEnd;
+            uint qStart = m * uint(QUADS_PER_SOFT_TILE);
+            uint qCount = min(uint(QUADS_PER_SOFT_TILE), sQuads[lo] - qStart);
+            softTiles.items[outBase + k] = uvec2(
+                    sInst[lo],
+                    (qStart & 0x00ffffffu) | ((qCount & 255u) << 24u));
+        }
+        barrier();
+
+        if (tid == 0u) {
+            sWriteCursor += emitCount;
+        }
+        barrier();
+    }
+}

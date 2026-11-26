@@ -15,6 +15,10 @@ public record CoarseColumn(int level,int x,int z,int worldMinY,int worldHeight,b
         if(grid.x!=x||grid.z!=z||grid.minY!=start||grid.height!=end-start||grid.sky!=sky)throw new IllegalArgumentException("Coarse grid mismatch");
     }
     public static CoarseColumn nativeColumn(NativeColumn column){return new CoarseColumn(0,column.x,column.z,column.minY,column.height,column.sky,column);}
+    public static CoarseColumn empty(int level,int x,int z,int worldMinY,int worldHeight,boolean sky){
+        int scale=1<<level,start=Math.floorDiv(worldMinY,scale*16)*16,end=-Math.floorDiv(-(worldMinY+worldHeight),scale*16)*16;
+        return new CoarseColumn(level,x,z,worldMinY,worldHeight,sky,new NativeColumn(x,z,start,end-start,sky,Map.of()));
+    }
     public long bytes(){return 64+grid.bytes();}
     public static CoarseColumn aggregate(int level,int x,int z,List<CoarseColumn> children){
         if(level<1||level>MAX_LEVEL||children.size()!=4)throw new IllegalArgumentException("Four complete direct children required");
@@ -31,7 +35,35 @@ public record CoarseColumn(int level,int x,int z,int worldMinY,int worldHeight,b
         // output voxel creates megabytes of garbage for a single coarse column.
         String[] states=new String[8];int[] weights=new int[8];
         for(int sy=start/16;sy<end/16;sy++){
-            String[] blocks=new String[4096],biomes=new String[64];byte[] light=new byte[2048],sun=first.sky?new byte[2048]:null;
+            String[] biomes=new String[64];byte[] light=new byte[2048],sun=first.sky?new byte[2048]:null;
+            for(int by=0;by<4;by++)for(int bz=0;bz<4;bz++)for(int bx=0;bx<4;bx++){
+                int sx=bx*8+4,sz=bz*8+4,y=(sy*16+by*4+2)*2;var c=child[sx/16+sz/16*2].grid;
+                biomes[bx+bz*4+by*16]=c.biome(sx>>2,y>>2,sz>>2);
+            }
+            boolean allAir=true,allOpenSky=true;
+            for(int i=0;i<4;i++){
+                var g=child[i].grid;
+                if(!g.isAirSection(sy*2)||!g.isAirSection(sy*2+1)){allAir=false;allOpenSky=false;break;}
+                if(!g.isOpenSkyAirSection(sy*2)||!g.isOpenSkyAirSection(sy*2+1))allOpenSky=false;
+            }
+            if(allOpenSky){
+                if(sun!=null)Arrays.fill(sun,(byte)0xFF);
+                sections.put(sy,NativeColumn.Section.airDense(biomes,light,sun));
+                continue;
+            }
+            if(allAir){
+                for(int by=0;by<16;by++)for(int bz=0;bz<16;bz++)for(int bx=0;bx<16;bx++){
+                    int lit=0,skyLight=0;
+                    for(int dy=0;dy<2;dy++)for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++){
+                        int sx=bx*2+dx,sz=bz*2+dz,y=(sy*16+by)*2+dy;var c=child[sx/16+sz/16*2].grid;
+                        lit=Math.max(lit,c.light(sx,y,sz,false));skyLight=Math.max(skyLight,c.light(sx,y,sz,true));
+                    }
+                    int at=bx+bz*16+by*256;nibble(light,at,lit);if(sun!=null)nibble(sun,at,skyLight);
+                }
+                sections.put(sy,NativeColumn.Section.airDense(biomes,light,sun));
+                continue;
+            }
+            String[] blocks=new String[4096];
             for(int by=0;by<16;by++)for(int bz=0;bz<16;bz++)for(int bx=0;bx<16;bx++){
                 int unique=0,lit=0,skyLight=0;
                 for(int dy=0;dy<2;dy++)for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++){
@@ -45,10 +77,6 @@ public record CoarseColumn(int level,int x,int z,int worldMinY,int worldHeight,b
                 int best=-1;
                 for(int i=0;i<unique;i++)if(!air(states[i])&&(best<0||weights[i]>weights[best]||weights[i]==weights[best]&&states[i].compareTo(states[best])<0))best=i;
                 int at=bx+bz*16+by*256;blocks[at]=best<0?"minecraft:air":states[best];nibble(light,at,lit);if(sun!=null)nibble(sun,at,skyLight);
-            }
-            for(int by=0;by<4;by++)for(int bz=0;bz<4;bz++)for(int bx=0;bx<4;bx++){
-                int sx=bx*8+4,sz=bz*8+4,y=(sy*16+by*4+2)*2;var c=child[sx/16+sz/16*2].grid;
-                biomes[bx+bz*4+by*16]=c.biome(sx>>2,y>>2,sz>>2);
             }
             sections.put(sy,NativeColumn.Section.dense(blocks,biomes,light,sun));
         }

@@ -171,7 +171,7 @@ public final class ColumnFiles {
     public record HintPage(long[] columns,int next,boolean done){}
     /** At most 1024 index lookups in the bounded current window; no file or directory reads. */
     public HintPage hints(String dimension,int x,int z,int radius,int offset){
-        if(radius<1||radius>65||offset<0)throw new IllegalArgumentException("Invalid hint window");
+        if(radius<1||radius>dev.farfield.server.StreamRadius.MAX+1||offset<0)throw new IllegalArgumentException("Invalid hint window");
         int width=radius*2+1,total=width*width;if(offset>total)throw new IllegalArgumentException("Invalid hint cursor");
         Path namespace=root.resolve(ColumnCodec.hash(dimension.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         long[] keys=new long[256];int count=0,scans=0;

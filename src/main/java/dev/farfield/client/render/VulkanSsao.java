@@ -15,6 +15,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.shaderc.Shaderc;
 import org.lwjgl.util.vma.Vma;
 import org.lwjgl.util.vma.VmaAllocationCreateInfo;
@@ -59,7 +60,7 @@ final class VulkanSsao implements AutoCloseable {
     /** Also usable by a non-Vulkan renderer as the always-bound disabled uniform. */
     static GpuBuffer createDisabledData() {
         try(MemoryStack stack=MemoryStack.stackPush()) {
-            ByteBuffer data=stack.calloc(SsaoRules.HEADER_RECORDS*16);
+            ByteBuffer data=stack.calloc(SsaoRules.FILTERED_HEADER_RECORDS*8);
             return RenderSystem.getDevice().createBuffer(()->"FarField disabled SSAO",GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER,data);
         }
     }
@@ -122,11 +123,25 @@ final class VulkanSsao implements AutoCloseable {
             int aspect=format.hasStencilAspect()?VK_IMAGE_ASPECT_DEPTH_BIT:VulkanConst.formatAspectMask(format);
             VkCommandBuffer shared=VulkanCommandEncoderAccess.sharedCommandBuffer(encoder);
             VkCommandBuffer command=shared!=null?shared:encoder.allocateAndBeginTransientCommandBuffer();
+            var srcVk = ((VulkanGpuTexture) src).vkImage();
+            var dstVk = ((VulkanGpuTexture) dst).vkImage();
             try(MemoryStack stack=MemoryStack.stackPush()) {
-                barrier(command,VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                var preBarriers = VkImageMemoryBarrier.calloc(2, stack);
+                preBarriers.get(0).sType$Default()
+                        .oldLayout(VK_IMAGE_LAYOUT_GENERAL).newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .image(srcVk).srcAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT).dstAccessMask(VK_ACCESS_TRANSFER_READ_BIT)
+                        .subresourceRange().set(aspect, 0, 1, 0, 1);
+                preBarriers.get(1).sType$Default()
+                        .oldLayout(VK_IMAGE_LAYOUT_GENERAL).newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .image(dstVk).srcAccessMask(0).dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
+                        .subresourceRange().set(aspect, 0, 1, 0, 1);
+                vkCmdPipelineBarrier(command,
+                        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                 |VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,stack);
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, null, null, preBarriers);
                 if(timing!=null)timing.beginTransfer(command,VulkanGpuTimings.Stage.SSAO_NATIVE_COPY);
                 var region=VkImageCopy.calloc(1,stack);
                 region.srcSubresource().set(aspect,0,0,1);
@@ -134,12 +149,18 @@ final class VulkanSsao implements AutoCloseable {
                 region.srcOffset().set(0,0,0);
                 region.dstOffset().set(0,0,0);
                 region.extent().set(width,height,1);
-                vkCmdCopyImage(command,src.vkImage(),VK_IMAGE_LAYOUT_GENERAL,dst.vkImage(),VK_IMAGE_LAYOUT_GENERAL,region);
+                vkCmdCopyImage(command,srcVk,VK_IMAGE_LAYOUT_GENERAL,dstVk,VK_IMAGE_LAYOUT_GENERAL,region);
                 if(timing!=null)timing.endTransfer(command,VulkanGpuTimings.Stage.SSAO_NATIVE_COPY);
-                barrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+                var dstReadBarrier = VkImageMemoryBarrier.calloc(1, stack).sType$Default()
+                        .oldLayout(VK_IMAGE_LAYOUT_GENERAL).newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .image(dstVk).srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT).dstAccessMask(VK_ACCESS_SHADER_READ_BIT);
+                dstReadBarrier.subresourceRange().set(aspect, 0, 1, 0, 1);
+                vkCmdPipelineBarrier(command,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
                                 |VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                        VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,stack);
+                        0, null, null, dstReadBarrier);
                 if(shared==null)check(vkEndCommandBuffer(command),"finish SSAO native depth copy command buffer");
             }
             if(shared==null)encoder.execute(command);
@@ -228,7 +249,7 @@ final class VulkanSsao implements AutoCloseable {
         NativeBuffer nextRaw=null,nextFiltered=null;
         try {
             nextRaw=NativeBuffer.create(device,next.bytesPerBuffer(),false);
-            nextFiltered=NativeBuffer.create(device,next.bytesPerBuffer(),true);
+            nextFiltered=NativeBuffer.create(device,next.filteredBytes(),true);
         } catch(RuntimeException|Error error) {
             if(nextRaw!=null)nextRaw.close();if(nextFiltered!=null)nextFiltered.close();throw error;
         }
@@ -348,10 +369,14 @@ final class VulkanSsao implements AutoCloseable {
                 source=new String(input.readAllBytes(),StandardCharsets.UTF_8);
             }catch(IOException error){throw new IllegalStateException(error);}
             long compiler=Shaderc.shaderc_compiler_initialize(),options=Shaderc.shaderc_compile_options_initialize(),result=0;
+            ByteBuffer sourceBuf=null;
             try {
                 Shaderc.shaderc_compile_options_set_target_env(options,Shaderc.shaderc_target_env_vulkan,Shaderc.shaderc_env_version_vulkan_1_2);
                 Shaderc.shaderc_compile_options_set_optimization_level(options,Shaderc.shaderc_optimization_level_performance);
-                result=Shaderc.shaderc_compile_into_spv(compiler,source,Shaderc.shaderc_compute_shader,name,"main",options);
+                sourceBuf=MemoryUtil.memUTF8(source,false);
+                try(MemoryStack stack=MemoryStack.stackPush()) {
+                    result=Shaderc.shaderc_compile_into_spv(compiler,sourceBuf,Shaderc.shaderc_compute_shader,stack.UTF8(name),stack.UTF8("main"),options);
+                }
                 if(Shaderc.shaderc_result_get_compilation_status(result)!=Shaderc.shaderc_compilation_status_success)
                     throw new IllegalStateException("FarField "+name+": "+Shaderc.shaderc_result_get_error_message(result));
                 try(MemoryStack stack=MemoryStack.stackPush()) {
@@ -359,6 +384,7 @@ final class VulkanSsao implements AutoCloseable {
                     var handle=stack.mallocLong(1);check(vkCreateShaderModule(device.vkDevice(),info,null,handle),"create SSAO shader module");return handle.get(0);
                 }
             } finally {
+                if(sourceBuf!=null)MemoryUtil.memFree(sourceBuf);
                 if(result!=0)Shaderc.shaderc_result_release(result);
                 Shaderc.shaderc_compile_options_release(options);Shaderc.shaderc_compiler_release(compiler);
             }

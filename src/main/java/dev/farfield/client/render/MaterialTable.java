@@ -16,6 +16,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.Property;
 import org.lwjgl.system.MemoryUtil;
 
 /** Static UV/model metadata. Rare additional live layers use a separate bounded texel table. */
@@ -36,6 +40,7 @@ final class MaterialTable implements AutoCloseable {
     private final Map<StateFace, Integer> keys = new HashMap<>();
     static final int MAX_KEY_CACHE = MAX_FACES * 6;
     private final Map<DescriptorKey, Integer> descriptors = new HashMap<>();
+    private final Map<MaterialResolver.FaceMaterial, Integer> byFace = new HashMap<>();
     private final List<MaterialResolver.FaceMaterial> entries = new ArrayList<>();
     private final List<Integer> stateIds = new ArrayList<>();
     private final List<Integer> extraStarts = new ArrayList<>();
@@ -48,12 +53,58 @@ final class MaterialTable implements AutoCloseable {
     private final List<ProjectedModel.Face> baked = new ArrayList<>();
     private final List<ProjectedMipmaps.Level[]> bakedMips = new ArrayList<>();
     private final IntArrayList bakedFlags = new IntArrayList();
+    private final IntArrayList bakedMip4Base = new IntArrayList();
+    private final IntArrayList bakedMip4Tint = new IntArrayList();
+    private final IntArrayList bakedMip4Code = new IntArrayList();
     private final List<Integer> faceBakes = new ArrayList<>();
     private int uploadedBakes;
     private int uploaded;
     private int uploadedExtraLayers;
     private long overflowFaces;
     private long missingFaces;
+
+    private static final MaterialResolver.TextureLayer ZERO_TEXTURE_LAYER =
+            new MaterialResolver.TextureLayer(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, false);
+
+    static MaterialResolver.FaceMaterial canonicalEmptyFace(MaterialResolver.FaceMaterial descriptor) {
+        if (descriptor == null || descriptor.projection() == null || !descriptor.projection().empty()) {
+            return descriptor;
+        }
+        return new MaterialResolver.FaceMaterial(
+                ZERO_TEXTURE_LAYER,
+                null,
+                descriptor.layer(),
+                1f,
+                false,
+                descriptor.projection(),
+                null,
+                false,
+                -1,
+                -1,
+                List.of());
+    }
+
+    static int canonicalStateId(int stateId) {
+        if (stateId <= 0) return 0;
+        BlockState s = Block.stateById(stateId);
+        if (s == null || s.isAir()) return 0;
+        BlockState c = s.getBlock().defaultBlockState();
+        c = copyProperty(c, s, BlockStateProperties.LIT);
+        c = copyProperty(c, s, BlockStateProperties.WATERLOGGED);
+        c = copyProperty(c, s, BlockStateProperties.HALF);
+        c = copyProperty(c, s, BlockStateProperties.DOUBLE_BLOCK_HALF);
+        c = copyProperty(c, s, BlockStateProperties.BERRIES);
+        c = copyProperty(c, s, BlockStateProperties.CANDLES);
+        c = copyProperty(c, s, BlockStateProperties.PICKLES);
+        if (c.getLightEmission() != s.getLightEmission() || c.getFluidState().isEmpty() != s.getFluidState().isEmpty()) {
+            return stateId;
+        }
+        return Block.getId(c);
+    }
+
+    private static <T extends Comparable<T>> BlockState copyProperty(BlockState target, BlockState source, Property<T> property) {
+        return source.hasProperty(property) ? target.setValue(property, source.getValue(property)) : target;
+    }
 
     int resolve(String state, int face) {
         if (state.isEmpty()) return 0;
@@ -63,15 +114,28 @@ final class MaterialTable implements AutoCloseable {
         if (known != null) return known;
         var descriptor = MaterialResolver.resolve(state, face);
         if (descriptor.missing()) missingFaces++;
-        int stateId = MaterialResolver.registryStateId(state);
+        boolean emptyProj = descriptor.projection() != null && descriptor.projection().empty();
+        int stateId;
+        if (emptyProj) {
+            EMPTY_FACES.merge(state, 1 << face, (x, y) -> x | y);
+            descriptor = canonicalEmptyFace(descriptor);
+            stateId = 0;
+        } else {
+            stateId = canonicalStateId(MaterialResolver.registryStateId(state));
+        }
         var descriptorKey = new DescriptorKey(descriptor, stateId);
         Integer existing = descriptors.get(descriptorKey);
         int id;
         if (existing != null) id = existing;
         else if (entries.size() >= MAX_FACES || (long)(extraLayers.size()+descriptor.extraLayers().size())*3 > MAX_EXTRA_TEXELS) {
-            overflowFaces++;
-            if (overflowFaces == 1) FarField.LOGGER.error("FarField material table reached {} descriptors / {} texels; new faces use the missing texture", MAX_FACES, MAX_FACES * TEXELS_PER_FACE);
-            id = 1;
+            Integer fallbackId = byFace.get(descriptor);
+            if (fallbackId != null) {
+                id = fallbackId;
+            } else {
+                overflowFaces++;
+                if (overflowFaces == 1) FarField.LOGGER.error("FarField material table reached {} descriptors / {} texels; new faces use the missing texture", MAX_FACES, MAX_FACES * TEXELS_PER_FACE);
+                id = 1;
+            }
         } else {
             int index = entries.size();
             int bakeId = registerBake(descriptor.projection());
@@ -83,6 +147,7 @@ final class MaterialTable implements AutoCloseable {
             boolean hasInward = bakeId != 0 && descriptor.projection() != null && descriptor.projection().depth() != 0f;
             id = hasInward ? (index | INWARD_ID_FLAG) : index;
             descriptors.put(descriptorKey, id);
+            byFace.putIfAbsent(descriptor, id);
         }
         // The shader discards every fragment of a baked, empty projection: meshes may leave the face out.
         int index = id & ID_MASK;
@@ -128,9 +193,15 @@ final class MaterialTable implements AutoCloseable {
         if(baked.size()>=MAX_BAKED_FACES){overflowFaces++;return 0;}
         int id=baked.size()+1;
         var mips=ProjectedMipmaps.create(face.base(),face.tint());
+        int m4Base=mips[ProjectedMipmaps.LEVELS-1].base()[0];
+        int m4Tint=packBakeTintTexel(m4Base,mips[ProjectedMipmaps.LEVELS-1].tint()[0]);
+        int bakeFlags=computeBakeFlags(face,mips);
         baked.add(face);
         bakedMips.add(mips);
-        bakedFlags.add(computeBakeFlags(face,mips));
+        bakedFlags.add(bakeFlags);
+        bakedMip4Base.add(argbToAbgr(m4Base));
+        bakedMip4Tint.add(argbToAbgr(m4Tint));
+        bakedMip4Code.add(uniformMipCode(mips,bakeFlags));
         bakedIds.put(face,id);
         return id;
     }
@@ -141,6 +212,7 @@ final class MaterialTable implements AutoCloseable {
         boolean isUntinted=untinted(mips);
         if(isUntinted)flags|=UNTINTED;
         if(opaqueAlpha(projection))flags|=ALPHA_ONE;
+        if(fullSilhouetteAlpha(projection))flags|=FULL_SILHOUETTE;
         if(!projection.geometryOnly()&&!isUntinted&&tintOnly(mips))flags|=TINT_ONLY;
         return flags;
     }
@@ -191,7 +263,10 @@ final class MaterialTable implements AutoCloseable {
             for (int i = uploaded; i < entries.size(); i++) {
                 int bId = faceBakes.get(i);
                 int bFlags = bId != 0 ? bakedFlags.getInt(bId - 1) : 0;
-                put(data, entries.get(i), bId, extraStarts.get(i), stateIds.get(i), bFlags);
+                int m4Base = bId != 0 ? bakedMip4Base.getInt(bId - 1) : 0;
+                int m4Tint = bId != 0 ? bakedMip4Tint.getInt(bId - 1) : 0;
+                int m4Code = bId != 0 ? bakedMip4Code.getInt(bId - 1) : 3;
+                put(data, entries.get(i), bId, extraStarts.get(i), stateIds.get(i), bFlags, m4Base, m4Tint, m4Code);
             }
             data.flip();
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice((long) uploaded * BYTES_PER_FACE, bytes), data);
@@ -215,10 +290,36 @@ final class MaterialTable implements AutoCloseable {
         }
         return flags;
     }
-    static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId) {
-        put(out, material, bakeId, extraStart, stateId, -1);
+
+    /** Smallest mip threshold code where every texel at or above that mip equals mip-4: 0->all mips, 1->mip>=2, 2->mip>=3, 3->mip>=4. */
+    static int uniformMipCode(ProjectedMipmaps.Level[] mips, int bakeFlags) {
+        int m4Base = mips[ProjectedMipmaps.LEVELS - 1].base()[0];
+        int m4Tint = packBakeTintTexel(m4Base, mips[ProjectedMipmaps.LEVELS - 1].tint()[0]);
+        boolean checkBase = (bakeFlags & TINT_ONLY) == 0;
+        boolean checkTint = (bakeFlags & UNTINTED) == 0;
+        if (!levelUniform(mips[3], m4Base, m4Tint, checkBase, checkTint)) return 3;
+        if (!levelUniform(mips[2], m4Base, m4Tint, checkBase, checkTint)) return 2;
+        if (levelUniform(mips[1], m4Base, m4Tint, checkBase, checkTint)
+                && levelUniform(mips[0], m4Base, m4Tint, checkBase, checkTint)) return 0;
+        return 1;
     }
-    private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId, int precomputedBakeFlags) {
+
+    private static boolean levelUniform(ProjectedMipmaps.Level level, int m4Base, int m4Tint,
+                                        boolean checkBase, boolean checkTint) {
+        int[] base = level.base();
+        int[] tint = level.tint();
+        for (int i = 0; i < base.length; i++) {
+            if (checkBase && base[i] != m4Base) return false;
+            if (checkTint && packBakeTintTexel(base[i], tint[i]) != m4Tint) return false;
+        }
+        return true;
+    }
+
+    static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId) {
+        put(out, material, bakeId, extraStart, stateId, -1, 0, 0, 3);
+    }
+    private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId,
+                            int precomputedBakeFlags, int precomputedMip4Base, int precomputedMip4Tint, int precomputedMip4Code) {
         if (material == null) {
             for (int i = 0; i < BYTES_PER_FACE / 4; i++) out.putInt(0);
             return;
@@ -228,11 +329,16 @@ final class MaterialTable implements AutoCloseable {
         int flags = (material.base().tinted() ? 1 : 0) | (material.overlay() != null ? 2 : 0)
                 | (material.overlay() != null && material.overlay().tinted() ? 4 : 0)
                 | (material.missing() ? 8 : 0) | (material.explicitTint() ? 128 : 0)
+                | (material.extraLayers().isEmpty() ? 0 : HAS_EXTRA_LAYERS)
                 | (material.layer() << 8);
         int packed=bakeId;
         float depth=0;
         int sf=stateFlags(stateId);
         int[] fast=bakeId==0?fastRectangle(material):null;
+        boolean inlineMip4=false;
+        boolean fastRectTexel6=false;
+        int inlineMetaW=0;
+        int inlineTexel6Z=0;
         if(bakeId!=0) {
             var projection=material.projection();int bounds=projection.bounds();
             flags|=projection.geometryOnly()?32:16;
@@ -247,15 +353,41 @@ final class MaterialTable implements AutoCloseable {
                 flags|=HAS_INWARD_DEPTH;
                 if((sf&3)!=0)flags|=INWARD_UNIT_SCALE;
             }
-            flags|=precomputedBakeFlags>=0
-                    ?precomputedBakeFlags
-                    :computeBakeFlags(projection,ProjectedMipmaps.create(projection.base(),projection.tint()));
+            int bakeFlags=precomputedBakeFlags;
+            int mip4Base=precomputedMip4Base;
+            int mip4Tint=precomputedMip4Tint;
+            int mip4Code=precomputedMip4Code;
+            if(bakeFlags<0) {
+                var mips=ProjectedMipmaps.create(projection.base(),projection.tint());
+                bakeFlags=computeBakeFlags(projection,mips);
+                int m4B=mips[ProjectedMipmaps.LEVELS-1].base()[0];
+                int m4T=packBakeTintTexel(m4B,mips[ProjectedMipmaps.LEVELS-1].tint()[0]);
+                mip4Base=argbToAbgr(m4B);
+                mip4Tint=argbToAbgr(m4T);
+                mip4Code=uniformMipCode(mips,bakeFlags);
+            }
+            flags|=bakeFlags;
+            if(!projection.geometryOnly()&&!projection.empty()&&depth==0f) {
+                inlineMip4=true;
+                flags|=HAS_MIP4_INLINE;
+                packed|=(mip4Code&3)<<30;
+                inlineMetaW=(flags&TINT_ONLY)!=0?mip4Tint:mip4Base;
+                inlineTexel6Z=(flags&(TINT_ONLY|UNTINTED))==0?mip4Tint:0;
+            } else if(projection.geometryOnly()&&!projection.empty()&&(flags&FULL_SILHOUETTE)!=0&&isAxisAlignedPlain(material)) {
+                fastRectTexel6=true;
+                flags|=FAST_RECT_TEXEL6;
+            }
         }
         if(fast!=null)out.putInt(flags|FAST|fast[0]<<11|fast[1]<<16).putFloat(material.shade()).putInt(fast[2]).putInt(fast[3]);
-        else out.putInt(flags).putFloat(material.shade()).putInt(packed).putFloat(depth);
+        else out.putInt(flags).putFloat(material.shade()).putInt(packed).putInt(inlineMip4?inlineMetaW:Float.floatToRawIntBits(depth));
         out.putInt(material.explicitTint() ? material.baseTint() : 0)
                 .putInt(material.explicitTint() ? material.overlayTint() : 0).putInt(stateId).putInt(sf);
-        out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(0).putInt(0);
+        if(fastRectTexel6) {
+            var base=material.base();
+            out.putFloat(base.u00()).putFloat(base.v00()).putFloat(base.u11()).putFloat(base.v11());
+        } else {
+            out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(inlineTexel6Z).putInt(0);
+        }
     }
 
     /**
@@ -292,6 +424,32 @@ final class MaterialTable implements AutoCloseable {
     static final int HAS_INWARD_DEPTH = 1 << 25;
     /** Descriptor flag 1<<26 on an inward-shifted model: fluid unit scale (stateFlags & 3) != 0. */
     static final int INWARD_UNIT_SCALE = 1 << 26;
+    /** Descriptor flag 1<<27: material has one or more entries in ExtraLayers. */
+    static final int HAS_EXTRA_LAYERS = 1 << 27;
+    /** Descriptor flag 1<<28 on a projected model: full 16x16 bounds with every level-0 texel alpha >= 3 (>0.01). */
+    static final int FULL_SILHOUETTE = 1 << 28;
+    /** Descriptor flag 1<<29 on a baked full-depth model: mip-4 RGBA8 texel is packed inline in texel 4.w (and 6.z if mixed). */
+    static final int HAS_MIP4_INLINE = 1 << 29;
+    /** Descriptor flag 1<<30 on a geometry-only FULL_SILHOUETTE axis-aligned material: base rect packed in texel 6. */
+    static final int FAST_RECT_TEXEL6 = 1 << 30;
+
+    static int argbToAbgr(int argb) {
+        return (argb & 0xff00ff00) | ((argb & 0xff) << 16) | ((argb >>> 16) & 0xff);
+    }
+
+    static boolean isAxisAlignedPlain(MaterialResolver.FaceMaterial material) {
+        var base = material.base();
+        return base != null && material.overlay() == null && material.extraLayers().isEmpty() && !material.explicitTint()
+                && base.v10() == base.v00() && base.u01() == base.u00() && base.u11() == base.u10() && base.v01() == base.v11();
+    }
+
+    private static boolean fullSilhouetteAlpha(ProjectedModel.Face projection) {
+        if (projection == null || projection.bounds() != FULL_BOUNDS_VALUE) return false;
+        for (int pixel : projection.base()) {
+            if ((pixel >>> 24) < 3) return false;
+        }
+        return true;
+    }
     static boolean opaqueAlpha(ProjectedModel.Face face){
         for(int value:face.base())if((value>>>24)!=255)return false;
         return true;
@@ -469,7 +627,7 @@ final class MaterialTable implements AutoCloseable {
         if (extraBuffer != null) extraBuffer.close();
         if(atlasView!=null)atlasView.close();
         if(atlas!=null)atlas.close();
-        atlasView=null;atlas=null;uploadedBakes=0;baked.clear();bakedMips.clear();bakedFlags.clear();bakedIds.clear();faceBakes.clear();
+        atlasView=null;atlas=null;uploadedBakes=0;baked.clear();bakedMips.clear();bakedFlags.clear();bakedMip4Base.clear();bakedMip4Tint.clear();bakedMip4Code.clear();bakedIds.clear();faceBakes.clear();
         buffer = null;
         extraBuffer = null;
         uploaded = 0;
@@ -479,6 +637,7 @@ final class MaterialTable implements AutoCloseable {
         extraStarts.clear();
         extraLayers.clear();
         descriptors.clear();
+        byFace.clear();
         keys.clear();
         EMPTY_FACES.clear();
         overflowFaces = missingFaces = 0;

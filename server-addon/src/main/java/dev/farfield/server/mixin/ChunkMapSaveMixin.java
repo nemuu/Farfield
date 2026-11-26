@@ -21,6 +21,18 @@ abstract class ChunkMapSaveMixin implements TrackedChunkSave {
     @Shadow private boolean save(ChunkAccess chunk) { throw new AssertionError(); }
     @Unique private static final ThreadLocal<Boolean> farfield$tracking = new ThreadLocal<>();
     @Unique private static final ThreadLocal<TrackedChunkSave.Snapshot> farfield$write = new ThreadLocal<>();
+    @Unique private final java.util.Set<Long> farfield$directSnapshots = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    @Override
+    public void farfield$markDirectSnapshot(long chunkPos) {
+        if (farfield$directSnapshots.size() > 65536) farfield$directSnapshots.clear();
+        farfield$directSnapshots.add(chunkPos);
+    }
+
+    @Override
+    public void farfield$clearDirectSnapshot(long chunkPos) {
+        farfield$directSnapshots.remove(chunkPos);
+    }
 
     @Override
     public TrackedChunkSave.Snapshot farfield$saveSnapshot(LevelChunk chunk) {
@@ -47,6 +59,12 @@ abstract class ChunkMapSaveMixin implements TrackedChunkSave {
             "Lnet/minecraft/server/level/ChunkMap;write(Lnet/minecraft/world/level/ChunkPos;Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;"))
     private CompletableFuture<Void> farfield$observeWrite(ChunkMap storage, ChunkPos pos, Supplier<CompoundTag> supplier) {
         if (!Boolean.TRUE.equals(farfield$tracking.get())) {
+            if (farfield$directSnapshots.remove(ChunkPos.pack(pos.x(), pos.z()))) {
+                dev.farfield.server.FarFieldServer.trackedSave(level,pos.x(),pos.z());
+                var write=storage.write(pos,supplier);
+                write.thenRun(()->level.getServer().execute(()->dev.farfield.server.FarFieldServer.saved(level,pos.x(),pos.z())));
+                return write;
+            }
             // Also catches biome edits and mod changes which only mark the chunk unsaved.
             dev.farfield.server.FarFieldServer.changed(level,pos.x(),pos.z(),dev.farfield.server.FarFieldServer.SAVE);
             var write=storage.write(pos,supplier);

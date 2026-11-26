@@ -58,6 +58,19 @@ public final class NativeColumn {
     public Section sectionAt(int sectionY){
         int slot=sectionY-(minY>>4)+1;return slot<0||slot>=vertical.length?null:vertical[slot];
     }
+    /** True when the section contains no non-air block states. */
+    public boolean isAirSection(int sectionY){
+        var s=sectionAt(sectionY);if(s==null||s.states.length==0)return true;
+        for(String state:s.states)if(!CoarseColumn.air(state))return false;
+        return true;
+    }
+    /** True when the section is pure air with no stored block/sky light array and open sky above. */
+    public boolean isOpenSkyAirSection(int sectionY){
+        if(!isAirSection(sectionY))return false;
+        var s=sectionAt(sectionY);
+        if(s!=null&&(s.light!=null||s.sun!=null))return false;
+        return skySourceSectionY(sectionY)==Integer.MIN_VALUE;
+    }
     /** Section Y of the nearest section above with sky light data, or {@link Integer#MIN_VALUE} for open sky (15). */
     public int skySourceSectionY(int sectionY){
         int slot=sectionY-(minY>>4)+1;if(slot<0||slot>=skyAbove.length)return Integer.MIN_VALUE;
@@ -112,6 +125,11 @@ public final class NativeColumn {
             if(blockValues.length!=4096||biomeValues.length!=64)throw new IllegalArgumentException("Invalid dense section");
             String[] states=new TreeSet<>(List.of(blockValues)).toArray(String[]::new),biomes=new TreeSet<>(List.of(biomeValues)).toArray(String[]::new);
             return new Section(states,pack(blockValues,states,4),biomes,pack(biomeValues,biomes,1),light,sun);
+        }
+        static Section airDense(String[] biomeValues,byte[] light,byte[] sun){
+            if(biomeValues.length!=64)throw new IllegalArgumentException("Invalid dense section");
+            String[] biomes=new TreeSet<>(List.of(biomeValues)).toArray(String[]::new);
+            return new Section(new String[]{"minecraft:air"},new long[0],biomes,pack(biomeValues,biomes,1),light,sun);
         }
         private static long[] pack(String[] values,String[] palette,int minimum){
             int bits=bits(palette.length,minimum);if(bits==0)return new long[0];int per=64/bits;long[] words=new long[(values.length+per-1)/per];

@@ -16,6 +16,7 @@ public final class VulkanPassHooks {
     private VulkanPassHooks() {}
 
     public static void created(RenderPass pass, RenderPassDescriptor descriptor) { DESCRIPTORS.put(pass, descriptor); }
+    public static RenderPassDescriptor descriptor(RenderPass pass) { return DESCRIPTORS.get(pass); }
     public static GpuTextureView depth(RenderPass pass) {
         RenderPassDescriptor descriptor=DESCRIPTORS.get(pass);
         return descriptor==null||descriptor.depthAttachment()==null?null:descriptor.depthAttachment().textureView();
