@@ -30,6 +30,7 @@ import dev.farfield.lod.QuadMesh;
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
@@ -105,7 +106,6 @@ public final class LodRenderer implements AutoCloseable {
         var sampler=((dev.farfield.mixin.LevelRendererSamplerAccessor)Minecraft.getInstance().levelRenderer).farfield$terrainSampler();
         return sampler==null || sampler.isClosed() ? RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR,true) : sampler;
     }
-    private static final int MAX_MASK_TEXELS = 1_048_576;
     private static final long UPLOAD_BYTES_PER_FRAME = 8L * 1024 * 1024;
     private static final long UPLOAD_NANOS_PER_FRAME = 2_000_000L;
     private static final long HOT_UPLOAD_BYTES_PER_FRAME = 32L * 1024 * 1024;
@@ -631,12 +631,11 @@ public final class LodRenderer implements AutoCloseable {
         if (index >= liveInstanceCount) liveInstanceCount = index + 1;
     }
     private final SceneColumnIndex readinessIndex = new SceneColumnIndex();
-    private final TreeMap<Integer,Integer> freeMaskRanges = new TreeMap<>();
-    private final IntOpenHashSet[] freeMaskByBucket = new IntOpenHashSet[20];
-    private int freeMaskBucketMask;
-    private final Int2IntOpenHashMap nodeMaskCapacity = new Int2IntOpenHashMap();
-    { nodeMaskCapacity.defaultReturnValue(0); }
-    private int maskSpan = READINESS_HEADER_TEXELS;
+    private final ReadinessMaskAllocator maskAllocator = new ReadinessMaskAllocator();
+    private boolean maskLimitResolved;
+    private final IntArrayList dirtyRemovalsScratch = new IntArrayList(256);
+    private final IntArrayList dirtyNearScratch = new IntArrayList(256);
+    private final IntArrayList dirtyFarScratch = new IntArrayList(512);
     private final IntLinkedOpenHashSet nearMaskNodes = new IntLinkedOpenHashSet(1024);
     private final IntLinkedOpenHashSet nextNearMaskNodes = new IntLinkedOpenHashSet(1024);
     private long gpuLayoutBuilds, gpuLayoutPatches, gpuPatchedNodes, gpuTemplateBuilds, gpuTemplatePatches;
@@ -1626,6 +1625,17 @@ public final class LodRenderer implements AutoCloseable {
         result.put("shaderPackShadowSkips", shaderPackShadowSkips);
         result.put("sodiumSectionEvents", dev.farfield.client.SodiumBridge.sectionEvents());
         result.put("sodiumReadinessEvents", dev.farfield.client.SodiumBridge.readinessEvents());
+        result.put("sodiumBuiltColumns", dev.farfield.client.SodiumBridge.builtColumnCount());
+        result.put("sodiumReadinessVerifyReads", dev.farfield.client.SodiumBridge.readinessVerifyReads());
+        result.put("sodiumReadinessVerifyMismatches", dev.farfield.client.SodiumBridge.readinessVerifyMismatches());
+        result.put("maskSpan", maskAllocator.maskSpan());
+        result.put("allocatedMaskTexels", maskAllocator.allocatedTexels());
+        result.put("maxMaskTexels", maskAllocator.maxTexels());
+        result.put("maskAllocFailures", maskAllocator.farAllocFailures());
+        result.put("nearMaskAllocFailures", maskAllocator.nearAllocFailures());
+        result.put("nearMaskReclaims", maskAllocator.nearReclaims());
+        result.put("nearMaskNodeCount", nearMaskNodes.size());
+        result.put("maskedUnderlayCount", maskedUnderlayKeys.size());
         result.put("tileReadinessMisses", tileReadinessMisses);
         result.put("readinessColumnPatches", readinessColumnPatches);
         result.put("readinessColumnSkips", readinessColumnSkips);
@@ -2590,83 +2600,42 @@ public final class LodRenderer implements AutoCloseable {
         } else {
             descendantMasks.clear();
         }
-        long textured = old == null ? 0 : old.texturedQuads(), detail = old == null ? 0 : old.detailQuads();
-        long cutout = old == null ? 0 : old.cutoutQuads(), translucent = old == null ? 0 : old.translucentQuads();
-        int visible = old == null ? 0 : old.visibleCount(), coarse = old == null ? 0 : old.coarseCount();
-        int cornerTiles = old == null ? 0 : old.cornerAttributeTiles();
+        resolveMaxMaskTexels();
+        long[] metrics = {
+                old == null ? 0 : old.texturedQuads(),
+                old == null ? 0 : old.detailQuads(),
+                old == null ? 0 : old.cutoutQuads(),
+                old == null ? 0 : old.translucentQuads(),
+                old == null ? 0 : old.visibleCount(),
+                old == null ? 0 : old.coarseCount(),
+                old == null ? 0 : old.cornerAttributeTiles()
+        };
         if (!dirtyFrameNodes.isEmpty()) {
-            SceneList.Editor<FrameNode> frameNodesEditor = stableFrameNodes.edit();
-            SceneSet.Editor<LodNodeKey> maskedEd = null;
+            dirtyRemovalsScratch.clear();
+            dirtyNearScratch.clear();
+            dirtyFarScratch.clear();
             for (var it = dirtyFrameNodes.iterator(); it.hasNext(); ) {
                 int index = it.nextInt();
-                FrameNode previous = getLiveFrameNode(index);
                 ResidentMesh now = getLiveResident(index);
-                if (previous != null) {
-                    var mesh = previous.resident(); textured-=mesh.texturedQuads(); detail-=mesh.detailQuads();
-                    cutout-=mesh.cutoutQuads(); translucent-=mesh.translucentQuads(); visible--;
-                    if (mesh.hasCornerAttributes()) cornerTiles--;
-                    if (mesh.tile().key().level()>0) coarse--;
-                }
                 if (now == null) {
-                    releaseNodeMask(index,previous); nearMaskNodes.remove(index);
-                    if (previous != null) {
-                        LodNodeKey prevKey = previous.resident().tile().key();
-                        long prevPk = prevKey.packed();
-                        if (isMaskedUnderlay(prevKey, prevPk)) {
-                            if (maskedEd == null) maskedEd = maskedUnderlayKeys.edit();
-                            maskedEd.remove(prevKey);
-                            if (prevPk != LodNodeKey.UNPACKED) maskedUnderlayPacked.remove(prevPk);
-                        }
-                    }
-                    frameNodesEditor.set(index,null); setLiveFrameNode(index,null); continue;
-                }
-                RenderTile tile = now.tile();
-                LodNodeKey key = tile.key();
-                long pk = key.packed();
-                boolean isUnderlay = isGpuUnderlay(key, pk);
-                boolean near = key.distanceSquaredTo(centerX,centerZ) <= radius*radius;
-                int[] masks = DescendantMasks.EMPTY_MASKS; int base = 0;
-                if (near) {
-                    nearMaskNodes.add(index);
-                    RawReadiness raw = rawTileReadinessMasks.get(tile);
-                    if (raw == null) { raw=readinessForTile(rawPages,tile); rawTileReadinessMasks.put(tile,raw); tileReadinessMisses++; }
-                    else tileReadinessHits++;
-                    masks = raw.masks;
-                } else nearMaskNodes.remove(index);
-                boolean hasDescendantBits;
-                if (!isUnderlay && masks.length == 0) {
-                    masks = DescendantMasks.EMPTY_MASKS;
-                    hasDescendantBits = false;
+                    dirtyRemovalsScratch.add(index);
+                } else if (now.tile().key().distanceSquaredTo(centerX, centerZ) <= radius * radius) {
+                    dirtyNearScratch.add(index);
                 } else {
-                    masks = descendantMasks.compose(key, masks, isUnderlay, previous == null ? null : previous.sectionMasks());
-                    hasDescendantBits = descendantMasks.lastComposeHadDescendants();
+                    dirtyFarScratch.add(index);
                 }
-                int area = masks.length/4;
-                if (area != 0 && previous != null && previous.maskBase()!=0 && nodeMaskCapacity.get(index)==area)
-                    base = previous.maskBase();
-                else {
-                    releaseNodeMask(index,previous);
-                    if (area != 0) { base=allocateMask(area); if (base!=0) nodeMaskCapacity.put(index,area); }
-                }
-                if (base == 0) masks=DescendantMasks.EMPTY_MASKS;
-                boolean wantMasked = base != 0 && isUnderlay;
-                boolean wasMasked = isMaskedUnderlay(key, pk);
-                if (wantMasked != wasMasked) {
-                    if (maskedEd == null) maskedEd = maskedUnderlayKeys.edit();
-                    if (wantMasked) {
-                        maskedEd.add(key);
-                        if (pk != LodNodeKey.UNPACKED) maskedUnderlayPacked.add(pk);
-                    } else {
-                        maskedEd.remove(key);
-                        if (pk != LodNodeKey.UNPACKED) maskedUnderlayPacked.remove(pk);
-                    }
-                }
-                FrameNode nextNode = new FrameNode(now,tile.chunkX()*16,tile.minY(),tile.chunkZ()*16,masks,base,false,hasDescendantBits);
-                frameNodesEditor.set(index,nextNode);
-                setLiveFrameNode(index,nextNode);
-                textured+=now.texturedQuads(); detail+=now.detailQuads(); cutout+=now.cutoutQuads(); translucent+=now.translucentQuads();
-                if (now.hasCornerAttributes()) cornerTiles++;
-                visible++; if(key.level()>0)coarse++;
+            }
+            SceneList.Editor<FrameNode> frameNodesEditor = stableFrameNodes.edit();
+            @SuppressWarnings("unchecked")
+            SceneSet.Editor<LodNodeKey>[] maskedEdRef = new SceneSet.Editor[1];
+            for (int i = 0, n = dirtyRemovalsScratch.size(); i < n; i++) {
+                processDirtyFrameNode(dirtyRemovalsScratch.getInt(i), rawPages, centerX, centerZ, radius, frameNodesEditor, maskedEdRef, metrics);
+            }
+            for (int i = 0, n = dirtyNearScratch.size(); i < n; i++) {
+                processDirtyFrameNode(dirtyNearScratch.getInt(i), rawPages, centerX, centerZ, radius, frameNodesEditor, maskedEdRef, metrics);
+            }
+            for (int i = 0, n = dirtyFarScratch.size(); i < n; i++) {
+                processDirtyFrameNode(dirtyFarScratch.getInt(i), rawPages, centerX, centerZ, radius, frameNodesEditor, maskedEdRef, metrics);
             }
             stableFrameNodes = frameNodesEditor.finish();
             int fnSize = stableFrameNodes.size();
@@ -2676,90 +2645,165 @@ public final class LodRenderer implements AutoCloseable {
                 liveFrameNodes = Arrays.copyOf(liveFrameNodes, Math.max(256, Integer.highestOneBit(Math.max(1, fnSize - 1)) << 1));
             }
             liveFrameNodeCount = fnSize;
-            if (maskedEd != null) maskedUnderlayKeys = maskedEd.finish();
+            if (maskedEdRef[0] != null) maskedUnderlayKeys = maskedEdRef[0].finish();
             clearIntSet(dirtyFrameNodes, 256);
         }
         allReadinessDirty=false;
         if(old==null)gpuTemplateBuilds++;else gpuTemplatePatches++;
         return new GpuFrameTemplate(level,gpuOrder,residentRevision,geometryRevision,rawPages,readinessEpoch,
-                renderDistance,cameraChunkX,cameraChunkZ,stableFrameNodes,gpuReadyKeys,visible,coarse,maskSpan,
-                Math.max(0,residentKeys.size()-gpuReadyKeys.size()),textured,detail,cutout,translucent,cornerTiles);
+                renderDistance,cameraChunkX,cameraChunkZ,stableFrameNodes,gpuReadyKeys,
+                (int) metrics[4], (int) metrics[5], maskAllocator.maskSpan(),
+                Math.max(0,residentKeys.size()-gpuReadyKeys.size()),
+                metrics[0], metrics[1], metrics[2], metrics[3], (int) metrics[6]);
     }
 
-    private static int maskBucket(int len) {
-        return Math.min(19, 31 - Integer.numberOfLeadingZeros(Math.max(1, len)));
+    private int resolveMaxMaskTexels() {
+        if (!maskLimitResolved) {
+            maskLimitResolved = true;
+            maskAllocator.setMaxTexels(VulkanGeometryLimits.maxMaskTexels());
+        }
+        return maskAllocator.maxTexels();
     }
-    private void addFreeMaskRange(int start, int len) {
-        freeMaskRanges.put(start, len);
-        int b = maskBucket(len);
-        IntOpenHashSet set = freeMaskByBucket[b];
-        if (set == null) { set = new IntOpenHashSet(8); freeMaskByBucket[b] = set; }
-        set.add(start);
-        freeMaskBucketMask |= (1 << b);
-    }
-    private void removeFreeMaskRange(int start, int len) {
-        freeMaskRanges.remove(start);
-        int b = maskBucket(len);
-        IntOpenHashSet set = freeMaskByBucket[b];
-        if (set != null && set.remove(start) && set.isEmpty()) {
-            freeMaskBucketMask &= ~(1 << b);
+
+    private void clearMaskedUnderlay(LodNodeKey key, SceneSet.Editor<LodNodeKey>[] maskedEdRef) {
+        long pk = key.packed();
+        if (isMaskedUnderlay(key, pk)) {
+            if (maskedEdRef[0] == null) maskedEdRef[0] = maskedUnderlayKeys.edit();
+            maskedEdRef[0].remove(key);
+            if (pk != LodNodeKey.UNPACKED) maskedUnderlayPacked.remove(pk);
         }
     }
-    private void clearFreeMaskRanges() {
-        freeMaskRanges.clear();
-        for (int i = 0; i < freeMaskByBucket.length; i++) {
-            if (freeMaskByBucket[i] != null) freeMaskByBucket[i].clear();
+
+    private void processDirtyFrameNode(int index, FrameReadinessCache rawPages, double centerX, double centerZ,
+            double radius, SceneList.Editor<FrameNode> frameNodesEditor, SceneSet.Editor<LodNodeKey>[] maskedEdRef,
+            long[] metrics) {
+        FrameNode previous = getLiveFrameNode(index);
+        ResidentMesh now = getLiveResident(index);
+        if (previous != null) {
+            var mesh = previous.resident();
+            metrics[0] -= mesh.texturedQuads();
+            metrics[1] -= mesh.detailQuads();
+            metrics[2] -= mesh.cutoutQuads();
+            metrics[3] -= mesh.translucentQuads();
+            metrics[4]--;
+            if (mesh.hasCornerAttributes()) metrics[6]--;
+            if (mesh.tile().key().level() > 0) metrics[5]--;
         }
-        freeMaskBucketMask = 0;
-    }
-    private int allocateMask(int size) {
-        int b = maskBucket(size);
-        if ((freeMaskBucketMask & (1 << b)) != 0) {
-            IntOpenHashSet set = freeMaskByBucket[b];
-            if ((size & (size - 1)) == 0) {
-                int start = set.iterator().nextInt();
-                int available = freeMaskRanges.get(start);
-                removeFreeMaskRange(start, available);
-                if (available > size) addFreeMaskRange(start + size, available - size);
-                return start;
+        if (now == null) {
+            releaseNodeMask(index, previous);
+            nearMaskNodes.remove(index);
+            if (previous != null) clearMaskedUnderlay(previous.resident().tile().key(), maskedEdRef);
+            frameNodesEditor.set(index, null);
+            setLiveFrameNode(index, null);
+            return;
+        }
+        RenderTile tile = now.tile();
+        LodNodeKey key = tile.key();
+        long pk = key.packed();
+        boolean isUnderlay = isGpuUnderlay(key, pk);
+        boolean near = key.distanceSquaredTo(centerX, centerZ) <= radius * radius;
+        int[] masks = DescendantMasks.EMPTY_MASKS;
+        int base = 0;
+        if (near) {
+            nearMaskNodes.add(index);
+            RawReadiness raw = rawTileReadinessMasks.get(tile);
+            if (raw == null) {
+                raw = readinessForTile(rawPages, tile);
+                rawTileReadinessMasks.put(tile, raw);
+                tileReadinessMisses++;
+            } else {
+                tileReadinessHits++;
             }
-            for (var it = set.iterator(); it.hasNext(); ) {
-                int start = it.nextInt();
-                int available = freeMaskRanges.get(start);
-                if (available >= size) {
-                    removeFreeMaskRange(start, available);
-                    if (available > size) addFreeMaskRange(start + size, available - size);
-                    return start;
+            masks = raw.masks;
+        } else {
+            nearMaskNodes.remove(index);
+        }
+        boolean hasDescendantBits;
+        if (!isUnderlay && masks.length == 0) {
+            masks = DescendantMasks.EMPTY_MASKS;
+            hasDescendantBits = false;
+        } else {
+            masks = descendantMasks.compose(key, masks, isUnderlay, previous == null ? null : previous.sectionMasks());
+            hasDescendantBits = descendantMasks.lastComposeHadDescendants();
+        }
+        int area = masks.length / 4;
+        if (area != 0 && previous != null && previous.maskBase() != 0 && maskAllocator.capacityOf(index) == area) {
+            base = previous.maskBase();
+            maskAllocator.markNearState(index, near);
+        } else {
+            releaseNodeMask(index, previous);
+            if (area != 0) {
+                base = allocateMask(index, area, near);
+                if (base == 0 && near) {
+                    reclaimFarUnderlayMasksForNear(area, centerX, centerZ, frameNodesEditor, maskedEdRef);
+                    base = allocateMask(index, area, near);
+                    if (base == 0) maskAllocator.recordNearAllocFailure();
                 }
             }
         }
-        int higherMask = b < 19 ? (freeMaskBucketMask & (~0 << (b + 1))) : 0;
-        if (higherMask != 0) {
-            int hb = Integer.numberOfTrailingZeros(higherMask);
-            int start = freeMaskByBucket[hb].iterator().nextInt();
-            int available = freeMaskRanges.get(start);
-            removeFreeMaskRange(start, available);
-            if (available > size) addFreeMaskRange(start + size, available - size);
-            return start;
+        if (base == 0) masks = DescendantMasks.EMPTY_MASKS;
+        boolean wantMasked = base != 0 && isUnderlay;
+        boolean wasMasked = isMaskedUnderlay(key, pk);
+        if (wantMasked != wasMasked) {
+            if (maskedEdRef[0] == null) maskedEdRef[0] = maskedUnderlayKeys.edit();
+            if (wantMasked) {
+                maskedEdRef[0].add(key);
+                if (pk != LodNodeKey.UNPACKED) maskedUnderlayPacked.add(pk);
+            } else {
+                maskedEdRef[0].remove(key);
+                if (pk != LodNodeKey.UNPACKED) maskedUnderlayPacked.remove(pk);
+            }
         }
-        if(maskSpan+size>MAX_MASK_TEXELS)return 0;
-        int start=maskSpan;maskSpan+=size;return start;
+        FrameNode nextNode = new FrameNode(now, tile.chunkX() * 16, tile.minY(), tile.chunkZ() * 16, masks, base, false, hasDescendantBits);
+        frameNodesEditor.set(index, nextNode);
+        setLiveFrameNode(index, nextNode);
+        metrics[0] += now.texturedQuads();
+        metrics[1] += now.detailQuads();
+        metrics[2] += now.cutoutQuads();
+        metrics[3] += now.translucentQuads();
+        if (now.hasCornerAttributes()) metrics[6]++;
+        metrics[4]++;
+        if (key.level() > 0) metrics[5]++;
     }
-    private void releaseNodeMask(int index,FrameNode previous) {
-        int size=nodeMaskCapacity.remove(index);
-        if(size<=0||previous==null||previous.maskBase()==0)return;
-        int start=previous.maskBase();
-        var lower=freeMaskRanges.lowerEntry(start);
-        if(lower!=null&&lower.getKey()+lower.getValue()==start){
-            int lStart=lower.getKey(),lLen=lower.getValue();
-            removeFreeMaskRange(lStart,lLen);start=lStart;size+=lLen;
+
+    private void reclaimFarUnderlayMasksForNear(int neededSize, double centerX, double centerZ,
+            SceneList.Editor<FrameNode> frameNodesEditor, SceneSet.Editor<LodNodeKey>[] maskedEdRef) {
+        IntOpenHashSet farNodes = maskAllocator.farMaskedNodes();
+        if (farNodes.isEmpty()) return;
+        int n = farNodes.size();
+        long[] entries = new long[n];
+        int count = 0;
+        for (var it = farNodes.iterator(); it.hasNext(); ) {
+            int idx = it.nextInt();
+            if (idx < 0 || idx >= (1 << 24)) continue;
+            FrameNode node = getLiveFrameNode(idx);
+            if (node == null || node.maskBase() == 0) continue;
+            int cap = maskAllocator.capacityOf(idx);
+            if (cap <= 0) continue;
+            long distShifted = Math.min(0xFFFFFL, ((long) Math.max(0.0, node.resident().tile().key().distanceSquaredTo(centerX, centerZ))) >>> 8);
+            entries[count++] = ((long) Math.min(cap, 0x7FFFF) << 44) | (distShifted << 24) | (idx & 0xFFFFFFL);
         }
-        var higher=freeMaskRanges.ceilingEntry(start);
-        if(higher!=null&&start+size==higher.getKey()){
-            int hStart=higher.getKey(),hLen=higher.getValue();
-            removeFreeMaskRange(hStart,hLen);size+=hLen;
+        if (count == 0) return;
+        Arrays.sort(entries, 0, count);
+        for (int i = count - 1; i >= 0 && !maskAllocator.canFitNear(neededSize); i--) {
+            int idx = (int) (entries[i] & 0xFFFFFFL);
+            FrameNode prev = getLiveFrameNode(idx);
+            if (prev == null || prev.maskBase() == 0) continue;
+            releaseNodeMask(idx, prev);
+            clearMaskedUnderlay(prev.resident().tile().key(), maskedEdRef);
+            FrameNode cleared = new FrameNode(prev.resident(), prev.x(), prev.y(), prev.z(), DescendantMasks.EMPTY_MASKS, 0, prev.cpuSelected(), false);
+            frameNodesEditor.set(idx, cleared);
+            setLiveFrameNode(idx, cleared);
+            maskAllocator.recordNearReclaim();
         }
-        if(start+size==maskSpan)maskSpan=start;else addFreeMaskRange(start,size);
+    }
+
+    private int allocateMask(int index, int size, boolean near) {
+        return maskAllocator.allocate(index, size, near);
+    }
+
+    private void releaseNodeMask(int index, FrameNode previous) {
+        maskAllocator.release(index, previous == null ? 0 : previous.maskBase());
     }
 
 
@@ -3176,11 +3220,12 @@ public final class LodRenderer implements AutoCloseable {
                     // alone is insufficient, and underground sections need not be built.
                     int[] sectionMasks = DescendantMasks.EMPTY_MASKS;
                     int maskBase = 0;
+                    int maxMaskTexels = resolveMaxMaskTexels();
                     int area = dev.farfield.lod.MeshGroups.maskSpan(key) * dev.farfield.lod.MeshGroups.maskSpan(key);
                     // Sodium uses a horizontal cylinder plus an independent Y bound;
                     // the bridge checks each section's actual vertical readiness.
                     if (key.distanceSquaredTo(camera.pos.x, camera.pos.z) <= readinessRadius * readinessRadius
-                            && maskTexels + area <= MAX_MASK_TEXELS) {
+                            && maskTexels + area <= maxMaskTexels) {
                         sectionMasks = tileReadinessMasks.get(tile);
                         if (sectionMasks == null) {
                             sectionMasks = readinessForTile(readinessCache,tile).masks;
@@ -3190,7 +3235,7 @@ public final class LodRenderer implements AutoCloseable {
                     }
                     sectionMasks = underlayMasks(tile, sectionMasks, null);
                     area=sectionMasks.length/4;
-                    if (sectionMasks.length > 0 && maskTexels + area <= MAX_MASK_TEXELS) {
+                    if (sectionMasks.length > 0 && maskTexels + area <= maxMaskTexels) {
                         maskBase = maskTexels;
                         maskTexels += area;
                     } else {sectionMasks = DescendantMasks.EMPTY_MASKS;if(gpuUnderlayKeys.contains(key))blockedUnderlays.add(key);}
@@ -6979,7 +7024,7 @@ public final class LodRenderer implements AutoCloseable {
         liveFrameNodes=new FrameNode[0];liveFrameNodeCount=0;liveInstances=new LayoutPart[0];liveInstanceCount=0;
         liveOrder=new LodNodeKey[0];liveOrderCount=0;liveResidentOrder=new ResidentMesh[0];liveResidentOrderCount=0;
         lastGpuViewValid=false;lastGpuViewZoom=1.0f;lastResidencyViewUpdateNanos=0L;
-        clearFreeMaskRanges();nodeMaskCapacity.clear();nearMaskNodes.clear();nearMaskNodes.trim(1024);nextNearMaskNodes.clear();nextNearMaskNodes.trim(1024);maskSpan=READINESS_HEADER_TEXELS;
+        maskAllocator.clear();nearMaskNodes.clear();nearMaskNodes.trim(1024);nextNearMaskNodes.clear();nextNearMaskNodes.trim(1024);
         readinessPatchLog.clear();readinessColumnPatches=readinessColumnSkips=texelPatchesApplied=underlayTexelPatches=0;
         allReadinessDirty=true;
         gpuOrder = List.of(); gpuResidentOrder = List.of(); gpuLayout = List.of();

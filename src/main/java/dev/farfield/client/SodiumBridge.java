@@ -3,11 +3,13 @@ package dev.farfield.client;
 import dev.farfield.FarField;
 import net.caffeinemc.mods.sodium.client.SodiumClientMod;
 import net.caffeinemc.mods.sodium.client.render.SodiumWorldRenderer;
+import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
 import net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform;
 import net.caffeinemc.mods.sodium.client.util.FogStorage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.concurrent.atomic.AtomicLong;
@@ -15,6 +17,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
 /** Integration with the pinned Sodium 0.9.2 renderer, independent of its GPU backend. */
 public final class SodiumBridge {
@@ -41,8 +44,13 @@ public final class SodiumBridge {
      */
     public static void sectionReadinessChanged(int chunkX,int sectionY,int chunkZ,boolean builtChanged,boolean built) {
         SECTION_EVENTS.incrementAndGet();
-        if(builtChanged)setBuilt(chunkX,sectionY,chunkZ,built);
-        if(!builtChanged&&!"false".equalsIgnoreCase(System.getProperty("farfield.readinessTransitionsOnly")))return;
+        boolean effectiveChange = builtChanged;
+        if (builtChanged) {
+            setBuilt(chunkX, sectionY, chunkZ, built);
+        } else if (built && ensureBuiltIfMissing(chunkX, sectionY, chunkZ)) {
+            effectiveChange = true;
+        }
+        if(!effectiveChange&&!"false".equalsIgnoreCase(System.getProperty("farfield.readinessTransitionsOnly")))return;
         READINESS_EVENTS.incrementAndGet();
         READINESS_REVISION.incrementAndGet();
         long packedCol=((long)chunkX<<32)|Integer.toUnsignedLong(chunkZ);
@@ -63,12 +71,38 @@ public final class SodiumBridge {
      * clears through clearRenderState), so this mirror answers readiness without Sodium's per-section map lookups.
      */
     private static final Long2ObjectOpenHashMap<long[]> BUILT=new Long2ObjectOpenHashMap<>(4096);
+    private static RenderSectionManager trackedManager;
+    private static boolean resyncRequired;
     private static final int[] EMPTY_RAW_MASKS = new int[4];
     private static final AtomicLong VERIFY_MISMATCHES=new AtomicLong(),VERIFY_READS=new AtomicLong();
     public static long readinessVerifyMismatches(){return VERIFY_MISMATCHES.get();}
     public static long readinessVerifyReads(){return VERIFY_READS.get();}
-    /** Clears all cached Sodium built-section bits on session/world reset. */
-    public static void clearBuilt(){synchronized(BUILT){BUILT.clear();}}
+
+    private static void markAllReadinessChanged() {
+        READINESS_REVISION.incrementAndGet();
+        synchronized (CHANGED_LOCK) {
+            CHANGED_OVERFLOW = true;
+            CHANGED_COLUMNS.clear();
+        }
+    }
+
+    /** Clears cached Sodium built-section bits and tracked manager state when Sodium tears down its renderer. */
+    public static void onSodiumRendererCleared() {
+        synchronized (BUILT) {
+            BUILT.clear();
+            trackedManager = null;
+            resyncRequired = false;
+        }
+        markAllReadinessChanged();
+    }
+
+    /** Clears all cached Sodium built-section bits and flags a resync if Sodium still owns built sections. */
+    public static void clearBuilt() {
+        synchronized (BUILT) {
+            BUILT.clear();
+            resyncRequired = true;
+        }
+    }
 
     public static void extractBuiltMasks(long[] words, int worldMinY, int worldMaxY, int minSectionY, int[] dst) {
         int first = Math.max(Math.max(minSectionY, worldMinY), -128);
@@ -107,6 +141,135 @@ public final class SodiumBridge {
             if(words==null){if(!built)return;words=new long[4];BUILT.put(key,words);}
             if(built)words[bit>>>6]|=1L<<(bit&63);
             else{words[bit>>>6]&=~(1L<<(bit&63));if((words[0]|words[1]|words[2]|words[3])==0)BUILT.remove(key);}
+        }
+    }
+
+    private static boolean ensureBuiltIfMissing(int chunkX, int sectionY, int chunkZ) {
+        int bit = sectionY + 128;
+        if (bit < 0 || bit >= 256) return false;
+        int w = bit >>> 6;
+        long mask = 1L << (bit & 63);
+        synchronized (BUILT) {
+            long key = column(chunkX, chunkZ);
+            long[] words = BUILT.get(key);
+            if (words == null) {
+                words = new long[4];
+                words[w] = mask;
+                BUILT.put(key, words);
+                return true;
+            }
+            if ((words[w] & mask) != 0L) return false;
+            words[w] |= mask;
+            return true;
+        }
+    }
+
+    @FunctionalInterface
+    interface SectionReadyQuery {
+        boolean isReady(int chunkX, int sectionY, int chunkZ);
+    }
+
+    /** Seeds missing built bits from a Sodium-like section readiness source without holding BUILT across callbacks. */
+    static int reconcileColumns(int centerChunkX, int centerChunkZ, int radiusChunks, int minSectionY, int maxSectionY,
+            BiPredicate<Integer, Integer> columnLoaded, SectionReadyQuery readyQuery) {
+        if (radiusChunks < 0) return 0;
+        int first = Math.max(minSectionY, -128);
+        int last = Math.min(maxSectionY, 127);
+        if (first > last) return 0;
+        int added = 0;
+        for (int cz = centerChunkZ - radiusChunks; cz <= centerChunkZ + radiusChunks; cz++) {
+            for (int cx = centerChunkX - radiusChunks; cx <= centerChunkX + radiusChunks; cx++) {
+                if (!columnLoaded.test(cx, cz)) continue;
+                long w0 = 0L, w1 = 0L, w2 = 0L, w3 = 0L;
+                for (int sy = first; sy <= last; sy++) {
+                    if (!readyQuery.isReady(cx, sy, cz)) continue;
+                    int bit = sy + 128;
+                    long m = 1L << (bit & 63);
+                    switch (bit >>> 6) {
+                        case 0 -> w0 |= m;
+                        case 1 -> w1 |= m;
+                        case 2 -> w2 |= m;
+                        default -> w3 |= m;
+                    }
+                }
+                if ((w0 | w1 | w2 | w3) == 0L) continue;
+                synchronized (BUILT) {
+                    long key = column(cx, cz);
+                    long[] words = BUILT.get(key);
+                    if (words == null) {
+                        BUILT.put(key, new long[]{w0, w1, w2, w3});
+                        added += Long.bitCount(w0) + Long.bitCount(w1) + Long.bitCount(w2) + Long.bitCount(w3);
+                    } else {
+                        long d0 = w0 & ~words[0];
+                        long d1 = w1 & ~words[1];
+                        long d2 = w2 & ~words[2];
+                        long d3 = w3 & ~words[3];
+                        if ((d0 | d1 | d2 | d3) != 0L) {
+                            words[0] |= d0;
+                            words[1] |= d1;
+                            words[2] |= d2;
+                            words[3] |= d3;
+                            added += Long.bitCount(d0) + Long.bitCount(d1) + Long.bitCount(d2) + Long.bitCount(d3);
+                        }
+                    }
+                }
+            }
+        }
+        if (added > 0) {
+            markAllReadinessChanged();
+        }
+        return added;
+    }
+
+    /** Reconciles any sections Sodium already built around the player/camera before FarField began tracking. */
+    public static int reconcileBuiltFromSodium(ClientLevel level, int centerChunkX, int centerChunkZ, int radiusChunks) {
+        if (level == null || !bitmapReadiness()) return 0;
+        var renderer = SodiumWorldRenderer.instanceNullable();
+        if (renderer == null) return 0;
+        RenderSectionManager manager = (renderer instanceof dev.farfield.mixin.SodiumWorldRendererAccessor accessor)
+                ? accessor.farfield$renderSectionManager() : null;
+        if (manager == null) return 0;
+        try {
+            int added = reconcileColumns(centerChunkX, centerChunkZ, radiusChunks,
+                    level.getMinSectionY(), level.getMaxSectionY(),
+                    (cx, cz) -> level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false) != null,
+                    renderer::isSectionReady);
+            synchronized (BUILT) {
+                trackedManager = manager;
+                resyncRequired = false;
+            }
+            if (added > 0) {
+                FarField.LOGGER.debug("Reconciled {} already-built Sodium sections around chunk ({}, {})",
+                        added, centerChunkX, centerChunkZ);
+            }
+            return added;
+        } catch (IllegalStateException | NullPointerException exception) {
+            if (!unavailableLogged) {
+                unavailableLogged = true;
+                FarField.LOGGER.debug("Sodium readiness temporarily unavailable during reconcile", exception);
+            }
+            return 0;
+        }
+    }
+
+    static boolean isBuiltForTest(int chunkX, int sectionY, int chunkZ) {
+        int bit = sectionY + 128;
+        if (bit < 0 || bit >= 256) return false;
+        synchronized (BUILT) {
+            long[] words = BUILT.get(column(chunkX, chunkZ));
+            return words != null && (words[bit >>> 6] & (1L << (bit & 63))) != 0L;
+        }
+    }
+
+    static int builtColumnCountForTest() {
+        synchronized (BUILT) {
+            return BUILT.size();
+        }
+    }
+
+    public static int builtColumnCount() {
+        synchronized (BUILT) {
+            return BUILT.size();
         }
     }
     /** farfield.readinessBitmap (default on, read per call); false queries Sodium per section as before. */
@@ -220,24 +383,52 @@ public final class SodiumBridge {
         }
         var transform = new CameraTransform(camera.pos.x, camera.pos.y, camera.pos.z);
         var renderer = SodiumWorldRenderer.instanceNullable();
-        return renderer == null ? ReadinessSnapshot.UNAVAILABLE
-                : new ReadinessSnapshot(level, renderer, transform, radius,
-                        level.getMinSectionY(), level.getMaxSectionY(), READINESS_REVISION.get());
+        if (renderer == null) {
+            return ReadinessSnapshot.UNAVAILABLE;
+        }
+        RenderSectionManager manager = (renderer instanceof dev.farfield.mixin.SodiumWorldRendererAccessor accessor)
+                ? accessor.farfield$renderSectionManager() : null;
+        boolean managerSwapped = false;
+        boolean needsSync = false;
+        synchronized (BUILT) {
+            if (trackedManager != null && manager != trackedManager) {
+                BUILT.clear();
+                trackedManager = manager;
+                resyncRequired = (manager != null);
+                managerSwapped = true;
+            } else if (trackedManager == null && manager != null) {
+                trackedManager = manager;
+            }
+            needsSync = resyncRequired && manager != null;
+        }
+        if (managerSwapped) {
+            markAllReadinessChanged();
+        }
+        if (needsSync) {
+            int syncRadius = Math.max(frame.optionsRenderState.renderDistance,
+                    client.options.getEffectiveRenderDistance()) + 4;
+            reconcileBuiltFromSodium(level,
+                    Math.floorDiv(transform.intX, 16), Math.floorDiv(transform.intZ, 16), syncRadius);
+        }
+        return new ReadinessSnapshot(level, renderer, manager, transform, radius,
+                level.getMinSectionY(), level.getMaxSectionY(), READINESS_REVISION.get());
     }
 
     public static final class ReadinessSnapshot {
-        private static final ReadinessSnapshot UNAVAILABLE = new ReadinessSnapshot(null, null, null, 0, 0, 0, -1);
+        private static final ReadinessSnapshot UNAVAILABLE = new ReadinessSnapshot(null, null, null, null, 0, 0, 0, -1);
         private final ClientLevel level;
         private final SodiumWorldRenderer renderer;
+        private final RenderSectionManager manager;
         private final CameraTransform transform;
         private final float radius;
         private final int worldMinY, worldMaxY;
         private final long revision;
 
-        private ReadinessSnapshot(ClientLevel level, SodiumWorldRenderer renderer, CameraTransform transform,
-                float radius, int worldMinY, int worldMaxY, long revision) {
+        private ReadinessSnapshot(ClientLevel level, SodiumWorldRenderer renderer, RenderSectionManager manager,
+                CameraTransform transform, float radius, int worldMinY, int worldMaxY, long revision) {
             this.level = level;
             this.renderer = renderer;
+            this.manager = manager;
             this.transform = transform;
             this.radius = radius;
             this.worldMinY = worldMinY;
@@ -259,6 +450,7 @@ public final class SodiumBridge {
         /** Mesh readiness only changes when Sodium installs/removes a section, not when the camera moves. */
         public boolean sameSourceAs(ReadinessSnapshot other) {
             return other != null && level == other.level && renderer == other.renderer
+                    && manager == other.manager
                     && worldMinY == other.worldMinY && worldMaxY == other.worldMaxY;
         }
 

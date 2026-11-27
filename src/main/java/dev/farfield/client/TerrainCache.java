@@ -1931,6 +1931,7 @@ final class TerrainCache {
                     }
                 }
             }
+            SodiumBridge.reconcileBuiltFromSodium(mc.level, cx, cz, radius);
         }
         if(mc.player!=null){refreshWindow(mc);windowCatchUp(false);}
         PreloadedHot preloaded=preloadedHot;
@@ -2785,7 +2786,7 @@ final class TerrainCache {
         resetRenderPublication();
         lastResidentCutIndex = null; lastResidentCutView = null; lastResidentCutRevision = -1;
         residentCut = new ResidentCut(Set.of());
-        renderer.clear();renderer.setSessionActive(next!=null);SodiumBridge.clearBuilt();resetRenderPublication();
+        renderer.clear();renderer.setSessionActive(next!=null);resetRenderPublication();
         if(Minecraft.getInstance().isSameThread()){
             Runnable staleCompletion;
             while((staleCompletion=priorityCompletions.poll())!=null)staleCompletion.run();

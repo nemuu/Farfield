@@ -26,6 +26,7 @@
     "SkyDataLayerStorageMapAccessor",
     "SodiumRenderSectionMixin",
     "SodiumWorldRendererAccessor",
+    "SodiumWorldRendererMixin",
     "SodiumChunkBuilderMixin",
     "SodiumChunkJobQueueMixin",
     "LevelRendererSamplerAccessor",
