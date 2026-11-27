@@ -397,6 +397,8 @@
   "farfield.pipeline.packVisibilityBuffer.tooltip": "Rasterize distant solid geometry into a compact 128-bit visibility buffer and evaluate atlas sampling, shadows, and fog once per visible screen pixel in a fullscreen resolve pass, eliminating micro-triangle 2×2 helper-lane waste and overdraw; applies live.",
   "farfield.pipeline.packComputeRaster": "Hybrid Compute Rasterizer",
   "farfield.pipeline.packComputeRaster.tooltip": "When Visibility Buffer is active, divert distant sub-2×2 micro-quads to a 64-bit atomic compute software rasterizer while keeping near/medium quads on the hardware rasterizer; applies live.",
+  "farfield.pipeline.nativeSoftRaster": "Native Compute Rasterizer",
+  "farfield.pipeline.nativeSoftRaster.tooltip": "Rasterize distant subpixel opaque quads in a 64-bit direct-lit Vulkan compute shader (with hardware spill and depth-greater merge) when no shader pack is active; applies live.",
   "farfield.pipeline.server_localDirect": "Local Direct Bridge",
   "farfield.pipeline.server_localDirect.tooltip": "Pass columns directly in-memory between the integrated server and client without packet serialization or Zlib compression.",
   "farfield.pipeline.server_localFastStream": "Local Fast Stream",

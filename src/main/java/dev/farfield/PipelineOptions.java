@@ -50,6 +50,7 @@ public final class PipelineOptions {
             new Option("farfield.packMeshQuadCull", true, true, "appearance"),
             new Option("farfield.packVisibilityBuffer", true, true, "appearance"),
             new Option("farfield.packComputeRaster", true, true, "appearance"),
+            new Option("farfield.nativeSoftRaster", true, true, "appearance"),
             // Integrated server streaming.
             new Option("farfield.server.localDirect", true, true, "server"),
             new Option("farfield.server.localFastStream", true, true, "server"),
@@ -66,6 +67,7 @@ public final class PipelineOptions {
             "farfield.packMeshShader", "farfield.packMeshletTable",
             "farfield.packMeshSubpixelCull", "farfield.packMeshQuadCull",
             "farfield.packVisibilityBuffer", "farfield.packComputeRaster",
+            "farfield.nativeSoftRaster",
             "farfield.server.localDirect", "farfield.server.localFastStream",
             "farfield.server.disableCoarse", "farfield.server.viewGateOverlap");
 

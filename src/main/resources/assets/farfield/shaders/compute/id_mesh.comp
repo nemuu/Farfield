@@ -76,7 +76,9 @@ shared uint sFluid[1024];
 shared uint sVisible[1024];
 shared uint sReachable[1024];
 shared uint sSkyReach[1024];
+shared uint sHaloSky[192];
 shared uint sFloodChanged;
+shared uint sSkySeedAny;
 shared uint sPalKeys[512];
 shared uint sPalRemap[512];
 shared uint sPalColors[256];
@@ -262,9 +264,87 @@ bool haloHasSkyOrOpenEdge(uint inBase, int hx, int hy, int hz, uint f) {
     return false;
 }
 
+void floodHaloFace(uint base, uint tid) {
+    uint o = sVisible[base + tid];
+    uint r = sHaloSky[base + tid] & o;
+    if (r != 0u && r != o) {
+        uint m1 = o & (o << 1u);
+        uint m2 = m1 & (m1 << 2u);
+        uint m3 = m2 & (m2 << 4u);
+        uint m4 = m3 & (m3 << 8u);
+        r |= (r << 1u) & o;
+        r |= (r << 2u) & m1;
+        r |= (r << 4u) & m2;
+        r |= (r << 8u) & m3;
+        r |= (r << 16u) & m4;
+        uint n1 = o & (o >> 1u);
+        uint n2 = n1 & (n1 >> 2u);
+        uint n3 = n2 & (n2 >> 4u);
+        uint n4 = n3 & (n3 >> 8u);
+        r |= (r >> 1u) & o;
+        r |= (r >> 2u) & n1;
+        r |= (r >> 4u) & n2;
+        r |= (r >> 8u) & n3;
+        r |= (r >> 16u) & n4;
+        sHaloSky[base + tid] = r & o;
+    } else {
+        sHaloSky[base + tid] = r;
+    }
+    barrier();
+    bool conv = false;
+    for (uint it = 0u; it < 32u; it++) {
+        if (tid == 0u) sFloodChanged = 0u;
+        barrier();
+        uint prev = sHaloSky[base + tid];
+        uint next = prev;
+        uint changed = 0u;
+        if (prev != o) {
+            uint seed = (tid > 0u ? sHaloSky[base + tid - 1u] : 0u)
+                    | (tid < 31u ? sHaloSky[base + tid + 1u] : 0u);
+            next = (prev | seed) & o;
+            if (next != prev) {
+                uint m1 = o & (o << 1u);
+                uint m2 = m1 & (m1 << 2u);
+                uint m3 = m2 & (m2 << 4u);
+                uint m4 = m3 & (m3 << 8u);
+                next |= (next << 1u) & o;
+                next |= (next << 2u) & m1;
+                next |= (next << 4u) & m2;
+                next |= (next << 8u) & m3;
+                next |= (next << 16u) & m4;
+                uint n1 = o & (o >> 1u);
+                uint n2 = n1 & (n1 >> 2u);
+                uint n3 = n2 & (n2 >> 4u);
+                uint n4 = n3 & (n3 >> 8u);
+                next |= (next >> 1u) & o;
+                next |= (next >> 2u) & n1;
+                next |= (next >> 4u) & n2;
+                next |= (next >> 8u) & n3;
+                next |= (next >> 16u) & n4;
+                next &= o;
+                changed = 1u;
+            }
+        }
+        barrier();
+        if (changed != 0u) {
+            sHaloSky[base + tid] = next;
+            atomicOr(sFloodChanged, 1u);
+        }
+        barrier();
+        if (sFloodChanged == 0u) {
+            conv = true;
+            break;
+        }
+    }
+    if (!conv) {
+        sHaloSky[base + tid] = o;
+        barrier();
+    }
+}
+
 bool isSubterraneanL0Face(uint inBase, uint cell, uint nb, uint x, uint y, uint z, uint f, bool isFluid) {
     if (((cell >> 4u) & 15u) != 0u) return false;
-    if (isFluid && ((sSkyReach[(y << 5u) | z] >> x) & 1u) != 0u) return false;
+    if (((sSkyReach[(y << 5u) | z] >> x) & 1u) != 0u) return false;
     int sx = f == 0u ? -1 : (f == 1u ? 1 : 0);
     int sy = f == 2u ? -1 : (f == 3u ? 1 : 0);
     int sz = f == 4u ? -1 : (f == 5u ? 1 : 0);
@@ -272,6 +352,9 @@ bool isSubterraneanL0Face(uint inBase, uint cell, uint nb, uint x, uint y, uint 
     if (nx >= 0 && ny >= 0 && nz >= 0 && nx < 32 && ny < 32 && nz < 32) {
         return ((sSkyReach[(uint(ny) << 5u) | uint(nz)] >> uint(nx)) & 1u) == 0u;
     }
+    uint hRow = (f < 2u || f >= 4u) ? y : z;
+    uint hBit = (f < 2u) ? z : x;
+    if (((sHaloSky[f * 32u + hRow] >> hBit) & 1u) != 0u) return false;
     if (f != 2u && nb == UNKNOWN) return false;
     if (nb != UNKNOWN && ((nb >> 4u) & 15u) != 0u) return false;
     if (nb != UNKNOWN) {
@@ -1067,98 +1150,124 @@ void main() {
         }
     }
 
-    // Pass 1d: Propagate sky reachability (boundary sky/open-edge/water, fluids, and 3-hop dry dilation).
+    // Pass 1d: Propagate sky reachability via 2D halo + full 3D open-space flood-fill.
+    // Reuses sVisible[0..191] as temporary per-halo-face open mask before Pass 2 clears sVisible.
     if ((sJobFlags & JOB_SKY) != 0u) {
+        if (tid == 0u) sSkySeedAny = 0u;
+        barrier();
+
+        for (uint f = 0u; f < 6u; f++) {
+            if (tid == 0u) sFloodChanged = 0u;
+            uint openMask = 0u;
+            uint skyMask = 0u;
+            for (uint b = 0u; b < 32u; b++) {
+                int hx = f == 0u ? -1 : (f == 1u ? 32 : int(b));
+                int hy = f == 2u ? -1 : (f == 3u ? 32 : int(tid));
+                int hz = f == 4u ? -1 : (f == 5u ? 32 : (f < 2u ? int(b) : int(tid)));
+                if (!haloIsFullOpaque(inBase, hx, hy, hz)) {
+                    uint bit = 1u << b;
+                    openMask |= bit;
+                    if (haloHasSkyOrOpenEdge(inBase, hx, hy, hz, f)) skyMask |= bit;
+                }
+            }
+            sVisible[f * 32u + tid] = openMask;
+            sHaloSky[f * 32u + tid] = skyMask;
+            barrier();
+            if (skyMask != 0u) atomicOr(sFloodChanged, 1u);
+            barrier();
+            if (sFloodChanged != 0u) floodHaloFace(f * 32u, tid);
+        }
+
+        if (tid == 0u) sFloodChanged = 0u;
+        barrier();
+        uint localHasSeed = 0u;
+        uint localNeedsFlood = 0u;
         for (uint z = 0u; z < 32u; z++) {
             uint row = (y << 5u) | z;
             uint open = ~sFullOpaque[row];
             uint sr = sSkyReach[row] & open;
             if (open != 0u) {
-                if ((open & 1u) != 0u && (sr & 1u) == 0u && haloHasSkyOrOpenEdge(inBase, -1, int(y), int(z), 0u)) sr |= 1u;
-                if ((open & 0x80000000u) != 0u && (sr & 0x80000000u) == 0u && haloHasSkyOrOpenEdge(inBase, 32, int(y), int(z), 1u)) sr |= 0x80000000u;
-                if (y == 0u || y == 31u || z == 0u || z == 31u) {
-                    uint rem = open & ~sr;
-                    while (rem != 0u) {
-                        uint bx = uint(findLSB(rem));
-                        rem &= rem - 1u;
-                        if ((y == 0u && haloHasSkyOrOpenEdge(inBase, int(bx), -1, int(z), 2u))
-                                || (y == 31u && haloHasSkyOrOpenEdge(inBase, int(bx), 32, int(z), 3u))
-                                || (z == 0u && haloHasSkyOrOpenEdge(inBase, int(bx), int(y), -1, 4u))
-                                || (z == 31u && haloHasSkyOrOpenEdge(inBase, int(bx), int(y), 32, 5u))) {
-                            sr |= 1u << bx;
-                        }
-                    }
-                }
+                if ((sHaloSky[y] & (1u << z)) != 0u) sr |= 1u;
+                if ((sHaloSky[32u + y] & (1u << z)) != 0u) sr |= 0x80000000u;
+                if (y == 0u) sr |= sHaloSky[64u + z];
+                if (y == 31u) sr |= sHaloSky[96u + z];
+                if (z == 0u) sr |= sHaloSky[128u + y];
+                if (z == 31u) sr |= sHaloSky[160u + y];
+                sr &= open;
             }
             sSkyReach[row] = sr;
+            localHasSeed |= sr;
+            localNeedsFlood |= (open & ~sr);
         }
+        if (localHasSeed != 0u) atomicOr(sSkySeedAny, 1u);
+        if (localNeedsFlood != 0u) atomicOr(sFloodChanged, 1u);
         barrier();
 
-        if (sAnyFluid != 0u) {
+        if (sSkySeedAny != 0u && sFloodChanged != 0u) {
             for (uint z = 0u; z < 32u; z++) {
                 uint row = (y << 5u) | z;
-                uint fOpen = sSkyReach[row] | (sFluid[row] & ~sFullOpaque[row]);
+                uint open = ~sFullOpaque[row];
                 uint r = sSkyReach[row];
-                if (r != 0u && r != fOpen) {
-                    uint m1 = fOpen & (fOpen << 1u);
+                if (r != 0u && r != open) {
+                    uint m1 = open & (open << 1u);
                     uint m2 = m1 & (m1 << 2u);
                     uint m3 = m2 & (m2 << 4u);
                     uint m4 = m3 & (m3 << 8u);
-                    r |= (r << 1u) & fOpen;
+                    r |= (r << 1u) & open;
                     r |= (r << 2u) & m1;
                     r |= (r << 4u) & m2;
                     r |= (r << 8u) & m3;
                     r |= (r << 16u) & m4;
-                    uint n1 = fOpen & (fOpen >> 1u);
+                    uint n1 = open & (open >> 1u);
                     uint n2 = n1 & (n1 >> 2u);
                     uint n3 = n2 & (n2 >> 4u);
                     uint n4 = n3 & (n3 >> 8u);
-                    r |= (r >> 1u) & fOpen;
+                    r |= (r >> 1u) & open;
                     r |= (r >> 2u) & n1;
                     r |= (r >> 4u) & n2;
                     r |= (r >> 8u) & n3;
                     r |= (r >> 16u) & n4;
-                    sSkyReach[row] = r & fOpen;
+                    sSkyReach[row] = r & open;
                 }
             }
             barrier();
-            bool fConv = false;
-            for (uint it = 0u; it < 32u; it++) {
+            bool sConv = false;
+            for (uint it = 0u; it < 48u; it++) {
                 if (tid == 0u) sFloodChanged = 0u;
                 barrier();
                 uint nextRows[32];
                 uint localChanged = 0u;
                 for (uint z = 0u; z < 32u; z++) {
                     uint row = (y << 5u) | z;
-                    uint fOpen = sSkyReach[row] | (sFluid[row] & ~sFullOpaque[row]);
+                    uint open = ~sFullOpaque[row];
                     uint prev = sSkyReach[row];
                     uint next = prev;
-                    if (prev != fOpen) {
+                    if (prev != open) {
                         uint seed = (y > 0u ? sSkyReach[row - 32u] : 0u)
                                 | (y < 31u ? sSkyReach[row + 32u] : 0u)
                                 | (z > 0u ? sSkyReach[row - 1u] : 0u)
                                 | (z < 31u ? sSkyReach[row + 1u] : 0u);
-                        next = (prev | seed) & fOpen;
+                        next = (prev | seed) & open;
                         if (next != prev) {
-                            uint m1 = fOpen & (fOpen << 1u);
+                            uint m1 = open & (open << 1u);
                             uint m2 = m1 & (m1 << 2u);
                             uint m3 = m2 & (m2 << 4u);
                             uint m4 = m3 & (m3 << 8u);
-                            next |= (next << 1u) & fOpen;
+                            next |= (next << 1u) & open;
                             next |= (next << 2u) & m1;
                             next |= (next << 4u) & m2;
                             next |= (next << 8u) & m3;
                             next |= (next << 16u) & m4;
-                            uint n1 = fOpen & (fOpen >> 1u);
+                            uint n1 = open & (open >> 1u);
                             uint n2 = n1 & (n1 >> 2u);
                             uint n3 = n2 & (n2 >> 4u);
                             uint n4 = n3 & (n3 >> 8u);
-                            next |= (next >> 1u) & fOpen;
+                            next |= (next >> 1u) & open;
                             next |= (next >> 2u) & n1;
                             next |= (next >> 4u) & n2;
                             next |= (next >> 8u) & n3;
                             next |= (next >> 16u) & n4;
-                            next &= fOpen;
+                            next &= open;
                             localChanged = 1u;
                         }
                     }
@@ -1173,37 +1282,47 @@ void main() {
                 }
                 barrier();
                 if (sFloodChanged == 0u) {
-                    fConv = true;
+                    sConv = true;
                     break;
                 }
             }
-            if (!fConv) {
+            if (!sConv) {
                 for (uint z = 0u; z < 32u; z++) {
                     uint row = (y << 5u) | z;
-                    sSkyReach[row] = sSkyReach[row] | (sFluid[row] & ~sFullOpaque[row]);
+                    sSkyReach[row] |= sReachable[row];
                 }
                 barrier();
             }
         }
 
-        for (uint hop = 0u; hop < 3u; hop++) {
-            uint nextRows[32];
-            for (uint z = 0u; z < 32u; z++) {
-                uint row = (y << 5u) | z;
-                uint open = ~sFullOpaque[row];
-                uint m = sSkyReach[row];
-                uint dil = m | (m << 1u) | (m >> 1u)
-                        | (y > 0u ? sSkyReach[row - 32u] : 0u)
-                        | (y < 31u ? sSkyReach[row + 32u] : 0u)
-                        | (z > 0u ? sSkyReach[row - 1u] : 0u)
-                        | (z < 31u ? sSkyReach[row + 1u] : 0u);
-                nextRows[z] = (m | dil) & open;
+        if (sSkySeedAny != 0u) {
+            for (uint f = 0u; f < 6u; f++) {
+                uint base = f * 32u;
+                uint interiorTouch = 0u;
+                if (f == 0u) {
+                    for (uint z = 0u; z < 32u; z++) interiorTouch |= (sSkyReach[(tid << 5u) | z] & 1u) << z;
+                } else if (f == 1u) {
+                    for (uint z = 0u; z < 32u; z++) interiorTouch |= (sSkyReach[(tid << 5u) | z] >> 31u) << z;
+                } else if (f == 2u) {
+                    interiorTouch = sSkyReach[tid];
+                } else if (f == 3u) {
+                    interiorTouch = sSkyReach[(31u << 5u) | tid];
+                } else if (f == 4u) {
+                    interiorTouch = sSkyReach[tid << 5u];
+                } else {
+                    interiorTouch = sSkyReach[(tid << 5u) | 31u];
+                }
+                if (tid == 0u) sFloodChanged = 0u;
+                uint prev = sHaloSky[base + tid];
+                uint next = (prev | interiorTouch) & sVisible[base + tid];
+                barrier();
+                if (next != prev) {
+                    sHaloSky[base + tid] = next;
+                    atomicOr(sFloodChanged, 1u);
+                }
+                barrier();
+                if (sFloodChanged != 0u) floodHaloFace(base, tid);
             }
-            barrier();
-            for (uint z = 0u; z < 32u; z++) {
-                sSkyReach[(y << 5u) | z] = nextRows[z];
-            }
-            barrier();
         }
     }
 

@@ -1,0 +1,853 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef FARFIELD_SUBGROUP_32
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#else
+#ifdef FARFIELD_SUBGROUP_BALLOT
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+// Native Direct-Lit 64-bit Compute Software Rasterizer for distant subpixel solid quads.
+// Non-coherent L1-cached monotonic prechecks + dual-path lean MIP4 / converged
+// textured compute loops, 32-lane barrier-free subgroup setup, incremental clip projection,
+// and non-strict 24.8 convex 4-edge affine-Z rasterizer.
+//   [63:32] = floatBitsToUint(reverseZ)
+//   [31]    = valid (1)
+//   [30]    = noFog (fragDebug bit 8)
+//   [29:0]  = pre-lit R10G10B10 (10 bits/channel before SSAO & fog)
+
+layout(std140, set = 0, binding = 0) uniform Projection {
+    mat4 ProjMat;
+};
+
+layout(std140, set = 0, binding = 1) uniform DynamicTransforms {
+    mat4 ModelViewMat;
+    mat4 TextureMat;
+    vec4 ColorModulator;
+    vec3 ModelOffset;
+};
+
+layout(std140, set = 0, binding = 2) uniform LodCamera {
+    uvec4 LodCameraBits;
+    uvec4 LodCameraOptions;
+};
+
+layout(set = 0, binding = 3) uniform usamplerBuffer MaterialFaces;
+layout(set = 0, binding = 4) uniform sampler2D ModelBakeAtlas;
+layout(set = 0, binding = 5) uniform sampler2D Lightmap;
+layout(set = 0, binding = 6) uniform sampler2D NativeDepth;
+
+layout(std430, set = 0, binding = 7) buffer SoftVisBuf {
+    uint64_t pixels[];
+} ff_softVis;
+
+layout(std430, set = 0, binding = 8) buffer SoftBoundsBuf {
+    uint count;
+    uint minY;
+    uint maxY;
+    uint spillOverflow;
+} ff_softBounds;
+
+layout(std430, set = 0, binding = 9) writeonly buffer SpillQuadsBuf {
+    uvec2 items[];
+} ff_spillQuads;
+
+layout(std430, set = 0, binding = 10) buffer SpillIndirectBuf {
+    uint entries[];
+} ff_spillIndirect;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer _FfSoftTileBuf {
+    uvec2 items[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer _FfSoftMetaBuf {
+    uvec4 entries[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer _FfInstBuf {
+    uint words[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer _FfTransBuf {
+    uvec4 entries[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer _FfTexelBuf {
+    uvec4 texels[];
+};
+
+layout(push_constant) uniform NativeSoftParams {
+    uvec2 tilesAddr;
+    uvec2 metaAddr;
+    uvec2 instAddr;
+    uvec2 transAddr;
+    uvec2 pagesAddr;
+    uvec2 slab0Addr;
+    uvec2 slab1Addr;
+    uvec2 slab2Addr;
+    uvec2 slab3Addr;
+    uint batchSlot;
+    uint spillBatchBase;
+    uint spillBatchCap;
+    uint softStride;
+    uint screenW;
+    uint screenH;
+    uint maxDim;
+    uint maxBbox;
+    uint flags;
+    uint maxTexBbox;
+    uint pad1;
+    uint pad2;
+} ffParams;
+
+const float MIP4_THRESH[4] = float[](0.0, 0.0625, 0.25, 1.0);
+
+#ifndef FARFIELD_SUBGROUP_32
+shared uvec2 sTile;
+shared uint sInstWords[11];
+shared vec4 sVpCols[4];
+shared vec3 sTileOffset;
+shared vec3 sCamRel;
+shared uvec4 sCamOpts;
+shared uint sWgMinY;
+shared uint sWgMaxY;
+#endif
+
+uvec4 ffCachedPage;
+uint ffCachedPageIdx = 0xffffffffu;
+
+uvec4 ffPhysTexel(uint slab, uint word) {
+    int texel = int(word >> 2u);
+    uvec2 addr = slab == 0u ? ffParams.slab0Addr
+               : (slab == 1u ? ffParams.slab1Addr
+               : (slab == 2u ? ffParams.slab2Addr : ffParams.slab3Addr));
+    return _FfTexelBuf(addr).texels[texel];
+}
+
+uvec4 ffGeomTexel(uint address, uvec2 geomInfo) {
+    if ((geomInfo.x & 0x80000000u) != 0u) {
+        return ffPhysTexel((geomInfo.x >> 29u) & 3u, address & 0x1fffffffu);
+    }
+    uint pageIdx = address >> 14u;
+    if (pageIdx != ffCachedPageIdx) {
+        ffCachedPage = _FfTexelBuf(ffParams.pagesAddr).texels[pageIdx];
+        ffCachedPageIdx = pageIdx;
+    }
+    uvec4 page = ffCachedPage;
+    return ffPhysTexel(page.x, page.y + (address & 16383u));
+}
+
+uint ffGeomWord(uint address, uvec2 geomInfo) {
+    return ffGeomTexel(address, geomInfo)[address & 3u];
+}
+
+int ffLodOriginalQuad(int visible, uint transitionInfo, uvec3 faceCounts) {
+    if ((transitionInfo & 1024u) != 0u) {
+        uint v = uint(visible);
+        uint t0 = faceCounts.x & 32767u;
+        uint t1 = faceCounts.y & 32767u;
+        uint off = v < t0 ? ((faceCounts.x >> 15u) & 32767u)
+                          : (v < t1 ? ((faceCounts.y >> 15u) & 32767u) : (faceCounts.z & 32767u));
+        return visible + int(off);
+    }
+    return visible;
+}
+
+uint ffOutcode(vec4 clip) {
+    uint c = 0u;
+    if (clip.x < -clip.w) c |= 1u;
+    if (clip.x > clip.w)  c |= 2u;
+    if (clip.y < -clip.w) c |= 4u;
+    if (clip.y > clip.w)  c |= 8u;
+    if (clip.z < 0.0)     c |= 16u;
+    if (clip.z > clip.w)  c |= 32u;
+    if (clip.w <= 1.0e-4) c |= 64u;
+    return c;
+}
+
+vec3 unpackAbgrRgb(uint c) {
+    return vec3(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u)) * (1.0 / 255.0);
+}
+
+uint packRgb10(vec3 rgb, bool noFog) {
+    uvec3 q = clamp(uvec3(round(clamp(rgb, 0.0, 1.0) * 1023.0)), uvec3(0u), uvec3(1023u));
+    return (1u << 31u) | (noFog ? (1u << 30u) : 0u) | (q.b << 20u) | (q.g << 10u) | q.r;
+}
+
+bool isTopLeftEdge(int dx, int dy) {
+    return (dy < 0) || (dy == 0 && dx > 0);
+}
+
+int edgeBias(int dx, int dy) {
+    return ((dx == 0 && dy == 0) || isTopLeftEdge(dx, dy)) ? 0 : -1;
+}
+
+void quadCornerUvSpan(vec3 gBase, float u, float v, uint face, float uvScale,
+                      out vec2 uv0, out vec2 du, out vec2 dv) {
+    vec2 b, ds, dt;
+    if (face == 0u)      { b = gBase.zy;                  ds = vec2(v, 0.0); dt = vec2(0.0, u); }
+    else if (face == 1u) { b = vec2(-gBase.z - v, gBase.y); ds = vec2(v, 0.0); dt = vec2(0.0, u); }
+    else if (face == 2u) { b = vec2(-gBase.z - u, gBase.x); ds = vec2(u, 0.0); dt = vec2(0.0, v); }
+    else if (face == 3u) { b = gBase.zx;                  ds = vec2(u, 0.0); dt = vec2(0.0, v); }
+    else if (face == 4u) { b = vec2(-gBase.x - u, gBase.y); ds = vec2(u, 0.0); dt = vec2(0.0, v); }
+    else                 { b = gBase.xy;                  ds = vec2(u, 0.0); dt = vec2(0.0, v); }
+    uv0 = b * uvScale;
+    du = ds * uvScale;
+    dv = dt * uvScale;
+}
+
+uint sampleBakePixel(
+        vec2 coord, uint matMetaX, uint matMetaZ, vec2 atlasDdx, vec2 atlasDdy,
+        vec3 baseRgb, vec3 shadeLight, bool noFog) {
+    uint slot = (matMetaZ & 16383u) - 1u;
+    vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
+    vec2 pixel = clamp(fract(coord) * 16.0, vec2(0.5), vec2(15.5));
+    bool tintOnly = (matMetaX & 8388608u) != 0u;
+    vec3 s0 = textureGrad(ModelBakeAtlas, (origin + (tintOnly ? vec2(16.0, 0.0) : vec2(0.0)) + pixel) * (1.0 / 2048.0), atlasDdx, atlasDdy).rgb;
+    vec3 albedo;
+    if (tintOnly) {
+        albedo = s0 * baseRgb;
+    } else if ((matMetaX & 2097152u) != 0u) {
+        albedo = s0;
+    } else {
+        vec3 s1 = textureGrad(ModelBakeAtlas, (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0), atlasDdx, atlasDdy).rgb;
+        albedo = s0 + s1 * baseRgb;
+    }
+    return packRgb10(albedo * shadeLight, noFog);
+}
+
+void computeQuadUvPlane(
+        vec3 gBase, float uCells, float vCells, uint face, float uvScale,
+        bool useTri012, vec2 q0, vec2 te1, vec2 te2, float invDet, bool hasDet,
+        float iw0, float iw1, float iw2, float iw3, ivec2 pMin,
+        out float iwRow, out float diwDx, out float diwDy,
+        out vec2 pvRow, out vec2 dpvDx, out vec2 dpvDy,
+        out vec2 atlasDdx, out vec2 atlasDdy) {
+    vec2 uv0, du, dv;
+    quadCornerUvSpan(gBase, uCells, vCells, face, uvScale, uv0, du, dv);
+    vec2 uv1 = uv0 + du;
+    vec2 uv2 = uv1 + dv;
+    vec2 uv3 = uv0 + dv;
+
+    vec2 pv0 = uv0 * iw0;
+    vec2 pv1 = uv1 * iw1;
+    vec2 pv2 = uv2 * iw2;
+    vec2 pv3 = uv3 * iw3;
+
+    vec2 dx = vec2(1.0), dy = vec2(1.0);
+    if (hasDet) {
+        vec2 pv12 = useTri012 ? (pv1 - pv0) : (pv2 - pv0);
+        vec2 pv23 = useTri012 ? (pv2 - pv0) : (pv3 - pv0);
+        float iw12 = (useTri012 ? iw1 : iw2) - iw0;
+        float iw23 = (useTri012 ? iw2 : iw3) - iw0;
+        diwDx = (iw12 * te2.y - iw23 * te1.y) * invDet;
+        diwDy = (te1.x * iw23 - te2.x * iw12) * invDet;
+        dpvDx = (pv12 * te2.y - pv23 * te1.y) * invDet;
+        dpvDy = (te1.x * pv23 - te2.x * pv12) * invDet;
+
+        float opx = float(pMin.x) + 0.5 - q0.x;
+        float opy = float(pMin.y) + 0.5 - q0.y;
+        iwRow = iw0 + diwDx * opx + diwDy * opy;
+        pvRow = pv0 + dpvDx * opx + dpvDy * opy;
+
+        float iwCenter = 0.25 * (iw0 + iw1 + iw2 + iw3);
+        vec2 uvCenter = uv0 + 0.5 * (du + dv);
+        float rInvW = 1.0 / max(iwCenter, 1.0e-7);
+        dx = (dpvDx - uvCenter * diwDx) * rInvW;
+        dy = (dpvDy - uvCenter * diwDy) * rInvW;
+    } else {
+        diwDx = 0.0;
+        diwDy = 0.0;
+        dpvDx = vec2(0.0);
+        dpvDy = vec2(0.0);
+        iwRow = iw0;
+        pvRow = pv0;
+    }
+    atlasDdx = dx * (1.0 / 128.0);
+    atlasDdy = dy * (1.0 / 128.0);
+}
+
+bool prepareQuadShade(
+        uint matId, uint fragDebug, uvec2 record, uint metadata, uvec2 maskInfo, uvec2 geomInfo,
+        bool directPhys, uint physSlab, uint expBits, float expScale,
+        float uCells, float vCells, uint face, vec2 q0, vec2 q1, vec2 q3,
+        inout bool matLoaded, inout uvec4 matMeta,
+        out bool isConst, out uint constLow32,
+        out uint matMetaX, out uint matMetaZ, out float uvScale,
+        out vec3 baseRgb, out vec3 shadeLight, out bool noFog) {
+    if (!matLoaded && matId != 0u) {
+        matMeta = texelFetch(MaterialFaces, int(matId) * 7 + 4);
+        matLoaded = true;
+    }
+    bool matOk = (matId == 0u) || ((fragDebug & 20u) != 0u)
+               || ((matMeta.x & 16u) != 0u && (fragDebug & 96u) == 0u);
+    if (!matOk) {
+        isConst = true;
+        constLow32 = 0u;
+        matMetaX = 0u;
+        matMetaZ = 0u;
+        uvScale = 1.0;
+        baseRgb = vec3(1.0);
+        shadeLight = vec3(1.0);
+        noFog = false;
+        return false;
+    }
+
+    noFog = (fragDebug & 8u) != 0u;
+    uint color = 0xffffffffu;
+    uint tintIdx = ((record.x >> 25u) & 127u) | ((record.y >> 29u) << 7u);
+    if (tintIdx != 0u && (geomInfo.y & 128u) == 0u) {
+        uint tintWord = (geomInfo.x & 0x1fffffffu) + (geomInfo.y >> 12u) + tintIdx - 1u;
+        color = directPhys
+                ? ffPhysTexel(physSlab, tintWord)[tintWord & 3u]
+                : ffGeomWord(geomInfo.x + (geomInfo.y >> 12u) + tintIdx - 1u, geomInfo);
+    }
+    baseRgb = vec3(float((color >> 16u) & 255u), float((color >> 8u) & 255u), float(color & 255u)) * (1.0 / 255.0);
+    matMetaX = matMeta.x;
+    matMetaZ = matMeta.z;
+
+    uint cellScaleU = maskInfo.y & 0x1fffffffu;
+    uvScale = (expBits < 4u || (1u << (expBits - 4u)) != cellScaleU) ? (expScale / float(cellScaleU)) : 1.0;
+
+    if ((fragDebug & 16u) != 0u) {
+        shadeLight = vec3(1.0);
+        isConst = true;
+        constLow32 = packRgb10(baseRgb, true);
+        return true;
+    }
+
+    uint packedLight = (metadata >> 16u) & 255u;
+    float shade = matId == 0u ? 1.0 : uintBitsToFloat(matMeta.y);
+    vec3 lightRgb = matId == 0u ? vec3(1.0)
+            : texelFetch(Lightmap, ivec2(int(packedLight & 15u), int((packedLight >> 4u) & 15u)), 0).rgb;
+    shadeLight = shade * lightRgb;
+
+    if (matId == 0u || (fragDebug & 4u) != 0u) {
+        isConst = true;
+        constLow32 = packRgb10(baseRgb * shadeLight, noFog);
+        return true;
+    }
+
+    bool mip4 = false;
+    if ((matMeta.x & 536870912u) != 0u) {
+        uint mipClass = matMeta.z >> 30u;
+        if (mipClass == 0u) {
+            mip4 = true;
+        } else {
+            float duSpan = ((face < 2u) ? vCells : uCells) * uvScale;
+            float dvSpan = ((face < 2u) ? uCells : vCells) * uvScale;
+            vec2 s1 = q1 - q0;
+            vec2 s2 = q3 - q0;
+            float det = s1.x * s2.y - s1.y * s2.x;
+            float lhs = max(
+                    (duSpan * s2.y) * (duSpan * s2.y) + (dvSpan * s1.y) * (dvSpan * s1.y),
+                    (duSpan * s2.x) * (duSpan * s2.x) + (dvSpan * s1.x) * (dvSpan * s1.x));
+            mip4 = (lhs >= MIP4_THRESH[mipClass] * det * det);
+        }
+    }
+
+    if (mip4) {
+        isConst = true;
+        vec3 albedo;
+        if ((matMeta.x & 8388608u) != 0u) {
+            albedo = unpackAbgrRgb(matMeta.w) * baseRgb;
+        } else {
+            vec3 baseSample = unpackAbgrRgb(matMeta.w);
+            if ((matMeta.x & 2097152u) != 0u) {
+                albedo = baseSample;
+            } else {
+                vec3 tintSample = unpackAbgrRgb(texelFetch(MaterialFaces, int(matId) * 7 + 6).z);
+                albedo = baseSample + tintSample * baseRgb;
+            }
+        }
+        constLow32 = packRgb10(albedo * shadeLight, noFog);
+    } else {
+        isConst = false;
+        constLow32 = 0u;
+    }
+    return true;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+#ifdef FARFIELD_SUBGROUP_32
+    uvec2 tile = uvec2(0u, 0xffffffffu);
+    if (lane == 0u) {
+        uvec2 slice0 = _FfSoftMetaBuf(ffParams.metaAddr).entries[1u + ffParams.batchSlot * 2u + 1u].xy;
+        uint tileIdx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (tileIdx < slice0.y) {
+            tile = _FfSoftTileBuf(ffParams.tilesAddr).items[slice0.x + tileIdx];
+        }
+    }
+    tile = subgroupBroadcastFirst(tile);
+    if (tile.y == 0xffffffffu) return;
+
+    uint inst = tile.x;
+    uint qStart = tile.y & 0x00ffffffu;
+    uint qCount = tile.y >> 24u;
+
+    uint instW = 0u;
+    if (lane < 7u) {
+        instW = _FfInstBuf(ffParams.instAddr).words[inst * 7u + lane];
+    } else if (lane < 11u) {
+        instW = _FfTransBuf(ffParams.transAddr).entries[inst][lane - 7u];
+    }
+    vec4 vpCol = vec4(0.0);
+    if (lane < 4u) {
+        vpCol = ProjMat * ModelViewMat[lane];
+    }
+
+    ivec3 tileOrigin = ivec3(int(subgroupBroadcast(instW, 0u)), int(subgroupBroadcast(instW, 1u)), int(subgroupBroadcast(instW, 2u)));
+    uvec2 maskInfo = uvec2(subgroupBroadcast(instW, 3u), subgroupBroadcast(instW, 4u));
+    uvec2 geomInfo = uvec2(subgroupBroadcast(instW, 5u), subgroupBroadcast(instW, 6u));
+    uint transInfo = subgroupBroadcast(instW, 7u);
+    uvec3 faceCounts = uvec3(subgroupBroadcast(instW, 8u), subgroupBroadcast(instW, 9u), subgroupBroadcast(instW, 10u));
+
+    vec4 vp0 = subgroupBroadcast(vpCol, 0u);
+    vec4 vp1 = subgroupBroadcast(vpCol, 1u);
+    vec4 vp2 = subgroupBroadcast(vpCol, 2u);
+    vec4 vp3 = subgroupBroadcast(vpCol, 3u);
+
+    uvec4 camBits = LodCameraBits;
+    uvec4 camOpts = LodCameraOptions;
+    vec3 camFrac = uintBitsToFloat(camOpts.xyz);
+    vec3 tileOffset = vec3(tileOrigin - ivec3(camBits.xyz)) - camFrac;
+    vec3 camRel = all(equal(ModelViewMat[3].xyz, vec3(0.0)))
+            ? vec3(0.0)
+            : (-transpose(mat3(ModelViewMat)) * ModelViewMat[3].xyz);
+#else
+    if (lane == 0u) {
+        uvec2 slice0 = _FfSoftMetaBuf(ffParams.metaAddr).entries[1u + ffParams.batchSlot * 2u + 1u].xy;
+        uint tileIdx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (tileIdx < slice0.y) {
+            sTile = _FfSoftTileBuf(ffParams.tilesAddr).items[slice0.x + tileIdx];
+        } else {
+            sTile = uvec2(0u, 0xffffffffu);
+        }
+        sCamOpts = LodCameraOptions;
+        sWgMinY = 0xffffffffu;
+        sWgMaxY = 0u;
+    }
+    if (lane < 4u) {
+        sVpCols[lane] = ProjMat * ModelViewMat[lane];
+    }
+    barrier();
+
+    uvec2 tile = sTile;
+    if (tile.y == 0xffffffffu) return;
+
+    uint inst = tile.x;
+    uint qStart = tile.y & 0x00ffffffu;
+    uint qCount = tile.y >> 24u;
+
+    if (lane < 7u) {
+        sInstWords[lane] = _FfInstBuf(ffParams.instAddr).words[inst * 7u + lane];
+    } else if (lane < 11u) {
+        sInstWords[lane] = _FfTransBuf(ffParams.transAddr).entries[inst][lane - 7u];
+    }
+    barrier();
+
+    if (lane == 0u) {
+        ivec3 tileOrigin = ivec3(int(sInstWords[0]), int(sInstWords[1]), int(sInstWords[2]));
+        uvec4 camBits = LodCameraBits;
+        vec3 camFrac = uintBitsToFloat(sCamOpts.xyz);
+        sTileOffset = vec3(tileOrigin - ivec3(camBits.xyz)) - camFrac;
+        sCamRel = all(equal(ModelViewMat[3].xyz, vec3(0.0)))
+                ? vec3(0.0)
+                : (-transpose(mat3(ModelViewMat)) * ModelViewMat[3].xyz);
+    }
+    barrier();
+
+    uvec2 maskInfo = uvec2(sInstWords[3], sInstWords[4]);
+    uvec2 geomInfo = uvec2(sInstWords[5], sInstWords[6]);
+    uint transInfo = sInstWords[7];
+    uvec3 faceCounts = uvec3(sInstWords[8], sInstWords[9], sInstWords[10]);
+    uvec4 camOpts = sCamOpts;
+    vec3 tileOffset = sTileOffset;
+    vec3 camRel = sCamRel;
+    vec4 vp0 = sVpCols[0];
+    vec4 vp1 = sVpCols[1];
+    vec4 vp2 = sVpCols[2];
+    vec4 vp3 = sVpCols[3];
+#endif
+
+    uint wgFormat = geomInfo.y & 127u;
+    uint expBits = (geomInfo.y >> 8u) & 15u;
+    float expScale = float(1u << expBits) * 0.0625;
+    float invScale = 16.0 / float(1u << expBits);
+    vec4 brickOriginClip = vp0 * tileOffset.x + vp1 * tileOffset.y + vp2 * tileOffset.z + vp3;
+    vec4 stepX = vp0 * expScale;
+    vec4 stepY = vp1 * expScale;
+    vec4 stepZ = vp2 * expScale;
+
+    bool validLane = lane < qCount;
+    uint rawQuadIdx = validLane ? uint(ffLodOriginalQuad(int(qStart + lane), transInfo, faceCounts)) : 0u;
+    bool needSpill = false;
+
+    uint hitMinY = 0xffffffffu;
+    uint hitMaxY = 0u;
+
+    if (validLane) {
+        if (wgFormat != 82u && wgFormat != 114u) {
+            needSpill = true;
+        } else {
+            bool directPhys = (geomInfo.x & 0x80000000u) != 0u;
+            uint physSlab = (geomInfo.x >> 29u) & 3u;
+            uint physAddr = (geomInfo.x & 0x1fffffffu) + rawQuadIdx * 2u;
+            uvec4 pairTexel = directPhys ? ffPhysTexel(physSlab, physAddr) : ffGeomTexel(geomInfo.x + rawQuadIdx * 2u, geomInfo);
+            uvec2 record = (physAddr & 2u) == 0u ? pairTexel.xy : pairTexel.zw;
+            uint grid = (record.x & 0x1ffffffu) | (expBits << 25u);
+            uint metadata = record.y & 0x1fffffffu;
+            uint face = (metadata >> 24u) & 7u;
+            uint matId = metadata & 16383u;
+
+            vec3 gBase = vec3(grid & 31u, (grid >> 5u) & 31u, (grid >> 10u) & 31u);
+            int ax = int(face >> 1u);
+            if (wgFormat == 114u) gBase[ax] += float(face & 1u);
+
+            uvec4 matMeta = uvec4(0u);
+            bool matLoaded = false;
+            float sInward = 0.0;
+            if ((metadata & 16384u) != 0u && matId != 0u) {
+                matMeta = texelFetch(MaterialFaces, int(matId) * 7 + 4);
+                matLoaded = true;
+                if ((matMeta.x & 33554432u) != 0u) {
+                    uint cellScaleU = maskInfo.y & 0x1fffffffu;
+                    float inwardScale = (matMeta.x & 67108864u) != 0u ? 1.0 : float(cellScaleU);
+                    float inward = uintBitsToFloat(matMeta.w) * inwardScale;
+                    sInward = (face & 1u) == 0u ? inward : -inward;
+                }
+            }
+
+            bool planeCulled = false;
+            if (face < 6u) {
+                float planePos = gBase[ax] * expScale + sInward + tileOffset[ax] - camRel[ax];
+                if (((face & 1u) == 0u && planePos < -1.0e-3) || ((face & 1u) != 0u && planePos > 1.0e-3)) {
+                    planeCulled = true;
+                }
+            }
+
+            if (!planeCulled) {
+                float uCells = float(((grid >> 15u) & 31u) + 1u);
+                float vCells = float(((grid >> 20u) & 31u) + 1u);
+                vec4 cBase = brickOriginClip + gBase.x * stepX + gBase.y * stepY + gBase.z * stepZ;
+                if (sInward != 0.0) {
+                    float inGrid = sInward * invScale;
+                    cBase += (ax == 0 ? stepX : (ax == 1 ? stepY : stepZ)) * inGrid;
+                }
+                vec4 c0, d1, d3;
+                if (face == 0u)      { c0 = cBase;                  d1 =  vCells * stepZ; d3 = uCells * stepY; }
+                else if (face == 1u) { c0 = cBase + vCells * stepZ; d1 = -vCells * stepZ; d3 = uCells * stepY; }
+                else if (face == 2u) { c0 = cBase + uCells * stepZ; d1 = -uCells * stepZ; d3 = vCells * stepX; }
+                else if (face == 3u) { c0 = cBase;                  d1 =  uCells * stepZ; d3 = vCells * stepX; }
+                else if (face == 4u) { c0 = cBase + uCells * stepX; d1 = -uCells * stepX; d3 = vCells * stepY; }
+                else                 { c0 = cBase;                  d1 =  uCells * stepX; d3 = vCells * stepY; }
+                vec4 c1 = c0 + d1;
+                vec4 c3 = c0 + d3;
+                vec4 c2 = c1 + d3;
+
+                uint oc = ffOutcode(c0) & ffOutcode(c1) & ffOutcode(c2) & ffOutcode(c3);
+                if (oc == 0u && (c0.w <= 1.0e-4 || c1.w <= 1.0e-4 || c2.w <= 1.0e-4 || c3.w <= 1.0e-4)) {
+                    needSpill = true;
+                } else if (oc == 0u) {
+                    vec2 screenF = vec2(float(ffParams.screenW), float(ffParams.screenH));
+                    float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w, iw2 = 1.0 / c2.w, iw3 = 1.0 / c3.w;
+                    vec2 q0 = (c0.xy * iw0 * 0.5 + 0.5) * screenF;
+                    vec2 q1 = (c1.xy * iw1 * 0.5 + 0.5) * screenF;
+                    vec2 q2 = (c2.xy * iw2 * 0.5 + 0.5) * screenF;
+                    vec2 q3 = (c3.xy * iw3 * 0.5 + 0.5) * screenF;
+                    float z0 = c0.z * iw0, z1 = c1.z * iw1, z2 = c2.z * iw2, z3 = c3.z * iw3;
+
+                    float maxZ = max(max(z0, z1), max(z2, z3));
+                    if (maxZ > 1.0) {
+                        needSpill = true;
+                    } else if (maxZ > 0.0) {
+                        vec2 bbMinF = min(min(q0, q1), min(q2, q3));
+                        vec2 bbMaxF = max(max(q0, q1), max(q2, q3));
+                        vec2 spanF = bbMaxF - bbMinF;
+                        if (spanF.x > 31.0 || spanF.y > 31.0) {
+                            needSpill = true;
+                        } else {
+                            ivec2 fp0 = ivec2(round(q0 * 256.0));
+                            ivec2 fp1 = ivec2(round(q1 * 256.0));
+                            ivec2 fp2 = ivec2(round(q2 * 256.0));
+                            ivec2 fp3 = ivec2(round(q3 * 256.0));
+                            ivec2 fpMin = min(min(fp0, fp1), min(fp2, fp3));
+                            ivec2 fpMax = max(max(fp0, fp1), max(fp2, fp3));
+                            ivec2 pMin = max((fpMin + 127) >> 8, ivec2(0));
+                            ivec2 pMax = min((fpMax - 128) >> 8, ivec2(int(ffParams.screenW) - 1, int(ffParams.screenH) - 1));
+                            if (pMin.x <= pMax.x && pMin.y <= pMax.y) {
+                                uint bw = uint(pMax.x - pMin.x + 1);
+                                uint bh = uint(pMax.y - pMin.y + 1);
+                                uint areaPx = bw * bh;
+                                if (bw > ffParams.maxDim || bh > ffParams.maxDim || areaPx > ffParams.maxBbox) {
+                                    needSpill = true;
+                                } else {
+                                    ivec2 e01 = fp1 - fp0, e12 = fp2 - fp1, e23 = fp3 - fp2, e30 = fp0 - fp3;
+                                    int a0 = e01.x * e12.y - e01.y * e12.x;
+                                    int a1 = e12.x * e23.y - e12.y * e23.x;
+                                    int a2 = e23.x * e30.y - e23.y * e30.x;
+                                    int a3 = e30.x * e01.y - e30.y * e01.x;
+                                    int areaSum = a0 + a2;
+                                    if (areaSum != 0) {
+                                        bool cPos = (a0 >= 0 && a1 >= 0 && a2 >= 0 && a3 >= 0);
+                                        bool cNeg = (a0 <= 0 && a1 <= 0 && a2 <= 0 && a3 <= 0);
+                                        if (!cPos && !cNeg) {
+                                            needSpill = true;
+                                        } else {
+                                            if (cNeg) {
+                                                ivec2 tmp = fp1;
+                                                fp1 = fp3;
+                                                fp3 = tmp;
+                                            }
+                                            int dx0 = fp1.x - fp0.x, dy0 = fp1.y - fp0.y;
+                                            int dx1 = fp2.x - fp1.x, dy1 = fp2.y - fp1.y;
+                                            int dx2 = fp3.x - fp2.x, dy2 = fp3.y - fp2.y;
+                                            int dx3 = fp0.x - fp3.x, dy3 = fp0.y - fp3.y;
+
+                                            int sx = pMin.x * 256 + 128;
+                                            int sy = pMin.y * 256 + 128;
+
+                                            int r0 = dx0 * (sy - fp0.y) - dy0 * (sx - fp0.x) + edgeBias(dx0, dy0);
+                                            int r1 = dx1 * (sy - fp1.y) - dy1 * (sx - fp1.x) + edgeBias(dx1, dy1);
+                                            int r2 = dx2 * (sy - fp2.y) - dy2 * (sx - fp2.x) + edgeBias(dx2, dy2);
+                                            int r3 = dx3 * (sy - fp3.y) - dy3 * (sx - fp3.x) + edgeBias(dx3, dy3);
+
+                                            float minZ = max(min(min(z0, z1), min(z2, z3)), 0.0);
+                                            vec2 te1a = q1 - q0, te2a = q2 - q0;
+                                            float detA = te1a.x * te2a.y - te1a.y * te2a.x;
+                                            vec2 te1b = q2 - q0, te2b = q3 - q0;
+                                            float detB = te1b.x * te2b.y - te1b.y * te2b.x;
+                                            bool useTri012 = abs(detA) >= abs(detB);
+                                            vec2 te1 = useTri012 ? te1a : te1b;
+                                            vec2 te2 = useTri012 ? te2a : te2b;
+                                            float det = useTri012 ? detA : detB;
+                                            bool hasDet = abs(det) > 1.0e-8;
+                                            float invDet = hasDet ? (1.0 / det) : 0.0;
+                                            float dzdx = 0.0, dzdy = 0.0;
+                                            float zRow = 0.25 * (z0 + z1 + z2 + z3);
+                                            if (hasDet) {
+                                                float dz1 = (useTri012 ? z1 : z2) - z0;
+                                                float dz2 = (useTri012 ? z2 : z3) - z0;
+                                                dzdx = (dz1 * te2.y - dz2 * te1.y) * invDet;
+                                                dzdy = (te1.x * dz2 - te2.x * dz1) * invDet;
+                                                zRow = z0 + dzdx * (float(pMin.x) + 0.5 - q0.x) + dzdy * (float(pMin.y) + 0.5 - q0.y);
+                                            }
+
+                                            uint softStride = ffParams.softStride;
+                                            uint fragDebug = camOpts.w >> 24u;
+                                            bool checkNative = (ffParams.flags & 1u) != 0u;
+                                            bool precheck = (ffParams.flags & 4u) == 0u;
+
+                                            bool isConst = true;
+                                            uint constLow32 = 0u;
+                                            uint matMetaX = 0u, matMetaZ = 0u;
+                                            float uvScale = 1.0;
+                                            vec3 baseRgb = vec3(1.0);
+                                            vec3 shadeLight = vec3(1.0);
+                                            bool noFog = false;
+
+                                            if (pMin.x == pMax.x && pMin.y == pMax.y) {
+                                                if ((r0 | r1 | r2 | r3) >= 0) {
+                                                    float zSample = clamp(zRow, minZ, maxZ);
+                                                    if (zSample > 0.0) {
+                                                        uint zBits = floatBitsToUint(zSample);
+                                                        uint pixIdx = uint(pMin.y) * softStride + uint(pMin.x);
+                                                        if (!precheck || zBits > uint(ff_softVis.pixels[pixIdx] >> 32)) {
+                                                            if (!checkNative || zSample > texelFetch(NativeDepth, pMin, 0).r) {
+                                                                if (!prepareQuadShade(
+                                                                        matId, fragDebug, record, metadata, maskInfo, geomInfo,
+                                                                        directPhys, physSlab, expBits, expScale,
+                                                                        uCells, vCells, face, q0, q1, q3,
+                                                                        matLoaded, matMeta,
+                                                                        isConst, constLow32, matMetaX, matMetaZ, uvScale,
+                                                                        baseRgb, shadeLight, noFog)) {
+                                                                    needSpill = true;
+                                                                } else {
+                                                                    if (!isConst) {
+                                                                        float iwRow, diwDx, diwDy;
+                                                                        vec2 pvRow, dpvDx, dpvDy, atlasDdx, atlasDdy;
+                                                                        computeQuadUvPlane(
+                                                                                gBase, uCells, vCells, face, uvScale,
+                                                                                useTri012, q0, te1, te2, invDet, hasDet,
+                                                                                iw0, iw1, iw2, iw3, pMin,
+                                                                                iwRow, diwDx, diwDy, pvRow, dpvDx, dpvDy,
+                                                                                atlasDdx, atlasDdy);
+                                                                        vec2 coord = pvRow / max(iwRow, 1.0e-7);
+                                                                        constLow32 = sampleBakePixel(
+                                                                                coord, matMetaX, matMetaZ, atlasDdx, atlasDdy,
+                                                                                baseRgb, shadeLight, noFog);
+                                                                    }
+                                                                    atomicMax(ff_softVis.pixels[pixIdx], (uint64_t(zBits) << 32) | uint64_t(constLow32));
+                                                                    hitMinY = uint(pMin.y);
+                                                                    hitMaxY = uint(pMin.y);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                if (!prepareQuadShade(
+                                                        matId, fragDebug, record, metadata, maskInfo, geomInfo,
+                                                        directPhys, physSlab, expBits, expScale,
+                                                        uCells, vCells, face, q0, q1, q3,
+                                                        matLoaded, matMeta,
+                                                        isConst, constLow32, matMetaX, matMetaZ, uvScale,
+                                                        baseRgb, shadeLight, noFog)) {
+                                                    needSpill = true;
+                                                } else if (isConst) {
+                                                    int stepX0 = -dy0 * 256, stepY0 = dx0 * 256;
+                                                    int stepX1 = -dy1 * 256, stepY1 = dx1 * 256;
+                                                    int stepX2 = -dy2 * 256, stepY2 = dx2 * 256;
+                                                    int stepX3 = -dy3 * 256, stepY3 = dx3 * 256;
+
+                                                    uint rowIdxBase = uint(pMin.y) * softStride + uint(pMin.x);
+                                                    for (int py = pMin.y; py <= pMax.y; py++) {
+                                                        int e0 = r0, e1 = r1, e2 = r2, e3 = r3;
+                                                        float zCur = zRow;
+                                                        uint pixIdx = rowIdxBase;
+                                                        for (int px = pMin.x; px <= pMax.x; px++) {
+                                                            if ((e0 | e1 | e2 | e3) >= 0) {
+                                                                float zSample = clamp(zCur, minZ, maxZ);
+                                                                if (zSample > 0.0) {
+                                                                    uint zBits = floatBitsToUint(zSample);
+                                                                    if (!precheck || zBits > uint(ff_softVis.pixels[pixIdx] >> 32)) {
+                                                                        if (!checkNative || zSample > texelFetch(NativeDepth, ivec2(px, py), 0).r) {
+                                                                            atomicMax(ff_softVis.pixels[pixIdx], (uint64_t(zBits) << 32) | uint64_t(constLow32));
+                                                                            hitMinY = min(hitMinY, uint(py));
+                                                                            hitMaxY = max(hitMaxY, uint(py));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            e0 += stepX0; e1 += stepX1; e2 += stepX2; e3 += stepX3;
+                                                            zCur += dzdx;
+                                                            pixIdx++;
+                                                        }
+                                                        r0 += stepY0; r1 += stepY1; r2 += stepY2; r3 += stepY3;
+                                                        zRow += dzdy;
+                                                        rowIdxBase += softStride;
+                                                    }
+                                                } else if (areaPx > (ffParams.maxTexBbox == 0u ? ffParams.maxBbox : ffParams.maxTexBbox)) {
+                                                    needSpill = true;
+                                                } else {
+                                                    float iwRow, diwDx, diwDy;
+                                                    vec2 pvRow, dpvDx, dpvDy, atlasDdx, atlasDdy;
+                                                    computeQuadUvPlane(
+                                                            gBase, uCells, vCells, face, uvScale,
+                                                            useTri012, q0, te1, te2, invDet, hasDet,
+                                                            iw0, iw1, iw2, iw3, pMin,
+                                                            iwRow, diwDx, diwDy, pvRow, dpvDx, dpvDy,
+                                                            atlasDdx, atlasDdy);
+
+                                                    int stepX0 = -dy0 * 256, stepY0 = dx0 * 256;
+                                                    int stepX1 = -dy1 * 256, stepY1 = dx1 * 256;
+                                                    int stepX2 = -dy2 * 256, stepY2 = dx2 * 256;
+                                                    int stepX3 = -dy3 * 256, stepY3 = dx3 * 256;
+
+                                                    uint rowIdxBase = uint(pMin.y) * softStride + uint(pMin.x);
+                                                    for (int py = pMin.y; py <= pMax.y; py++) {
+                                                        int e0 = r0, e1 = r1, e2 = r2, e3 = r3;
+                                                        float zCur = zRow;
+                                                        float iwCur = iwRow;
+                                                        vec2 pvCur = pvRow;
+                                                        uint pixIdx = rowIdxBase;
+                                                        for (int px = pMin.x; px <= pMax.x; px++) {
+                                                            if ((e0 | e1 | e2 | e3) >= 0) {
+                                                                float zSample = clamp(zCur, minZ, maxZ);
+                                                                if (zSample > 0.0) {
+                                                                    uint zBits = floatBitsToUint(zSample);
+                                                                    if (!precheck || zBits > uint(ff_softVis.pixels[pixIdx] >> 32)) {
+                                                                        if (!checkNative || zSample > texelFetch(NativeDepth, ivec2(px, py), 0).r) {
+                                                                            uint low32 = sampleBakePixel(
+                                                                                    pvCur / max(iwCur, 1.0e-7),
+                                                                                    matMetaX, matMetaZ, atlasDdx, atlasDdy,
+                                                                                    baseRgb, shadeLight, noFog);
+                                                                            atomicMax(ff_softVis.pixels[pixIdx], (uint64_t(zBits) << 32) | uint64_t(low32));
+                                                                            hitMinY = min(hitMinY, uint(py));
+                                                                            hitMaxY = max(hitMaxY, uint(py));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            e0 += stepX0; e1 += stepX1; e2 += stepX2; e3 += stepX3;
+                                                            zCur += dzdx;
+                                                            iwCur += diwDx;
+                                                            pvCur += dpvDx;
+                                                            pixIdx++;
+                                                        }
+                                                        r0 += stepY0; r1 += stepY1; r2 += stepY2; r3 += stepY3;
+                                                        zRow += dzdy;
+                                                        iwRow += diwDy;
+                                                        pvRow += dpvDy;
+                                                        rowIdxBase += softStride;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+#if defined(FARFIELD_SUBGROUP_BALLOT) || defined(FARFIELD_SUBGROUP_32)
+    uvec4 spillMask = subgroupBallot(needSpill);
+    uint spillCount = subgroupBallotBitCount(spillMask);
+    uint spillBase = 0u;
+    if (spillCount > 0u && subgroupElect()) {
+        spillBase = atomicAdd(ff_spillIndirect.entries[ffParams.batchSlot * 5u + 1u], spillCount);
+    }
+    spillBase = subgroupBroadcastFirst(spillBase);
+    if (needSpill) {
+        uint slot = spillBase + subgroupBallotExclusiveBitCount(spillMask);
+        if (slot < ffParams.spillBatchCap) {
+            ff_spillQuads.items[ffParams.spillBatchBase + slot] = uvec2(inst, rawQuadIdx);
+        } else {
+            atomicAdd(ff_softBounds.spillOverflow, 1u);
+        }
+    }
+#else
+    if (needSpill) {
+        uint slot = atomicAdd(ff_spillIndirect.entries[ffParams.batchSlot * 5u + 1u], 1u);
+        if (slot < ffParams.spillBatchCap) {
+            ff_spillQuads.items[ffParams.spillBatchBase + slot] = uvec2(inst, rawQuadIdx);
+        } else {
+            atomicAdd(ff_softBounds.spillOverflow, 1u);
+        }
+    }
+#endif
+
+#ifdef FARFIELD_SUBGROUP_32
+    uint wgMinY = subgroupMin(hitMinY);
+    uint wgMaxY = subgroupMax(hitMaxY);
+    if (lane == 0u && wgMinY <= wgMaxY) {
+        if (ff_softBounds.count == 0u) atomicExchange(ff_softBounds.count, 1u);
+        if (wgMinY < ff_softBounds.minY) atomicMin(ff_softBounds.minY, wgMinY);
+        if (wgMaxY > ff_softBounds.maxY) atomicMax(ff_softBounds.maxY, wgMaxY);
+    }
+#else
+    if (hitMinY <= hitMaxY) {
+        atomicMin(sWgMinY, hitMinY);
+        atomicMax(sWgMaxY, hitMaxY);
+    }
+    barrier();
+    if (lane == 0u && sWgMinY <= sWgMaxY) {
+        uint wgMinY = sWgMinY;
+        uint wgMaxY = sWgMaxY;
+        if (ff_softBounds.count == 0u) atomicExchange(ff_softBounds.count, 1u);
+        if (wgMinY < ff_softBounds.minY) atomicMin(ff_softBounds.minY, wgMinY);
+        if (wgMaxY > ff_softBounds.maxY) atomicMax(ff_softBounds.maxY, wgMaxY);
+    }
+#endif
+}

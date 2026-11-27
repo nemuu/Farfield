@@ -105,6 +105,7 @@ final class VulkanQuadIndexing implements AutoCloseable {
         return allocateStorage(softCounts,slot,bytes,GpuBuffer.USAGE_COPY_DST);
     }
     long indexVkBuffer() { return indices.vkBuffer(); }
+    long indexVkBuffer(boolean useShort) { return useShort ? indices16.vkBuffer() : indices.vkBuffer(); }
     void remove(Object slot) {
         var existing=commands.remove(slot);
         if(existing!=null)existing.close();

@@ -397,6 +397,8 @@
   "farfield.pipeline.packVisibilityBuffer.tooltip": "在光影包远景不透明渲染中先将几何可见性写入 128-bit 可见性缓冲，再以单次全屏解析通道计算图集采样、阴影与雾效，消除微三角形 2×2 辅助线程浪费与过度绘制，无需重启即可实时切换。",
   "farfield.pipeline.packComputeRaster": "混合计算光栅化",
   "farfield.pipeline.packComputeRaster.tooltip": "在可见性缓冲启用时，将远处亚 2×2 像素微四边形自动分流至 64-bit 原子计算软光栅化器，近/中景大面保持硬件光栅化，无需重启即可实时切换。",
+  "farfield.pipeline.nativeSoftRaster": "原版计算软光栅化",
+  "farfield.pipeline.nativeSoftRaster.tooltip": "在未启用光影包时，使用 64-bit 直算 Vulkan 计算着色器对远景亚像素不透明面片进行软件光栅化（超大面自动回退硬件并合并深度），无需重启即可实时切换。",
   "farfield.pipeline.server_localDirect": "单机内存直通",
   "farfield.pipeline.server_localDirect.tooltip": "单机集成服务端与客户端通过进程内直接传递列数据，跳过网络包序列化与 Zlib 压缩。",
   "farfield.pipeline.server_localFastStream": "本地高速流",

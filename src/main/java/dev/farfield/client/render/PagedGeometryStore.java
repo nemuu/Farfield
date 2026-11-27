@@ -272,6 +272,21 @@ final class PagedGeometryStore implements AutoCloseable {
         for(int i=0;i<SLABS;i++)pass.setUniform("QuadRecords"+i,bank.slabs[i]==null?bank.token():bank.slabs[i]);
         binds++;boundPass=pass;boundToken=token;
     }
+    boolean resolveBankBda(VulkanDevice device,GpuBuffer token,long[] out5){
+        Bank bank=tokens.get(token);
+        if(bank==null||out5==null||out5.length<5)return false;
+        bank.uploadMappings();
+        long pages=VulkanBda.bufferAddress(device,(com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer)bank.mappings.currentBuffer());
+        if(pages==0L)return false;
+        out5[0]=pages;
+        for(int i=0;i<SLABS;i++){
+            GpuBuffer slab=bank.slabs[i]==null?bank.token():bank.slabs[i];
+            long addr=VulkanBda.bufferAddress(device,(com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer)slab);
+            if(addr==0L)return false;
+            out5[1+i]=addr;
+        }
+        return true;
+    }
     void resetBindings(){boundPass=null;boundToken=null;}
     void endFrame(){
         resetBindings();

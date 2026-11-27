@@ -160,6 +160,14 @@ neoForge {
             gameDirectory = project.file('run-visual-quality')
             systemProperty 'farfield.test.scenario', 'visual-quality'
             systemProperty 'farfield.smoke.expectedRunDir', project.file('run-visual-quality').absolutePath
+            systemProperty 'farfield.nativeSoftRaster', providers.gradleProperty('farfieldNativeSoftRaster').getOrElse('true')
+            systemProperty 'farfield.nativeSoftMaxCellPx', providers.gradleProperty('farfieldNativeSoftMaxCellPx').getOrElse('1.0')
+            systemProperty 'farfield.nativeSoftMaxDim', providers.gradleProperty('farfieldNativeSoftMaxDim').getOrElse('16')
+            systemProperty 'farfield.nativeSoftMaxBbox', providers.gradleProperty('farfieldNativeSoftMaxBbox').getOrElse('48')
+            systemProperty 'farfield.nativeSoftSelfClear', providers.gradleProperty('farfieldNativeSoftSelfClear').getOrElse('true')
+            systemProperty 'farfield.nativeSoftNativeDepthCull', providers.gradleProperty('farfieldNativeSoftNativeDepthCull').getOrElse('true')
+            systemProperty 'farfield.disableSubgroup32', providers.gradleProperty('farfieldDisableSubgroup32').getOrElse('false')
+            systemProperty 'farfield.nativeSoftMaxTexBbox', providers.gradleProperty('farfieldNativeSoftMaxTexBbox').getOrElse('16')
             programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', '1280', '--height', '720'
             loadedMods = [mods.farfield, mods.farfield_smoke]
         }
@@ -211,6 +219,14 @@ neoForge {
             systemProperty 'farfield.smoke.useSavedConfig', providers.gradleProperty('farfieldStutterUseSavedConfig').getOrElse('false')
             systemProperty 'farfield.smoke.renderDistance', providers.gradleProperty('farfieldStutterRenderDistance').getOrElse('6')
             systemProperty 'farfield.smoke.profileNonShader', providers.gradleProperty('farfieldStutterProfileNonShader').getOrElse('false')
+            systemProperty 'farfield.nativeSoftRaster', providers.gradleProperty('farfieldNativeSoftRaster').getOrElse('true')
+            systemProperty 'farfield.nativeSoftMaxCellPx', providers.gradleProperty('farfieldNativeSoftMaxCellPx').getOrElse('1.0')
+            systemProperty 'farfield.nativeSoftMaxDim', providers.gradleProperty('farfieldNativeSoftMaxDim').getOrElse('16')
+            systemProperty 'farfield.nativeSoftMaxBbox', providers.gradleProperty('farfieldNativeSoftMaxBbox').getOrElse('48')
+            systemProperty 'farfield.nativeSoftSelfClear', providers.gradleProperty('farfieldNativeSoftSelfClear').getOrElse('true')
+            systemProperty 'farfield.nativeSoftNativeDepthCull', providers.gradleProperty('farfieldNativeSoftNativeDepthCull').getOrElse('true')
+            systemProperty 'farfield.disableSubgroup32', providers.gradleProperty('farfieldDisableSubgroup32').getOrElse('false')
+            systemProperty 'farfield.nativeSoftMaxTexBbox', providers.gradleProperty('farfieldNativeSoftMaxTexBbox').getOrElse('16')
             programArguments.addAll '--graphicsBackend', 'VULKAN', '--width', providers.gradleProperty('farfieldStutterWidth').getOrElse('1280'),
                     '--height', providers.gradleProperty('farfieldStutterHeight').getOrElse('720')
             loadedMods = [mods.farfield, mods.farfield_smoke]
