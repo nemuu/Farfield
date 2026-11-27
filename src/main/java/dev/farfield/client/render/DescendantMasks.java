@@ -1,7 +1,6 @@
 package dev.farfield.client.render;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
-import it.unimi.dsi.fastutil.longs.Long2ShortOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.*;
@@ -155,10 +154,9 @@ final class DescendantMasks {
     private final ArrayList<LodNodeKey> changedAddedOverflowScratch = new ArrayList<>();
     private final ArrayList<LodNodeKey> changedRemovedOverflowScratch = new ArrayList<>();
     private PersistentEmptyMap emptyReady=PersistentEmptyMap.EMPTY;
-    // Low byte: any ready node at/below child octant; high byte: child octant directly in ready.
-    private final Long2ShortOpenHashMap readyChildMasks=new Long2ShortOpenHashMap(4096);
-    // Low byte: any empty node at/below child octant; high byte: child octant directly in emptyReady.
-    private final Long2ShortOpenHashMap emptyChildMasks=new Long2ShortOpenHashMap(4096);
+    // Unified packed octree occupancy: bits 0..7 any ready/empty descendant, bits 8..15 direct child, bits 16..23 full child subtree.
+    private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap childMasks=new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(4096);
+    private final LongOpenHashSet emptyPacked=new LongOpenHashSet(256);
     private Set<LodNodeKey> emptyOverflow;
     private boolean lastComposeHadDescendants;
 
@@ -168,8 +166,7 @@ final class DescendantMasks {
 
     DescendantMasks(boolean ownerOnlyL0){
         this.ownerOnlyL0=ownerOnlyL0;
-        readyChildMasks.defaultReturnValue((short)0);
-        emptyChildMasks.defaultReturnValue((short)0);
+        childMasks.defaultReturnValue(0);
     }
 
     boolean lastComposeHadDescendants() {
@@ -402,11 +399,15 @@ final class DescendantMasks {
         return true;
     }
 
+    private boolean isDirectPacked(long pk){
+        return readyPacked.contains(pk)||emptyPacked.contains(pk);
+    }
+
     private void set(LodNodeKey key,boolean present){
         long pk=key.packed();
         if(pk!=LodNodeKey.UNPACKED){
             boolean changed=present?readyPacked.add(pk):readyPacked.remove(pk);
-            if(changed)setChildMaskPacked(readyChildMasks,pk,present,true);
+            if(changed)updateMasksPacked(pk);
             return;
         }
         if(present){if(readyOverflow==null)readyOverflow=new HashSet<>(4);readyOverflow.add(key);}
@@ -414,42 +415,51 @@ final class DescendantMasks {
     }
 
     private void setEmptyPacked(long packed,boolean present){
-        setChildMaskPacked(emptyChildMasks,packed,present,false);
+        boolean changed=present?emptyPacked.add(packed):emptyPacked.remove(packed);
+        if(changed)updateMasksPacked(packed);
     }
 
-    private void setChildMaskPacked(Long2ShortOpenHashMap table,long packed,boolean present,boolean readyTable){
+    private void updateMasksPacked(long packed){
         long cur=packed;
-        boolean updateDirect=true;
-        boolean curAfter=present||((table.get(cur)&0xff)!=0);
         int level=LodNodeKey.unpackLevel(cur);
+        int curVal=childMasks.get(cur);
+        int curAny=curVal&0xff;
+        int curFull=(curVal>>>16)&0xff;
+        boolean curDirect=isDirectPacked(cur);
+        boolean curAnySelf=curDirect||(curAny!=0);
+        boolean curFullSelf=curDirect||(curFull==0xff)||(level==1&&ownerOnlyL0&&(curAny&1)!=0);
+        boolean updateDirect=true;
         while(level<GpuHierarchy.ROOT_LEVEL){
             int x=LodNodeKey.unpackX(cur),y=LodNodeKey.unpackY(cur),z=LodNodeKey.unpackZ(cur);
             int bit=1<<((x&1)|((z&1)<<1)|((y&1)<<2));
             int pLevel=level+1,px=x>>1,py=y>>1,pz=z>>1;
             long parent=LodNodeKey.pack(pLevel,px,py,pz);
             if(parent==LodNodeKey.UNPACKED)break;
-            int prevFull=table.get(parent)&0xffff;
-            int prevLow=prevFull&0xff;
-            int prevHigh=prevFull&0xff00;
-            int nextLow=curAfter?(prevLow|bit):(prevLow&~bit);
-            int nextHigh=updateDirect?(present?(prevHigh|(bit<<8)):(prevHigh&~(bit<<8))):prevHigh;
-            int nextFull=nextHigh|nextLow;
-            if(nextFull==prevFull)break;
-            if(nextFull==0)table.remove(parent);else table.put(parent,(short)nextFull);
-            if(nextLow==prevLow)break;
-            boolean parentSelf=readyTable?readyPacked.contains(parent):emptyReady.containsPacked(parent);
-            boolean beforeParent=parentSelf||(prevLow!=0);
-            boolean afterParent=parentSelf||(nextLow!=0);
-            if(beforeParent==afterParent)break;
-            cur=parent;level=pLevel;curAfter=afterParent;updateDirect=false;
+            int prevMask=childMasks.get(parent);
+            int prevAny=prevMask&0xff;
+            int prevDirect=(prevMask>>>8)&0xff;
+            int prevFull=(prevMask>>>16)&0xff;
+            int nextAny=curAnySelf?(prevAny|bit):(prevAny&~bit);
+            int nextDirect=updateDirect?(curDirect?(prevDirect|bit):(prevDirect&~bit)):prevDirect;
+            int nextFull=curFullSelf?(prevFull|bit):(prevFull&~bit);
+            int nextMask=(nextFull<<16)|(nextDirect<<8)|nextAny;
+            if(nextMask==prevMask)break;
+            if(nextMask==0)childMasks.remove(parent);else childMasks.put(parent,nextMask);
+            boolean parentDirect=isDirectPacked(parent);
+            boolean beforeParentAny=parentDirect||(prevAny!=0);
+            boolean afterParentAny=parentDirect||(nextAny!=0);
+            boolean beforeParentFull=parentDirect||(prevFull==0xff)||(pLevel==1&&ownerOnlyL0&&(prevAny&1)!=0);
+            boolean afterParentFull=parentDirect||(nextFull==0xff)||(pLevel==1&&ownerOnlyL0&&(nextAny&1)!=0);
+            if(beforeParentAny==afterParentAny&&beforeParentFull==afterParentFull)break;
+            cur=parent;level=pLevel;curAnySelf=afterParentAny;curFullSelf=afterParentFull;updateDirect=false;
         }
     }
 
     void clear(){
         ready=Set.of();readyPacked.clear();readyPacked.trim(4096);if(readyOverflow!=null)readyOverflow.clear();
         emptyReady=PersistentEmptyMap.EMPTY;
-        readyChildMasks.clear();readyChildMasks.trim(4096);
-        emptyChildMasks.clear();emptyChildMasks.trim(4096);
+        emptyPacked.clear();emptyPacked.trim(256);
+        childMasks.clear();childMasks.trim(4096);
         if(emptyOverflow!=null)emptyOverflow.clear();
         lastComposeHadDescendants=false;
     }
@@ -495,34 +505,34 @@ final class DescendantMasks {
         if(key.level()>0){
             long packed=key.packed();
             boolean packedInRange=packed!=LodNodeKey.UNPACKED&&key.level()<=GpuHierarchy.ROOT_LEVEL;
-            if(!readyPacked.isEmpty()||(readyOverflow!=null&&!readyOverflow.isEmpty())){
-                if(packedInRange){
+            boolean anyPacked=!readyPacked.isEmpty()||!emptyPacked.isEmpty();
+            boolean anyReadyOverflow=readyOverflow!=null&&!readyOverflow.isEmpty();
+            boolean anyEmptyOverflow=emptyOverflow!=null&&!emptyOverflow.isEmpty();
+            if(packedInRange){
+                if(anyPacked){
                     int rootChunkX=key.originChunkX(),rootSecY=key.originSectionY(),rootChunkZ=key.originChunkZ();
-                    composeChildMaskPacked(readyChildMasks,packed,key.level(),key.x(),key.y(),key.z(),rootChunkX,rootSecY,rootChunkZ,span,area,result);
-                }else{
-                    for(var below:ready){
-                        if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
-                    }
+                    composeChildMaskPacked(packed,key.level(),key.x(),key.y(),key.z(),rootChunkX,rootSecY,rootChunkZ,span,area,result);
                 }
-                if(packedInRange&&readyOverflow!=null&&!readyOverflow.isEmpty()){
+                if(anyReadyOverflow){
                     for(var below:readyOverflow){
                         if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
                     }
                 }
-            }
-            if(!emptyReady.isEmpty()){
-                if(packedInRange){
-                    int rootChunkX=key.originChunkX(),rootSecY=key.originSectionY(),rootChunkZ=key.originChunkZ();
-                    composeChildMaskPacked(emptyChildMasks,packed,key.level(),key.x(),key.y(),key.z(),rootChunkX,rootSecY,rootChunkZ,span,area,result);
-                }else{
-                    emptyReady.forEachKey(below->{
-                        if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
-                    });
-                }
-                if(packedInRange&&emptyOverflow!=null&&!emptyOverflow.isEmpty()){
+                if(anyEmptyOverflow){
                     for(var below:emptyOverflow){
                         if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
                     }
+                }
+            }else{
+                if(anyPacked||anyReadyOverflow){
+                    for(var below:ready){
+                        if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
+                    }
+                }
+                if(!emptyReady.isEmpty()){
+                    emptyReady.forEachKey(below->{
+                        if(below.level()<key.level()&&key.contains(below))fillDescendantBits(key,span,area,below,result);
+                    });
                 }
             }
         }
@@ -532,14 +542,15 @@ final class DescendantMasks {
         return Arrays.copyOf(written,needed);
     }
 
-    private void composeChildMaskPacked(Long2ShortOpenHashMap table,long packed,int level,int kx,int ky,int kz,
+    private void composeChildMaskPacked(long packed,int level,int kx,int ky,int kz,
                                         int rootChunkX,int rootSecY,int rootChunkZ,int span,int area,int[][] result){
-        int packedMask=table.get(packed)&0xffff;
+        int packedMask=childMasks.get(packed);
         int anyMask=packedMask&0xff;
         if(anyMask==0||level==0)return;
-        int directMask=packedMask>>>8;
+        int directMask=(packedMask>>>8)&0xff;
+        int fullMask=(packedMask>>>16)&0xff;
         int cLevel=level-1;
-        if(directMask==0xff||(cLevel==0&&(anyMask==0xff||(ownerOnlyL0&&(anyMask&1)!=0)))){
+        if(fullMask==0xff||(cLevel==0&&(anyMask==0xff||(ownerOnlyL0&&(anyMask&1)!=0)))){
             fillPackedBits(rootChunkX,rootSecY,rootChunkZ,span,area,level,kx,ky,kz,result);
             return;
         }
@@ -547,11 +558,11 @@ final class DescendantMasks {
             int bit=1<<octant;
             if((anyMask&bit)==0)continue;
             int cx=kx*2+(octant&1),cy=ky*2+(octant>>>2),cz=kz*2+((octant>>>1)&1);
-            if(cLevel==0||(directMask&bit)!=0){
+            if(cLevel==0||((directMask|fullMask)&bit)!=0){
                 fillPackedBits(rootChunkX,rootSecY,rootChunkZ,span,area,cLevel,cx,cy,cz,result);
             }else{
                 long child=LodNodeKey.pack(cLevel,cx,cy,cz);
-                if(child!=LodNodeKey.UNPACKED)composeChildMaskPacked(table,child,cLevel,cx,cy,cz,rootChunkX,rootSecY,rootChunkZ,span,area,result);
+                if(child!=LodNodeKey.UNPACKED)composeChildMaskPacked(child,cLevel,cx,cy,cz,rootChunkX,rootSecY,rootChunkZ,span,area,result);
             }
         }
     }

@@ -33,7 +33,7 @@ public final class TerrainWorkExecutor {
     private static final int ENCODE_URGENT_RESERVE=Math.min(32,Math.max(8,ENCODE_CAPACITY/8));
     private static final BoundedCpuExecutor POOL=new BoundedCpuExecutor(WORKERS,
             new int[]{TERRAIN_WORKERS,PROJECTION_WORKERS,Math.clamp(Integer.getInteger("farfield.meshWorkers",DEFAULT_MESH_WORKERS),1,WORKERS),ENCODE_WORKERS},
-            new int[]{64,32,Math.max(128,Integer.getInteger("farfield.meshQueueCapacity",512)),ENCODE_CAPACITY},250_000_000L);
+            new int[]{64,128,Math.max(128,Integer.getInteger("farfield.meshQueueCapacity",512)),ENCODE_CAPACITY},250_000_000L);
     static { SodiumBorrowBridge.attachPool(POOL); }
     private TerrainWorkExecutor() {}
     public static SnapshotBudget memoryBudget(){return MEMORY;}

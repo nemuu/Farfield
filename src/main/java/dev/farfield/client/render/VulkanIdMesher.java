@@ -50,17 +50,17 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final boolean COARSE_ENABLED = ENABLED
             && !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdCoarseMesh"));
     public static final int COARSE_CHECK_EVERY = Integer.getInteger("farfield.gpuIdCoarseMeshCheck", CHECK_EVERY);
-    public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 512));
+    public static final int COARSE_IN_FLIGHT_LIMIT = Math.max(32, Integer.getInteger("farfield.gpuIdCoarseMeshInFlight", 768));
     private static final boolean SYNC_PACK = Boolean.getBoolean("farfield.syncIdMeshPack");
     private static final boolean DISABLE_MOTION_COALESCE = Boolean.getBoolean("farfield.disableMotionCoalesce");
-    static final long LIVE_POLL_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.idMeshLivePollMs", 32L)) * 1_000_000L;
+    static final long LIVE_POLL_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.idMeshLivePollMs", 16L)) * 1_000_000L;
 
     static final int BATCH = 16;
     static final int SLOTS = 6;
     static final long COALESCE_NANOS = 1_500_000L;
-    static final long LIVE_COALESCE_NANOS = Math.max(COALESCE_NANOS, Long.getLong("farfield.idMeshLiveCoalesceMs", 12L) * 1_000_000L);
-    static final long MOTION_POLL_INTERVAL_NANOS = Math.max(LIVE_POLL_INTERVAL_NANOS, Long.getLong("farfield.idMeshMotionPollMs", 64L) * 1_000_000L);
-    static final long MOTION_SUBMIT_INTERVAL_NANOS = Math.max(LIVE_COALESCE_NANOS, Long.getLong("farfield.idMeshMotionSubmitMs", 48L) * 1_000_000L);
+    static final long LIVE_COALESCE_NANOS = Math.max(COALESCE_NANOS, Long.getLong("farfield.idMeshLiveCoalesceMs", 8L) * 1_000_000L);
+    static final long MOTION_POLL_INTERVAL_NANOS = Math.max(LIVE_POLL_INTERVAL_NANOS, Long.getLong("farfield.idMeshMotionPollMs", 24L) * 1_000_000L);
+    static final long MOTION_SUBMIT_INTERVAL_NANOS = Math.max(LIVE_COALESCE_NANOS, Long.getLong("farfield.idMeshMotionSubmitMs", 20L) * 1_000_000L);
     public static final int WINDOW34_INTS = 39_304;
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
@@ -70,7 +70,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     static final int R2_WORD_OFFSET = 63_232;
     static final int R4_WORD_OFFSET = 65_536;
 
-    static final int COARSE_BATCH = 64;
+    public static final int COARSE_BATCH = 64;
     static final int COARSE_SLOTS = 6;
     static final long COARSE_COALESCE_NANOS = 1_000_000L;
     public static final int COARSE_SOLID_OFF = 8;
@@ -829,11 +829,11 @@ public final class VulkanIdMesher implements AutoCloseable {
         boolean coalesce = liveCoalesce && !effectiveBurst && !DISABLE_MOTION_COALESCE;
         boolean pacedMotion = coalesce && motionActive;
         boolean steadyCoalesce = coalesce && renderer.residentTileCount() >= 2048;
-        boolean effectiveRingFull = !pacedMotion && ringFull;
+        long now = System.nanoTime();
+        boolean effectiveRingFull = ringFull && (!pacedMotion || (now - lastLivePollDrainNanos) >= 12_000_000L);
         long pollInterval = pacedMotion
                 ? MOTION_POLL_INTERVAL_NANOS
-                : (steadyCoalesce ? Math.max(LIVE_POLL_INTERVAL_NANOS, 48_000_000L) : LIVE_POLL_INTERVAL_NANOS);
-        long now = System.nanoTime();
+                : (steadyCoalesce ? Math.max(LIVE_POLL_INTERVAL_NANOS, 24_000_000L) : LIVE_POLL_INTERVAL_NANOS);
         if (!shouldDrainLiveIdMesh(coalesce, effectiveRingFull,
                 now, lastLivePollDrainNanos, pollInterval)) {
             return;
@@ -853,8 +853,9 @@ public final class VulkanIdMesher implements AutoCloseable {
             return copyCmd[0];
         };
         try {
-            boolean drained = pollSlotRing(renderer, slots, false, copyCmdSupplier, pacedMotion);
-            drained |= pollSlotRing(renderer, coarseSlots, true, copyCmdSupplier, pacedMotion);
+            int maxDrainSlots = pacedMotion ? 2 : Integer.MAX_VALUE;
+            boolean drained = pollSlotRing(renderer, slots, false, copyCmdSupplier, maxDrainSlots);
+            drained |= pollSlotRing(renderer, coarseSlots, true, copyCmdSupplier, maxDrainSlots);
             if (drained) lastLivePollDrainNanos = now;
             if (copyCmd[0] != null) {
                 try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -892,8 +893,9 @@ public final class VulkanIdMesher implements AutoCloseable {
         }
     }
 
-    private boolean pollSlotRing(LodRenderer renderer, Slot[] ring, boolean coarse, Supplier<VkCommandBuffer> copyCmdSupplier, boolean singleSlot) {
+    private boolean pollSlotRing(LodRenderer renderer, Slot[] ring, boolean coarse, Supplier<VkCommandBuffer> copyCmdSupplier, int maxSlots) {
         boolean drainedAny = false;
+        int drainedSlots = 0;
         int outWords = coarse ? COARSE_OUT_WORDS : JOB_OUT_WORDS;
         int headerInts = coarse ? COARSE_HEADER_INTS : HEADER_INTS;
         int headerBytes = headerInts * 4;
@@ -1025,7 +1027,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             } else {
                 slot.state = SlotState.FREE;
             }
-            if (singleSlot) break;
+            if (++drainedSlots >= maxSlots) break;
         }
         return drainedAny;
     }
@@ -1052,7 +1054,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             long now = System.nanoTime();
             long submitIntervalNs = pacedMotion
                     ? MOTION_SUBMIT_INTERVAL_NANOS
-                    : (steadyCoalesce ? Math.max(LIVE_COALESCE_NANOS, 32_000_000L) : 16_000_000L);
+                    : (steadyCoalesce ? Math.max(LIVE_COALESCE_NANOS, 16_000_000L) : 16_000_000L);
             if (pacedMotion && lastLiveSubmitNanos != 0L && (now - lastLiveSubmitNanos) < submitIntervalNs) {
                 return;
             }
@@ -1084,8 +1086,14 @@ public final class VulkanIdMesher implements AutoCloseable {
                 while (submitL0Pending(renderer, l0CoalesceNs)) submittedAny = true;
                 while (submitCoarsePending(renderer, coarseCoalesceNs)) submittedAny = true;
             } else {
-                submittedAny = submitL0Pending(renderer, l0CoalesceNs);
-                submittedAny |= submitCoarsePending(renderer, coarseCoalesceNs);
+                if (submitL0Pending(renderer, l0CoalesceNs)) {
+                    submittedAny = true;
+                    if (WORK.size() >= BATCH) submitL0Pending(renderer, l0CoalesceNs);
+                }
+                if (submitCoarsePending(renderer, coarseCoalesceNs)) {
+                    submittedAny = true;
+                    if (COARSE_WORK.size() >= COARSE_BATCH) submitCoarsePending(renderer, coarseCoalesceNs);
+                }
             }
             if (flushedAny || submittedAny) lastLiveSubmitNanos = now;
         } catch (RuntimeException | Error error) {

@@ -73,9 +73,19 @@ public final class IdWorldWarmSnapshot {
 
         /** Restores warm Zstd payload and streamed cold off-heap payload directly into {@code world} concurrently. */
         public RestoreStats restoreInto(IdWorld world) throws IOException {
+            return restoreInto(world, null);
+        }
+
+        /**
+         * Restores warm Zstd payload and streamed cold off-heap payload directly into {@code world} concurrently.
+         * Invokes {@code onRenderDataReady} as soon as noise biomes, ancestors, fluid drops, and cold blobs are
+         * ready (before restoring {@code levelZeroHashes} in V6).
+         */
+        public RestoreStats restoreInto(IdWorld world, Runnable onRenderDataReady) throws IOException {
             if (preloadedWorld != null || (version != VERSION_V4 && version != VERSION_V5 && version != VERSION_V6)) {
                 var wd = loadWorldData();
                 world.restoreWarmData(wd);
+                if (onRenderDataReady != null) onRenderDataReady.run();
                 return new RestoreStats(wd.noiseCount(), wd.solidCount(), wd.fluidCount());
             }
             try (var ch = FileChannel.open(path, StandardOpenOption.READ)) {
@@ -90,7 +100,7 @@ public final class IdWorldWarmSnapshot {
                 var coldFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                     try (var coldCh = FileChannel.open(path, StandardOpenOption.READ)) {
                         coldCh.position(coldOffset);
-                        var in = new DataInputStream(new BufferedInputStream(Channels.newInputStream(coldCh), 524288));
+                        var in = new DataInputStream(new BufferedInputStream(Channels.newInputStream(coldCh), 1_048_576));
                         int coldSolid = world.restoreColdChannelStream(IdWorld.SOLID, in, MAX_NODE_COUNT);
                         int coldFluid = world.restoreColdChannelStream(IdWorld.FLUID, in, MAX_NODE_COUNT);
                         return new int[]{coldSolid, coldFluid};
@@ -98,28 +108,48 @@ public final class IdWorldWarmSnapshot {
                         throw new java.io.UncheckedIOException(e);
                     }
                 });
+                java.util.concurrent.CompletableFuture<Void> noiseFuture = null;
                 try {
-                    IdWorld.WarmData warm;
                     try (var warmRange = new FixedRangeChannelInputStream(ch, worldOffset + 4L, warmLen);
-                         var warmBuffered = new BufferedInputStream(warmRange, 262144);
+                         var warmBuffered = new BufferedInputStream(warmRange, 524_288);
                          var zstd = new ZstdInputStream(warmBuffered);
-                         var warmIn = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_WORLD_BYTES), 131072))) {
-                        warm = version == VERSION_V6 ? readWorldDataV6(warmIn)
-                                : (version == VERSION_V5 ? readWorldDataV5(warmIn) : readWorldData(warmIn));
+                         var warmIn = new DataInputStream(new BufferedInputStream(new BoundedInputStream(zstd, MAX_WORLD_BYTES), 262_144))) {
+                        if (version == VERSION_V5 || version == VERSION_V6) {
+                            IdWorld.PackedNoise packedNoise = readPackedNoiseV5(warmIn);
+                            noiseFuture = java.util.concurrent.CompletableFuture.runAsync(() -> world.restorePackedNoise(packedNoise));
+                            WarmAncestors anc = readWarmAncestors(warmIn);
+                            world.restoreWarmAncestors(anc.solid(), anc.fluid(), anc.drops(), List.of(), List.of());
+                            awaitFuture(noiseFuture, "Warm snapshot noise restore failed");
+                            int[] coldCounts = awaitFuture(coldFuture, "Warm snapshot cold stream restore failed");
+                            if (onRenderDataReady != null) onRenderDataReady.run();
+                            if (version == VERSION_V6) {
+                                long[] hashKeys = readLongs(warmIn);
+                                long[] hashes = readLongs(warmIn);
+                                if (hashKeys.length != hashes.length) throw new IOException("Mismatched FFW6 L0 hash lengths");
+                                world.restoreL0Hashes(hashKeys, hashes);
+                            }
+                            return new RestoreStats(packedNoise.size(), anc.solid().size() + coldCounts[0], anc.fluid().size() + coldCounts[1]);
+                        }
+                        IdWorld.WarmData warm = readWorldData(warmIn);
+                        world.restoreWarmData(warm);
+                        int[] coldCounts = awaitFuture(coldFuture, "Warm snapshot cold stream restore failed");
+                        if (onRenderDataReady != null) onRenderDataReady.run();
+                        return new RestoreStats(warm.noiseCount(), warm.solidCount() + coldCounts[0], warm.fluidCount() + coldCounts[1]);
                     }
-                    world.restoreWarmData(warm);
-                    int[] coldCounts;
-                    try {
-                        coldCounts = coldFuture.join();
-                    } catch (java.util.concurrent.CompletionException ce) {
-                        if (ce.getCause() instanceof java.io.UncheckedIOException uio) throw uio.getCause();
-                        if (ce.getCause() instanceof RuntimeException rt) throw rt;
-                        throw new IOException("Warm snapshot cold stream restore failed", ce.getCause());
-                    }
-                    return new RestoreStats(warm.noiseCount(), warm.solidCount() + coldCounts[0], warm.fluidCount() + coldCounts[1]);
                 } finally {
+                    if (noiseFuture != null) noiseFuture.handle((r, e) -> null).join();
                     coldFuture.handle((r, e) -> null).join();
                 }
+            }
+        }
+
+        private static <T> T awaitFuture(java.util.concurrent.CompletableFuture<T> future, String message) throws IOException {
+            try {
+                return future.join();
+            } catch (java.util.concurrent.CompletionException ce) {
+                if (ce.getCause() instanceof java.io.UncheckedIOException uio) throw uio.getCause();
+                if (ce.getCause() instanceof RuntimeException rt) throw rt;
+                throw new IOException(message, ce.getCause());
             }
         }
 
@@ -590,7 +620,9 @@ public final class IdWorldWarmSnapshot {
         return drops;
     }
 
-    private static IdWorld.WarmData readWorldDataV5(DataInputStream in) throws IOException {
+    private record WarmAncestors(List<IdWorld.NodeEntry> solid, List<IdWorld.NodeEntry> fluid, List<IdWorld.DropEntry> drops) {}
+
+    private static IdWorld.PackedNoise readPackedNoiseV5(DataInputStream in) throws IOException {
         long[] packedKeys = readLongs(in);
         int[] inlineOrVaried = readInts(in);
         if (packedKeys.length != inlineOrVaried.length) throw new IOException("Mismatched FFW5 packed noise lengths");
@@ -621,11 +653,20 @@ public final class IdWorldWarmSnapshot {
             var nintView = ByteBuffer.wrap(nbuf, 0, 256).asIntBuffer();
             for (int i = 0; i < oc; i++) overflow.add(readNoiseEntry(in, nbuf, nhdr, nintView));
         }
+        return new IdWorld.PackedNoise(packedKeys, inlineOrVaried, varied, overflow);
+    }
+
+    private static WarmAncestors readWarmAncestors(DataInputStream in) throws IOException {
         var solid = readNodes(in);
         var fluid = readNodes(in);
         var drops = readDrops(in);
-        return new IdWorld.WarmData(List.of(), solid, fluid, drops, List.of(), List.of(),
-                new IdWorld.PackedNoise(packedKeys, inlineOrVaried, varied, overflow));
+        return new WarmAncestors(solid, fluid, drops);
+    }
+
+    private static IdWorld.WarmData readWorldDataV5(DataInputStream in) throws IOException {
+        IdWorld.PackedNoise packedNoise = readPackedNoiseV5(in);
+        WarmAncestors anc = readWarmAncestors(in);
+        return new IdWorld.WarmData(List.of(), anc.solid(), anc.fluid(), anc.drops(), List.of(), List.of(), packedNoise);
     }
 
     private static IdWorld.WarmData readWorldDataV6(DataInputStream in) throws IOException {
@@ -778,7 +819,7 @@ public final class IdWorldWarmSnapshot {
             int batch = Math.min(8192, len - off);
             in.readFully(chunk, 0, batch * 8);
             if (off + batch > arr.length) {
-                arr = java.util.Arrays.copyOf(arr, Math.min(len, Math.max(off + batch, arr.length * 2)));
+                arr = java.util.Arrays.copyOf(arr, len);
             }
             lview.position(0).limit(batch);
             lview.get(arr, off, batch);
@@ -816,7 +857,7 @@ public final class IdWorldWarmSnapshot {
             int batch = Math.min(16384, len - off);
             in.readFully(chunk, 0, batch * 4);
             if (off + batch > arr.length) {
-                arr = java.util.Arrays.copyOf(arr, Math.min(len, Math.max(off + batch, arr.length * 2)));
+                arr = java.util.Arrays.copyOf(arr, len);
             }
             iview.position(0).limit(batch);
             iview.get(arr, off, batch);

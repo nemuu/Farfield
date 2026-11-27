@@ -469,18 +469,25 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     static final class CameraMotionTracker {
-        static final long HOLD_NANOS = 750_000_000L;
+        static final long HOLD_NANOS = 200_000_000L;
+        static final long ANCHOR_WINDOW_NANOS = 200_000_000L;
         static final double MOVE_DIST_SQ = 0.25;
-        static final float TURN_DOT = 0.9998f;
+        static final float TURN_DOT = 0.9996f;
         private boolean initialized;
         private double lastX, lastY, lastZ;
         private float lastFx, lastFy, lastFz;
+        private double anchorX, anchorY, anchorZ;
+        private float anchorFx, anchorFy, anchorFz;
+        private long anchorSetNs;
         private long motionUntilNs;
 
         boolean update(double x, double y, double z, float fx, float fy, float fz, long nowNs) {
             if (!initialized) {
                 lastX = x; lastY = y; lastZ = z;
                 lastFx = fx; lastFy = fy; lastFz = fz;
+                anchorX = x; anchorY = y; anchorZ = z;
+                anchorFx = fx; anchorFy = fy; anchorFz = fz;
+                anchorSetNs = nowNs;
                 initialized = true;
                 return false;
             }
@@ -489,8 +496,21 @@ public final class LodRenderer implements AutoCloseable {
             float dot = fx * lastFx + fy * lastFy + fz * lastFz;
             lastX = x; lastY = y; lastZ = z;
             lastFx = fx; lastFy = fy; lastFz = fz;
-            if (distSq >= MOVE_DIST_SQ || dot < TURN_DOT) {
+
+            double adx = x - anchorX, ady = y - anchorY, adz = z - anchorZ;
+            double anchorDistSq = adx * adx + ady * ady + adz * adz;
+            float anchorDot = fx * anchorFx + fy * anchorFy + fz * anchorFz;
+
+            if (distSq >= MOVE_DIST_SQ || dot < TURN_DOT
+                    || anchorDistSq >= MOVE_DIST_SQ || anchorDot < TURN_DOT) {
                 motionUntilNs = nowNs + HOLD_NANOS;
+                anchorX = x; anchorY = y; anchorZ = z;
+                anchorFx = fx; anchorFy = fy; anchorFz = fz;
+                anchorSetNs = nowNs;
+            } else if (nowNs - anchorSetNs >= ANCHOR_WINDOW_NANOS) {
+                anchorX = x; anchorY = y; anchorZ = z;
+                anchorFx = fx; anchorFy = fy; anchorFz = fz;
+                anchorSetNs = nowNs;
             }
             return nowNs < motionUntilNs;
         }
@@ -498,6 +518,7 @@ public final class LodRenderer implements AutoCloseable {
         void reset() {
             initialized = false;
             motionUntilNs = 0L;
+            anchorSetNs = 0L;
         }
     }
 

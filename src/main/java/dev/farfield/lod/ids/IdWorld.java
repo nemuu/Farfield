@@ -601,18 +601,18 @@ public final class IdWorld {
     public boolean hasSectionPacked(long packed){return noiseBiomes.containsPacked(packed);}
     /** Monotonically incremented whenever the L0 noise-biome table changes. */
     public long noiseVersion(){return noiseBiomes.version.get();}
-    private static int retainChannel(Channel ch,java.util.function.Predicate<LodNodeKey> keep){
+    private static int retainChannel(Channel ch,java.util.function.LongPredicate packedKeep,java.util.function.Predicate<LodNodeKey> keep){
         int removed=0;
         ch.flushAllHotDrops();
-        for(var it=ch.hot.long2ObjectEntrySet().fastIterator();it.hasNext();)if(!keep.test(unpackKey(it.next().getLongKey())))it.remove();
+        for(var it=ch.hot.long2ObjectEntrySet().fastIterator();it.hasNext();)if(!packedKeep.test(it.next().getLongKey()))it.remove();
         for(var it=ch.drops.long2ObjectEntrySet().fastIterator();it.hasNext();){
-            var e=it.next();if(!keep.test(unpackKey(e.getLongKey()))){ch.dropsBytes-=e.getValue().length;it.remove();}
+            var e=it.next();if(!packedKeep.test(e.getLongKey())){ch.dropsBytes-=e.getValue().length;it.remove();}
         }
         for(var it=ch.ancestors.long2ObjectEntrySet().fastIterator();it.hasNext();){
-            var e=it.next();if(!keep.test(unpackKey(e.getLongKey()))){ch.ancestorBytes-=e.getValue().bytes();it.remove();removed++;}
+            var e=it.next();if(!packedKeep.test(e.getLongKey())){ch.ancestorBytes-=e.getValue().bytes();it.remove();removed++;}
         }
         long[] coldRemoved={0L};
-        removed+=ch.cold.retain(pk->keep.test(unpackKey(pk)),coldRemoved);
+        removed+=ch.cold.retain(packedKeep,coldRemoved);
         ch.ancestorBytes-=coldRemoved[0];
         if(ch.unpackedHot!=null)ch.unpackedHot.keySet().removeIf(k->!keep.test(k));
         if(ch.unpackedDrops!=null)for(var it=ch.unpackedDrops.entrySet().iterator();it.hasNext();){
@@ -628,20 +628,24 @@ public final class IdWorld {
     }
     /** Drops sections and ancestors {@code keep} rejects (outside the streaming window); they read as unknown again. */
     public int retain(java.util.function.Predicate<LodNodeKey> keep){
+        return retain(pk->keep.test(unpackKey(pk)),keep);
+    }
+    /** Zero-allocation retain using packed-key predicate; prunes noise table shards before taking world writeLock. */
+    public int retain(java.util.function.LongPredicate packedKeep,java.util.function.Predicate<LodNodeKey> overflowKeep){
+        int removed=noiseBiomes.retain(packedKeep,overflowKeep);
         writeLock.lock();
         try{
-            int removed=noiseBiomes.retain(keep);
-            for(var it=levelZeroHashes.long2LongEntrySet().fastIterator();it.hasNext();)if(!keep.test(unpackKey(it.next().getLongKey())))it.remove();
+            for(var it=levelZeroHashes.long2LongEntrySet().fastIterator();it.hasNext();)if(!packedKeep.test(it.next().getLongKey()))it.remove();
             for(var it=levelZero.long2ObjectEntrySet().fastIterator();it.hasNext();){
-                var e=it.next();if(!keep.test(unpackKey(e.getLongKey()))){levelZeroBytes-=e.getValue().bytes();it.remove();}
+                var e=it.next();if(!packedKeep.test(e.getLongKey())){levelZeroBytes-=e.getValue().bytes();it.remove();}
             }
-            if(unpackedLevelZeroHashes!=null)unpackedLevelZeroHashes.keySet().removeIf(key->!keep.test(key));
+            if(unpackedLevelZeroHashes!=null)unpackedLevelZeroHashes.keySet().removeIf(key->!overflowKeep.test(key));
             if(unpackedLevelZero!=null)for(var it=unpackedLevelZero.entrySet().iterator();it.hasNext();){
-                var e=it.next();if(!keep.test(e.getKey())){levelZeroBytes-=e.getValue().bytes();it.remove();}
+                var e=it.next();if(!overflowKeep.test(e.getKey())){levelZeroBytes-=e.getValue().bytes();it.remove();}
             }
-            for(var channel:channels)removed+=retainChannel(channel,keep);
-            for(var it=changedPacked.iterator();it.hasNext();)if(!keep.test(unpackKey(it.nextLong())))it.remove();
-            if(changedUnpacked!=null)changedUnpacked.removeIf(key->!keep.test(key));
+            for(var channel:channels)removed+=retainChannel(channel,packedKeep,overflowKeep);
+            for(var it=changedPacked.iterator();it.hasNext();)if(!packedKeep.test(it.nextLong()))it.remove();
+            if(changedUnpacked!=null)changedUnpacked.removeIf(key->!overflowKeep.test(key));
             hasChangedAncestors=!changedPacked.isEmpty()||(changedUnpacked!=null&&!changedUnpacked.isEmpty());
             return removed;
         }finally{writeLock.unlock();}
@@ -1967,6 +1971,14 @@ public final class IdWorld {
         long packed=key.packed();readLock.lock();
         try{return completeLocked(key,packed,minY,height);}finally{readLock.unlock();}
     }
+    /** Non-blocking variant of {@link #complete}: returns 1 if complete, 0 if incomplete, -1 if write-locked. */
+    public int tryComplete(LodNodeKey key,int minY,int height){
+        if(key.level()==0)throw new IllegalArgumentException("Level 0 is a section");
+        long packed=key.packed();
+        if(!readLock.tryLock())return -1;
+        try{return completeLocked(key,packed,minY,height)?1:0;}
+        finally{readLock.unlock();}
+    }
     /** Calls {@link #complete} for every key under one lock. */
     public java.util.List<LodNodeKey> filterComplete(java.util.Collection<LodNodeKey> keys,int minY,int height){
         var out=new ArrayList<LodNodeKey>(keys.size());
@@ -2125,6 +2137,57 @@ public final class IdWorld {
             }
         }
         return true;
+    }
+    private static boolean isExteriorY(int level,int ky,int minY,int height){
+        long span=16L<<level;
+        long bottom=(long)ky*span;
+        return bottom+span<=minY||bottom>=(long)minY+height;
+    }
+    /** Returns 0 if incomplete, 1 if complete non-empty, 2 if complete empty-only. */
+    private int classifyCoarseLocked(LodNodeKey key,long packed,int minY,int height){
+        int level=key!=null?key.level():packedLevel(packed),ky=key!=null?key.y():packedY(packed);
+        int cellSize=1<<level;long originY=(long)ky*16*cellSize;
+        boolean fullHeight=originY>=minY&&originY+16L*cellSize<=(long)minY+height;
+        boolean allEmpty=true;
+        for(int ch=0;ch<=1;ch++){
+            Channel channel=channels[ch];
+            Channel.HotSlot slot=channel.lookupHotSlot(key,packed);
+            IdNode node=slot!=null?slot.compact:channel.peekWarm(key,packed);
+            int[] hotCells=slot!=null&&node==null?slot.cells:null;
+            if(slot==null&&node==null){
+                int coldFlags=channel.peekColdFlags(key,packed);
+                if(coldFlags<0){if(ch==FLUID&&VIRTUAL_EMPTY_FLUID)continue;return 0;}
+                if(!IdNode.coldOnlyEmptyOrUnknown(coldFlags))allEmpty=false;
+                if(!IdNode.coldHasUnknown(coldFlags))continue;
+                if(fullHeight)return 0;
+                node=IdNode.decodeCold(channel.peekCold(key,packed));
+            }
+            if(node!=null){
+                if(!node.onlyEmptyOrUnknown(EMPTY_STATE))allEmpty=false;
+                if(!node.hasUnknown())continue;
+                if(fullHeight)return 0;
+            }else if(hotCells!=null){
+                int hint=slot.unknownHint;
+                if(hint>=0&&hint<IdNode.CELLS&&hotCells[hint]==IdNode.UNKNOWN&&yInBounds(hint>>>8,originY,cellSize,minY,height))return 0;
+            }
+            for(int y=0;y<16;y++){
+                if(!yInBounds(y,originY,cellSize,minY,height))continue;
+                if(hotCells!=null){
+                    for(int i=y*256;i<y*256+256;i++){
+                        int v=hotCells[i];
+                        if(v==IdNode.UNKNOWN){slot.unknownHint=i;return 0;}
+                        if((v>>>8)!=EMPTY_STATE)allEmpty=false;
+                    }
+                }else{
+                    for(int i=y*256;i<y*256+256;i++){
+                        int st=node.state(i);
+                        if(st==IdNode.UNKNOWN)return 0;
+                        if(st!=EMPTY_STATE)allEmpty=false;
+                    }
+                }
+            }
+        }
+        return allEmpty?2:1;
     }
     /** L0 as a compact node, or the solid channel above it. */
     public IdNode node(LodNodeKey key){
@@ -2310,46 +2373,71 @@ public final class IdWorld {
             else warmOut.add(e);
         }
     }
+    /** Restores sharded L0 noise-biome entries without holding the channel {@code writeLock}. */
+    public void restorePackedNoise(PackedNoise packedNoise){
+        if(packedNoise!=null&&packedNoise.size()>0)noiseBiomes.restorePacked(packedNoise);
+    }
+    /** Restores warm/cold ancestor nodes and fluid drops using putIfAbsent so newer live writes win. */
+    public void restoreWarmAncestors(List<NodeEntry> solidNodes,List<NodeEntry> fluidNodes,List<DropEntry> fluidDrops,
+            List<ColdEntry> coldSolidNodes,List<ColdEntry> coldFluidNodes){
+        var solidWarm=new ArrayList<NodeEntry>(Math.min(warmLimit,solidNodes.size()));
+        var solidCold=new ArrayList<Map.Entry<LodNodeKey,byte[]>>(Math.max(0,solidNodes.size()-warmLimit));
+        splitWarmCold(solidNodes,warmLimit,solidWarm,solidCold);
+        var fluidWarm=new ArrayList<NodeEntry>(Math.min(warmLimit,fluidNodes.size()));
+        var fluidCold=new ArrayList<Map.Entry<LodNodeKey,byte[]>>(Math.max(0,fluidNodes.size()-warmLimit));
+        splitWarmCold(fluidNodes,warmLimit,fluidWarm,fluidCold);
+        writeLock.lock();
+        try{
+            if(!solidCold.isEmpty()||!coldSolidNodes.isEmpty()){
+                channels[SOLID].cold.prepareForBulkLoad(solidCold.size()+coldSolidNodes.size());
+            }
+            if(!fluidCold.isEmpty()||!coldFluidNodes.isEmpty()){
+                channels[FLUID].cold.prepareForBulkLoad(fluidCold.size()+coldFluidNodes.size());
+            }
+            for(var e:solidWarm)channels[SOLID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
+            for(var e:solidCold)channels[SOLID].putColdIfAbsent(e.getKey(),e.getKey().packed(),e.getValue());
+            for(var c:coldSolidNodes)channels[SOLID].putColdIfAbsent(c.key(),c.key().packed(),c.blob());
+            for(var e:fluidWarm)channels[FLUID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
+            for(var e:fluidCold)channels[FLUID].putColdIfAbsent(e.getKey(),e.getKey().packed(),e.getValue());
+            for(var c:coldFluidNodes)channels[FLUID].putColdIfAbsent(c.key(),c.key().packed(),c.blob());
+            for(var e:fluidDrops)channels[FLUID].putDropsIfAbsent(e.key(),e.key().packed(),e.drops());
+        }finally{writeLock.unlock();}
+    }
+    /** Builds large hash maps off-lock and swaps them under {@code writeLock} while preserving newer live entries. */
+    public void restoreL0Hashes(long[] hk,long[] hv){
+        if(hk==null||hv==null)return;
+        int hlen=Math.min(hk.length,hv.length);
+        if(hlen<=0)return;
+        if(hlen>1024){
+            var built=new Long2LongOpenHashMap(hlen);
+            built.defaultReturnValue(0L);
+            for(int i=0;i<hlen;i++)built.put(hk[i],hv[i]);
+            writeLock.lock();
+            try{
+                if(levelZeroHashes.isEmpty()){
+                    levelZeroHashes=built;
+                }else{
+                    for(var it=levelZeroHashes.long2LongEntrySet().fastIterator();it.hasNext();){
+                        var e=it.next();
+                        built.put(e.getLongKey(),e.getLongValue());
+                    }
+                    levelZeroHashes=built;
+                }
+            }finally{writeLock.unlock();}
+            return;
+        }
+        writeLock.lock();
+        try{
+            for(int i=0;i<hlen;i++)levelZeroHashes.putIfAbsent(hk[i],hv[i]);
+        }finally{writeLock.unlock();}
+    }
     /** Restores warm-reloaded noise biomes and ancestors using putIfAbsent so newer live writes win. */
     public void restoreWarmData(WarmData data){
         if(data==null)return;
         for(var e:data.noiseBiomes())noiseBiomes.putIfAbsentEntry(e.key(),e.noise());
-        if(data.packedNoise()!=null&&data.packedNoise().size()>0)noiseBiomes.restorePacked(data.packedNoise());
-        var solidWarm=new ArrayList<NodeEntry>(Math.min(warmLimit,data.solidNodes().size()));
-        var solidCold=new ArrayList<Map.Entry<LodNodeKey,byte[]>>(Math.max(0,data.solidNodes().size()-warmLimit));
-        splitWarmCold(data.solidNodes(),warmLimit,solidWarm,solidCold);
-        var fluidWarm=new ArrayList<NodeEntry>(Math.min(warmLimit,data.fluidNodes().size()));
-        var fluidCold=new ArrayList<Map.Entry<LodNodeKey,byte[]>>(Math.max(0,data.fluidNodes().size()-warmLimit));
-        splitWarmCold(data.fluidNodes(),warmLimit,fluidWarm,fluidCold);
-        writeLock.lock();
-        try{
-            if(!solidCold.isEmpty()||!data.coldSolidNodes().isEmpty()){
-                channels[SOLID].cold.prepareForBulkLoad(solidCold.size()+data.coldSolidNodes().size());
-            }
-            if(!fluidCold.isEmpty()||!data.coldFluidNodes().isEmpty()){
-                channels[FLUID].cold.prepareForBulkLoad(fluidCold.size()+data.coldFluidNodes().size());
-            }
-            for(var e:solidWarm)channels[SOLID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
-            for(var e:solidCold)channels[SOLID].putColdIfAbsent(e.getKey(),e.getKey().packed(),e.getValue());
-            for(var c:data.coldSolidNodes())channels[SOLID].putColdIfAbsent(c.key(),c.key().packed(),c.blob());
-            for(var e:fluidWarm)channels[FLUID].putAncestorIfAbsent(e.key(),e.key().packed(),e.node());
-            for(var e:fluidCold)channels[FLUID].putColdIfAbsent(e.getKey(),e.getKey().packed(),e.getValue());
-            for(var c:data.coldFluidNodes())channels[FLUID].putColdIfAbsent(c.key(),c.key().packed(),c.blob());
-            for(var e:data.fluidDrops())channels[FLUID].putDropsIfAbsent(e.key(),e.key().packed(),e.drops());
-            long[] hk=data.l0HashKeys(),hv=data.l0Hashes();
-            if(hk!=null&&hv!=null){
-                int hlen=Math.min(hk.length,hv.length);
-                if(hlen>0){
-                    if(levelZeroHashes.isEmpty()&&hlen>1024){
-                        levelZeroHashes=new Long2LongOpenHashMap(hlen);
-                        levelZeroHashes.defaultReturnValue(0L);
-                        for(int i=0;i<hlen;i++)levelZeroHashes.put(hk[i],hv[i]);
-                    }else{
-                        for(int i=0;i<hlen;i++)levelZeroHashes.putIfAbsent(hk[i],hv[i]);
-                    }
-                }
-            }
-        }finally{writeLock.unlock();}
+        restorePackedNoise(data.packedNoise());
+        restoreWarmAncestors(data.solidNodes(),data.fluidNodes(),data.fluidDrops(),data.coldSolidNodes(),data.coldFluidNodes());
+        restoreL0Hashes(data.l0HashKeys(),data.l0Hashes());
     }
 
     /** Streams encoded cold blobs from {@code in} directly into {@code OffHeapColdStore} without heap per-node objects. */
@@ -2432,6 +2520,49 @@ public final class IdWorld {
     /** Collects restored L0 noise keys matching {@code filter} without acquiring the ancestor write/read lock. */
     public void collectWarmL0Keys(java.util.function.LongPredicate packedFilter,java.util.function.Predicate<LodNodeKey> filter,List<LodNodeKey> l0Out){
         noiseBiomes.collectKeys(packedFilter,filter,l0Out);
+    }
+    /** Collects and partitions restored complete L1..TOP keys in a single lock pass without allocating skipped keys. */
+    public void collectAndPartitionWarmCoarseKeys(
+            java.util.function.LongPredicate packedFilter,java.util.function.Predicate<LodNodeKey> filter,
+            int minY,int height,boolean skipExterior,List<LodNodeKey> nonEmptyOut,List<LodNodeKey> emptyOut){
+        readLock.lock();
+        try{
+            var solid=channels[SOLID];
+            for(LongIterator it=solid.ancestors.keySet().iterator();it.hasNext();){
+                long pk=it.nextLong();int lvl=packedLevel(pk);
+                if(lvl<=0||(skipExterior&&isExteriorY(lvl,packedY(pk),minY,height))||!packedFilter.test(pk))continue;
+                int cls=classifyCoarseLocked(null,pk,minY,height);if(cls==0)continue;
+                var key=unpackKey(pk);if(filter.test(key))(cls==2?emptyOut:nonEmptyOut).add(key);
+            }
+            for(LongIterator it=solid.cold.keyIterator();it.hasNext();){
+                long pk=it.nextLong();int lvl=packedLevel(pk);
+                if(lvl<=0||(skipExterior&&isExteriorY(lvl,packedY(pk),minY,height))||!packedFilter.test(pk))continue;
+                int cls=classifyCoarseLocked(null,pk,minY,height);if(cls==0)continue;
+                var key=unpackKey(pk);if(filter.test(key))(cls==2?emptyOut:nonEmptyOut).add(key);
+            }
+            for(LongIterator it=solid.hot.keySet().iterator();it.hasNext();){
+                long pk=it.nextLong();int lvl=packedLevel(pk);
+                if(lvl<=0||(skipExterior&&isExteriorY(lvl,packedY(pk),minY,height))
+                        ||solid.ancestors.containsKey(pk)||solid.cold.containsKey(pk)||!packedFilter.test(pk))continue;
+                int cls=classifyCoarseLocked(null,pk,minY,height);if(cls==0)continue;
+                var key=unpackKey(pk);if(filter.test(key))(cls==2?emptyOut:nonEmptyOut).add(key);
+            }
+            if(solid.unpackedAncestors!=null)for(var key:solid.unpackedAncestors.keySet()){
+                int lvl=key.level();if(lvl<=0||(skipExterior&&isExteriorY(lvl,key.y(),minY,height))||!filter.test(key))continue;
+                int cls=classifyCoarseLocked(key,LodNodeKey.UNPACKED,minY,height);if(cls!=0)(cls==2?emptyOut:nonEmptyOut).add(key);
+            }
+            if(solid.unpackedCold!=null)for(var key:solid.unpackedCold.keySet()){
+                int lvl=key.level();if(lvl<=0||(skipExterior&&isExteriorY(lvl,key.y(),minY,height))||!filter.test(key))continue;
+                int cls=classifyCoarseLocked(key,LodNodeKey.UNPACKED,minY,height);if(cls!=0)(cls==2?emptyOut:nonEmptyOut).add(key);
+            }
+            if(solid.unpackedHot!=null)for(var key:solid.unpackedHot.keySet()){
+                int lvl=key.level();if(lvl<=0||(skipExterior&&isExteriorY(lvl,key.y(),minY,height))
+                        ||(solid.unpackedAncestors!=null&&solid.unpackedAncestors.containsKey(key))
+                        ||(solid.unpackedCold!=null&&solid.unpackedCold.containsKey(key))
+                        ||!filter.test(key))continue;
+                int cls=classifyCoarseLocked(key,LodNodeKey.UNPACKED,minY,height);if(cls!=0)(cls==2?emptyOut:nonEmptyOut).add(key);
+            }
+        }finally{readLock.unlock();}
     }
     /** Collects restored complete L1..TOP keys matching {@code filter} without scanning L0 noise biomes. */
     public void collectWarmCoarseKeys(java.util.function.LongPredicate packedFilter,java.util.function.Predicate<LodNodeKey> filter,int minY,int height,List<LodNodeKey> coarseOut){
@@ -2831,19 +2962,23 @@ public final class IdWorld {
         }
 
         int retain(java.util.function.Predicate<LodNodeKey> keep){
+            return retain(pk->keep.test(unpackKey(pk)),keep);
+        }
+
+        int retain(java.util.function.LongPredicate packedKeep,java.util.function.Predicate<LodNodeKey> overflowKeep){
             int removed=0;
             for(Shard s:shards){
                 long st=s.lock.writeLock();
                 try{
                     for(var it=s.uniform.keySet().iterator();it.hasNext();){
-                        if(!keep.test(unpackKey(it.nextLong()))){it.remove();removed++;}
+                        if(!packedKeep.test(it.nextLong())){it.remove();removed++;}
                     }
                     for(var it=s.varied.keySet().iterator();it.hasNext();){
-                        if(!keep.test(unpackKey(it.nextLong()))){it.remove();removed++;}
+                        if(!packedKeep.test(it.nextLong())){it.remove();removed++;}
                     }
                     if(s.unpacked!=null){
                         for(var it=s.unpacked.keySet().iterator();it.hasNext();){
-                            if(!keep.test(it.next())){it.remove();removed++;}
+                            if(!overflowKeep.test(it.next())){it.remove();removed++;}
                         }
                     }
                 }finally{s.lock.unlockWrite(st);}

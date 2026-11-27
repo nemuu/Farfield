@@ -51,7 +51,7 @@ public final class MaterialResolver {
     private static final Set<TextureAtlasSprite> ANIMATED_SPRITES = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private static volatile long generation;
     private static final int MAX_RESOLVED = 16384;
-    private static final long INPUT_RESERVATION = 2L * 1024 * 1024, MAX_INPUT_BYTES = 64L * 1024 * 1024;
+    private static final long INPUT_RESERVATION = 1L * 1024 * 1024, MAX_INPUT_BYTES = 64L * 1024 * 1024;
     private static final AtomicLong inputBytes = new AtomicLong();
     private static final java.util.concurrent.atomic.AtomicInteger COMPLETED_PROJECTIONS = new java.util.concurrent.atomic.AtomicInteger();
     private static boolean hasUnsubmittedPending;
@@ -104,9 +104,9 @@ public final class MaterialResolver {
     /** Publish a bounded number of completed pure CPU projections on the resource owner. */
     public static void pump() { pump(8, 1_000_000L); }
     /** Publish a bounded warmup batch of completed projections without stalling frames. */
-    public static void pumpWarmup() { pump(32, 1_500_000L); }
+    public static void pumpWarmup() { pump(64, 2_000_000L); }
     /** Publish larger completed projection batches during warmup bursts. */
-    public static void pumpHot() { pump(64, 4_000_000L); }
+    public static void pumpHot() { pump(128, 6_000_000L); }
     private static void pump(int maxPublished, long budgetNanos) {
         requireClientThread(); int published=0; long deadline=System.nanoTime()+budgetNanos;
         boolean unsubmitted=false;
@@ -198,6 +198,7 @@ public final class MaterialResolver {
 
     public static long generation() { return generation; }
     public static int pendingCount() { return PENDING.size(); }
+    public static int maxPendingSlots() { return (int) (MAX_INPUT_BYTES / INPUT_RESERVATION); }
     public static boolean needsPump() { return COMPLETED_PROJECTIONS.get() > 0 || hasUnsubmittedPending; }
     public static long publishedProjections() { return publishedProjections; }
     public static Map<String, Long> debugModelBake() {

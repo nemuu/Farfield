@@ -201,6 +201,7 @@ neoForge {
             systemProperty 'farfield.smoke.profileLoad', providers.gradleProperty('farfieldProfileLoad').getOrElse('false')
             systemProperty 'farfield.smoke.profileMovement', providers.gradleProperty('farfieldProfileMovement').getOrElse('false')
             systemProperty 'farfield.smoke.profileMovementShort', providers.gradleProperty('farfieldProfileMovementShort').getOrElse('false')
+            systemProperty 'farfield.smoke.profileFastFlight', providers.gradleProperty('farfieldProfileFastFlight').getOrElse('false')
             systemProperty 'farfield.smoke.profileHandoff', providers.gradleProperty('farfieldProfileHandoff').getOrElse('false')
             systemProperty 'farfield.smoke.frameAttribution', providers.gradleProperty('farfieldFrameAttribution').getOrElse('false')
             systemProperty 'farfield.traceFrameEvents', providers.gradleProperty('farfieldFrameAttribution').getOrElse('false')
@@ -370,6 +371,7 @@ def stutterFramePayloadProfile = providers.gradleProperty('farfieldProfileFrameP
 def stutterLoadProfile = providers.gradleProperty('farfieldProfileLoad').getOrElse('false') == 'true'
 def stutterMovementProfile = providers.gradleProperty('farfieldProfileMovement').getOrElse('false') == 'true'
 def stutterMovementShort = providers.gradleProperty('farfieldProfileMovementShort').getOrElse('false') == 'true'
+def stutterFastFlightProfile = providers.gradleProperty('farfieldProfileFastFlight').getOrElse('false') == 'true'
 def stutterHandoffProfile = providers.gradleProperty('farfieldProfileHandoff').getOrElse('false') == 'true'
 def stutterStaticReuseProfile = providers.gradleProperty('farfieldProfileStaticReuse').getOrElse('false') == 'true'
 def stutterNonShaderProfile = providers.gradleProperty('farfieldStutterProfileNonShader').getOrElse('false') == 'true'
@@ -379,7 +381,7 @@ tasks.named('runStutterClient') {
     }
     doLast {
         def report = stutterReport.exists() ? new groovy.json.JsonSlurper().parse(stutterReport) : [:]
-        def required = stutterNonShaderProfile ? ['full', 'aoOff', 'lodOff'] : stutterHandoffProfile ? ['handoff4', 'handoff6', 'handoff12', 'handoffOff4'] : stutterLoadProfile ? (stutterStaticReuseProfile ? ['uncached', 'cached', 'lodOff'] : ['load']) : stutterMovementProfile
+        def required = stutterNonShaderProfile ? ['full', 'aoOff', 'lodOff'] : stutterHandoffProfile ? ['handoff4', 'handoff6', 'handoff12', 'handoffOff4'] : stutterLoadProfile ? (stutterStaticReuseProfile ? ['uncached', 'cached', 'lodOff'] : ['load']) : stutterFastFlightProfile ? ['settle', 'fastTurn', 'fastFlight', 'fastFlightCapture', 'vanillaFastFlight'] : stutterMovementProfile
                 ? (stutterMovementShort ? ['travel', 'vanillaTravel'] : ['stationary', 'turning', 'travel', 'travelCapture', 'vanillaTravel']) : stutterFramePayloadProfile
                 ? ['captureOn', 'payloadOn', 'payloadOff', 'payloadOnRepeat', 'lodOff']
                 : stutterSecondPassProfile

@@ -33,7 +33,23 @@ public record StreamingWindow(int centerChunkX, int centerSectionY, int centerCh
     public boolean includes(int level, int x, int y, int z) {
         if (level > maxLevel) return false;
         double radius = (distanceChunks + 16) * 16.0;
-        return LodNodeKey.distanceSquaredTo(level, x, y, z, x(), y(), z()) <= radius * radius;
+        return LodNodeKey.distanceSquaredToFinite(level, x, y, z, x(), y(), z()) <= radius * radius;
+    }
+    public boolean includesPacked(long packed) {
+        return includes(LodNodeKey.unpackLevel(packed), LodNodeKey.unpackX(packed),
+                LodNodeKey.unpackY(packed), LodNodeKey.unpackZ(packed));
+    }
+    public boolean includesWithMargin(int level, int x, int y, int z, double extraBlocks) {
+        if (level > maxLevel) return false;
+        double radius = (distanceChunks + 16) * 16.0 + Math.max(0.0, extraBlocks);
+        return LodNodeKey.distanceSquaredToFinite(level, x, y, z, x(), y(), z()) <= radius * radius;
+    }
+    public boolean includesWithMargin(LodNodeKey key, double extraBlocks) {
+        return includesWithMargin(key.level(), key.x(), key.y(), key.z(), extraBlocks);
+    }
+    public boolean includesPackedWithMargin(long packed, double extraBlocks) {
+        return includesWithMargin(LodNodeKey.unpackLevel(packed), LodNodeKey.unpackX(packed),
+                LodNodeKey.unpackY(packed), LodNodeKey.unpackZ(packed), extraBlocks);
     }
     public Comparator<LodNodeKey> priority() {
         // Both bounded catalogues compare hundreds of thousands of keys at a window change.

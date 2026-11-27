@@ -137,14 +137,24 @@ public record LodNodeKey(int level, int x, int y, int z) {
         return distanceSquaredTo(level, x, y, z, bx, by, bz);
     }
     public static double distanceSquaredTo(int level, int x, int y, int z, double bx, double by, double bz) {
+        if (!Double.isFinite(bx) || !Double.isFinite(by) || !Double.isFinite(bz))
+            throw new IllegalArgumentException("Position must be finite");
+        return distanceSquaredToFinite(level, x, y, z, bx, by, bz);
+    }
+    public static double distanceSquaredToFinite(int level, int x, int y, int z, double bx, double by, double bz) {
         double span = 16L << level;
-        return axisDistance(bx, x * span, span) + axisDistance(bz, z * span, span) + axisDistance(by, y * span, span);
+        return axisDistanceFinite(bx, x * span, span)
+                + axisDistanceFinite(bz, z * span, span)
+                + axisDistanceFinite(by, y * span, span);
     }
     public static double distanceSquaredToPacked(long packed, double bx, double by, double bz) {
         return distanceSquaredTo(unpackLevel(packed), unpackX(packed), unpackY(packed), unpackZ(packed), bx, by, bz);
     }
     private static double axisDistance(double p, double min, double span) {
         if (!Double.isFinite(p)) throw new IllegalArgumentException("Position must be finite");
+        return axisDistanceFinite(p, min, span);
+    }
+    private static double axisDistanceFinite(double p, double min, double span) {
         double distance = Math.max(Math.max(min - p, 0), p - min - span);
         return distance * distance;
     }

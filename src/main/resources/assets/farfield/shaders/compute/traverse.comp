@@ -60,18 +60,35 @@ shared mat4 sViewProjection;
 shared vec3 sAbsPlanes[6];
 shared uvec3 sMipInfo[16];
 shared float sFocalPixels;
-void diagnostic(uint index) { if((p.options.x&1u)!=0u) atomicAdd(stats[index],1u); }
+void diagnostic(uint index) {
+    if((p.options.x&1u)==0u) return;
+#ifdef FARFIELD_SUBGROUP_BALLOT
+    uvec4 mask=subgroupBallot(true);
+    if(subgroupElect()) atomicAdd(stats[index],subgroupBallotBitCount(mask));
+#else
+    atomicAdd(stats[index],1u);
+#endif
+}
 uint queued(uint id,uint blend) { return id|(blend<<21u); }
-History history(uint id) {
+History loadHistory(uint id, out bool identityReset) {
     History h=histories[id];
     uvec2 lifetime=uvec2(nodes[id].data.z>>8u,(nodes[id].data.w>>8u)+1u);
     ivec4 ident=ivec4(nodes[id].origin.xyz,nodes[id].origin.w&7);
-    if(any(notEqual(h.tracking.zw,lifetime)) || any(notEqual(h.identity,ident))) {
+    identityReset=any(notEqual(h.tracking.zw,lifetime)) || any(notEqual(h.identity,ident));
+    if(identityReset) {
         h.identity=ident;
         h.state=uvec4(floatBitsToUint(0.0),0u,p.options.z,p.options.z-uint(p.handoff.w));
         h.tracking=uvec4(0u,0u,lifetime);
     }
     return h;
+}
+void writeHistoryIfNeeded(uint id, History prev, History next, bool dirty) {
+    float nextProgress=uintBitsToFloat(next.state.x);
+    bool activeFade=nextProgress>0.0 && nextProgress<1.0;
+    if(dirty || prev.state.x!=next.state.x || prev.state.y!=next.state.y
+            || prev.tracking.y!=next.tracking.y || next.tracking.y!=0u || activeFade) {
+        histories[id]=next;
+    }
 }
 bool recent(History h) { return h.tracking.w!=0u && p.options.w-h.tracking.x<=1u; }
 
@@ -103,7 +120,8 @@ void request(uint id) {
     History h;
     bool throttled=false;
     if(eligible){
-        h=history(id);
+        bool unusedReset;
+        h=loadHistory(id, unusedReset);
         throttled=(p.options.z-h.state.w<uint(p.handoff.w));
         if(throttled) diagnostic(15u);
     }
@@ -270,19 +288,21 @@ void emit(uint id,Node node,uint blend) {
     // Reuse the fence-protected submitted ID map. Overflow only drops a cache hint.
     uint partCount=nodePartCount(node);
     bool hasParts=partCount>0u;
+    if((p.options.x&2097152u)!=0u) {
 #ifdef FARFIELD_SUBGROUP_BALLOT
-    uvec4 usedMask=subgroupBallot(hasParts);
-    uint totalUsed=subgroupBallotBitCount(usedMask);
-    uint usedBase=0u;
-    if(totalUsed>0u && subgroupElect()) usedBase=atomicAdd(stats[16],totalUsed);
-    usedBase=subgroupBroadcastFirst(usedBase);
-    if(hasParts){
-        uint used=usedBase+subgroupBallotExclusiveBitCount(usedMask);
-        if(used<p.dimensions.x)requests[16384u+used]=id;
-    }
+        uvec4 usedMask=subgroupBallot(hasParts);
+        uint totalUsed=subgroupBallotBitCount(usedMask);
+        uint usedBase=0u;
+        if(totalUsed>0u && subgroupElect()) usedBase=atomicAdd(stats[16],totalUsed);
+        usedBase=subgroupBroadcastFirst(usedBase);
+        if(hasParts){
+            uint used=usedBase+subgroupBallotExclusiveBitCount(usedMask);
+            if(used<p.dimensions.x)requests[16384u+used]=id;
+        }
 #else
-    if(hasParts){uint used=atomicAdd(stats[16],1u);if(used<p.dimensions.x)requests[16384u+used]=id;}
+        if(hasParts){uint used=atomicAdd(stats[16],1u);if(used<p.dimensions.x)requests[16384u+used]=id;}
 #endif
+    }
     if(hasParts) diagnostic(3u);
     int lv=nodeLevel(node);
     vec3 relative=vec3(node.origin.xyz-p.camera.xyz)-p.fractional.xyz;
@@ -384,7 +404,8 @@ bool childrenBusy(Node node) {
     if(nodeLevel(node)==0) return false;
     for(uint i=0u;i<8u;i++) {
         uint next=child(node,i);if(next==0xffffffffu)continue;
-        History h=history(next);
+        bool unusedReset;
+        History h=loadHistory(next, unusedReset);
         if(recent(h) && h.tracking.y!=0u) return true;
     }
     return false;
@@ -437,13 +458,15 @@ void main() {
     // An underlay estimate is drawn clipped (per-section fragment mask) together with its ready descendants until
     // its subtree is complete and fine enough to replace it outright; it never fades, its descendants already show.
     bool underlay=(node.data.z&16u)!=0u;
-    History h=history(id);
+    bool histDirty=false;
+    History h=loadHistory(id, histDirty);
+    History prevHistory=h;
     float progress=uintBitsToFloat(h.state.x);
     // Proven zero-loss empty space is complete at every view scale. Refining it
     // only creates more empty dependencies and can starve real terrain at high zoom.
     if(ready && (node.data.z&8u)!=0u) {
         h.state.x=floatBitsToUint(0.0);h.state.y=0u;h.state.z=p.options.z;
-        h.tracking.x=p.options.w;h.tracking.y=0u;histories[id]=h;
+        h.tracking.x=p.options.w;h.tracking.y=0u;writeHistoryIfNeeded(id,prevHistory,h,histDirty);
         selectNode(id,node,blend);return;
     }
     if((blend&ACTIVE)!=0u) {
@@ -453,7 +476,7 @@ void main() {
         // Its lifetime changes on coverage loss or slot reuse, not on a turn.
         bool fine=ready && complete && progress>=1.0;
         h.state.x=floatBitsToUint(fine?1.0:0.0);h.state.y=fine?1u:0u;h.state.z=p.options.z;
-        h.tracking.x=p.options.w;h.tracking.y=0u;histories[id]=h;
+        h.tracking.x=p.options.w;h.tracking.y=0u;writeHistoryIfNeeded(id,prevHistory,h,histDirty);
         if(ready && !fine){selectNode(id,node,blend);if(underlay)visitChildren(node,level,blend,true);}
         else visitChildren(node,level,blend,true);
         return;
@@ -472,14 +495,14 @@ void main() {
         // A missing ancestor never implies empty coverage. Existing descendants
         // continue normally while the exact missing on-disk node is requested.
         h.state.x=floatBitsToUint(1.0);h.state.y=1u;h.state.z=p.options.z;
-        h.tracking.x=p.options.w;h.tracking.y=childrenBusy(node)?1u:0u;histories[id]=h;
+        h.tracking.x=p.options.w;h.tracking.y=childrenBusy(node)?1u:0u;writeHistoryIfNeeded(id,prevHistory,h,histDirty);
         // Fully resident descendants intentionally replace some intermediate
         // backups. Their absent parent is not an unmet source request.
         if(!suppressRequest&&!complete)request(id);visitChildren(node,level,requestMask,freeze);
         return;
     }
     if(!suppressRequest&&split&&!complete)for(uint i=0u;i<8u;i++)request(child(node,i));
-    bool busy=childrenBusy(node),settling=!split && progress>=1.0 && busy;
+    bool busy=progress>0.0?childrenBusy(node):false,settling=!split && progress>=1.0 && busy;
     float before=progress;
     if(!complete)progress=0.0; // Incomplete/evicted children require immediate complete parent coverage.
     else if(!settling) {
@@ -493,7 +516,7 @@ void main() {
     }
     h.state.x=floatBitsToUint(progress);h.state.y=split?1u:0u;h.state.z=p.options.z;
     bool fading=progress>0.0 && progress<1.0;
-    h.tracking.x=p.options.w;h.tracking.y=(fading || (progress>0.0 && busy))?1u:0u;histories[id]=h;
+    h.tracking.x=p.options.w;h.tracking.y=(fading || (progress>0.0 && busy))?1u:0u;writeHistoryIfNeeded(id,prevHistory,h,histDirty);
     if(fading) {
         // This counter is needed even when verbose diagnostics are disabled:
         // stationary command reuse must wait until LOD handoffs have settled.

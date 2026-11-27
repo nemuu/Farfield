@@ -1,8 +1,6 @@
 package dev.farfield.client.material;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 
 /** Bounded six-view software projection. Independent of the game and GPU APIs. */
@@ -10,6 +8,40 @@ public final class ProjectedModel {
     public static final int SIZE = 16;
     public static final int MAX_QUADS = 512;
     private static final int MAX_PIXEL_LAYERS = 64;
+    private static final ThreadLocal<ProjectScratch> SCRATCH = ThreadLocal.withInitial(ProjectScratch::new);
+
+    private static final class ProjectScratch {
+        final float[] s = new float[4], t = new float[4], depth = new float[4];
+        final int[] counts = new int[SIZE * SIZE];
+        final float[] firstDepth = new float[SIZE * SIZE];
+        final int[] firstColor = new int[SIZE * SIZE];
+        final int[] firstMeta = new int[SIZE * SIZE];
+        final int[] ovHead = new int[SIZE * SIZE];
+        float[] ovDepth = new float[1024];
+        int[] ovColor = new int[1024];
+        int[] ovMeta = new int[1024];
+        int[] ovNext = new int[1024];
+        int ovUsed;
+        final float[] sortDepth = new float[MAX_PIXEL_LAYERS];
+        final int[] sortColor = new int[MAX_PIXEL_LAYERS];
+        final int[] sortMeta = new int[MAX_PIXEL_LAYERS];
+        float triOriginS, triOriginT, triAx, triAy, triBx, triBy, triDenom, triRecip;
+        boolean triWhite;
+        float sampledDepth;
+        int sampledColor;
+
+        int allocOverflow() {
+            int idx = ovUsed++;
+            if (idx >= ovDepth.length) {
+                int nextCap = ovDepth.length * 2;
+                ovDepth = Arrays.copyOf(ovDepth, nextCap);
+                ovColor = Arrays.copyOf(ovColor, nextCap);
+                ovMeta = Arrays.copyOf(ovMeta, nextCap);
+                ovNext = Arrays.copyOf(ovNext, nextCap);
+            }
+            return idx;
+        }
+    }
 
     public record Texture(int width, int height, int[] argb) {
         public Texture {
@@ -69,7 +101,6 @@ public final class ProjectedModel {
                     && Arrays.equals(base, face.base) && Arrays.equals(tint, face.tint);
         }
     }
-    private record Sample(float depth, int color, boolean tinted, int layer, int order) {}
     private ProjectedModel() {}
 
     public static Face[] bake(List<Surface> surfaces) {
@@ -125,111 +156,234 @@ public final class ProjectedModel {
     }
 
     private static Face project(List<Surface> surfaces, int face) {
-        @SuppressWarnings("unchecked") List<Sample>[] pixels = new List[SIZE * SIZE];
+        var scratch = SCRATCH.get();
+        int[] counts = scratch.counts;
+        Arrays.fill(counts, 0);
+        scratch.ovUsed = 0;
         int order = 0;
+        int faceHalf = face / 2;
+        float normalSign = (face & 1) == 0 ? -1f : 1f;
         for (Surface surface : surfaces) {
-            float[] p = surface.positions;
-            float ax = p[3]-p[0], ay = p[4]-p[1], az = p[5]-p[2];
-            float bx = p[6]-p[0], by = p[7]-p[1], bz = p[8]-p[2];
-            float normal = switch (face / 2) { case 0 -> ay*bz-az*by; case 1 -> az*bx-ax*bz; default -> ax*by-ay*bx; };
-            if (normal * ((face & 1) == 0 ? -1 : 1) <= 0.000001f) continue;
-            float[] s = new float[4], t = new float[4], depth = new float[4];
-            float minS = 1, minT = 1, maxS = 0, maxT = 0;
-            for (int corner = 0; corner < 4; corner++) {
-                float x=p[corner*3], y=p[corner*3+1], z=p[corner*3+2];
-                s[corner] = switch(face) { case 0,3 -> z; case 1,2 -> 1-z; case 4 -> 1-x; default -> x; };
-                t[corner] = face == 2 || face == 3 ? x : y;
-                float axis = face/2 == 0 ? x : face/2 == 1 ? y : z;
-                depth[corner] = (face&1)==0 ? axis : 1-axis;
-                minS=Math.min(minS,s[corner]); maxS=Math.max(maxS,s[corner]);
-                minT=Math.min(minT,t[corner]); maxT=Math.max(maxT,t[corner]);
+            if (rasterizeSurface(scratch, surface, face, faceHalf, normalSign, order)) {
+                order++;
             }
-            int x0=Math.clamp((int)Math.floor(minS*SIZE),0,SIZE), x1=Math.clamp((int)Math.ceil(maxS*SIZE),0,SIZE);
-            int y0=Math.clamp((int)Math.floor(minT*SIZE),0,SIZE), y1=Math.clamp((int)Math.ceil(maxT*SIZE),0,SIZE);
-            Triangle first=Triangle.prepare(s,t,surface.colors,0,1,2),second=Triangle.prepare(s,t,surface.colors,0,2,3);
-            for (int y=y0;y<y1;y++) for(int x=x0;x<x1;x++) {
-                float ps=(x+.5f)/SIZE, pt=(y+.5f)/SIZE;
-                Sample sample = sample(surface,first,depth,ps,pt,order);
-                if(sample==null) sample=sample(surface,second,depth,ps,pt,order);
-                if(sample==null || (sample.color>>>24)==0) continue;
-                int index=x+y*SIZE;
-                if(pixels[index]==null) pixels[index]=new ArrayList<>();
-                if(pixels[index].size()>=MAX_PIXEL_LAYERS) throw new IllegalArgumentException("Model exceeds projection layer budget");
-                pixels[index].add(sample);
-            }
-            order++;
         }
+        return compositeFace(scratch);
+    }
+
+    private static boolean rasterizeSurface(ProjectScratch scratch, Surface surface, int face, int faceHalf, float normalSign, int order) {
+        float[] p = surface.positions;
+        float ax = p[3]-p[0], ay = p[4]-p[1], az = p[5]-p[2];
+        float bx = p[6]-p[0], by = p[7]-p[1], bz = p[8]-p[2];
+        float normal = switch (faceHalf) { case 0 -> ay*bz-az*by; case 1 -> az*bx-ax*bz; default -> ax*by-ay*bx; };
+        if (normal * normalSign <= 0.000001f) return false;
+        float[] s = scratch.s, t = scratch.t, depth = scratch.depth;
+        float minS = 1, minT = 1, maxS = 0, maxT = 0;
+        for (int corner = 0; corner < 4; corner++) {
+            float x=p[corner*3], y=p[corner*3+1], z=p[corner*3+2];
+            float sc = switch(face) { case 0,3 -> z; case 1,2 -> 1-z; case 4 -> 1-x; default -> x; };
+            float tc = face == 2 || face == 3 ? x : y;
+            float axis = faceHalf == 0 ? x : faceHalf == 1 ? y : z;
+            s[corner] = sc;
+            t[corner] = tc;
+            depth[corner] = (face&1)==0 ? axis : 1-axis;
+            minS=Math.min(minS,sc); maxS=Math.max(maxS,sc);
+            minT=Math.min(minT,tc); maxT=Math.max(maxT,tc);
+        }
+        int x0=Math.clamp((int)Math.floor(minS*SIZE),0,SIZE), x1=Math.clamp((int)Math.ceil(maxS*SIZE),0,SIZE);
+        int y0=Math.clamp((int)Math.floor(minT*SIZE),0,SIZE), y1=Math.clamp((int)Math.ceil(maxT*SIZE),0,SIZE);
+        if (x0 >= x1 || y0 >= y1) return true;
+        int meta = (order << 3) | (surface.layer << 1) | (surface.tinted ? 1 : 0);
+        boolean hasTri0 = prepareTriangle(scratch, s, t, surface.colors, 0, 1, 2);
+        float t0OrigS = scratch.triOriginS, t0OrigT = scratch.triOriginT;
+        float t0Ax = scratch.triAx, t0Ay = scratch.triAy, t0Bx = scratch.triBx, t0By = scratch.triBy;
+        float t0Denom = scratch.triDenom, t0Recip = scratch.triRecip;
+        boolean t0White = scratch.triWhite;
+        boolean hasTri1 = prepareTriangle(scratch, s, t, surface.colors, 0, 2, 3);
+        float t1OrigS = scratch.triOriginS, t1OrigT = scratch.triOriginT;
+        float t1Ax = scratch.triAx, t1Ay = scratch.triAy, t1Bx = scratch.triBx, t1By = scratch.triBy;
+        float t1Denom = scratch.triDenom, t1Recip = scratch.triRecip;
+        boolean t1White = scratch.triWhite;
+        int[] counts = scratch.counts, firstColor = scratch.firstColor, firstMeta = scratch.firstMeta, ovHead = scratch.ovHead;
+        float[] firstDepth = scratch.firstDepth;
+        for (int y = y0; y < y1; y++) {
+            float pt = (y + .5f) / SIZE;
+            int rowOff = y * SIZE;
+            for (int x = x0; x < x1; x++) {
+                float ps = (x + .5f) / SIZE;
+                boolean hit = hasTri0 && sampleInto(scratch, surface, depth, 0, 1, 2,
+                        t0OrigS, t0OrigT, t0Ax, t0Ay, t0Bx, t0By, t0Denom, t0Recip, t0White, ps, pt);
+                if (!hit && hasTri1) {
+                    hit = sampleInto(scratch, surface, depth, 0, 2, 3,
+                            t1OrigS, t1OrigT, t1Ax, t1Ay, t1Bx, t1By, t1Denom, t1Recip, t1White, ps, pt);
+                }
+                if (!hit) continue;
+                int color = scratch.sampledColor;
+                if ((color >>> 24) == 0) continue;
+                float sDepth = scratch.sampledDepth;
+                int index = x + rowOff;
+                int count = counts[index];
+                if (count == 0) {
+                    firstDepth[index] = sDepth;
+                    firstColor[index] = color;
+                    firstMeta[index] = meta;
+                    counts[index] = 1;
+                } else {
+                    if (count >= MAX_PIXEL_LAYERS) throw new IllegalArgumentException("Model exceeds projection layer budget");
+                    if (count == 1) ovHead[index] = -1;
+                    int slot = scratch.allocOverflow();
+                    scratch.ovDepth[slot] = sDepth;
+                    scratch.ovColor[slot] = color;
+                    scratch.ovMeta[slot] = meta;
+                    scratch.ovNext[slot] = ovHead[index];
+                    ovHead[index] = slot;
+                    counts[index] = count + 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static Face compositeFace(ProjectScratch scratch) {
+        int[] counts = scratch.counts, firstColor = scratch.firstColor, firstMeta = scratch.firstMeta, ovHead = scratch.ovHead;
+        float[] firstDepth = scratch.firstDepth;
         int[] base=new int[SIZE*SIZE], tint=new int[SIZE*SIZE];
         int minX=SIZE,minY=SIZE,maxX=0,maxY=0, covered=0, layer=0;
         boolean occludes=true;
         double depthSum=0;
-        for(int i=0;i<pixels.length;i++) {
-            var samples=pixels[i];
-            if(samples==null) { occludes=false; continue; }
-            // Back to front; equal-depth model overlays retain their source order.
-            samples.sort(Comparator.comparingDouble(Sample::depth).reversed().thenComparingInt(Sample::order));
+        float[] sortDepth = scratch.sortDepth;
+        int[] sortColor = scratch.sortColor, sortMeta = scratch.sortMeta;
+        float[] ovDepth = scratch.ovDepth;
+        int[] ovColor = scratch.ovColor, ovMeta = scratch.ovMeta, ovNext = scratch.ovNext;
+        for(int i=0;i<counts.length;i++) {
+            int count = counts[i];
+            if(count==0) { occludes=false; continue; }
             double a=0,br=0,bg=0,bb=0,tr=0,tg=0,tb=0;
-            for(Sample sample:samples) {
-                layer=Math.max(layer,sample.layer);
-                double alpha=(sample.color>>>24)/255.0, inverse=1-alpha;
-                br*=inverse;bg*=inverse;bb*=inverse;tr*=inverse;tg*=inverse;tb*=inverse;
-                double r=((sample.color>>>16)&255)*alpha, g=((sample.color>>>8)&255)*alpha, b=(sample.color&255)*alpha;
-                if(sample.tinted){tr+=r;tg+=g;tb+=b;} else {br+=r;bg+=g;bb+=b;}
-                a=alpha+a*inverse;
+            float nearestDepth;
+            int nearestLayer;
+            if (count == 1) {
+                int color = firstColor[i];
+                int m = firstMeta[i];
+                int sLayer = (m >>> 1) & 3;
+                boolean tinted = (m & 1) != 0;
+                layer = Math.max(layer, sLayer);
+                double alpha = (color >>> 24) / 255.0;
+                double r = ((color >>> 16) & 255) * alpha, g = ((color >>> 8) & 255) * alpha, b = (color & 255) * alpha;
+                if (tinted) { tr = r; tg = g; tb = b; } else { br = r; bg = g; bb = b; }
+                a = alpha;
+                nearestDepth = firstDepth[i];
+                nearestLayer = sLayer;
+            } else {
+                sortDepth[0] = firstDepth[i];
+                sortColor[0] = firstColor[i];
+                sortMeta[0] = firstMeta[i];
+                int k = 1;
+                for (int cur = ovHead[i]; cur >= 0; cur = ovNext[cur]) {
+                    sortDepth[k] = ovDepth[cur];
+                    sortColor[k] = ovColor[cur];
+                    sortMeta[k] = ovMeta[cur];
+                    k++;
+                }
+                for (int pIdx = 1; pIdx < count; pIdx++) {
+                    float kd = sortDepth[pIdx];
+                    int kc = sortColor[pIdx];
+                    int km = sortMeta[pIdx];
+                    int ko = km >>> 3;
+                    int j = pIdx - 1;
+                    while (j >= 0) {
+                        int dc = Double.compare(kd, sortDepth[j]);
+                        if (dc > 0 || (dc == 0 && (sortMeta[j] >>> 3) > ko)) {
+                            sortDepth[j + 1] = sortDepth[j];
+                            sortColor[j + 1] = sortColor[j];
+                            sortMeta[j + 1] = sortMeta[j];
+                            j--;
+                        } else {
+                            break;
+                        }
+                    }
+                    sortDepth[j + 1] = kd;
+                    sortColor[j + 1] = kc;
+                    sortMeta[j + 1] = km;
+                }
+                for (int pIdx = 0; pIdx < count; pIdx++) {
+                    int color = sortColor[pIdx];
+                    int m = sortMeta[pIdx];
+                    int sLayer = (m >>> 1) & 3;
+                    boolean tinted = (m & 1) != 0;
+                    layer=Math.max(layer,sLayer);
+                    double alpha=(color>>>24)/255.0, inverse=1-alpha;
+                    br*=inverse;bg*=inverse;bb*=inverse;tr*=inverse;tg*=inverse;tb*=inverse;
+                    double r=((color>>>16)&255)*alpha, g=((color>>>8)&255)*alpha, b=(color&255)*alpha;
+                    if(tinted){tr+=r;tg+=g;tb+=b;} else {br+=r;bg+=g;bb+=b;}
+                    a=alpha+a*inverse;
+                }
+                nearestDepth = sortDepth[count - 1];
+                nearestLayer = (sortMeta[count - 1] >>> 1) & 3;
             }
             if(a<=0) {occludes=false;continue;}
-            Sample nearest=samples.getLast();
             // A cutout draw layer does not imply holes: grass sides include an
             // opaque backing. Complete boundary coverage can hide neighbours;
             // translucent layers and actual cutout holes still cannot.
-            occludes &= a>.999 && nearest.depth<=.001 && nearest.layer!=2;
-            depthSum+=nearest.depth;covered++;
-            minX=Math.min(minX,i%SIZE);minY=Math.min(minY,i/SIZE);maxX=Math.max(maxX,i%SIZE+1);maxY=Math.max(maxY,i/SIZE+1);
+            occludes &= a>.999 && nearestDepth<=.001 && nearestLayer!=2;
+            depthSum+=nearestDepth;covered++;
+            int px = i & 15, py = i >>> 4;
+            minX=Math.min(minX,px);minY=Math.min(minY,py);maxX=Math.max(maxX,px+1);maxY=Math.max(maxY,py+1);
             base[i]=pack(a*255,br,bg,bb);tint[i]=pack(0,tr,tg,tb);
         }
         // Match the silhouette grid: a flat 8/9-height fluid side and its top
         // must end on the same projected edge instead of leaving a thin gap.
-        float depth=covered==0?0:Math.round((float)Math.clamp(depthSum/covered,0,1)*SIZE)/(float)SIZE;
+        float depthOut=covered==0?0:Math.round((float)Math.clamp(depthSum/covered,0,1)*SIZE)/(float)SIZE;
         int bounds=covered==0?0:minX | minY<<5 | maxX<<10 | maxY<<15;
-        return new Face(base,tint,depth,bounds,layer,occludes && covered==SIZE*SIZE,false);
-    }
-    private record Triangle(int a,int b,int c,float originS,float originT,
-                            float ax,float ay,float bx,float by,float denominator,float reciprocal,boolean whiteVertexColor) {
-        static Triangle prepare(float[] s,float[] t,int[] colors,int a,int b,int c) {
-            float ax=t[b]-t[c],ay=s[c]-s[b],bx=t[c]-t[a],by=s[a]-s[c];
-            float denominator=ax*by+ay*(t[a]-t[c]);
-            if(Math.abs(denominator)<1e-9) return null;
-            // Bounded geometry and the degeneracy guard keep this reciprocal finite.
-            // Only powers of two have an exact reciprocal: arbitrary reciprocals can
-            // move a texture lookup or cutout across a boundary after float rounding.
-            float reciprocal=(Float.floatToRawIntBits(denominator)&0x7fffff)==0?1f/denominator:0;
-            return new Triangle(a,b,c,s[c],t[c],ax,ay,bx,by,denominator,reciprocal,
-                    colors[a]==-1 && colors[b]==-1 && colors[c]==-1);
-        }
+        return new Face(base,tint,depthOut,bounds,layer,occludes && covered==SIZE*SIZE,false);
     }
 
-    private static Sample sample(Surface q,Triangle triangle,float[] depth,float x,float y,int order) {
-        if(triangle==null)return null;
-        int a=triangle.a,b=triangle.b,c=triangle.c;
-        float dx=x-triangle.originS,dy=y-triangle.originT;
-        float wa=triangle.ax*dx+triangle.ay*dy,wb=triangle.bx*dx+triangle.by*dy;
-        if(triangle.reciprocal!=0) {wa*=triangle.reciprocal;wb*=triangle.reciprocal;}
-        else {wa/=triangle.denominator;wb/=triangle.denominator;}
-        float wc=1-wa-wb;
-        if(wa<-.00001 || wb<-.00001 || wc<-.00001) return null;
-        float u=q.uv[a*2]*wa+q.uv[b*2]*wb+q.uv[c*2]*wc, v=q.uv[a*2+1]*wa+q.uv[b*2+1]*wb+q.uv[c*2+1]*wc;
-        int pixel=q.texture.sample(u,v), color=pixel;
+    private static boolean prepareTriangle(ProjectScratch scratch, float[] s, float[] t, int[] colors, int a, int b, int c) {
+        float ax = t[b] - t[c], ay = s[c] - s[b], bx = t[c] - t[a], by = s[a] - s[c];
+        float denominator = ax * by + ay * (t[a] - t[c]);
+        if (Math.abs(denominator) < 1e-9) return false;
+        // Bounded geometry and the degeneracy guard keep this reciprocal finite.
+        // Only powers of two have an exact reciprocal: arbitrary reciprocals can
+        // move a texture lookup or cutout across a boundary after float rounding.
+        scratch.triOriginS = s[c];
+        scratch.triOriginT = t[c];
+        scratch.triAx = ax;
+        scratch.triAy = ay;
+        scratch.triBx = bx;
+        scratch.triBy = by;
+        scratch.triDenom = denominator;
+        scratch.triRecip = (Float.floatToRawIntBits(denominator) & 0x7fffff) == 0 ? 1f / denominator : 0f;
+        scratch.triWhite = colors[a] == -1 && colors[b] == -1 && colors[c] == -1;
+        return true;
+    }
+
+    private static boolean sampleInto(ProjectScratch scratch, Surface q, float[] depth, int a, int b, int c,
+                                      float originS, float originT, float ax, float ay, float bx, float by,
+                                      float denominator, float reciprocal, boolean whiteVertexColor,
+                                      float x, float y) {
+        float dx = x - originS, dy = y - originT;
+        float wa = ax * dx + ay * dy, wb = bx * dx + by * dy;
+        if (reciprocal != 0f) { wa *= reciprocal; wb *= reciprocal; }
+        else { wa /= denominator; wb /= denominator; }
+        float wc = 1 - wa - wb;
+        if (wa < -.00001 || wb < -.00001 || wc < -.00001) return false;
+        float[] uv = q.uv;
+        float u = uv[a * 2] * wa + uv[b * 2] * wb + uv[c * 2] * wc;
+        float v = uv[a * 2 + 1] * wa + uv[b * 2 + 1] * wb + uv[c * 2 + 1] * wc;
+        int pixel = q.texture.sample(u, v), color = pixel;
         // Interpolated white stays white after 8-bit rounding for accepted
         // barycentrics. Preserve general interpolation for every other color.
-        if(!triangle.whiteVertexColor) {
-            color=0;
-            for(int shift=0;shift<32;shift+=8) {
-                float vertex=((q.colors[a]>>>shift)&255)*wa+((q.colors[b]>>>shift)&255)*wb+((q.colors[c]>>>shift)&255)*wc;
-                color|=Math.clamp(Math.round(((pixel>>>shift)&255)*vertex/255f),0,255)<<shift;
+        if (!whiteVertexColor) {
+            color = 0;
+            int[] cols = q.colors;
+            for (int shift = 0; shift < 32; shift += 8) {
+                float vertex = ((cols[a] >>> shift) & 255) * wa + ((cols[b] >>> shift) & 255) * wb + ((cols[c] >>> shift) & 255) * wc;
+                color |= Math.clamp(Math.round(((pixel >>> shift) & 255) * vertex / 255f), 0, 255) << shift;
             }
         }
-        if(q.layer==1 && (color>>>24)<128) return null;
-        return new Sample(depth[a]*wa+depth[b]*wb+depth[c]*wc,color,q.tinted,q.layer,order);
+        if (q.layer == 1 && (color >>> 24) < 128) return false;
+        scratch.sampledDepth = depth[a] * wa + depth[b] * wb + depth[c] * wc;
+        scratch.sampledColor = color;
+        return true;
     }
     private static int pack(double a,double r,double g,double b) {
         return Math.clamp((int)Math.round(a),0,255)<<24 | Math.clamp((int)Math.round(r),0,255)<<16
