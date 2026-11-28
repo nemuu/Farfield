@@ -116,13 +116,14 @@ void main() {
         vec3 difference=position(samplePixel,sampleDepth,inv,invDepthSize)-center;
         float separation=length(difference);
         if(separation<=1e-5) continue;
-        float hemisphere=max(0.0,(dot(normal,difference)-bias)/separation);
+        float cosAngle=(dot(normal,difference)-bias)/separation;
+        float hemisphere=max(0.0,(cosAngle-0.18)*(1.0/0.82));
         // Smooth range attenuation prevents foreground silhouettes from casting dark halos onto distant background terrain.
-        float rangeWeight=1.0-smoothstep(worldRadius,worldRadius*3.0,separation);
+        float rangeWeight=1.0-smoothstep(worldRadius*0.75,worldRadius*2.0,separation);
         // A hard radius cutoff with a squared falloff suppressed most wall/corner
         // contributions. A smooth rational falloff retains their contact shadow.
         occlusion+=hemisphere*rangeWeight/(1.0+separation/worldRadius);
     }
-    float value=1.0-pow(clamp(1.0-occlusion/float(samples),0.0,1.0),3.5);
+    float value=1.0-pow(clamp(1.0-occlusion/float(samples),0.0,1.0),2.4);
     rawAo[index]=uvec4(floatBitsToUint(value),floatBitsToUint(centerDepth),floatBitsToUint(distanceToEye),packSnorm2x16(octEncode(normal)));
 }

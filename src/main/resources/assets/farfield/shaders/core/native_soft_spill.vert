@@ -142,31 +142,31 @@ vec2 solidFaceCoordinates(uint face, vec3 p) {
 
 vec3 gridFacePosUv(vec3 base, float u, float v, uint face, int corner, out vec2 uv) {
     vec2 st = CORNER_UV[corner];
+    vec3 p;
     if (face == 0u) {
-        vec3 p = vec3(base.x, base.y + st.y * u, base.z + st.x * v);
+        p = vec3(base.x, base.y + st.y * u, base.z + st.x * v);
         uv = p.zy;
-        return p;
     } else if (face == 1u) {
-        vec3 p = vec3(base.x, base.y + st.y * u, base.z + (1.0 - st.x) * v);
+        p = vec3(base.x, base.y + st.y * u, base.z + (1.0 - st.x) * v);
         uv = vec2(-p.z, p.y);
-        return p;
     } else if (face == 2u) {
-        vec3 p = vec3(base.x + st.y * v, base.y, base.z + (1.0 - st.x) * u);
+        p = vec3(base.x + st.y * v, base.y, base.z + (1.0 - st.x) * u);
         uv = vec2(-p.z, p.x);
-        return p;
     } else if (face == 3u) {
-        vec3 p = vec3(base.x + st.y * v, base.y, base.z + st.x * u);
+        p = vec3(base.x + st.y * v, base.y, base.z + st.x * u);
         uv = p.zx;
-        return p;
     } else if (face == 4u) {
-        vec3 p = vec3(base.x + (1.0 - st.x) * u, base.y + st.y * v, base.z);
+        p = vec3(base.x + (1.0 - st.x) * u, base.y + st.y * v, base.z);
         uv = vec2(-p.x, p.y);
-        return p;
     } else {
-        vec3 p = vec3(base.x + st.x * u, base.y + st.y * v, base.z);
+        p = vec3(base.x + st.x * u, base.y + st.y * v, base.z);
         uv = p.xy;
-        return p;
     }
+    float spanS = face < 2u ? v : u;
+    float spanT = face < 2u ? u : v;
+    uv += vec2(spanS == 1.0 ? (st.x < 0.5 ? 0.001 : -0.001) : 0.0,
+               spanT == 1.0 ? (st.y < 0.5 ? 0.001 : -0.001) : 0.0);
+    return p;
 }
 
 vec3 normalPosition(uvec4 first, uvec4 second, int corner) {
@@ -289,7 +289,8 @@ void main() {
                 ? sqrt(xz2 + relativePosition.y * relativePosition.y)
                 : length(viewPosition);
         lodSolidCoordFog = vec4(uv, sphDist, max(sqrt(xz2), abs(relativePosition.y)));
-        lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u));
+        uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
+        lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
         return;
     }
 
@@ -316,7 +317,9 @@ void main() {
                 solidFaceCoordinates(face, position) * invCellScale,
                 length(viewPosition),
                 max(length(relativePosition.xz), abs(relativePosition.y)));
-        lodSolidMeta = uvec2(record.w, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u));
+        uint cellScaleU = maskInfo.y & 0x1fffffffu;
+        uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
+        lodSolidMeta = uvec2(record.w, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
         return;
     }
 
@@ -377,5 +380,7 @@ void main() {
             solidFaceCoordinates(face, position) / cellScale,
             length(viewPosition.xyz),
             max(length(relativePosition.xz), abs(relativePosition.y)));
-    lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u));
+    uint cellScaleU = maskInfo.y & 0x1fffffffu;
+    uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
+    lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
 }

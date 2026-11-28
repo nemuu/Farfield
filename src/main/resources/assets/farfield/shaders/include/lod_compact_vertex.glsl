@@ -143,31 +143,31 @@ vec2 solidFaceCoordinates(uint face, vec3 p) {
 #if (defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)) && !defined(LOD_DEPTH_ONLY)
 vec3 gridFacePosUv(vec3 base, float u, float v, uint face, int corner, out vec2 uv) {
     vec2 st = CORNER_UV[corner];
+    vec3 p;
     if (face == 0u) {
-        vec3 p = vec3(base.x, base.y + st.y * u, base.z + st.x * v);
+        p = vec3(base.x, base.y + st.y * u, base.z + st.x * v);
         uv = p.zy;
-        return p;
     } else if (face == 1u) {
-        vec3 p = vec3(base.x, base.y + st.y * u, base.z + (1.0 - st.x) * v);
+        p = vec3(base.x, base.y + st.y * u, base.z + (1.0 - st.x) * v);
         uv = vec2(-p.z, p.y);
-        return p;
     } else if (face == 2u) {
-        vec3 p = vec3(base.x + st.y * v, base.y, base.z + (1.0 - st.x) * u);
+        p = vec3(base.x + st.y * v, base.y, base.z + (1.0 - st.x) * u);
         uv = vec2(-p.z, p.x);
-        return p;
     } else if (face == 3u) {
-        vec3 p = vec3(base.x + st.y * v, base.y, base.z + st.x * u);
+        p = vec3(base.x + st.y * v, base.y, base.z + st.x * u);
         uv = p.zx;
-        return p;
     } else if (face == 4u) {
-        vec3 p = vec3(base.x + (1.0 - st.x) * u, base.y + st.y * v, base.z);
+        p = vec3(base.x + (1.0 - st.x) * u, base.y + st.y * v, base.z);
         uv = vec2(-p.x, p.y);
-        return p;
     } else {
-        vec3 p = vec3(base.x + st.x * u, base.y + st.y * v, base.z);
+        p = vec3(base.x + st.x * u, base.y + st.y * v, base.z);
         uv = p.xy;
-        return p;
     }
+    float spanS = face < 2u ? v : u;
+    float spanT = face < 2u ? u : v;
+    uv += vec2(spanS == 1.0 ? (st.x < 0.5 ? 0.001 : -0.001) : 0.0,
+               spanT == 1.0 ? (st.y < 0.5 ? 0.001 : -0.001) : 0.0);
+    return p;
 }
 #endif
 
@@ -284,6 +284,14 @@ struct FarfieldVertex { vec3 relative; vec3 normal; vec2 light; float shade; uin
 const vec3 FARFIELD_FACE_NORMALS[6] = vec3[6](vec3(-1,0,0), vec3(1,0,0), vec3(0,-1,0), vec3(0,1,0), vec3(0,0,-1), vec3(0,0,1));
 // Vanilla directional shade per face; DETAIL colors already contain it.
 const float FARFIELD_FACE_SHADE[6] = float[6](0.6, 0.6, 0.5, 1.0, 0.8, 0.8);
+float voxelAoAverage(uint packedColor) {
+    uint aoByte = packedColor >> 24u;
+    if (aoByte == 255u) return 1.0;
+    const float BASE_DROP[4] = float[4](0.34, 0.22, 0.10, 0.0);
+    float d = BASE_DROP[aoByte & 3u] + BASE_DROP[(aoByte >> 2u) & 3u]
+            + BASE_DROP[(aoByte >> 4u) & 3u] + BASE_DROP[(aoByte >> 6u) & 3u];
+    return 1.0 - 0.25 * d;
+}
 FarfieldVertex farfieldVertex() {
 #else
 void main() {
@@ -364,7 +372,8 @@ void main() {
                 ?sqrt(xz2+relativePosition.y*relativePosition.y)
                 :length(viewPosition);
         lodSolidCoordFog=vec4(uv,sphDist,max(sqrt(xz2),abs(relativePosition.y)));
-        lodSolidMeta=uvec2(color,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u));
+        uint aoLv=cellScaleU<=1u?0u:(cellScaleU==2u?1u:2u);
+        lodSolidMeta=uvec2(color,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u)|(aoLv<<24u));
 #endif
         return;
 #else
@@ -436,7 +445,9 @@ void main() {
                 solidFaceCoordinates(face,position)*invCellScale,
                 length(viewPosition),
                 max(length(relativePosition.xz),abs(relativePosition.y)));
-        lodSolidMeta=uvec2(record.w,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u));
+        uint cellScaleU=MaskInfo.y&0x1fffffffu;
+        uint aoLv=cellScaleU<=1u?0u:(cellScaleU==2u?1u:2u);
+        lodSolidMeta=uvec2(record.w,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u)|(aoLv<<24u));
 #endif
         return;
 #else
@@ -496,7 +507,7 @@ void main() {
         result.relative=relativePosition+DistantOrigin.xyz;
         result.normal=FARFIELD_FACE_NORMALS[min(face,5u)];
         result.light=vec2(float(light&15u),float((light>>4u)&15u))/15.0;
-        result.shade=FARFIELD_FACE_SHADE[min(face,5u)];
+        result.shade=FARFIELD_FACE_SHADE[min(face,5u)]*(((metadata>>27u)&3u)==0u?voxelAoAverage(color):1.0);
         result.stateId=0u;
         result.flags=0u;
         result.spriteCenter=vec2(0);
@@ -569,7 +580,7 @@ void main() {
         result.relative=relativePosition+DistantOrigin.xyz;
         result.normal=FARFIELD_FACE_NORMALS[min(face,5u)];
         result.light=vec2(float(light&15u),float((light>>4u)&15u))/15.0;
-        result.shade=FARFIELD_FACE_SHADE[min(face,5u)];
+        result.shade=FARFIELD_FACE_SHADE[min(face,5u)]*(((metadata>>27u)&3u)==0u?voxelAoAverage(color):1.0);
         result.stateId=0u;
         result.flags=0u;
         result.spriteCenter=vec2(0.0);
@@ -686,12 +697,14 @@ void main() {
         color = geometryCornerColor(address, format, baseWords, uint(corner), second.w);
     }
 #endif
-    float cellScale = float(MaskInfo.y & 0x1fffffffu);
+    uint cellScaleU = MaskInfo.y & 0x1fffffffu;
+    float cellScale = float(cellScaleU);
     lodSolidCoordFog = vec4(
             solidFaceCoordinates(face, position) / cellScale,
             length(viewPosition.xyz),
             max(length(relativePosition.xz), abs(relativePosition.y)));
-    lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u));
+    uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
+    lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
 #endif
     return;
 #else

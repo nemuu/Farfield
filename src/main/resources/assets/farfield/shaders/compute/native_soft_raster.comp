@@ -323,10 +323,21 @@ bool prepareQuadShade(
     }
 
     uint packedLight = (metadata >> 16u) & 255u;
+    float voxelAo = 1.0;
+    if ((fragDebug & 2u) == 0u) {
+        uint aoByte = color >> 24u;
+        if (aoByte != 255u) {
+            float scale = cellScaleU <= 1u ? 1.0 : (cellScaleU == 2u ? 0.72 : 0.45);
+            const float BASE_DROP[4] = float[4](0.34, 0.22, 0.10, 0.0);
+            float avgDrop = 0.25 * (BASE_DROP[aoByte & 3u] + BASE_DROP[(aoByte >> 2u) & 3u]
+                    + BASE_DROP[(aoByte >> 4u) & 3u] + BASE_DROP[(aoByte >> 6u) & 3u]);
+            voxelAo = 1.0 - avgDrop * scale;
+        }
+    }
     float shade = matId == 0u ? 1.0 : uintBitsToFloat(matMeta.y);
     vec3 lightRgb = matId == 0u ? vec3(1.0)
             : texelFetch(Lightmap, ivec2(int(packedLight & 15u), int((packedLight >> 4u) & 15u)), 0).rgb;
-    shadeLight = shade * lightRgb;
+    shadeLight = matId == 0u ? vec3(voxelAo) : (shade * voxelAo * lightRgb);
 
     if (matId == 0u || (fragDebug & 4u) != 0u) {
         isConst = true;

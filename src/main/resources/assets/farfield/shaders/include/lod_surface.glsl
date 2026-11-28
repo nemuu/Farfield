@@ -111,6 +111,19 @@ float cutoutMipAlpha(float mipAlpha, float dot2) {
     return min(1.0, mipAlpha * boost);
 }
 
+float voxelCornerAo(uint packedColor, uint aoLv, vec2 coordinates) {
+    uint aoByte = packedColor >> 24u;
+    if (aoByte == 255u) return 1.0;
+    float scale = aoLv == 0u ? 1.0 : (aoLv == 1u ? 0.72 : 0.45);
+    const float BASE_DROP[4] = float[4](0.34, 0.22, 0.10, 0.0);
+    float v0 = 1.0 - BASE_DROP[aoByte & 3u] * scale;
+    float v1 = 1.0 - BASE_DROP[(aoByte >> 2u) & 3u] * scale;
+    float v2 = 1.0 - BASE_DROP[(aoByte >> 4u) & 3u] * scale;
+    float v3 = 1.0 - BASE_DROP[(aoByte >> 6u) & 3u] * scale;
+    vec2 st = fract(coordinates);
+    return mix(mix(v0, v1, st.x), mix(v3, v2, st.x), st.y);
+}
+
 vec4 sampleBlockAtlas(vec2 uv, vec2 du, vec2 dv) {
     vec2 pixelSize = 1.0 / vec2(textureSize(BlockAtlas, 0));
     float minPixel = min(pixelSize.x, pixelSize.y);
@@ -370,7 +383,9 @@ void main() {
     if ((fragDebug & 16u) != 0u) { fragColor = vec4(solidBaseColor(), 1.0); return; }
     uint matId = lodSolidMeta.y & 16383u;
     uint packedLight = (lodSolidMeta.y >> 14u) & 255u;
+    uint aoLv = (lodSolidMeta.y >> 24u) & 3u;
     vec2 coordinates = lodSolidCoordFog.xy;
+    float voxelAo = voxelCornerAo(lodSolidMeta.x, aoLv, coordinates);
     float dist = lodSolidCoordFog.z;
     float cylDist = lodSolidCoordFog.w;
     vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
@@ -381,7 +396,10 @@ void main() {
     if ((fragDebug & 16u) != 0u) { fragColor = vec4(baseRgb, 1.0); return; }
     uint matId = materialInfo.x;
     uint packedLight = materialInfo.z;
-    vec2 coordinates = faceCoordinates(materialInfo.y, lodLocalPosition) / float(maskInfo.y & 0x1fffffffu);
+    uint cellScaleU = maskInfo.y & 0x1fffffffu;
+    uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
+    vec2 coordinates = faceCoordinates(materialInfo.y, lodLocalPosition) / float(cellScaleU);
+    float voxelAo = voxelCornerAo(uint(round(lodColor.a * 255.0)) << 24u, aoLv, coordinates);
     float dist = lodDistance;
     float cylDist = lodCylindricalDistance;
     vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);
@@ -391,6 +409,7 @@ void main() {
     if (matId != 0u) {
         rgb *= shade * texelFetch(Lightmap, ivec2(int(packedLight & 15u), int((packedLight >> 4u) & 15u)), 0).rgb;
     }
+    if ((fragDebug & 2u) == 0u) rgb *= voxelAo;
 #ifndef LOD_NO_SSAO
     if ((fragDebug & 2u) == 0u) rgb *= ambientVisibility();
 #endif
@@ -580,6 +599,7 @@ void main() {
         discard;
 #endif
     }
+    if (layer == 0u && (fragDebug & 2u) == 0u) color.rgb *= voxelCornerAo(lodSolidMeta.x, (lodSolidMeta.y >> 24u) & 3u, coordinates);
     if (layer == 0u) color.a = 1.0;
     if (color.a < 0.01) {
 #ifdef LOD_EARLY_Z_CLASSIC
@@ -1144,6 +1164,11 @@ void main() {
 #else
         discard;
 #endif
+    }
+    if (!detail && layer == 0u && (fragDebug & 2u) == 0u) {
+        uint aoScaleU = maskInfo.y & 0x1fffffffu;
+        uint aoLv = aoScaleU <= 1u ? 0u : (aoScaleU == 2u ? 1u : 2u);
+        color.rgb *= voxelCornerAo(uint(round(lodColor.a * 255.0)) << 24u, aoLv, coordinates);
     }
     if (layer == 0u) color.a = 1.0;
     if (color.a < 0.01) {

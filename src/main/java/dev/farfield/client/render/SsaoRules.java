@@ -4,7 +4,7 @@ package dev.farfield.client.render;
 final class SsaoRules {
     static final int HEADER_RECORDS = 5, FILTERED_HEADER_RECORDS = 10, MAX_PIXELS = 1_048_576, SAMPLES = 12;
     // Distant LOD geometry begins beyond native render distance, so scale contact radius smoothly with distance.
-    static final float MIN_RADIUS = 1.15f, MAX_RADIUS = 24.0f, DISTANCE_SCALE = 0.014f, BIAS_SCALE = .025f;
+    static final float MIN_RADIUS = 1.15f, MAX_RADIUS = 8.0f, DISTANCE_SCALE = 0.008f, BIAS_SCALE = .025f;
     static final float REFERENCE_INV_TAN_HALF_FOV = 1.428148f; // 1 / tan(35 deg), 70 deg reference FOV
     record Plan(int width, int height, int downsample) {
         long bytesPerBuffer() { return ((long) width * height + HEADER_RECORDS) * 16; }

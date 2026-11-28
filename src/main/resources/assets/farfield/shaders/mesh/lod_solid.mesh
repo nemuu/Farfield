@@ -590,11 +590,21 @@ void main() {
         uint vi = dstQuad * 4u + corner;
         gl_MeshVerticesEXT[vi].gl_Position = clip;
 #ifndef LOD_DEPTH_ONLY
+        uint uSpan = ((grid >> 15u) & 31u) + 1u;
+        uint vSpan = ((grid >> 20u) & 31u) + 1u;
+        uint spanS = face < 2u ? vSpan : uSpan;
+        uint spanT = face < 2u ? uSpan : vSpan;
+        vec2 st = FF_CORNER_UV[corner];
+        vec2 uv = ffSolidFaceCoordinates(face, pos) / cellScale;
+        uv += vec2(spanS == 1u ? (st.x < 0.5 ? 0.001 : -0.001) : 0.0,
+                   spanT == 1u ? (st.y < 0.5 ? 0.001 : -0.001) : 0.0);
         lodSolidCoordFog[vi] = vec4(
-                ffSolidFaceCoordinates(face, pos) / cellScale,
+                uv,
                 length(relPos + camLocalOffset),
                 max(length(relPos.xz), abs(relPos.y)));
-        lodSolidMeta[vi] = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u));
+        uint maskScaleU = hMaskInfo.y & 0x1fffffffu;
+        uint aoLv = maskScaleU <= 1u ? 0u : (maskScaleU == 2u ? 1u : 2u);
+        lodSolidMeta[vi] = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (aoLv << 24u));
 #endif
         if (corner < 2u) {
             uint vBase = dstQuad * 4u;
@@ -750,7 +760,9 @@ void main() {
             ffSolidFaceCoordinates(face, pos) / cellScale,
             length(relPos + camLocalOffset),
             max(length(relPos.xz), abs(relPos.y)));
-    lodSolidMeta[vi] = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u));
+    uint maskScaleU = hMaskInfo.y & 0x1fffffffu;
+    uint aoLv = maskScaleU <= 1u ? 0u : (maskScaleU == 2u ? 1u : 2u);
+    lodSolidMeta[vi] = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (aoLv << 24u));
 #endif
     if (corner < 2u) {
         uint vBase = dstQuad * 4u;

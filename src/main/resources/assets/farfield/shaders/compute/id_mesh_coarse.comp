@@ -117,6 +117,7 @@ shared uint sPrevDecor;
 shared uint sPrevDark;
 shared uint sPrevTrans;
 shared uint sPalCount;
+shared uint sTempPalCount;
 shared uint sCutoutQuads;
 shared uint sTexturedQuads;
 shared uint sR0HasDiscard;
@@ -155,7 +156,7 @@ uint shadeFaceColor(uint color, uint face) {
     uint r = (((color >> 16u) & 255u) * b + 127u) / 255u;
     uint g = (((color >> 8u) & 255u) * b + 127u) / 255u;
     uint bl = ((color & 255u) * b + 127u) / 255u;
-    return 0xff000000u | (r << 16u) | (g << 8u) | bl;
+    return (color & 0xff000000u) | (r << 16u) | (g << 8u) | bl;
 }
 
 uint coarseFaceLight(uint own, uint nbVal) {
@@ -291,6 +292,49 @@ bool aroundIsFullOpaque(uint inBase, uint f, uint x, uint y, uint z) {
         return ((stateSolidMeta1(nbId) >> 2u) & 63u) == 63u;
     }
     return false;
+}
+
+bool isCoarseFullOpaqueAt(uint inBase, int nx, int ny, int nz) {
+    if (nx >= 0 && nx < 16 && ny >= 0 && ny < 16 && nz >= 0 && nz < 16) {
+        return ((sSolidFullOpaque[(uint(ny) << 4u) | uint(nz)] >> uint(nx)) & 1u) != 0u;
+    }
+    if (nx == -1 && ny >= 0 && ny < 16 && nz >= 0 && nz < 16) return aroundIsFullOpaque(inBase, 0u, 0u, uint(ny), uint(nz));
+    if (nx == 16 && ny >= 0 && ny < 16 && nz >= 0 && nz < 16) return aroundIsFullOpaque(inBase, 1u, 15u, uint(ny), uint(nz));
+    if (ny == -1 && nx >= 0 && nx < 16 && nz >= 0 && nz < 16) return aroundIsFullOpaque(inBase, 2u, uint(nx), 0u, uint(nz));
+    if (ny == 16 && nx >= 0 && nx < 16 && nz >= 0 && nz < 16) return aroundIsFullOpaque(inBase, 3u, uint(nx), 15u, uint(nz));
+    if (nz == -1 && nx >= 0 && nx < 16 && ny >= 0 && ny < 16) return aroundIsFullOpaque(inBase, 4u, uint(nx), uint(ny), 0u);
+    if (nz == 16 && nx >= 0 && nx < 16 && ny >= 0 && ny < 16) return aroundIsFullOpaque(inBase, 5u, uint(nx), uint(ny), 15u);
+    return false;
+}
+
+uint cornerAoLevel(bool side1, bool side2, bool diag) {
+    if (side1 && side2) return 0u;
+    return 3u - ((side1 ? 1u : 0u) + (side2 ? 1u : 0u) + (diag ? 1u : 0u));
+}
+
+uint voxelStepAoByte(uint inBase, uint x, uint y, uint z, uint f) {
+    if (sLevel >= 3u) return 255u;
+    int sx = f == 0u ? -1 : (f == 1u ? 1 : 0);
+    int sy = f == 2u ? -1 : (f == 3u ? 1 : 0);
+    int sz = f == 4u ? -1 : (f == 5u ? 1 : 0);
+    int px = int(x) + sx, py = int(y) + sy, pz = int(z) + sz;
+    int dsx = f == 4u ? -1 : (f == 5u ? 1 : 0);
+    int dsz = (f == 0u || f == 3u) ? 1 : ((f == 1u || f == 2u) ? -1 : 0);
+    int dtx = (f == 2u || f == 3u) ? 1 : 0;
+    int dty = (f == 2u || f == 3u) ? 0 : 1;
+    bool s0 = isCoarseFullOpaqueAt(inBase, px - dsx, py, pz - dsz);
+    bool s1 = isCoarseFullOpaqueAt(inBase, px + dsx, py, pz + dsz);
+    bool t0 = isCoarseFullOpaqueAt(inBase, px - dtx, py - dty, pz);
+    bool t1 = isCoarseFullOpaqueAt(inBase, px + dtx, py + dty, pz);
+    bool d00 = isCoarseFullOpaqueAt(inBase, px - dsx - dtx, py - dty, pz - dsz);
+    bool d10 = isCoarseFullOpaqueAt(inBase, px + dsx - dtx, py - dty, pz + dsz);
+    bool d11 = isCoarseFullOpaqueAt(inBase, px + dsx + dtx, py + dty, pz + dsz);
+    bool d01 = isCoarseFullOpaqueAt(inBase, px - dsx + dtx, py + dty, pz - dsz);
+    uint a0 = cornerAoLevel(s0, t0, d00);
+    uint a1 = cornerAoLevel(s1, t0, d10);
+    uint a2 = cornerAoLevel(s1, t1, d11);
+    uint a3 = cornerAoLevel(s0, t1, d01);
+    return a0 | (a1 << 2u) | (a2 << 4u) | (a3 << 6u);
 }
 
 bool aroundHasSkyOrOpenEdge(uint inBase, uint f, uint x, uint y, uint z) {
@@ -460,7 +504,7 @@ void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
         uint faceLight = coarseQuantizeLight(coarseFaceLight(cell & 255u, nb), sLevel);
         bool dark = ((sJobFlags & JOB_SKY) != 0u) && isSubterraneanSolidFace(inBase, cell, nb, x, y, z, f, boundary);
         outMeta = (faceLight << 16u) | (1u << 26u) | (dark ? (1u << 28u) : 0u);
-        outRawColor = 0xff000000u | stateSolidMapColor(id);
+        outRawColor = (voxelStepAoByte(inBase, x, y, z, f) << 24u) | (stateSolidMapColor(id) & 0x00ffffffu);
         return;
     }
 
@@ -516,7 +560,10 @@ void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
     bool dark = ((sJobFlags & JOB_SKY) != 0u) && (layer != 2u)
             && isSubterraneanSolidFace(inBase, cell, nb, x, y, z, f, boundary);
     outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u) | (decor ? (1u << 27u) : 0u) | (dark ? (1u << 28u) : 0u);
-    outRawColor = mat == 0u ? (0xff000000u | unshaded) : tn;
+    uint rawRgb = mat == 0u ? (0xff000000u | unshaded) : tn;
+    outRawColor = (df && layer == 0u)
+            ? ((voxelStepAoByte(inBase, x, y, z, f) << 24u) | (rawRgb & 0x00ffffffu))
+            : rawRgb;
 }
 
 void resolveFluidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, uint z, uint f, out uint outMeta, out uint outRawColor, out bool outVisible) {
@@ -648,11 +695,16 @@ bool fluidFaceExposed(uint inBase, uint id, uint flg, uint fm1, uint cellIdx, ui
 
 uint internDirectTintTemp(uint argb) {
     if (argb == 0xffffffffu) return 0u;
+    if ((argb >> 24u) != 0xffu && sTempPalCount >= 235u) {
+        argb = 0xff000000u | (argb & 0x00ffffffu);
+        if (argb == 0xffffffffu) return 0u;
+    }
     if (argb == gLastTintColor) return gLastTintSlot;
     uint slot = (argb * 0x9e3779b9u) & 511u;
     for (uint probe = 0u; probe < 512u; probe++) {
         uint prev = atomicCompSwap(sPalKeys[slot], 0xffffffffu, argb);
         if (prev == 0xffffffffu || prev == argb) {
+            if (prev == 0xffffffffu) atomicAdd(sTempPalCount, 1u);
             uint tempIdx = slot + 1u;
             gLastTintColor = argb;
             gLastTintSlot = tempIdx;
@@ -667,6 +719,7 @@ uint internDirectTintTemp(uint argb) {
 bool sameSurface(uint mA, uint cA, uint mB, uint cB) {
     uint lightMask = (sJobFlags & JOB_MERGE_IGNORE_LIGHT) != 0u ? 0x0700ffffu : 0x07ffffffu;
     if (((mA ^ mB) & (lightMask | (1u << 27u) | (1u << 28u))) != 0u) return false;
+    if (((cA ^ cB) & 0xff000000u) != 0u) return false;
     if ((mA & 0xffffu) == 0u || (sJobFlags & JOB_MERGE_IGNORE_TINT) == 0u) {
         return cA == cB;
     }
@@ -886,10 +939,17 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
                 rowBits &= ~(1u << u);
                 continue;
             }
+            bool hasCornerAo = !isFluid && ((m0 >> 24u) & 3u) == 0u && (m0 & (1u << 26u)) != 0u;
+            uint ao0Byte = hasCornerAo ? (c0 >> 24u) : 255u;
+            uint c00 = ao0Byte & 3u, c10 = (ao0Byte >> 2u) & 3u, c11 = (ao0Byte >> 4u) & 3u, c01 = (ao0Byte >> 6u) & 3u;
+            bool constS = (c00 == c10) && (c01 == c11);
+            bool constT = (c00 == c01) && (c10 == c11);
+            bool canMergeU = (axis == 0u) ? constT : constS;
+            bool canMergeV = (axis == 0u) ? constS : constT;
             int runMinus = findLSB(~(rowBits >> u));
             uint maxRunU = (runMinus < 0) ? (16u - u) : min(uint(runMinus), 16u - u);
             uint spanU = 1u;
-            while (spanU < maxRunU) {
+            while (canMergeU && spanU < maxRunU) {
                 uint u2 = u + spanU;
                 uint m2, c2, dk2;
                 bool keep2;
@@ -903,7 +963,7 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
             }
             uint range = (((1u << spanU) - 1u) << u) & 0xffffu;
             uint spanV = 1u;
-            while (v + spanV < 16u) {
+            while (canMergeV && v + spanV < 16u) {
                 uint nextRowIdx = sliceBase + v + spanV;
                 uint nextRowBits = sVisible[nextRowIdx] & 0xffffu;
                 if ((nextRowBits & range) != range) break;
@@ -1088,6 +1148,7 @@ void main() {
         sPrevDark = 0u;
         sPrevTrans = 0u;
         sPalCount = 0u;
+        sTempPalCount = 0u;
         sCutoutQuads = 0u;
         sTexturedQuads = 0u;
         sR0HasDiscard = 0u;
