@@ -102,8 +102,8 @@ layout(push_constant) uniform NativeSoftParams {
     uint maxBbox;
     uint flags;
     uint maxTexBbox;
-    uint pad1;
-    uint pad2;
+    uint cutoutSpillSlot;
+    uint cutoutSpillBase;
 } ffParams;
 
 const float MIP4_THRESH[4] = float[](0.0, 0.0625, 0.25, 1.0);
@@ -173,6 +173,14 @@ uint ffOutcode(vec4 clip) {
 
 vec3 unpackAbgrRgb(uint c) {
     return vec3(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u)) * (1.0 / 255.0);
+}
+
+vec4 unpackAbgr(uint c) {
+    return vec4(
+            float(c & 255u),
+            float((c >> 8u) & 255u),
+            float((c >> 16u) & 255u),
+            float((c >> 24u) & 255u)) * (1.0 / 255.0);
 }
 
 uint packRgb10(vec3 rgb, bool noFog) {
@@ -276,17 +284,24 @@ void computeQuadUvPlane(
 bool prepareQuadShade(
         uint matId, uint fragDebug, uvec2 record, uint metadata, uvec2 maskInfo, uvec2 geomInfo,
         bool directPhys, uint physSlab, uint expBits, float expScale,
-        float uCells, float vCells, uint face, vec2 q0, vec2 q1, vec2 q3,
+        float uCells, float vCells, uint face, vec2 q0, vec2 q1, vec2 q3, bool isCutout,
         inout bool matLoaded, inout uvec4 matMeta,
         out bool isConst, out uint constLow32,
         out uint matMetaX, out uint matMetaZ, out float uvScale,
-        out vec3 baseRgb, out vec3 shadeLight, out bool noFog) {
+        out vec3 baseRgb, out vec3 shadeLight, out bool noFog,
+        out bool dropQuad, out bool hasUvBounds, out vec4 uvBounds) {
+    dropQuad = false;
+    hasUvBounds = false;
+    uvBounds = vec4(0.0, 0.0, 1.0, 1.0);
     if (!matLoaded && matId != 0u) {
         matMeta = texelFetch(MaterialFaces, int(matId) * 7 + 4);
         matLoaded = true;
     }
-    bool matOk = (matId == 0u) || ((fragDebug & 20u) != 0u)
-               || ((matMeta.x & 16u) != 0u && (fragDebug & 96u) == 0u);
+    bool matOk = isCutout
+            ? (matId != 0u && (matMeta.x & 16u) != 0u && (matMeta.z & 16383u) != 0u
+                    && (matMeta.x & 1024u) == 0u && (fragDebug & 116u) == 0u)
+            : ((matId == 0u) || ((fragDebug & 20u) != 0u)
+                    || ((matMeta.x & 16u) != 0u && (fragDebug & 96u) == 0u));
     if (!matOk) {
         isConst = true;
         constLow32 = 0u;
@@ -298,17 +313,45 @@ bool prepareQuadShade(
         noFog = false;
         return false;
     }
+    if (isCutout && (matMeta.x & 64u) != 0u) {
+        isConst = true;
+        constLow32 = 0u;
+        matMetaX = 0u;
+        matMetaZ = 0u;
+        uvScale = 1.0;
+        baseRgb = vec3(1.0);
+        shadeLight = vec3(1.0);
+        noFog = false;
+        dropQuad = true;
+        return false;
+    }
 
     noFog = (fragDebug & 8u) != 0u;
     uint color = 0xffffffffu;
     uint tintIdx = ((record.x >> 25u) & 127u) | ((record.y >> 29u) << 7u);
     if (tintIdx != 0u && (geomInfo.y & 128u) == 0u) {
-        uint tintWord = (geomInfo.x & 0x1fffffffu) + (geomInfo.y >> 12u) + tintIdx - 1u;
+        uint basePhys = geomInfo.x & 0x1fffffffu;
+        uint tintWord = basePhys + (geomInfo.y >> 12u) + tintIdx - 1u;
         color = directPhys
                 ? ffPhysTexel(physSlab, tintWord)[tintWord & 3u]
                 : ffGeomWord(geomInfo.x + (geomInfo.y >> 12u) + tintIdx - 1u, geomInfo);
+        if (!isCutout && (metadata & 32768u) != 0u && (geomInfo.y >> 12u) > 0u) {
+            uint pIdx = color >> 24u;
+            uint ctrlOff = (geomInfo.y >> 12u) - 1u;
+            uint ctrlWord = basePhys + ctrlOff;
+            uint ctrl = directPhys
+                    ? ffPhysTexel(physSlab, ctrlWord)[ctrlWord & 3u]
+                    : ffGeomWord(geomInfo.x + ctrlOff, geomInfo);
+            uint aoBaseOff = ctrlOff + (((ctrl & 0x7ffu) + 2u) & ~1u) + (((ctrlOff >> 1u) + 7u) >> 3u) * 2u;
+            uint dirWord = basePhys + aoBaseOff + 1u + pIdx;
+            uint dir = directPhys
+                    ? ffPhysTexel(physSlab, dirWord)[dirWord & 3u]
+                    : ffGeomWord(geomInfo.x + aoBaseOff + 1u + pIdx, geomInfo);
+            color = (dir & 0xff000000u) | (color & 0x00ffffffu);
+        }
     }
     baseRgb = vec3(float((color >> 16u) & 255u), float((color >> 8u) & 255u), float(color & 255u)) * (1.0 / 255.0);
+    float baseAlpha = float(color >> 24u) * (1.0 / 255.0);
     matMetaX = matMeta.x;
     matMetaZ = matMeta.z;
 
@@ -324,7 +367,7 @@ bool prepareQuadShade(
 
     uint packedLight = (metadata >> 16u) & 255u;
     float voxelAo = 1.0;
-    if ((fragDebug & 2u) == 0u) {
+    if (!isCutout && (fragDebug & 2u) == 0u) {
         uint aoByte = color >> 24u;
         if (aoByte != 255u) {
             float scale = cellScaleU <= 1u ? 1.0 : (cellScaleU == 2u ? 0.72 : 0.45);
@@ -346,6 +389,7 @@ bool prepareQuadShade(
     }
 
     bool mip4 = false;
+    float dot2 = 1.0;
     if ((matMeta.x & 536870912u) != 0u) {
         uint mipClass = matMeta.z >> 30u;
         if (mipClass == 0u) {
@@ -359,8 +403,56 @@ bool prepareQuadShade(
             float lhs = max(
                     (duSpan * s2.y) * (duSpan * s2.y) + (dvSpan * s1.y) * (dvSpan * s1.y),
                     (duSpan * s2.x) * (duSpan * s2.x) + (dvSpan * s1.x) * (dvSpan * s1.x));
-            mip4 = (lhs >= MIP4_THRESH[mipClass] * det * det);
+            if (isCutout) {
+                dot2 = lhs / max(det * det, 1.0e-12);
+                mip4 = (lhs >= min(MIP4_THRESH[mipClass], 0.5) * det * det);
+            } else {
+                mip4 = (lhs >= MIP4_THRESH[mipClass] * det * det);
+            }
         }
+    }
+
+    if (isCutout) {
+        if (!mip4) {
+            isConst = false;
+            constLow32 = 0u;
+            return false;
+        }
+        bool alphaOne = (matMeta.x & 4194304u) != 0u;
+        vec4 sample4 = unpackAbgr(matMeta.w);
+        float alpha;
+        if (alphaOne) {
+            alpha = 1.0;
+        } else {
+            float boost = uintBitsToFloat(texelFetch(MaterialFaces, int(matId) * 7 + 6).w);
+            if (boost < 1.0) {
+                boost = mix(2.2, 2.8, clamp((dot2 - 0.0625) * (1.0 / 0.1875), 0.0, 1.0));
+            }
+            alpha = min(1.0, sample4.a * boost);
+        }
+        if (alpha * baseAlpha < 0.5) {
+            isConst = true;
+            constLow32 = 0u;
+            dropQuad = true;
+            return false;
+        }
+        vec3 albedo;
+        if ((matMeta.x & 8388608u) != 0u) {
+            albedo = (sample4.rgb * baseRgb) / max(sample4.a, 0.0001);
+        } else {
+            vec3 tintSample = (matMeta.x & 2097152u) != 0u ? vec3(0.0)
+                    : unpackAbgrRgb(texelFetch(MaterialFaces, int(matId) * 7 + 6).z);
+            albedo = (sample4.rgb + tintSample * baseRgb) / max(sample4.a, 0.0001);
+        }
+        isConst = true;
+        constLow32 = packRgb10(albedo * shadeLight, noFog);
+        if ((matMeta.x & 16777216u) == 0u) {
+            hasUvBounds = true;
+            uvBounds = vec4(
+                    vec2((matMeta.z >> 14u) & 15u, (matMeta.z >> 18u) & 15u) * (1.0 / 16.0),
+                    (vec2((matMeta.z >> 22u) & 15u, (matMeta.z >> 26u) & 15u) + 1.0) * (1.0 / 16.0));
+        }
+        return true;
     }
 
     if (mip4) {
@@ -500,6 +592,7 @@ void main() {
     bool validLane = lane < qCount;
     uint rawQuadIdx = validLane ? uint(ffLodOriginalQuad(int(qStart + lane), transInfo, faceCounts)) : 0u;
     bool needSpill = false;
+    bool isCutout = false;
 
     uint hitMinY = 0xffffffffu;
     uint hitMaxY = 0u;
@@ -517,6 +610,8 @@ void main() {
             uint metadata = record.y & 0x1fffffffu;
             uint face = (metadata >> 24u) & 7u;
             uint matId = metadata & 16383u;
+            uint layer = (metadata >> 27u) & 3u;
+            isCutout = (layer == 1u);
 
             vec3 gBase = vec3(grid & 31u, (grid >> 5u) & 31u, (grid >> 10u) & 31u);
             int ax = int(face >> 1u);
@@ -540,6 +635,13 @@ void main() {
             if (face < 6u) {
                 float planePos = gBase[ax] * expScale + sInward + tileOffset[ax] - camRel[ax];
                 if (((face & 1u) == 0u && planePos < -1.0e-3) || ((face & 1u) != 0u && planePos > 1.0e-3)) {
+                    planeCulled = true;
+                }
+            }
+            if (!planeCulled && isCutout && (metadata & 32768u) != 0u) {
+                vec3 cellCenter = (gBase + vec3(0.5)) * expScale + tileOffset;
+                float centerDepth = -(mat3(ModelViewMat) * cellCenter + ModelViewMat[3].xyz).z;
+                if (centerDepth > 1.0 && (abs(ProjMat[1][1]) / centerDepth) < 0.00296) {
                     planeCulled = true;
                 }
             }
@@ -664,6 +766,8 @@ void main() {
                                             vec3 shadeLight = vec3(1.0);
                                             bool noFog = false;
 
+                                            bool dropQuad = false, hasUvBounds = false;
+                                            vec4 uvBounds = vec4(0.0, 0.0, 1.0, 1.0);
                                             if (pMin.x == pMax.x && pMin.y == pMax.y) {
                                                 if ((r0 | r1 | r2 | r3) >= 0) {
                                                     float zSample = clamp(zRow, minZ, maxZ);
@@ -675,13 +779,15 @@ void main() {
                                                                 if (!prepareQuadShade(
                                                                         matId, fragDebug, record, metadata, maskInfo, geomInfo,
                                                                         directPhys, physSlab, expBits, expScale,
-                                                                        uCells, vCells, face, q0, q1, q3,
+                                                                        uCells, vCells, face, q0, q1, q3, isCutout,
                                                                         matLoaded, matMeta,
                                                                         isConst, constLow32, matMetaX, matMetaZ, uvScale,
-                                                                        baseRgb, shadeLight, noFog)) {
-                                                                    needSpill = true;
+                                                                        baseRgb, shadeLight, noFog,
+                                                                        dropQuad, hasUvBounds, uvBounds)) {
+                                                                    if (!dropQuad) needSpill = true;
                                                                 } else {
-                                                                    if (!isConst) {
+                                                                    bool keepPixel = true;
+                                                                    if (hasUvBounds || !isConst) {
                                                                         float iwRow, diwDx, diwDy;
                                                                         vec2 pvRow, dpvDx, dpvDy, atlasDdx, atlasDdy;
                                                                         computeQuadUvPlane(
@@ -691,13 +797,20 @@ void main() {
                                                                                 iwRow, diwDx, diwDy, pvRow, dpvDx, dpvDy,
                                                                                 atlasDdx, atlasDdy);
                                                                         vec2 coord = pvRow / max(iwRow, 1.0e-7);
-                                                                        constLow32 = sampleBakePixel(
-                                                                                coord, matMetaX, matMetaZ, atlasDdx, atlasDdy,
-                                                                                baseRgb, shadeLight, noFog);
+                                                                        if (hasUvBounds) {
+                                                                            vec2 rep = fract(coord);
+                                                                            keepPixel = !any(lessThan(rep, uvBounds.xy)) && !any(greaterThan(rep, uvBounds.zw));
+                                                                        } else {
+                                                                            constLow32 = sampleBakePixel(
+                                                                                    coord, matMetaX, matMetaZ, atlasDdx, atlasDdy,
+                                                                                    baseRgb, shadeLight, noFog);
+                                                                        }
                                                                     }
-                                                                    atomicMax(ff_softVis.pixels[pixIdx], (uint64_t(zBits) << 32) | uint64_t(constLow32));
-                                                                    hitMinY = uint(pMin.y);
-                                                                    hitMaxY = uint(pMin.y);
+                                                                    if (keepPixel) {
+                                                                        atomicMax(ff_softVis.pixels[pixIdx], (uint64_t(zBits) << 32) | uint64_t(constLow32));
+                                                                        hitMinY = uint(pMin.y);
+                                                                        hitMaxY = uint(pMin.y);
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -707,12 +820,24 @@ void main() {
                                                 if (!prepareQuadShade(
                                                         matId, fragDebug, record, metadata, maskInfo, geomInfo,
                                                         directPhys, physSlab, expBits, expScale,
-                                                        uCells, vCells, face, q0, q1, q3,
+                                                        uCells, vCells, face, q0, q1, q3, isCutout,
                                                         matLoaded, matMeta,
                                                         isConst, constLow32, matMetaX, matMetaZ, uvScale,
-                                                        baseRgb, shadeLight, noFog)) {
-                                                    needSpill = true;
+                                                        baseRgb, shadeLight, noFog,
+                                                        dropQuad, hasUvBounds, uvBounds)) {
+                                                    if (!dropQuad) needSpill = true;
                                                 } else if (isConst) {
+                                                    float iwRow = 1.0, diwDx = 0.0, diwDy = 0.0;
+                                                    vec2 pvRow = vec2(0.0), dpvDx = vec2(0.0), dpvDy = vec2(0.0);
+                                                    if (hasUvBounds) {
+                                                        vec2 atlasDdx, atlasDdy;
+                                                        computeQuadUvPlane(
+                                                                gBase, uCells, vCells, face, uvScale,
+                                                                useTri012, q0, te1, te2, invDet, hasDet,
+                                                                iw0, iw1, iw2, iw3, pMin,
+                                                                iwRow, diwDx, diwDy, pvRow, dpvDx, dpvDy,
+                                                                atlasDdx, atlasDdy);
+                                                    }
                                                     int stepX0 = -dy0 * 256, stepY0 = dx0 * 256;
                                                     int stepX1 = -dy1 * 256, stepY1 = dx1 * 256;
                                                     int stepX2 = -dy2 * 256, stepY2 = dx2 * 256;
@@ -722,6 +847,8 @@ void main() {
                                                     for (int py = pMin.y; py <= pMax.y; py++) {
                                                         int e0 = r0, e1 = r1, e2 = r2, e3 = r3;
                                                         float zCur = zRow;
+                                                        float iwCur = iwRow;
+                                                        vec2 pvCur = pvRow;
                                                         uint pixIdx = rowIdxBase;
                                                         for (int px = pMin.x; px <= pMax.x; px++) {
                                                             if ((e0 | e1 | e2 | e3) >= 0) {
@@ -730,19 +857,30 @@ void main() {
                                                                     uint zBits = floatBitsToUint(zSample);
                                                                     if (!precheck || zBits > uint(ff_softVis.pixels[pixIdx] >> 32)) {
                                                                         if (!checkNative || zSample > texelFetch(NativeDepth, ivec2(px, py), 0).r) {
-                                                                            atomicMax(ff_softVis.pixels[pixIdx], (uint64_t(zBits) << 32) | uint64_t(constLow32));
-                                                                            hitMinY = min(hitMinY, uint(py));
-                                                                            hitMaxY = max(hitMaxY, uint(py));
+                                                                            bool keepPx = true;
+                                                                            if (hasUvBounds) {
+                                                                                vec2 rep = fract(pvCur / max(iwCur, 1.0e-7));
+                                                                                keepPx = !any(lessThan(rep, uvBounds.xy)) && !any(greaterThan(rep, uvBounds.zw));
+                                                                            }
+                                                                            if (keepPx) {
+                                                                                atomicMax(ff_softVis.pixels[pixIdx], (uint64_t(zBits) << 32) | uint64_t(constLow32));
+                                                                                hitMinY = min(hitMinY, uint(py));
+                                                                                hitMaxY = max(hitMaxY, uint(py));
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
                                                             }
                                                             e0 += stepX0; e1 += stepX1; e2 += stepX2; e3 += stepX3;
                                                             zCur += dzdx;
+                                                            iwCur += diwDx;
+                                                            pvCur += dpvDx;
                                                             pixIdx++;
                                                         }
                                                         r0 += stepY0; r1 += stepY1; r2 += stepY2; r3 += stepY3;
                                                         zRow += dzdy;
+                                                        iwRow += diwDy;
+                                                        pvRow += dpvDy;
                                                         rowIdxBase += softStride;
                                                     }
                                                 } else if (areaPx > (ffParams.maxTexBbox == 0u ? ffParams.maxBbox : ffParams.maxTexBbox)) {
@@ -812,15 +950,17 @@ void main() {
         }
     }
 
+    bool needSolidSpill = needSpill && !isCutout;
+    bool needCutoutSpill = needSpill && isCutout;
 #if defined(FARFIELD_SUBGROUP_BALLOT) || defined(FARFIELD_SUBGROUP_32)
-    uvec4 spillMask = subgroupBallot(needSpill);
+    uvec4 spillMask = subgroupBallot(needSolidSpill);
     uint spillCount = subgroupBallotBitCount(spillMask);
     uint spillBase = 0u;
     if (spillCount > 0u && subgroupElect()) {
         spillBase = atomicAdd(ff_spillIndirect.entries[ffParams.batchSlot * 5u + 1u], spillCount);
     }
     spillBase = subgroupBroadcastFirst(spillBase);
-    if (needSpill) {
+    if (needSolidSpill) {
         uint slot = spillBase + subgroupBallotExclusiveBitCount(spillMask);
         if (slot < ffParams.spillBatchCap) {
             ff_spillQuads.items[ffParams.spillBatchBase + slot] = uvec2(inst, rawQuadIdx);
@@ -828,11 +968,36 @@ void main() {
             atomicAdd(ff_softBounds.spillOverflow, 1u);
         }
     }
+    uvec4 cutoutSpillMask = subgroupBallot(needCutoutSpill);
+    uint cutoutSpillCount = subgroupBallotBitCount(cutoutSpillMask);
+    uint cutoutSpillBaseIdx = 0u;
+    if (cutoutSpillCount > 0u && subgroupElect()) {
+        cutoutSpillBaseIdx = atomicAdd(ff_spillIndirect.entries[ffParams.cutoutSpillSlot * 5u + 1u], cutoutSpillCount);
+    }
+    cutoutSpillBaseIdx = subgroupBroadcastFirst(cutoutSpillBaseIdx);
+    if (needCutoutSpill) {
+        uint slot = cutoutSpillBaseIdx + subgroupBallotExclusiveBitCount(cutoutSpillMask);
+        uint cutoutCap = max(1u, ffParams.spillBatchCap >> 2u);
+        if (slot < cutoutCap) {
+            ff_spillQuads.items[ffParams.cutoutSpillBase + slot] = uvec2(inst, rawQuadIdx);
+        } else {
+            atomicAdd(ff_softBounds.spillOverflow, 1u);
+        }
+    }
 #else
-    if (needSpill) {
+    if (needSolidSpill) {
         uint slot = atomicAdd(ff_spillIndirect.entries[ffParams.batchSlot * 5u + 1u], 1u);
         if (slot < ffParams.spillBatchCap) {
             ff_spillQuads.items[ffParams.spillBatchBase + slot] = uvec2(inst, rawQuadIdx);
+        } else {
+            atomicAdd(ff_softBounds.spillOverflow, 1u);
+        }
+    }
+    if (needCutoutSpill) {
+        uint slot = atomicAdd(ff_spillIndirect.entries[ffParams.cutoutSpillSlot * 5u + 1u], 1u);
+        uint cutoutCap = max(1u, ffParams.spillBatchCap >> 2u);
+        if (slot < cutoutCap) {
+            ff_spillQuads.items[ffParams.cutoutSpillBase + slot] = uvec2(inst, rawQuadIdx);
         } else {
             atomicAdd(ff_softBounds.spillOverflow, 1u);
         }

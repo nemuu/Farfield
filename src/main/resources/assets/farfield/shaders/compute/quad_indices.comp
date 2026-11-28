@@ -63,7 +63,7 @@ void main() {
     for(uint local=tid;local<n;local+=256u){
         uint key=commandKeys[base+local];
         uint bucket=noSort?0u:(key&31u);
-        if(splitSoft&&(key&96u)==96u)atomicAdd(sSoftHist[bucket],1u);
+        if(splitSoft&&(key&64u)!=0u)atomicAdd(sSoftHist[bucket],1u);
         else if((key&32u)!=0u)atomicAdd(sSolidHist[bucket],1u);
         else if(splitCutout&&(key&128u)!=0u)atomicAdd(sCutHist[bucket],1u);
         else atomicAdd(sDiscHist[bucket],1u);
@@ -88,7 +88,7 @@ void main() {
         uint key=commandKeys[base+local];
         uint bucket=noSort?0u:(key&31u);
         uvec4 source=originalDraws[base+local];
-        if(splitSoft&&(key&96u)==96u){
+        if(splitSoft&&(key&64u)!=0u){
             uint dst=atomicAdd(sSoftOff[bucket],1u);
             softDraws[base+dst]=uvec2(source.x/6u,source.w);
         }else if((key&32u)!=0u){

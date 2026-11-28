@@ -2099,7 +2099,7 @@ public final class LodRenderer implements AutoCloseable {
         int palPadBytes = (hdr.opaqueTintCount & 1) == 0 ? 4 : 0;
         boolean oFaces = OpaqueFaceGroups.ENABLED && opaqueCount >= 8;
         int oPrefix = oFaces ? OpaqueFaceGroups.HEADER_BYTES : 0;
-        int oRawBytes = opaqueCount * 8 + 4 + hdr.opaqueTintCount * 4 + palPadBytes + ((opaqueCount + 7) >>> 3) * 8;
+        int oRawBytes = opaqueCount * 8 + 4 + hdr.opaqueTintCount * 4 + palPadBytes + ((opaqueCount + 7) >>> 3) * 8 + hdr.aoPatchWords * 4;
         int oAllocBytes = opaqueCount == 0 ? 0 : (oPrefix + oRawBytes + 63) & ~63;
 
         boolean rFaces = OpaqueFaceGroups.ENABLED && rectCount >= 8;
@@ -4654,6 +4654,10 @@ public final class LodRenderer implements AutoCloseable {
                         bindCommonSurfaceUniforms(pass, frame, surface, program, ssaoActive,
                                 blockAtlasView, blockSampler, bakedSampler, lightmapView, lightmapSampler);
                         drawCalls += runEarlyZStages(gpu, foldCachedLate, () -> drawSplitCutoutStage(frame, pass));
+                        if (!isLatePass && program == null && gpu != null && gpu.nativeComputeRaster) {
+                            drawCalls += gpuVisibility.drawNativeSoftCutoutSpill(
+                                    gpu, pass, frame.batches(), pagedGeometry, frame.stream(), frame.commandBytes());
+                        }
                     }
                     if (pagedGeometry != null) pagedGeometry.resetBindings();
                     pass.setPipeline(pipeline);

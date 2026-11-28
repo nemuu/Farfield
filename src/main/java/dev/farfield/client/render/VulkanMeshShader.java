@@ -666,7 +666,7 @@ public final class VulkanMeshShader implements AutoCloseable {
                     var writes = VkWriteDescriptorSet.calloc(baseCount, stack);
                     pushBaseUniforms(baseUniforms, rp, writes, stack);
                     KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mp.layout, 0, writes);
-                } else if (!bdaGeometryOk) {
+                } else {
                     int[] bankIndices = mp.bankUniformIndices;
                     var writes = VkWriteDescriptorSet.calloc(bankIndices.length, stack);
                     pushBankUniforms(baseUniforms, bankIndices, rp, writes, stack);
@@ -785,7 +785,7 @@ public final class VulkanMeshShader implements AutoCloseable {
                     var writes = VkWriteDescriptorSet.calloc(baseCount, stack);
                     pushBaseUniforms(baseUniforms, rp, writes, stack);
                     KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mp.layout, 0, writes);
-                } else if (!bdaGeometryOk) {
+                } else {
                     int[] bankIndices = mp.bankUniformIndices;
                     var writes = VkWriteDescriptorSet.calloc(bankIndices.length, stack);
                     pushBankUniforms(baseUniforms, bankIndices, rp, writes, stack);

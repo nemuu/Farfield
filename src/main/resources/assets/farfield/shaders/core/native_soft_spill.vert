@@ -58,6 +58,7 @@ layout(push_constant) uniform NativeSoftSpillParams {
 
 layout(location = 0) out vec4 lodSolidCoordFog;
 layout(location = 1) flat out uvec2 lodSolidMeta;
+layout(location = 2) flat out uvec2 lodSolidAo;
 
 const vec2 CORNER_UV[4] = vec2[4](vec2(0, 0), vec2(1, 0), vec2(1, 1), vec2(0, 1));
 
@@ -218,6 +219,7 @@ void main() {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         lodSolidCoordFog = vec4(0.0);
         lodSolidMeta = uvec2(0u);
+        lodSolidAo = uvec2(0u);
         return;
     }
     uvec2 sq = _FfSpillBuf(ffParams.spillAddr).items[uint(gl_InstanceIndex)];
@@ -274,12 +276,42 @@ void main() {
         gl_Position = ProjMat * vec4(viewPosition, 1.0);
 
         uint color = 0xffffffffu;
+        uvec2 solidAo = uvec2(0u);
         if (corner == 0) {
             uint tintIdx = ((record.x >> 25u) & 127u) | ((record.y >> 29u) << 7u);
             if (tintIdx != 0u && (geomInfo.y & 128u) == 0u) {
-                uint tintWord = (geomInfo.x & 0x1fffffffu) + (geomInfo.y >> 12u) + tintIdx - 1u;
+                uint basePhys = geomInfo.x & 0x1fffffffu;
+                uint tintWord = basePhys + (geomInfo.y >> 12u) + tintIdx - 1u;
                 color = directPhys ? physicalGeometryTexel(physSlab, tintWord)[tintWord & 3u]
                                    : geometryWord(geomInfo.x + (geomInfo.y >> 12u) + tintIdx - 1u, geomInfo);
+                if (((metadata >> 27u) & 3u) == 0u && (metadata & 32768u) != 0u && (geomInfo.y >> 12u) > 0u) {
+                    uint pIdx = color >> 24u;
+                    uint ctrlOff = (geomInfo.y >> 12u) - 1u;
+                    uint ctrlWord = basePhys + ctrlOff;
+                    uint ctrl = directPhys ? physicalGeometryTexel(physSlab, ctrlWord)[ctrlWord & 3u]
+                                           : geometryWord(geomInfo.x + ctrlOff, geomInfo);
+                    uint aoBaseOff = ctrlOff + (((ctrl & 0x7ffu) + 2u) & ~1u) + (((ctrlOff >> 1u) + 7u) >> 3u) * 2u;
+                    uint dirWord = basePhys + aoBaseOff + 1u + pIdx;
+                    uint dir = directPhys ? physicalGeometryTexel(physSlab, dirWord)[dirWord & 3u]
+                                          : geometryWord(geomInfo.x + aoBaseOff + 1u + pIdx, geomInfo);
+                    color = (dir & 0xff000000u) | (color & 0x00ffffffu);
+                    uint patchRelOff = aoBaseOff + (dir & 0xffffu);
+                    uint patchAddr = directPhys ? ((geomInfo.x & 0xe0000000u) | (basePhys + patchRelOff))
+                                                : (geomInfo.x + patchRelOff);
+                    ivec3 ig = ivec3(grid & 31u, (grid >> 5u) & 31u, (grid >> 10u) & 31u);
+                    int iu = int((grid >> 15u) & 31u) + 1;
+                    int iv = int((grid >> 20u) & 31u) + 1;
+                    uint spanS = face < 2u ? uint(iv) : uint(iu);
+                    uint spanT = face < 2u ? uint(iu) : uint(iv);
+                    ivec2 uv0 = face == 0u ? ivec2(ig.z, ig.y)
+                              : (face == 1u ? ivec2(-ig.z - iv, ig.y)
+                              : (face == 3u ? ivec2(ig.z, ig.x)
+                              : (face == 4u ? ivec2(-ig.x - iu, ig.y)
+                              : ivec2(ig.x, ig.y))));
+                    solidAo = uvec2(patchAddr,
+                            0x80000000u | (uint(uv0.x + 32) & 127u) | ((uint(uv0.y + 32) & 127u) << 7u)
+                            | ((spanS - 1u) << 14u) | ((spanT - 1u) << 19u));
+                }
             }
         }
         uint cellScaleU = maskInfo.y & 0x1fffffffu;
@@ -291,6 +323,7 @@ void main() {
         lodSolidCoordFog = vec4(uv, sphDist, max(sqrt(xz2), abs(relativePosition.y)));
         uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
         lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
+        lodSolidAo = solidAo;
         return;
     }
 
@@ -320,6 +353,7 @@ void main() {
         uint cellScaleU = maskInfo.y & 0x1fffffffu;
         uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
         lodSolidMeta = uvec2(record.w, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
+        lodSolidAo = uvec2(0u);
         return;
     }
 
@@ -383,4 +417,5 @@ void main() {
     uint cellScaleU = maskInfo.y & 0x1fffffffu;
     uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
     lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
+    lodSolidAo = uvec2(0u);
 }

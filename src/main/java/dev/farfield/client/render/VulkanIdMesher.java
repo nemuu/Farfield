@@ -44,6 +44,7 @@ import static org.lwjgl.vulkan.VK12.*;
  */
 public final class VulkanIdMesher implements AutoCloseable {
     public static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("farfield.gpuIdMesh"));
+    public static final boolean AO_PATCH_ENABLED = !"false".equalsIgnoreCase(System.getProperty("farfield.aoPatch", "true"));
     public static final int CHECK_EVERY = Integer.getInteger("farfield.gpuIdMeshCheck", 0);
     public static final int IN_FLIGHT_LIMIT = Math.max(16, Integer.getInteger("farfield.gpuIdMeshInFlight", 256));
 
@@ -64,11 +65,12 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final int WINDOW34_INTS = 39_304;
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
-    static final int JOB_OUT_WORDS = 83_968;
-    static final int R1_WORD_OFFSET = 34_304;
-    static final int R3_WORD_OFFSET = 42_752;
-    static final int R2_WORD_OFFSET = 63_232;
-    static final int R4_WORD_OFFSET = 65_536;
+    static final int JOB_OUT_WORDS = 88_512;
+    static final int R1_WORD_OFFSET = 36_608;
+    static final int R3_WORD_OFFSET = 45_056;
+    static final int R2_WORD_OFFSET = 65_536;
+    static final int R4_WORD_OFFSET = 67_840;
+    static final int JOB_FLAG_AO_PATCH = 128;
 
     public static final int COARSE_BATCH = 64;
     static final int COARSE_SLOTS = 6;
@@ -80,16 +82,17 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static final int COARSE_DROPS_OFF = 11_272;
     public static final int COARSE_BIOMES_OFF = 12_296;
     public static final int COARSE_INPUT_WORDS = 14_344;
-    static final int COARSE_OUT_WORDS = 36_864;
-    static final int COARSE_R1_WORD_OFFSET = 16_384;
-    static final int COARSE_R2_WORD_OFFSET = 22_528;
-    static final int COARSE_R3_WORD_OFFSET = 24_576;
-    static final int COARSE_R4_WORD_OFFSET = 28_672;
+    static final int COARSE_OUT_WORDS = 39_136;
+    static final int COARSE_R1_WORD_OFFSET = 17_536;
+    static final int COARSE_R2_WORD_OFFSET = 23_680;
+    static final int COARSE_R3_WORD_OFFSET = 25_728;
+    static final int COARSE_R4_WORD_OFFSET = 29_824;
     static final int COARSE_FLAG_SKY = 1;
     static final int COARSE_FLAG_HAS_SOLID = 128;
     static final int COARSE_FLAG_HAS_FLUID = 256;
     static final int COARSE_FLAG_HAS_DROPS = 512;
     static final int COARSE_FLAG_SINGLE_BIOME = 1024;
+    static final int COARSE_FLAG_AO_PATCH = 2048;
 
     private static final int HEADER_INTS = 28;
     private static final int HEADER_BYTES = HEADER_INTS * 4;
@@ -161,6 +164,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         int minX, minY, minZ, maxX, maxY, maxZ;
         int tMinX, tMinY, tMinZ, tMaxX, tMaxY, tMaxZ;
         int cutoutQuads, texturedQuads;
+        int aoPatchWords;
 
         private void unpackCommon(int[] h, int base) {
             opaqueCount = h[base + 1];
@@ -192,6 +196,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             tf0 = h[base + 24];
             tf1 = h[base + 25];
             tf2 = h[base + 26];
+            aoPatchWords = h[base + 27];
         }
 
         void unpack(int[] h, int base) {
@@ -1314,7 +1319,8 @@ public final class VulkanIdMesher implements AutoCloseable {
                 TileMesher.emptyFaceCullingEnabled(),
                 OpaqueFaceGroups.ENABLED,
                 VoxelTile.MERGE_IGNORE_TINT,
-                VoxelTile.MERGE_IGNORE_LIGHT);
+                VoxelTile.MERGE_IGNORE_LIGHT)
+                | (AO_PATCH_ENABLED ? JOB_FLAG_AO_PATCH : 0);
         long copyBytes = (long) batch.size() * JOB_INPUT_WORDS * 4L;
 
         if (!SYNC_PACK && packExecutor != null && slot.inputStaging.mappedAddress() != 0L) {
@@ -1860,7 +1866,8 @@ public final class VulkanIdMesher implements AutoCloseable {
     public static int packCoarseJobFlags(int level, boolean sky, boolean hasSolid, boolean hasFluid, boolean hasDrops, boolean singleBiome) {
         return packCoarseJobFlags(level, sky, hasSolid, hasFluid, hasDrops, singleBiome,
                 TileMesher.fluidSeamsEnabled(), TileMesher.emptyFaceCullingEnabled(),
-                OpaqueFaceGroups.ENABLED, VoxelTile.MERGE_IGNORE_TINT, VoxelTile.MERGE_IGNORE_LIGHT);
+                OpaqueFaceGroups.ENABLED, VoxelTile.MERGE_IGNORE_TINT, VoxelTile.MERGE_IGNORE_LIGHT)
+                | (AO_PATCH_ENABLED && level == 1 ? COARSE_FLAG_AO_PATCH : 0);
     }
 
     static int packCoarseJobFlags(int level, boolean hasSolid, boolean hasFluid, boolean hasDrops,

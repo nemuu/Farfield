@@ -491,10 +491,18 @@ void main() {
             uint expBits = (hGeomInfo.y >> 8u) & 15u;
             grid = (record.x & 0x1ffffffu) | (expBits << 25u);
             uint tintIdx = ((record.x >> 25u) & 127u) | ((record.y >> 29u) << 7u);
+            metadata = record.y & 0x1fffffffu;
             if (tintIdx != 0u && (hGeomInfo.y & 128u) == 0u) {
                 color = geometryWord(hGeomInfo.x + (hGeomInfo.y >> 12u) + tintIdx - 1u, hGeomInfo);
+                if (((metadata >> 27u) & 3u) == 0u && (metadata & 32768u) != 0u && (hGeomInfo.y >> 12u) > 0u) {
+                    uint pIdx = color >> 24u;
+                    uint ctrlOff = (hGeomInfo.y >> 12u) - 1u;
+                    uint ctrl = geometryWord(hGeomInfo.x + ctrlOff, hGeomInfo);
+                    uint aoBaseOff = ctrlOff + (((ctrl & 0x7ffu) + 2u) & ~1u) + (((ctrlOff >> 1u) + 7u) >> 3u) * 2u;
+                    uint dir = geometryWord(hGeomInfo.x + aoBaseOff + 1u + pIdx, hGeomInfo);
+                    color = (dir & 0xff000000u) | (color & 0x00ffffffu);
+                }
             }
-            metadata = record.y & 0x1fffffffu;
             if ((metadata & 16384u) != 0u) {
                 uint face = (metadata >> 24u) & 7u;
                 uvec4 model = texelFetch(MaterialFaces, int(metadata & 16383u) * 7 + 4);
@@ -563,10 +571,19 @@ void main() {
             uint expBits = (hGeomInfo.y >> 8u) & 15u;
             uint grid = (record.x & 0x1ffffffu) | (expBits << 25u);
             uint tintIdx = ((record.x >> 25u) & 127u) | ((record.y >> 29u) << 7u);
+            uint metadata = record.y & 0x1fffffffu;
             uint color = (tintIdx == 0u || (hGeomInfo.y & 128u) != 0u)
                     ? 0xffffffffu
                     : geometryWord(hGeomInfo.x + (hGeomInfo.y >> 12u) + tintIdx - 1u, hGeomInfo);
-            first = uvec4(grid, record.y & 0x1fffffffu, color, 0u);
+            if (tintIdx != 0u && (hGeomInfo.y & 128u) == 0u && ((metadata >> 27u) & 3u) == 0u && (metadata & 32768u) != 0u && (hGeomInfo.y >> 12u) > 0u) {
+                uint pIdx = color >> 24u;
+                uint ctrlOff = (hGeomInfo.y >> 12u) - 1u;
+                uint ctrl = geometryWord(hGeomInfo.x + ctrlOff, hGeomInfo);
+                uint aoBaseOff = ctrlOff + (((ctrl & 0x7ffu) + 2u) & ~1u) + (((ctrlOff >> 1u) + 7u) >> 3u) * 2u;
+                uint dir = geometryWord(hGeomInfo.x + aoBaseOff + 1u + pIdx, hGeomInfo);
+                color = (dir & 0xff000000u) | (color & 0x00ffffffu);
+            }
+            first = uvec4(grid, metadata, color, 0u);
         } else if (format == 66u) {
             uvec2 record = geometryPair(address + 4u, hGeomInfo);
             uint color = lodGeometryInlineTint(record, hGeomInfo);

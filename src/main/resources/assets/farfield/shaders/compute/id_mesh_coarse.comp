@@ -17,18 +17,22 @@ const uint DROPS_OFF = 11272u;
 const uint BIOMES_OFF = 12296u;
 const uint JOB_INPUT_WORDS = 14344u;
 
-const uint JOB_OUT_WORDS = 36864u; // 144 KiB per job
-const uint R0_OFFSET = 0u;         // DIRECT_8B + 4-word OpaqueFaceGroups prefix
-const uint R1_OFFSET = 16384u;     // Drop opaque/cutout RECT or DIRECT_8B + 4-word OpaqueFaceGroups prefix
-const uint R2_OFFSET = 22528u;     // Translucent RECT
-const uint R3_OFFSET = 24576u;     // Micro-decor cutout DIRECT_8B + 4-word OpaqueFaceGroups prefix
-const uint R4_OFFSET = 28672u;     // Camera-sky-gated subterranean solid DIRECT_8B + 4-word OpaqueFaceGroups prefix
+const uint JOB_OUT_WORDS = 39136u; // 152.875 KiB per job
+const uint R0_OFFSET = 0u;         // DIRECT_8B + 4-word OpaqueFaceGroups prefix + AO patch tail
+const uint R1_OFFSET = 17536u;     // Drop opaque/cutout RECT or DIRECT_8B + 4-word OpaqueFaceGroups prefix
+const uint R2_OFFSET = 23680u;     // Translucent RECT
+const uint R3_OFFSET = 25728u;     // Micro-decor cutout DIRECT_8B + 4-word OpaqueFaceGroups prefix
+const uint R4_OFFSET = 29824u;     // Camera-sky-gated subterranean solid DIRECT_8B + 4-word OpaqueFaceGroups prefix
+const uint AO_DIR_STAGE_OFFSET = 38016u;
+const uint AO_DATA_STAGE_OFFSET = 38112u;
 const uint MAX_OPAQUE_QUADS = 7000u;
 const uint MAX_RECT_QUADS = 1532u;
 const uint MAX_TRANS_QUADS = 512u;
 const uint MAX_DECOR_QUADS = 1532u;
 const uint MAX_DARK_QUADS = 3500u;
 const uint MAX_OPAQUE_TINTS = 255u;
+const uint MAX_AO_PATCHES = 96u;
+const uint MAX_AO_PATCH_WORDS = 1024u;
 
 const uint JOB_SKY = 1u;
 const uint JOB_FLUID_SEAMS = 4u;
@@ -40,6 +44,7 @@ const uint JOB_HAS_SOLID = 128u;
 const uint JOB_HAS_FLUID = 256u;
 const uint JOB_HAS_DROPS = 512u;
 const uint JOB_SINGLE_BIOME = 1024u;
+const uint JOB_AO_PATCH = 2048u;
 
 const uint UNKNOWN = 0xffffffffu;
 const uint EMPTY_STATE = 0xfffffeu;
@@ -118,6 +123,8 @@ shared uint sPrevDark;
 shared uint sPrevTrans;
 shared uint sPalCount;
 shared uint sTempPalCount;
+shared uint sAoPatchCount;
+shared uint sAoPatchWords;
 shared uint sCutoutQuads;
 shared uint sTexturedQuads;
 shared uint sR0HasDiscard;
@@ -714,9 +721,9 @@ bool fluidFaceExposed(uint inBase, uint id, uint flg, uint fm1, uint cellIdx, ui
     return true;
 }
 
-uint internDirectTintTemp(uint argb) {
+uint internDirectTintTemp(uint argb, bool isAoPatch) {
     if (argb == 0xffffffffu) return 0u;
-    if ((argb >> 24u) != 0xffu && sTempPalCount >= 235u) {
+    if (!isAoPatch && (argb >> 24u) != 0xffu && sTempPalCount >= 235u) {
         argb = 0xff000000u | (argb & 0x00ffffffu);
         if (argb == 0xffffffffu) return 0u;
     }
@@ -737,14 +744,75 @@ uint internDirectTintTemp(uint argb) {
     return 0u;
 }
 
-bool sameSurface(uint mA, uint cA, uint mB, uint cB) {
+bool sameSurface(uint mA, uint cA, uint mB, uint cB, bool ignoreAo) {
     uint lightMask = (sJobFlags & JOB_MERGE_IGNORE_LIGHT) != 0u ? 0x0700ffffu : 0x07ffffffu;
     if (((mA ^ mB) & (lightMask | (1u << 27u) | (1u << 28u))) != 0u) return false;
-    if (((cA ^ cB) & 0xff000000u) != 0u) return false;
-    if ((mA & 0xffffu) == 0u || (sJobFlags & JOB_MERGE_IGNORE_TINT) == 0u) {
-        return cA == cB;
+    if (!ignoreAo && ((cA ^ cB) & 0xff000000u) != 0u) return false;
+    if ((mA & 16383u) == 0u || (sJobFlags & JOB_MERGE_IGNORE_TINT) == 0u) {
+        return ignoreAo ? ((cA & 0x00ffffffu) == (cB & 0x00ffffffu)) : (cA == cB);
     }
     return true;
+}
+
+uint buildAoPatchCoarse(uint inBase, uint outBase, uint slice, uint u, uint v, uint spanU, uint spanV, out uint outFallbackAo) {
+    uint strideS = spanU + 2u;
+    uint needWords = (strideS * (spanV + 2u) + 31u) >> 5u;
+    uint pIdx = atomicAdd(sAoPatchCount, 1u);
+    uint pOff = atomicAdd(sAoPatchWords, needWords);
+    if (pIdx >= MAX_AO_PATCHES || pOff + needWords > MAX_AO_PATCH_WORDS) {
+        outFallbackAo = 255u;
+        return 0xffffffffu;
+    }
+    uint bitIdx = 0u, wordIdx = 0u, curWord = 0u;
+    bool r0c0 = false, r0c1 = false, r0cS = false, r0cSP = false;
+    bool r1c0 = false, r1cSP = false;
+    bool rTc0 = false, rTcSP = false;
+    bool rTPc0 = false, rTPc1 = false, rTPcS = false, rTPcSP = false;
+    for (uint row = 0u; row < spanV + 2u; row++) {
+        int tOff = int(row) - 1;
+        for (uint col = 0u; col < strideS; col++) {
+            int sOff = int(col) - 1;
+            if (isCoarseFullOpaqueAt(inBase, int(v) + tOff, int(slice) + 1, int(u) + sOff)) {
+                curWord |= 1u << (bitIdx & 31u);
+                if (row == 0u) {
+                    if (col == 0u) r0c0 = true;
+                    if (col == 1u) r0c1 = true;
+                    if (col == spanU) r0cS = true;
+                    if (col == spanU + 1u) r0cSP = true;
+                }
+                if (row == 1u) {
+                    if (col == 0u) r1c0 = true;
+                    if (col == spanU + 1u) r1cSP = true;
+                }
+                if (row == spanV) {
+                    if (col == 0u) rTc0 = true;
+                    if (col == spanU + 1u) rTcSP = true;
+                }
+                if (row == spanV + 1u) {
+                    if (col == 0u) rTPc0 = true;
+                    if (col == 1u) rTPc1 = true;
+                    if (col == spanU) rTPcS = true;
+                    if (col == spanU + 1u) rTPcSP = true;
+                }
+            }
+            bitIdx++;
+            if ((bitIdx & 31u) == 0u) {
+                outWords[outBase + AO_DATA_STAGE_OFFSET + pOff + wordIdx] = curWord;
+                wordIdx++;
+                curWord = 0u;
+            }
+        }
+    }
+    if ((bitIdx & 31u) != 0u) {
+        outWords[outBase + AO_DATA_STAGE_OFFSET + pOff + wordIdx] = curWord;
+    }
+    uint a0 = cornerAoLevel(r1c0, r0c1, r0c0);
+    uint a1 = cornerAoLevel(r1cSP, r0cS, r0cSP);
+    uint a2 = cornerAoLevel(rTcSP, rTPcS, rTPcSP);
+    uint a3 = cornerAoLevel(rTc0, rTPc1, rTPc0);
+    outFallbackAo = a0 | (a1 << 2u) | (a2 << 4u) | (a3 << 6u);
+    outWords[outBase + AO_DIR_STAGE_OFFSET + pIdx] = (pOff & 0xffffu) | (outFallbackAo << 24u);
+    return pIdx;
 }
 
 void updatePrivateBounds(uint bx, uint by, uint bz, uint ex, uint ey, uint ez, uint layer) {
@@ -787,7 +855,7 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
     uint eyB = yB + (axis == 0u ? suB : (axis == 2u ? svB : 0u));
     uint ezB = zB + (axis == 0u ? svB : (axis == 1u ? suB : 0u));
 
-    uint mat = packedMeta & 0xffffu;
+    uint mat = packedMeta & 16383u;
     uint layer = (packedMeta >> 24u) & 3u;
     uint qMeta = (packedMeta & 0x00ffffffu) | (f << 24u) | (layer << 27u);
     uint finalColor = (mat == 0u) ? shadeFaceColor(rawColor, f) : rawColor;
@@ -805,7 +873,7 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
             return;
         }
         if (sR2UseRect == 0u) {
-            uint tempSlot = internDirectTintTemp(finalColor);
+            uint tempSlot = internDirectTintTemp(finalColor, false);
             if (sStatus != STATUS_OK) return;
             uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
             uint w0 = grid25 | ((tempSlot & 127u) << 25u);
@@ -841,7 +909,7 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
             setFallback(REASON_RECT_OVERFLOW);
             return;
         }
-        uint tempSlot = internDirectTintTemp(finalColor);
+        uint tempSlot = internDirectTintTemp(finalColor, false);
         if (sStatus != STATUS_OK) return;
         uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
         uint w0 = grid25 | ((tempSlot & 127u) << 25u);
@@ -854,7 +922,7 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
     if (dark && drop == 0u && df && sDarkCount < MAX_DARK_QUADS - 32u) {
         uint qIdx = atomicAdd(sDarkCount, 1u);
         if (qIdx < MAX_DARK_QUADS) {
-            uint tempSlot = internDirectTintTemp(finalColor);
+            uint tempSlot = internDirectTintTemp(finalColor, false);
             if (sStatus != STATUS_OK) return;
             uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
             uint w0 = grid25 | ((tempSlot & 127u) << 25u);
@@ -883,7 +951,7 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
             return;
         }
         if (sR1UseRect == 0u) {
-            uint tempSlot = internDirectTintTemp(finalColor);
+            uint tempSlot = internDirectTintTemp(finalColor, false);
             if (sStatus != STATUS_OK) return;
             uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
             uint w0 = grid25 | ((tempSlot & 127u) << 25u);
@@ -914,7 +982,8 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
         setFallback(REASON_OPAQUE_OVERFLOW);
         return;
     }
-    uint tempSlot = internDirectTintTemp(finalColor);
+    bool isAoPatch = (layer == 0u) && ((packedMeta & (1u << 15u)) != 0u);
+    uint tempSlot = internDirectTintTemp(finalColor, isAoPatch);
     if (sStatus != STATUS_OK) return;
     uint grid25 = bx | (by << 5u) | (bz << 10u) | ((spanU - 1u) << 15u) | ((spanV - 1u) << 20u);
     uint w0 = grid25 | ((tempSlot & 127u) << 25u);
@@ -961,16 +1030,25 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
                 rowBits &= ~(1u << u);
                 continue;
             }
-            bool hasCornerAo = !isFluid && ((m0 >> 24u) & 3u) == 0u && (m0 & (1u << 26u)) != 0u;
+            bool hasCornerAo = !isFluid && sLevel == 1u && f == 3u && ((m0 >> 24u) & 3u) == 0u
+                    && (m0 & (1u << 26u)) != 0u && ((m0 >> 28u) & 1u) == 0u;
             uint ao0Byte = hasCornerAo ? (c0 >> 24u) : 255u;
             uint c00 = ao0Byte & 3u, c10 = (ao0Byte >> 2u) & 3u, c11 = (ao0Byte >> 4u) & 3u, c01 = (ao0Byte >> 6u) & 3u;
             bool constS = (c00 == c10) && (c01 == c11);
             bool constT = (c00 == c01) && (c10 == c11);
-            bool canMergeU = (axis == 0u) ? constT : constS;
-            bool canMergeV = (axis == 0u) ? constS : constT;
+            bool canMergeU_inline = (axis == 0u) ? constT : constS;
+            bool canMergeV_inline = (axis == 0u) ? constS : constT;
+            bool allowPatch = hasCornerAo && ((sJobFlags & JOB_AO_PATCH) != 0u)
+                    && sAoPatchCount < (MAX_AO_PATCHES - 16u)
+                    && sAoPatchWords < (MAX_AO_PATCH_WORDS - 256u)
+                    && sTempPalCount < 192u;
+            bool canMergeU = allowPatch || canMergeU_inline;
+            bool canMergeV = allowPatch || canMergeV_inline;
             int runMinus = findLSB(~(rowBits >> u));
             uint maxRunU = (runMinus < 0) ? (16u - u) : min(uint(runMinus), 16u - u);
             uint spanU = 1u;
+            bool aoUniform = true;
+            uint firstAo = c0 >> 24u;
             while (canMergeU && spanU < maxRunU) {
                 uint u2 = u + spanU;
                 uint m2, c2, dk2;
@@ -980,7 +1058,8 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
                     rowBits &= ~(1u << u2);
                     break;
                 }
-                if (!sameSurface(m0, c0, m2, c2) || (checkDrops && dk2 != dk0)) break;
+                if (!sameSurface(m0, c0, m2, c2, allowPatch) || (checkDrops && dk2 != dk0)) break;
+                if ((c2 >> 24u) != firstAo) aoUniform = false;
                 spanU++;
             }
             uint range = (((1u << spanU) - 1u) << u) & 0xffffu;
@@ -990,6 +1069,7 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
                 uint nextRowBits = sVisible[nextRowIdx] & 0xffffu;
                 if ((nextRowBits & range) != range) break;
                 bool rowOk = true;
+                bool rowUniform = true;
                 for (uint off = 0u; off < spanU; off++) {
                     uint u2 = u + off;
                     uint m2, c2, dk2;
@@ -1001,15 +1081,28 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
                         rowOk = false;
                         break;
                     }
-                    if (!sameSurface(m0, c0, m2, c2) || (checkDrops && dk2 != dk0)) {
+                    if (!sameSurface(m0, c0, m2, c2, allowPatch) || (checkDrops && dk2 != dk0)) {
                         rowOk = false;
                         break;
                     }
+                    if ((c2 >> 24u) != firstAo) rowUniform = false;
                 }
                 if (!rowOk) break;
+                if (!rowUniform) aoUniform = false;
                 spanV++;
             }
             uint drop = checkDrops ? (f == 3u ? dk0 : (dk0 >> 8u)) : 0u;
+            if (drop == 0u && allowPatch && (spanU > 1u || spanV > 1u)
+                    && (!aoUniform || (spanU > 1u && !canMergeU_inline) || (spanV > 1u && !canMergeV_inline))) {
+                uint fallbackAo = 255u;
+                uint pIdx = buildAoPatchCoarse(inBase, outBase, slice, u, v, spanU, spanV, fallbackAo);
+                if (pIdx != 0xffffffffu) {
+                    m0 |= (1u << 15u);
+                    c0 = (pIdx << 24u) | (c0 & 0x00ffffffu);
+                } else {
+                    c0 = (fallbackAo << 24u) | (c0 & 0x00ffffffu);
+                }
+            }
             emitQuad(outBase, f, slice, u, v, spanU, spanV, m0, c0, drop);
             if (sStatus != STATUS_OK) return;
             rowBits &= ~range;
@@ -1021,7 +1114,7 @@ void mergeActiveSlice(uint inBase, uint outBase, uint f, uint slice, bool isFlui
     }
 }
 
-void finalizeCoarseDirectRegion(uint outBase, uint regionOffset, uint quadCount, uint tid, uint f01, uint f23, uint f45) {
+void finalizeCoarseDirectRegion(uint outBase, uint regionOffset, uint quadCount, uint tid, uint f01, uint f23, uint f45, bool writeAoTail) {
     uint rBase = outBase + regionOffset + 4u;
     if (sPalCount > 0u) {
         for (uint q = tid; q < quadCount; q += 32u) {
@@ -1114,6 +1207,22 @@ void finalizeCoarseDirectRegion(uint outBase, uint regionOffset, uint quadCount,
         outWords[meshletBase + m * 2u] = d0;
         outWords[meshletBase + m * 2u + 1u] = d1;
     }
+    if (writeAoTail) {
+        uint aoCount = min(sAoPatchCount, MAX_AO_PATCHES);
+        uint aoDataWords = min(sAoPatchWords, MAX_AO_PATCH_WORDS);
+        if (aoCount > 0u) {
+            uint aoBase = meshletBase + meshletCount * 2u;
+            uint aoHeaderWords = 1u + aoCount;
+            if (tid == 0u) outWords[aoBase] = aoCount;
+            for (uint p = tid; p < aoCount; p += 32u) {
+                uint d = outWords[outBase + AO_DIR_STAGE_OFFSET + p];
+                outWords[aoBase + 1u + p] = (d & 0xff000000u) | (((d & 0xffffu) + aoHeaderWords) & 0xffffu);
+            }
+            for (uint w = tid; w < aoDataWords; w += 32u) {
+                outWords[aoBase + aoHeaderWords + w] = outWords[outBase + AO_DATA_STAGE_OFFSET + w];
+            }
+        }
+    }
     if (tid == 0u) {
         if ((sPalCount & 1u) == 0u) {
             outWords[tailStart + 1u + sPalCount] = 0u;
@@ -1171,6 +1280,8 @@ void main() {
         sPrevTrans = 0u;
         sPalCount = 0u;
         sTempPalCount = 0u;
+        sAoPatchCount = 0u;
+        sAoPatchWords = 0u;
         sCutoutQuads = 0u;
         sTexturedQuads = 0u;
         sR0HasDiscard = 0u;
@@ -2060,31 +2171,31 @@ void main() {
             finalizeCoarseDirectRegion(outBase, R0_OFFSET, sOpaqueCount, tid,
                     sOpaqueFaces[0] | (sOpaqueFaces[1] << 15u),
                     sOpaqueFaces[2] | (sOpaqueFaces[3] << 15u),
-                    sOpaqueFaces[4] | (sOpaqueFaces[5] << 15u));
+                    sOpaqueFaces[4] | (sOpaqueFaces[5] << 15u), true);
         }
         if (sRectCount > 0u && sR1UseRect == 0u) {
             finalizeCoarseDirectRegion(outBase, R1_OFFSET, sRectCount, tid,
                     sRectFaces[0] | (sRectFaces[1] << 15u),
                     sRectFaces[2] | (sRectFaces[3] << 15u),
-                    sRectFaces[4] | (sRectFaces[5] << 15u));
+                    sRectFaces[4] | (sRectFaces[5] << 15u), false);
         }
         if (sDecorCount > 0u) {
             finalizeCoarseDirectRegion(outBase, R3_OFFSET, sDecorCount, tid,
                     sDecorFaces[0] | (sDecorFaces[1] << 15u),
                     sDecorFaces[2] | (sDecorFaces[3] << 15u),
-                    sDecorFaces[4] | (sDecorFaces[5] << 15u));
+                    sDecorFaces[4] | (sDecorFaces[5] << 15u), false);
         }
         if (sDarkCount > 0u) {
             finalizeCoarseDirectRegion(outBase, R4_OFFSET, sDarkCount, tid,
                     sDarkFaces[0] | (sDarkFaces[1] << 15u),
                     sDarkFaces[2] | (sDarkFaces[3] << 15u),
-                    sDarkFaces[4] | (sDarkFaces[5] << 15u));
+                    sDarkFaces[4] | (sDarkFaces[5] << 15u), false);
         }
         if (sTransCount > 0u && sR2UseRect == 0u) {
             finalizeCoarseDirectRegion(outBase, R2_OFFSET, sTransCount, tid,
                     sTransFaces[0] | (sTransFaces[1] << 15u),
                     sTransFaces[2] | (sTransFaces[3] << 15u),
-                    sTransFaces[4] | (sTransFaces[5] << 15u));
+                    sTransFaces[4] | (sTransFaces[5] << 15u), false);
         }
     }
     if (sRectCount > 0u && sR1UseRect != 0u && tid == 0u && (sJobFlags & JOB_OPAQUE_FACE_GROUPS) != 0u && sRectCount >= 8u) {
@@ -2150,6 +2261,8 @@ void main() {
         outHeaders[hdrBase + 24u] = sTransFaces[0] | (sTransFaces[1] << 15u);
         outHeaders[hdrBase + 25u] = sTransFaces[2] | (sTransFaces[3] << 15u);
         outHeaders[hdrBase + 26u] = sTransFaces[4] | (sTransFaces[5] << 15u);
-        outHeaders[hdrBase + 27u] = 0u;
+        uint aoCount = min(sAoPatchCount, MAX_AO_PATCHES);
+        outHeaders[hdrBase + 27u] = (sOpaqueCount > 0u && aoCount > 0u)
+                ? (1u + aoCount + min(sAoPatchWords, MAX_AO_PATCH_WORDS)) : 0u;
     }
 }

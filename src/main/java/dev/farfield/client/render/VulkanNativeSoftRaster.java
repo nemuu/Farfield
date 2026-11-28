@@ -71,6 +71,7 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     private static final int SPILL_PUSH_BYTES = 64;
     private static final int MERGE_PUSH_BYTES = 16;
     private static final int DEFAULT_SPILL_CAP_PER_BATCH = 262_144;
+    private static final int CUTOUT_SPILL_DIV = 4;
     private static final int INITIAL_SPILL_BATCHES = 4;
 
     private final VulkanDevice device;
@@ -99,6 +100,7 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     private VulkanVisibility.NativeBuffer spillQuadsBuffer;
     private VulkanVisibility.NativeBuffer spillIndirectBuffer;
     private int spillCapacityPerBatch;
+    private int cutoutSpillCapacityPerBatch;
     private int spillBatchCapacity;
     private boolean auxAllocated;
 
@@ -106,9 +108,11 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     private boolean disabled;
     private boolean loggedActive;
     private boolean dispatchedThisFrame;
+    private boolean cutoutSpillPending;
     private boolean dirtyUnmerged;
     private long dispatches;
     private long spillDraws;
+    private long cutoutSpillDraws;
     private long merges;
     private String failure = "";
 
@@ -245,6 +249,10 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
         return !"false".equalsIgnoreCase(System.getProperty("farfield.nativeSoftNativeDepthCull", "true"));
     }
 
+    static boolean softDecorEnabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("farfield.nativeSoftDecor", "true"));
+    }
+
     long bytes() {
         long visBytes = softVisBuffer == null ? 0L : softVisBuffer.size();
         long spillBytes = spillQuadsBuffer == null ? 0L : spillQuadsBuffer.size();
@@ -257,6 +265,7 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
                 Map.entry("nativeSoftRasterActive", isActive()),
                 Map.entry("nativeSoftRasterDispatches", dispatches),
                 Map.entry("nativeSoftSpillDraws", spillDraws),
+                Map.entry("nativeSoftCutoutSpillDraws", cutoutSpillDraws),
                 Map.entry("nativeSoftMerges", merges),
                 Map.entry("nativeSoftRasterBytes", bytes()),
                 Map.entry("nativeSoftRasterFailure", failure),
@@ -266,7 +275,8 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
                 Map.entry("nativeSoftMaxTexBbox", maxTexBboxPx()),
                 Map.entry("nativeSoftSelfClear", selfClearEnabled()),
                 Map.entry("nativeSoftTileSize", tileSize()),
-                Map.entry("nativeSoftNativeDepthCull", nativeDepthCullEnabled()));
+                Map.entry("nativeSoftNativeDepthCull", nativeDepthCullEnabled()),
+                Map.entry("nativeSoftDecor", softDecorEnabled()));
     }
 
     boolean dispatchCompute(VulkanVisibility.Frame gpu,
@@ -328,13 +338,22 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
             vkCmdUpdateBuffer(cmd, softBoundsBuffer.vkBuffer(), 0L, stack.ints(0, 0x7fffffff, 0, 0));
 
             int batchCount = Math.min(batches.size(), spillBatchCapacity);
-            ByteBuffer indInit = stack.malloc(batchCount * 20).order(ByteOrder.nativeOrder());
-            for (int b = 0; b < batchCount; b++) {
+            int totalSlots = spillBatchCapacity * 2;
+            int solidSpillTotal = spillBatchCapacity * spillCapacityPerBatch;
+            ByteBuffer indInit = stack.malloc(totalSlots * 20).order(ByteOrder.nativeOrder());
+            for (int b = 0; b < spillBatchCapacity; b++) {
                 indInit.putInt(6);
                 indInit.putInt(0);
                 indInit.putInt(0);
                 indInit.putInt(0);
                 indInit.putInt(b * spillCapacityPerBatch);
+            }
+            for (int b = 0; b < spillBatchCapacity; b++) {
+                indInit.putInt(6);
+                indInit.putInt(0);
+                indInit.putInt(0);
+                indInit.putInt(0);
+                indInit.putInt(solidSpillTotal + b * cutoutSpillCapacityPerBatch);
             }
             indInit.flip();
             vkCmdUpdateBuffer(cmd, spillIndirectBuffer.vkBuffer(), 0L, indInit);
@@ -368,7 +387,7 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
             VulkanVisibility.bufferDescriptor(writes.get(7), 7, softVisBuffer, 0L, visBytes, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
             VulkanVisibility.bufferDescriptor(writes.get(8), 8, softBoundsBuffer, 0L, 16L, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
             VulkanVisibility.bufferDescriptor(writes.get(9), 9, spillQuadsBuffer, 0L, spillQuadsBuffer.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
-            VulkanVisibility.bufferDescriptor(writes.get(10), 10, spillIndirectBuffer, 0L, (long) batchCount * 20L, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
+            VulkanVisibility.bufferDescriptor(writes.get(10), 10, spillIndirectBuffer, 0L, spillIndirectBuffer.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
             KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, softPipeline.layout, 0, writes);
 
             int maxDim = maxDimPx();
@@ -400,7 +419,7 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
                 pc.putInt(maxDim);
                 pc.putInt(maxBbox);
                 pc.putInt(pushFlags);
-                pc.putInt(maxTexBbox).putInt(0).putInt(0);
+                pc.putInt(maxTexBbox).putInt(spillBatchCapacity + b).putInt(solidSpillTotal + b * cutoutSpillCapacityPerBatch);
                 pc.flip();
                 vkCmdPushConstants(cmd, softPipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc);
                 vkCmdDispatchIndirect(cmd, gpu.slot.softIndirect.vkBuffer(), (1L + b * 2L) * 16L);
@@ -425,11 +444,13 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
                     0, postBarrier, null, null);
             if (shared == null) checkEndAndSubmit(cmd);
             dispatchedThisFrame = true;
+            cutoutSpillPending = softDecorEnabled();
             dirtyUnmerged = true;
             dispatches++;
             return true;
         } catch (RuntimeException | LinkageError err) {
             disabled = true;
+            cutoutSpillPending = false;
             failure = err.toString();
             FarField.LOGGER.warn("FarField native compute software rasterizer dispatch failed; disabling", err);
             return false;
@@ -520,12 +541,15 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
                             gpu.useShortIndices ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
                 }
                 long[] bankAddrs = new long[5];
+                GpuBuffer lastBankVertices = null;
                 ByteBuffer pc = stack.malloc(SPILL_PUSH_BYTES).order(ByteOrder.nativeOrder());
                 for (int b = 0; b < batchCount; b++) {
                     LodRenderer.Batch batch = batches.get(b);
                     if ((batch.layerMask() & 1) == 0) continue;
                     boolean bdaOk = pagedGeometry.resolveBankBda(device, batch.vertices(), bankAddrs);
-                    if (!bdaOk && sp.bankUniformIndices != null) {
+                    if (sp.bankUniformIndices != null && (batch.vertices() != lastBankVertices || !bdaOk)) {
+                        pagedGeometry.bind(pass, batch.vertices());
+                        lastBankVertices = batch.vertices();
                         var writes = VkWriteDescriptorSet.calloc(sp.bankUniformIndices.length, stack);
                         VulkanMeshShader.pushBankUniforms(baseUniforms, sp.bankUniformIndices, rp, writes, stack);
                         KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sp.layout, 0, writes);
@@ -580,8 +604,130 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
             return draws;
         } catch (RuntimeException | LinkageError err) {
             disabled = true;
+            cutoutSpillPending = false;
             failure = err.toString();
             FarField.LOGGER.warn("FarField native software rasterizer draw/merge failed; restoring HW pipeline", err);
+            rp.farfield$restorePipeline();
+            return draws;
+        }
+    }
+
+    int drawCutoutSpill(RenderPass pass,
+                        VulkanVisibility.Frame gpu,
+                        List<LodRenderer.Batch> batches,
+                        PagedGeometryStore pagedGeometry,
+                        VulkanQuadIndexing quadIndexing,
+                        GpuBuffer instancesBuf,
+                        long instanceByteOffset) {
+        boolean pending = cutoutSpillPending;
+        cutoutSpillPending = false;
+        if (!isActive() || !pending || gpu == null || !gpu.dispatched || !gpu.nativeComputeRaster
+                || quadIndexing == null || pagedGeometry == null
+                || !(instancesBuf instanceof VulkanGpuBuffer vkInstances)) {
+            return 0;
+        }
+        if (!(pass instanceof FrontendRenderPassAccessor front)
+                || !(front.farfield$backend() instanceof VulkanRenderPassAccess rp)) {
+            return 0;
+        }
+        VulkanRenderPipeline base = rp.farfield$pipeline();
+        if (!rp.farfield$hasDepth() || base == null || base.isClosed()) {
+            return 0;
+        }
+        RenderPassDescriptor desc = VulkanPassHooks.descriptor(pass);
+        if (desc == null || desc.depthAttachment() == null || desc.colorAttachments().isEmpty()
+                || desc.colorAttachments().get(0) == null) {
+            return 0;
+        }
+        if (!(desc.colorAttachments().get(0).textureView() instanceof VulkanGpuTextureView colorView)
+                || !(desc.depthAttachment().textureView() instanceof VulkanGpuTextureView depthView)) {
+            return 0;
+        }
+
+        long spillAddr = spillQuadsBuffer.deviceAddress();
+        long instBaseAddr = VulkanBda.bufferAddress(device, vkInstances);
+        if (spillAddr == 0L || instBaseAddr == 0L) {
+            return 0;
+        }
+        long instAddr = instBaseAddr + instanceByteOffset;
+        int colorVkFormat = com.mojang.renderpearl.backend.vulkan.VulkanConst.toVk(colorView.texture().getFormat());
+        int depthVkFormat = com.mojang.renderpearl.backend.vulkan.VulkanConst.toVk(depthView.texture().getFormat());
+
+        int draws = 0;
+        VulkanGpuTimings.Ticket timing = gpu.timing();
+        try {
+            SpillPipeline sp = spillPipelineFor(base, colorVkFormat, depthVkFormat);
+            VkCommandBuffer cmd = rp.farfield$commandBuffer();
+            var passUniforms = rp.farfield$uniforms();
+            List<BindGroupLayout.UniformDescription> baseUniforms = base.uniforms();
+            int batchCount = Math.min(batches.size(), spillBatchCapacity);
+            int solidSpillTotal = spillBatchCapacity * spillCapacityPerBatch;
+
+            if (timing != null) timing.beginGraphics(pass, VulkanGpuTimings.Stage.NATIVE_SOFT_SPILL);
+            boolean newlyBound = rp.farfield$bindMeshPipeline(sp.pipeline);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                if (newlyBound) {
+                    var writes = VkWriteDescriptorSet.calloc(baseUniforms.size(), stack);
+                    if (sp.bankUniformIndices != null) {
+                        boolean missingBank = false;
+                        for (int idx : sp.bankUniformIndices) {
+                            if (idx < 0 || idx >= passUniforms.size() || passUniforms.get(idx) == null) {
+                                missingBank = true;
+                                break;
+                            }
+                        }
+                        if (missingBank) {
+                            for (int b = 0; b < batchCount; b++) {
+                                LodRenderer.Batch batch = batches.get(b);
+                                if ((batch.layerMask() & 1) != 0) {
+                                    pagedGeometry.bind(pass, batch.vertices());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    VulkanMeshShader.pushBaseUniforms(baseUniforms, rp, writes, stack);
+                    KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sp.layout, 0, writes);
+                    vkCmdBindIndexBuffer(cmd, quadIndexing.indexVkBuffer(gpu.useShortIndices), 0L,
+                            gpu.useShortIndices ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                }
+                long[] bankAddrs = new long[5];
+                GpuBuffer lastBankVertices = null;
+                ByteBuffer pc = stack.malloc(SPILL_PUSH_BYTES).order(ByteOrder.nativeOrder());
+                for (int b = 0; b < batchCount; b++) {
+                    LodRenderer.Batch batch = batches.get(b);
+                    if ((batch.layerMask() & 1) == 0) continue;
+                    boolean bdaOk = pagedGeometry.resolveBankBda(device, batch.vertices(), bankAddrs);
+                    if (sp.bankUniformIndices != null && (batch.vertices() != lastBankVertices || !bdaOk)) {
+                        pagedGeometry.bind(pass, batch.vertices());
+                        lastBankVertices = batch.vertices();
+                        var writes = VkWriteDescriptorSet.calloc(sp.bankUniformIndices.length, stack);
+                        VulkanMeshShader.pushBankUniforms(baseUniforms, sp.bankUniformIndices, rp, writes, stack);
+                        KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sp.layout, 0, writes);
+                    }
+                    pc.clear();
+                    pc.putInt((int) spillAddr).putInt((int) (spillAddr >>> 32));
+                    pc.putInt((int) instAddr).putInt((int) (instAddr >>> 32));
+                    for (int a = 0; a < 5; a++) {
+                        pc.putInt((int) bankAddrs[a]).putInt((int) (bankAddrs[a] >>> 32));
+                    }
+                    pc.putInt(bdaOk ? 8 : 0);
+                    pc.putInt(solidSpillTotal + (b + 1) * cutoutSpillCapacityPerBatch);
+                    pc.flip();
+                    vkCmdPushConstants(cmd, sp.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, pc);
+                    vkCmdDrawIndexedIndirect(cmd, spillIndirectBuffer.vkBuffer(), (long) (spillBatchCapacity + b) * 20L, 1, 20);
+                    cutoutSpillDraws++;
+                    draws++;
+                }
+            } finally {
+                if (timing != null) timing.endGraphics(pass, VulkanGpuTimings.Stage.NATIVE_SOFT_SPILL);
+                rp.farfield$restorePipeline();
+            }
+            return draws;
+        } catch (RuntimeException | LinkageError err) {
+            disabled = true;
+            failure = err.toString();
+            FarField.LOGGER.warn("FarField native software rasterizer cutout spill draw failed; restoring HW pipeline", err);
             rp.farfield$restorePipeline();
             return draws;
         }
@@ -595,22 +741,13 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
         if (!auxAllocated) {
             softBoundsBuffer = VulkanVisibility.NativeBuffer.create(device, 64L, GpuBuffer.USAGE_COPY_DST, false);
             spillCapacityPerBatch = DEFAULT_SPILL_CAP_PER_BATCH;
-            spillBatchCapacity = nextBatchCapacity(batches);
-            spillQuadsBuffer = VulkanVisibility.NativeBuffer.create(
-                    device, (long) spillBatchCapacity * spillCapacityPerBatch * 8L, GpuBuffer.USAGE_COPY_DST, false, true);
-            spillIndirectBuffer = VulkanVisibility.NativeBuffer.create(
-                    device, Math.max(64L, (long) spillBatchCapacity * 20L),
-                    GpuBuffer.USAGE_INDIRECT_PARAMETERS | GpuBuffer.USAGE_COPY_DST, false);
+            cutoutSpillCapacityPerBatch = spillCapacityPerBatch / CUTOUT_SPILL_DIV;
+            allocateSpillBuffers(batches);
             auxAllocated = true;
         } else if (batches > spillBatchCapacity) {
             spillQuadsBuffer.close();
             spillIndirectBuffer.close();
-            spillBatchCapacity = nextBatchCapacity(batches);
-            spillQuadsBuffer = VulkanVisibility.NativeBuffer.create(
-                    device, (long) spillBatchCapacity * spillCapacityPerBatch * 8L, GpuBuffer.USAGE_COPY_DST, false, true);
-            spillIndirectBuffer = VulkanVisibility.NativeBuffer.create(
-                    device, Math.max(64L, (long) spillBatchCapacity * 20L),
-                    GpuBuffer.USAGE_INDIRECT_PARAMETERS | GpuBuffer.USAGE_COPY_DST, false);
+            allocateSpillBuffers(batches);
         }
         long needBytes = Math.max(64L, (long) width * height * 8L);
         if (softVisBuffer == null || softVisBuffer.size() < needBytes) {
@@ -623,6 +760,16 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
         }
         softWidth = width;
         softHeight = height;
+    }
+
+    private void allocateSpillBuffers(int batches) {
+        spillBatchCapacity = nextBatchCapacity(batches);
+        spillQuadsBuffer = VulkanVisibility.NativeBuffer.create(
+                device, (long) spillBatchCapacity * (spillCapacityPerBatch + cutoutSpillCapacityPerBatch) * 8L,
+                GpuBuffer.USAGE_COPY_DST, false, true);
+        spillIndirectBuffer = VulkanVisibility.NativeBuffer.create(
+                device, Math.max(64L, (long) spillBatchCapacity * 2L * 20L),
+                GpuBuffer.USAGE_INDIRECT_PARAMETERS | GpuBuffer.USAGE_COPY_DST, false);
     }
 
     private long resolveBufferView(VulkanGpuBuffer buf, int vkFormat, long offset, long range, MemoryStack stack) {
@@ -915,6 +1062,8 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     public void close() {
         if (closed) return;
         closed = true;
+        dispatchedThisFrame = false;
+        cutoutSpillPending = false;
         if (softVisBuffer != null) { softVisBuffer.close(); softVisBuffer = null; }
         if (softBoundsBuffer != null) { softBoundsBuffer.close(); softBoundsBuffer = null; }
         if (spillQuadsBuffer != null) { spillQuadsBuffer.close(); spillQuadsBuffer = null; }

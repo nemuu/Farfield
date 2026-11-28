@@ -98,6 +98,9 @@ layout(std140) uniform DistantFrame { vec4 DistantFrameData; vec4 DistantOrigin;
 #ifndef LOD_DEPTH_ONLY
 layout(location = LOD_LOC_0) out vec4 lodSolidCoordFog;
 layout(location = LOD_LOC_1) flat out uvec2 lodSolidMeta;
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY) && !defined(FARFIELD_ABI_LIBRARY)
+layout(location = LOD_LOC_2) flat out uvec2 lodSolidAo;
+#endif
 #endif
 #elif defined(LOD_PACK_SOLID_COMPACT_IO)
 layout(location = LOD_LOC_0) out vec2 lodPackSolidUv;
@@ -335,7 +338,7 @@ void main() {
 #endif
         vec3 gBase=vec3(grid&31u,(grid>>5u)&31u,(grid>>10u)&31u);
         if(format==114u)gBase[int(face>>1u)]+=float(face&1u);
-        if((metadata&32768u)!=0u){
+        if(((metadata>>27u)&3u)==1u&&(metadata&32768u)!=0u){
             vec3 cellCenter=(gBase+vec3(0.5))*scale+tileOffset;
             float centerDepth=-(mat3(ModelViewMat)*cellCenter+ModelViewMat[3].xyz).z;
             if(centerDepth>1.0&&(abs(ProjMat[1][1])/centerDepth)<0.00296){
@@ -365,12 +368,43 @@ void main() {
 #if defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)
 #ifndef LOD_DEPTH_ONLY
         uint color=0xffffffffu;
+        uvec2 solidAo=uvec2(0u);
         if(corner==0){
             uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
             if(tintIdx!=0u&&(GeometryInfo.y&128u)==0u){
                 uint tintWord=(GeometryInfo.x&0x1fffffffu)+(GeometryInfo.y>>12u)+tintIdx-1u;
                 color=directPhys?physicalGeometryTexel(physSlab,tintWord)[tintWord&3u]
                         :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+                if(((metadata>>27u)&3u)==0u&&(metadata&32768u)!=0u&&(GeometryInfo.y>>12u)>0u){
+                    uint pIdx=color>>24u;
+                    uint ctrlOff=(GeometryInfo.y>>12u)-1u;
+                    uint ctrlWord=(GeometryInfo.x&0x1fffffffu)+ctrlOff;
+                    uint ctrl=directPhys?physicalGeometryTexel(physSlab,ctrlWord)[ctrlWord&3u]
+                            :geometryWord(GeometryInfo.x+ctrlOff);
+                    uint aoBaseOff=ctrlOff+(((ctrl&0x7ffu)+2u)&~1u)+(((ctrlOff>>1u)+7u)>>3u)*2u;
+                    uint dirWord=(GeometryInfo.x&0x1fffffffu)+aoBaseOff+1u+pIdx;
+                    uint dir=directPhys?physicalGeometryTexel(physSlab,dirWord)[dirWord&3u]
+                            :geometryWord(GeometryInfo.x+aoBaseOff+1u+pIdx);
+                    color=(dir&0xff000000u)|(color&0x00ffffffu);
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY)
+                    uint patchRelOff=aoBaseOff+(dir&0xffffu);
+                    uint patchAddr=directPhys?((GeometryInfo.x&0xe0000000u)|((GeometryInfo.x&0x1fffffffu)+patchRelOff))
+                            :(GeometryInfo.x+patchRelOff);
+                    ivec3 ig=ivec3(grid&31u,(grid>>5u)&31u,(grid>>10u)&31u);
+                    int iu=int((grid>>15u)&31u)+1;
+                    int iv=int((grid>>20u)&31u)+1;
+                    uint spanS=face<2u?uint(iv):uint(iu);
+                    uint spanT=face<2u?uint(iu):uint(iv);
+                    ivec2 uv0=face==0u?ivec2(ig.z,ig.y)
+                            :(face==1u?ivec2(-ig.z-iv,ig.y)
+                            :(face==3u?ivec2(ig.z,ig.x)
+                            :(face==4u?ivec2(-ig.x-iu,ig.y)
+                            :ivec2(ig.x,ig.y))));
+                    solidAo=uvec2(patchAddr,
+                            0x80000000u|(uint(uv0.x+32)&127u)|((uint(uv0.y+32)&127u)<<7u)
+                            |((spanS-1u)<<14u)|((spanT-1u)<<19u));
+#endif
+                }
             }
         }
         uint cellScaleU=MaskInfo.y&0x1fffffffu;
@@ -382,6 +416,9 @@ void main() {
         lodSolidCoordFog=vec4(uv,sphDist,max(sqrt(xz2),abs(relativePosition.y)));
         uint aoLv=cellScaleU<=1u?0u:(cellScaleU==2u?1u:2u);
         lodSolidMeta=uvec2(color,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u)|(aoLv<<24u));
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY)
+        lodSolidAo=solidAo;
+#endif
 #endif
         return;
 #else
@@ -391,6 +428,18 @@ void main() {
             uint tintWord=(GeometryInfo.x&0x1fffffffu)+(GeometryInfo.y>>12u)+tintIdx-1u;
             color=directPhys?physicalGeometryTexel(physSlab,tintWord)[tintWord&3u]
                     :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+            if(((metadata>>27u)&3u)==0u&&(metadata&32768u)!=0u&&(GeometryInfo.y>>12u)>0u){
+                uint pIdx=color>>24u;
+                uint ctrlOff=(GeometryInfo.y>>12u)-1u;
+                uint ctrlWord=(GeometryInfo.x&0x1fffffffu)+ctrlOff;
+                uint ctrl=directPhys?physicalGeometryTexel(physSlab,ctrlWord)[ctrlWord&3u]
+                        :geometryWord(GeometryInfo.x+ctrlOff);
+                uint aoBaseOff=ctrlOff+(((ctrl&0x7ffu)+2u)&~1u)+(((ctrlOff>>1u)+7u)>>3u)*2u;
+                uint dirWord=(GeometryInfo.x&0x1fffffffu)+aoBaseOff+1u+pIdx;
+                uint dir=directPhys?physicalGeometryTexel(physSlab,dirWord)[dirWord&3u]
+                        :geometryWord(GeometryInfo.x+aoBaseOff+1u+pIdx);
+                color=(dir&0xff000000u)|(color&0x00ffffffu);
+            }
         }
         lodColor=vec4((color>>16u)&255u,(color>>8u)&255u,color&255u,color>>24u)/255.0;
         lodLocalPosition=position;
@@ -456,6 +505,9 @@ void main() {
         uint cellScaleU=MaskInfo.y&0x1fffffffu;
         uint aoLv=cellScaleU<=1u?0u:(cellScaleU==2u?1u:2u);
         lodSolidMeta=uvec2(record.w,matId|(((metadata>>16u)&255u)<<14u)|(((metadata>>27u)&3u)<<22u)|(aoLv<<24u));
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY)
+        lodSolidAo=uvec2(0u);
+#endif
 #endif
         return;
 #else
@@ -507,6 +559,14 @@ void main() {
         uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
         uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
                 :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+        if(tintIdx!=0u&&(GeometryInfo.y&128u)==0u&&((metadata>>27u)&3u)==0u&&(metadata&32768u)!=0u&&(GeometryInfo.y>>12u)>0u){
+            uint pIdx=color>>24u;
+            uint ctrlOff=(GeometryInfo.y>>12u)-1u;
+            uint ctrl=geometryWord(GeometryInfo.x+ctrlOff);
+            uint aoBaseOff=ctrlOff+(((ctrl&0x7ffu)+2u)&~1u)+(((ctrlOff>>1u)+7u)>>3u)*2u;
+            uint dir=geometryWord(GeometryInfo.x+aoBaseOff+1u+pIdx);
+            color=(dir&0xff000000u)|(color&0x00ffffffu);
+        }
         float cellScale=float(MaskInfo.y&0x1fffffffu);
         lodPackSolidUv=solidFaceCoordinates(face,position)/cellScale;
         lodPackSolidMeta=uvec2(color,matId);
@@ -576,6 +636,14 @@ void main() {
         uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
         uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
                 :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
+        if(tintIdx!=0u&&(GeometryInfo.y&128u)==0u&&((metadata>>27u)&3u)==0u&&(metadata&32768u)!=0u&&(GeometryInfo.y>>12u)>0u){
+            uint pIdx=color>>24u;
+            uint ctrlOff=(GeometryInfo.y>>12u)-1u;
+            uint ctrl=geometryWord(GeometryInfo.x+ctrlOff);
+            uint aoBaseOff=ctrlOff+(((ctrl&0x7ffu)+2u)&~1u)+(((ctrlOff>>1u)+7u)>>3u)*2u;
+            uint dir=geometryWord(GeometryInfo.x+aoBaseOff+1u+pIdx);
+            color=(dir&0xff000000u)|(color&0x00ffffffu);
+        }
         lodColor=vec4((color>>16u)&255u,(color>>8u)&255u,color&255u,color>>24u)/255.0;
         lodLocalPosition=position;
         lodTileOrigin=TileOrigin;
@@ -619,10 +687,19 @@ void main() {
         uvec2 record=geometryPair(address);
         uint expBits=(GeometryInfo.y>>8u)&15u;
         uint grid=(record.x&0x1ffffffu)|(expBits<<25u);
+        uint md82=record.y&0x1fffffffu;
         uint tintIdx=((record.x>>25u)&127u)|((record.y>>29u)<<7u);
         uint color=(tintIdx==0u||(GeometryInfo.y&128u)!=0u)?0xffffffffu
                 :geometryWord(GeometryInfo.x+(GeometryInfo.y>>12u)+tintIdx-1u);
-        first=uvec4(grid,record.y&0x1fffffffu,color,0u);
+        if(tintIdx!=0u&&(GeometryInfo.y&128u)==0u&&((md82>>27u)&3u)==0u&&(md82&32768u)!=0u&&(GeometryInfo.y>>12u)>0u){
+            uint pIdx=color>>24u;
+            uint ctrlOff=(GeometryInfo.y>>12u)-1u;
+            uint ctrl=geometryWord(GeometryInfo.x+ctrlOff);
+            uint aoBaseOff=ctrlOff+(((ctrl&0x7ffu)+2u)&~1u)+(((ctrlOff>>1u)+7u)>>3u)*2u;
+            uint dir=geometryWord(GeometryInfo.x+aoBaseOff+1u+pIdx);
+            color=(dir&0xff000000u)|(color&0x00ffffffu);
+        }
+        first=uvec4(grid,md82,color,0u);
     }else first=kind==2u?geometryThree(address):geometryFour(address);
     uvec4 second;
     uint gridGeometry=first.x;
@@ -713,6 +790,9 @@ void main() {
             max(length(relativePosition.xz), abs(relativePosition.y)));
     uint aoLv = cellScaleU <= 1u ? 0u : (cellScaleU == 2u ? 1u : 2u);
     lodSolidMeta = uvec2(color, matId | (((metadata >> 16u) & 255u) << 14u) | (((metadata >> 27u) & 3u) << 22u) | (aoLv << 24u));
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY)
+    lodSolidAo = uvec2(0u);
+#endif
 #endif
     return;
 #else

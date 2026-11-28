@@ -598,6 +598,14 @@ void main() {
         if (isLeader) {
             if (tintIdx != 0u && (hGeomInfo.y & 128u) == 0u) {
                 color = ffGeometryWord(hGeomInfo.x + (hGeomInfo.y >> 12u) + tintIdx - 1u, hGeomInfo);
+                if (((metadata >> 27u) & 3u) == 0u && (metadata & 32768u) != 0u && (hGeomInfo.y >> 12u) > 0u) {
+                    uint pIdx = color >> 24u;
+                    uint ctrlOff = (hGeomInfo.y >> 12u) - 1u;
+                    uint ctrl = ffGeometryWord(hGeomInfo.x + ctrlOff, hGeomInfo);
+                    uint aoBaseOff = ctrlOff + (((ctrl & 0x7ffu) + 2u) & ~1u) + (((ctrlOff >> 1u) + 7u) >> 3u) * 2u;
+                    uint dir = ffGeometryWord(hGeomInfo.x + aoBaseOff + 1u + pIdx, hGeomInfo);
+                    color = (dir & 0xff000000u) | (color & 0x00ffffffu);
+                }
             }
             uint lightByte = (metadata >> 16u) & 255u;
             fastRawLight = vec2(float(lightByte & 15u), float((lightByte >> 4u) & 15u)) * (1.0 / 15.0);

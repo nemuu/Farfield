@@ -313,6 +313,7 @@ void main() {
             uint baseColor = 0xffffffffu;
             uint lightByte = 0u;
             bool shadeOne = false;
+            bool aoPatchDir = false;
             float inward = 0.0;
             vec3 p0 = vec3(0.0), p1 = vec3(0.0), p2 = vec3(0.0), p3 = vec3(0.0);
 
@@ -325,6 +326,7 @@ void main() {
                 matId = metadata & 16383u;
                 tintIdx = ((record.x >> 25u) & 127u) | ((record.y >> 29u) << 7u);
                 lightByte = (metadata >> 16u) & 255u;
+                aoPatchDir = (((metadata >> 27u) & 3u) == 0u && (metadata & 32768u) != 0u);
 
                 if ((metadata & 16384u) != 0u) {
                     uvec4 model = texelFetch(MaterialFaces, int(matId) * 7 + 4);
@@ -515,6 +517,14 @@ void main() {
                         uint color = baseColor;
                         if ((wgFormat == 82u || wgFormat == 114u) && tintIdx != 0u && (hGeomInfo.y & 128u) == 0u) {
                             color = ffGeometryWord(hGeomInfo.x + (hGeomInfo.y >> 12u) + tintIdx - 1u, hGeomInfo);
+                            if (aoPatchDir && (hGeomInfo.y >> 12u) > 0u) {
+                                uint pIdx = color >> 24u;
+                                uint ctrlOff = (hGeomInfo.y >> 12u) - 1u;
+                                uint ctrl = ffGeometryWord(hGeomInfo.x + ctrlOff, hGeomInfo);
+                                uint aoBaseOff = ctrlOff + (((ctrl & 0x7ffu) + 2u) & ~1u) + (((ctrlOff >> 1u) + 7u) >> 3u) * 2u;
+                                uint dir = ffGeometryWord(hGeomInfo.x + aoBaseOff + 1u + pIdx, hGeomInfo);
+                                color = (dir & 0xff000000u) | (color & 0x00ffffffu);
+                            }
                         }
                         vec2 rawLight = vec2(float(lightByte & 15u), float((lightByte >> 4u) & 15u)) * (1.0 / 15.0);
                         uint scaleShift = uint(clamp(findLSB(max(hMaskInfo.y & 0x1fffffffu, 1u)), 0, 15));

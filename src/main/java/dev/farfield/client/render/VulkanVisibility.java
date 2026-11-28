@@ -1041,7 +1041,10 @@ final class VulkanVisibility implements AutoCloseable {
                                 |(frame.cullSubterranean?262144:0)
                                 |(frame.classicCompactEnabled?524288:0)
                                 |(frame.nativeComputeRaster?1048576:0)
-                                |(frame.drawFeedbackWritten?2097152:0))
+                                |(frame.drawFeedbackWritten?2097152:0)
+                                |((!late&&frame.nativeComputeRaster&&!frame.packComputeRaster
+                                    &&frame.indexedCutout!=null&&frame.indexedCutoutCounts!=null
+                                    &&VulkanNativeSoftRaster.softDecorEnabled())?4194304:0))
                         .putInt(stage).putInt(frame.timeMillis).putInt(frame.serial)
                         .putFloat(frame.transitionsEnabled?LodHandoff.SPLIT_AREA_FACTOR:1)
                         .putFloat(frame.transitionsEnabled?LodHandoff.MERGE_AREA_FACTOR:1)
@@ -1219,6 +1222,12 @@ final class VulkanVisibility implements AutoCloseable {
                                     PagedGeometryStore pagedGeometry,GpuBuffer instancesBuf,long instanceByteOffset) {
         if(nativeSoftRaster==null||frame==null||!frame.nativeComputeRaster) return 0;
         return nativeSoftRaster.drawSpillAndMerge(pass,frame,batches,pagedGeometry,quadIndexing,instancesBuf,instanceByteOffset);
+    }
+
+    int drawNativeSoftCutoutSpill(Frame frame,RenderPass pass,List<LodRenderer.Batch> batches,
+                                  PagedGeometryStore pagedGeometry,GpuBuffer instancesBuf,long instanceByteOffset) {
+        if(nativeSoftRaster==null||frame==null||!frame.nativeComputeRaster) return 0;
+        return nativeSoftRaster.drawCutoutSpill(pass,frame,batches,pagedGeometry,quadIndexing,instancesBuf,instanceByteOffset);
     }
     long cachedFramesCount(){return cachedFrames;}
     long visResolvesCount(){return visBuffer==null?0L:visBuffer.resolves();}

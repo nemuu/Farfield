@@ -14,6 +14,9 @@
 #ifndef LOD_DEPTH_ONLY
 layout(location = LOD_LOC_0) in vec4 lodSolidCoordFog;
 layout(location = LOD_LOC_1) flat in uvec2 lodSolidMeta;
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY) && !defined(FARFIELD_ABI_LIBRARY)
+layout(location = LOD_LOC_2) flat in uvec2 lodSolidAo;
+#endif
 #endif
 #elif defined(LOD_PACK_SOLID_COMPACT_IO)
 layout(location = LOD_LOC_0) in vec2 lodPackSolidUv;
@@ -47,6 +50,13 @@ uniform usamplerBuffer SectionReadiness;
 uniform usamplerBuffer MaterialFaces;
 uniform usamplerBuffer ExtraLayers;
 uniform usamplerBuffer LodAo;
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY) && !defined(LOD_DEPTH_ONLY) && !defined(FARFIELD_ABI_LIBRARY)
+uniform usamplerBuffer GeometryPages;
+uniform usamplerBuffer QuadRecords0;
+uniform usamplerBuffer QuadRecords1;
+uniform usamplerBuffer QuadRecords2;
+uniform usamplerBuffer QuadRecords3;
+#endif
 uniform sampler2D BlockAtlas;
 uniform sampler2D Lightmap;
 #include <farfield:lod_camera.glsl>
@@ -126,6 +136,80 @@ float voxelCornerAo(uint packedColor, uint aoLv, vec2 coordinates) {
     vec2 st = fract(coordinates);
     return mix(mix(v0, v1, st.x), mix(v3, v2, st.x), st.y);
 }
+
+#if defined(LOD_SOLID_COMPACT_IO) && defined(LOD_PAGED_GEOMETRY) && !defined(LOD_DEPTH_ONLY) && !defined(FARFIELD_ABI_LIBRARY)
+uvec4 ffFragPhysicalTexel(uint slab, int texel) {
+    if (slab == 0u) return texelFetch(QuadRecords0, texel);
+    if (slab == 1u) return texelFetch(QuadRecords1, texel);
+    if (slab == 2u) return texelFetch(QuadRecords2, texel);
+    return texelFetch(QuadRecords3, texel);
+}
+
+uvec4 ffFragGeomTexel(uint patchAddr, uint relWord) {
+    if ((patchAddr & 0x80000000u) != 0u) {
+        uint word = (patchAddr & 0x1fffffffu) + relWord;
+        return ffFragPhysicalTexel((patchAddr >> 29u) & 3u, int(word >> 2u));
+    }
+    uint address = patchAddr + relWord;
+    uvec4 page = texelFetch(GeometryPages, int(address >> 14u));
+    return ffFragPhysicalTexel(page.x, int((page.y + (address & 16383u)) >> 2u));
+}
+
+uint ffFragGeomWord(uint patchAddr, uint relWord, inout uint cachedTexelKey, inout uvec4 cachedTexel) {
+    uint absWord = (patchAddr & 0x1fffffffu) + relWord;
+    uint key = absWord >> 2u;
+    if (key != cachedTexelKey) {
+        cachedTexel = ffFragGeomTexel(patchAddr, relWord);
+        cachedTexelKey = key;
+    }
+    return cachedTexel[absWord & 3u];
+}
+
+uint ffAoRow3Bits(uint patchAddr, uint bitOff, inout uint cachedTexelKey, inout uvec4 cachedTexel) {
+    uint wOff = bitOff >> 5u;
+    uint shift = bitOff & 31u;
+    uint w = ffFragGeomWord(patchAddr, wOff, cachedTexelKey, cachedTexel) >> shift;
+    if (shift > 29u) {
+        w |= ffFragGeomWord(patchAddr, wOff + 1u, cachedTexelKey, cachedTexel) << (32u - shift);
+    }
+    return w & 7u;
+}
+
+uint ffAoCornerLevel(bool side1, bool side2, bool diag) {
+    if (side1 && side2) return 0u;
+    return 3u - ((side1 ? 1u : 0u) + (side2 ? 1u : 0u) + (diag ? 1u : 0u));
+}
+
+float voxelPatchCornerAo(uvec2 solidAo, uint aoLv, vec2 coordinates) {
+    ivec2 uv0 = ivec2(int(solidAo.y & 127u) - 32, int((solidAo.y >> 7u) & 127u) - 32);
+    int spanS = int((solidAo.y >> 14u) & 31u) + 1;
+    int spanT = int((solidAo.y >> 19u) & 31u) + 1;
+    vec2 rel = coordinates - vec2(uv0);
+    ivec2 cell = clamp(ivec2(floor(rel)), ivec2(0), ivec2(spanS - 1, spanT - 1));
+    vec2 st = clamp(rel - vec2(cell), vec2(0.0), vec2(1.0));
+
+    uint strideS = uint(spanS) + 2u;
+    uint bitBase = uint(cell.y) * strideS + uint(cell.x);
+    uint cachedKey = 0xffffffffu;
+    uvec4 cachedTex = uvec4(0u);
+    uint r0 = ffAoRow3Bits(solidAo.x, bitBase, cachedKey, cachedTex);
+    uint r1 = ffAoRow3Bits(solidAo.x, bitBase + strideS, cachedKey, cachedTex);
+    uint r2 = ffAoRow3Bits(solidAo.x, bitBase + strideS * 2u, cachedKey, cachedTex);
+    if ((r0 | r1 | r2) == 0u) return 1.0;
+
+    float scale = aoLv == 0u ? 1.0 : (aoLv == 1u ? 0.72 : 0.45);
+    const float BASE_DROP[4] = float[4](0.34, 0.22, 0.10, 0.0);
+    uint a0 = ffAoCornerLevel((r1 & 1u) != 0u, (r0 & 2u) != 0u, (r0 & 1u) != 0u);
+    uint a1 = ffAoCornerLevel((r1 & 4u) != 0u, (r0 & 2u) != 0u, (r0 & 4u) != 0u);
+    uint a2 = ffAoCornerLevel((r1 & 4u) != 0u, (r2 & 2u) != 0u, (r2 & 4u) != 0u);
+    uint a3 = ffAoCornerLevel((r1 & 1u) != 0u, (r2 & 2u) != 0u, (r2 & 1u) != 0u);
+    float v0 = 1.0 - BASE_DROP[a0] * scale;
+    float v1 = 1.0 - BASE_DROP[a1] * scale;
+    float v2 = 1.0 - BASE_DROP[a2] * scale;
+    float v3 = 1.0 - BASE_DROP[a3] * scale;
+    return mix(mix(v0, v1, st.x), mix(v3, v2, st.x), st.y);
+}
+#endif
 
 vec4 sampleBlockAtlas(vec2 uv, vec2 du, vec2 dv) {
     vec2 pixelSize = 1.0 / vec2(textureSize(BlockAtlas, 0));
@@ -388,7 +472,13 @@ void main() {
     uint packedLight = (lodSolidMeta.y >> 14u) & 255u;
     uint aoLv = (lodSolidMeta.y >> 24u) & 3u;
     vec2 coordinates = lodSolidCoordFog.xy;
+#if defined(LOD_PAGED_GEOMETRY)
+    float voxelAo = (lodSolidAo.y & 0x80000000u) != 0u
+            ? voxelPatchCornerAo(lodSolidAo, aoLv, coordinates)
+            : voxelCornerAo(lodSolidMeta.x, aoLv, coordinates);
+#else
     float voxelAo = voxelCornerAo(lodSolidMeta.x, aoLv, coordinates);
+#endif
     float dist = lodSolidCoordFog.z;
     float cylDist = lodSolidCoordFog.w;
     vec2 dx = dFdx(coordinates), dy = dFdy(coordinates);

@@ -393,7 +393,10 @@ void emit(uint id,Node node,uint blend) {
         bool partCompactCutout=nodeDiscardFree&&(modeBits==0x20000000u||modeBits==0x40000000u||modeBits==0x60000000u);
         bool partCompactTranslucent=nodeDiscardFree&&(modeBits==0xE0000000u||modeBits==0xC0000000u);
         float softMetric = (p.options.x & 1048576u) != 0u ? (pxPerBlock * float(1u << lv)) : (pxPerBlock * size);
-        bool softRaster=partSolid&&p.pixelPolicy.y>0.0&&softMetric<=p.pixelPolicy.y;
+        bool softSolid = partSolid && p.pixelPolicy.y > 0.0 && softMetric <= p.pixelPolicy.y;
+        bool softDecor = ((p.options.x & 4194304u) != 0u) && partCompactCutout && modeBits == 0x40000000u
+                && p.pixelPolicy.x > 0.0 && pxPerBlock <= p.pixelPolicy.x * 1.6;
+        bool softRaster = softSolid || softDecor;
         // The late stage counts into its own block; its dispatch binds the late command buffer at binding 5.
         uint late=p.options.y==2u?uint(p.range.z):0u;
         uint local=atomicAdd(control[((p.options.x>>8u)&255u)*4u+late+batchIdx],1u);
