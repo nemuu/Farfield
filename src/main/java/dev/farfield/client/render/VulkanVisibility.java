@@ -31,7 +31,7 @@ final class VulkanVisibility implements AutoCloseable {
     static final int SOLID_DISCARD = 0, SOLID_ALWAYS = 1, SOLID_DECOR_CULL = 2,
             SOLID_COMPACT_CUTOUT = 3, SOLID_SUBTERRANEAN = 4,
             SOLID_SUBTERRANEAN_CUTOUT = 5, SOLID_SUBTERRANEAN_TRANSLUCENT = 6,
-            SOLID_COMPACT_TRANSLUCENT = 7;
+            SOLID_COMPACT_TRANSLUCENT = 7, SOLID_DECOR_CULL_WATER = 8;
 
     record Candidate(LodNodeKey key, int vertexCount, int firstVertex, int instance,
                      int batch, int batchFirst, int batchCapacity, int errorCode,
@@ -2102,7 +2102,7 @@ final class VulkanVisibility implements AutoCloseable {
                     int modeBits=switch(c.solidMode) {
                         case SOLID_ALWAYS -> 0x80000000;
                         case SOLID_SUBTERRANEAN -> 0xA0000000;
-                        case SOLID_DECOR_CULL -> 0x40000000;
+                        case SOLID_DECOR_CULL, SOLID_DECOR_CULL_WATER -> 0x40000000;
                         case SOLID_COMPACT_CUTOUT -> 0x20000000;
                         case SOLID_SUBTERRANEAN_CUTOUT -> 0x60000000;
                         case SOLID_SUBTERRANEAN_TRANSLUCENT -> 0xC0000000;
@@ -2111,7 +2111,8 @@ final class VulkanVisibility implements AutoCloseable {
                     };
                     candidates[at+4]=(c.batch&0x1fffffff)|modeBits;
                     candidates[at+5]=c.batchFirst;candidates[at+6]=c.batchCapacity;
-                    candidates[at+7]=c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG;
+                    int waterDecorBit=c.solidMode==SOLID_DECOR_CULL_WATER?0x40000000:0;
+                    candidates[at+7]=(c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG)|waterDecorBit;
                 }
                 dirtyCandidates.clear();
             }

@@ -9,6 +9,7 @@ import dev.farfield.FarField;
 import dev.farfield.client.material.MaterialResolver;
 import dev.farfield.client.material.ProjectedMipmaps;
 import dev.farfield.client.material.ProjectedModel;
+import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -56,6 +57,7 @@ final class MaterialTable implements AutoCloseable {
     private final IntArrayList bakedMip4Base = new IntArrayList();
     private final IntArrayList bakedMip4Tint = new IntArrayList();
     private final IntArrayList bakedMip4Code = new IntArrayList();
+    private final FloatArrayList bakedCutoutBoost = new FloatArrayList();
     private final List<Integer> faceBakes = new ArrayList<>();
     private int uploadedBakes;
     private int uploaded;
@@ -202,8 +204,24 @@ final class MaterialTable implements AutoCloseable {
         bakedMip4Base.add(argbToAbgr(m4Base));
         bakedMip4Tint.add(argbToAbgr(m4Tint));
         bakedMip4Code.add(uniformMipCode(mips,bakeFlags));
+        bakedCutoutBoost.add(cutoutCoverageBoost(face,mips,bakeFlags));
         bakedIds.put(face,id);
         return id;
+    }
+
+    static float cutoutCoverageBoost(ProjectedModel.Face projection, ProjectedMipmaps.Level[] mips, int bakeFlags) {
+        if (projection == null || projection.empty() || projection.geometryOnly()) {
+            return 0.0f;
+        }
+        if ((bakeFlags & ALPHA_ONE) != 0) {
+            return 1.0f;
+        }
+        int m4Base = mips[ProjectedMipmaps.LEVELS - 1].base()[0];
+        float mip4Alpha = ((m4Base >>> 24) & 0xff) / 255.0f;
+        if (mip4Alpha >= 0.62f) {
+            return 1.0f;
+        }
+        return Math.clamp(0.62f / Math.max(mip4Alpha, 0.08f), 1.0f, 2.8f);
     }
 
     static int computeBakeFlags(ProjectedModel.Face projection,ProjectedMipmaps.Level[] mips){
@@ -266,7 +284,8 @@ final class MaterialTable implements AutoCloseable {
                 int m4Base = bId != 0 ? bakedMip4Base.getInt(bId - 1) : 0;
                 int m4Tint = bId != 0 ? bakedMip4Tint.getInt(bId - 1) : 0;
                 int m4Code = bId != 0 ? bakedMip4Code.getInt(bId - 1) : 3;
-                put(data, entries.get(i), bId, extraStarts.get(i), stateIds.get(i), bFlags, m4Base, m4Tint, m4Code);
+                float cutoutBoost = bId != 0 ? bakedCutoutBoost.getFloat(bId - 1) : 0.0f;
+                put(data, entries.get(i), bId, extraStarts.get(i), stateIds.get(i), bFlags, m4Base, m4Tint, m4Code, cutoutBoost);
             }
             data.flip();
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice((long) uploaded * BYTES_PER_FACE, bytes), data);
@@ -316,10 +335,11 @@ final class MaterialTable implements AutoCloseable {
     }
 
     static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId) {
-        put(out, material, bakeId, extraStart, stateId, -1, 0, 0, 3);
+        put(out, material, bakeId, extraStart, stateId, -1, 0, 0, 3, -1.0f);
     }
     private static void put(ByteBuffer out, MaterialResolver.FaceMaterial material, int bakeId, int extraStart, int stateId,
-                            int precomputedBakeFlags, int precomputedMip4Base, int precomputedMip4Tint, int precomputedMip4Code) {
+                            int precomputedBakeFlags, int precomputedMip4Base, int precomputedMip4Tint, int precomputedMip4Code,
+                            float precomputedCutoutBoost) {
         if (material == null) {
             for (int i = 0; i < BYTES_PER_FACE / 4; i++) out.putInt(0);
             return;
@@ -339,6 +359,7 @@ final class MaterialTable implements AutoCloseable {
         boolean fastRectTexel6=false;
         int inlineMetaW=0;
         int inlineTexel6Z=0;
+        float cutoutBoost=0.0f;
         if(bakeId!=0) {
             var projection=material.projection();int bounds=projection.bounds();
             flags|=projection.geometryOnly()?32:16;
@@ -357,6 +378,7 @@ final class MaterialTable implements AutoCloseable {
             int mip4Base=precomputedMip4Base;
             int mip4Tint=precomputedMip4Tint;
             int mip4Code=precomputedMip4Code;
+            cutoutBoost=precomputedCutoutBoost;
             if(bakeFlags<0) {
                 var mips=ProjectedMipmaps.create(projection.base(),projection.tint());
                 bakeFlags=computeBakeFlags(projection,mips);
@@ -365,6 +387,7 @@ final class MaterialTable implements AutoCloseable {
                 mip4Base=argbToAbgr(m4B);
                 mip4Tint=argbToAbgr(m4T);
                 mip4Code=uniformMipCode(mips,bakeFlags);
+                cutoutBoost=cutoutCoverageBoost(projection,mips,bakeFlags);
             }
             flags|=bakeFlags;
             if(!projection.geometryOnly()&&!projection.empty()&&depth==0f) {
@@ -386,7 +409,7 @@ final class MaterialTable implements AutoCloseable {
             var base=material.base();
             out.putFloat(base.u00()).putFloat(base.v00()).putFloat(base.u11()).putFloat(base.v11());
         } else {
-            out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(inlineTexel6Z).putInt(0);
+            out.putInt(extraStart).putInt(material.extraLayers().size()).putInt(inlineTexel6Z).putFloat(cutoutBoost);
         }
     }
 
@@ -627,7 +650,7 @@ final class MaterialTable implements AutoCloseable {
         if (extraBuffer != null) extraBuffer.close();
         if(atlasView!=null)atlasView.close();
         if(atlas!=null)atlas.close();
-        atlasView=null;atlas=null;uploadedBakes=0;baked.clear();bakedMips.clear();bakedFlags.clear();bakedMip4Base.clear();bakedMip4Tint.clear();bakedMip4Code.clear();bakedIds.clear();faceBakes.clear();
+        atlasView=null;atlas=null;uploadedBakes=0;baked.clear();bakedMips.clear();bakedFlags.clear();bakedMip4Base.clear();bakedMip4Tint.clear();bakedMip4Code.clear();bakedCutoutBoost.clear();bakedIds.clear();faceBakes.clear();
         buffer = null;
         extraBuffer = null;
         uploaded = 0;

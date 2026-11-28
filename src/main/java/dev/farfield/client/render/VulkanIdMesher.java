@@ -151,6 +151,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         boolean r1Subterranean;
         boolean r2Subterranean;
         boolean r3Subterranean;
+        boolean r3UnderwaterOnly;
         int opaqueCount, opaqueTintCount, of0, of1, of2;
         int rectCount, rf0, rf1, rf2;
         int decorCount, df0, df1, df2;
@@ -177,6 +178,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             r2Subterranean = (h[base] & 0x200000) != 0;
             r1Subterranean = (h[base] & 0x400000) != 0;
             r3Subterranean = (h[base] & 0x800000) != 0;
+            r3UnderwaterOnly = (h[base] & 0x1000000) != 0;
             decorCount = h[base + 16];
             df0 = h[base + 17];
             df1 = h[base + 18];

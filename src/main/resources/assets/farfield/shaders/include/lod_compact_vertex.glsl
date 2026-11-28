@@ -335,6 +335,14 @@ void main() {
 #endif
         vec3 gBase=vec3(grid&31u,(grid>>5u)&31u,(grid>>10u)&31u);
         if(format==114u)gBase[int(face>>1u)]+=float(face&1u);
+        if((metadata&32768u)!=0u){
+            vec3 cellCenter=(gBase+vec3(0.5))*scale+tileOffset;
+            float centerDepth=-(mat3(ModelViewMat)*cellCenter+ModelViewMat[3].xyz).z;
+            if(centerDepth>1.0&&(abs(ProjMat[1][1])/centerDepth)<0.00296){
+                gl_Position=vec4(0.0,0.0,0.0,-1.0);
+                return;
+            }
+        }
 #if (defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)) && !defined(LOD_DEPTH_ONLY)
         vec2 uv;
         vec3 cellPos=gridFacePosUv(gBase,float(((grid>>15u)&31u)+1u),float(((grid>>20u)&31u)+1u),face,corner,uv);

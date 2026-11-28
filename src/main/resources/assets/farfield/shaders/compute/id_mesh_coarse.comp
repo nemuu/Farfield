@@ -127,6 +127,7 @@ shared uint sR2UseRect;
 shared uint sR1HasSky;
 shared uint sR2HasSky;
 shared uint sR3HasSky;
+shared uint sR3HasLand;
 shared uint sOpaqueFaces[6];
 shared uint sRectFaces[6];
 shared uint sDecorFaces[6];
@@ -313,7 +314,20 @@ uint cornerAoLevel(bool side1, bool side2, bool diag) {
 }
 
 uint voxelStepAoByte(uint inBase, uint x, uint y, uint z, uint f) {
-    if (sLevel >= 3u) return 255u;
+    if (sLevel >= 2u || f != 3u) return 255u;
+    if (x >= 1u && x <= 14u && z >= 1u && z <= 14u && y < 15u) {
+        uint pyU = y + 1u;
+        uint rN = sSolidFullOpaque[(pyU << 4u) | (z - 1u)];
+        uint rC = sSolidFullOpaque[(pyU << 4u) | z];
+        uint rS = sSolidFullOpaque[(pyU << 4u) | (z + 1u)];
+        if ((((rN | rC | rS) >> (x - 1u)) & 7u) == 0u) return 255u;
+        uint xM = 1u << (x - 1u), x0 = 1u << x, xP = 1u << (x + 1u);
+        uint a0 = cornerAoLevel((rN & x0) != 0u, (rC & xM) != 0u, (rN & xM) != 0u);
+        uint a1 = cornerAoLevel((rS & x0) != 0u, (rC & xM) != 0u, (rS & xM) != 0u);
+        uint a2 = cornerAoLevel((rS & x0) != 0u, (rC & xP) != 0u, (rS & xP) != 0u);
+        uint a3 = cornerAoLevel((rN & x0) != 0u, (rC & xP) != 0u, (rN & xP) != 0u);
+        return a0 | (a1 << 2u) | (a2 << 4u) | (a3 << 6u);
+    }
     int sx = f == 0u ? -1 : (f == 1u ? 1 : 0);
     int sy = f == 2u ? -1 : (f == 3u ? 1 : 0);
     int sz = f == 4u ? -1 : (f == 5u ? 1 : 0);
@@ -504,7 +518,8 @@ void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
         uint faceLight = coarseQuantizeLight(coarseFaceLight(cell & 255u, nb), sLevel);
         bool dark = ((sJobFlags & JOB_SKY) != 0u) && isSubterraneanSolidFace(inBase, cell, nb, x, y, z, f, boundary);
         outMeta = (faceLight << 16u) | (1u << 26u) | (dark ? (1u << 28u) : 0u);
-        outRawColor = (voxelStepAoByte(inBase, x, y, z, f) << 24u) | (stateSolidMapColor(id) & 0x00ffffffu);
+        uint aoByte = (!dark && sLevel == 1u && f == 3u) ? voxelStepAoByte(inBase, x, y, z, f) : 255u;
+        outRawColor = (aoByte << 24u) | (stateSolidMapColor(id) & 0x00ffffffu);
         return;
     }
 
@@ -557,11 +572,16 @@ void resolveSolidSurface(uint inBase, uint cell, uint cellIdx, uint x, uint y, u
     uint faceLight = coarseQuantizeLight(coarseFaceLight(cell & 255u, nb), sLevel);
     bool df = (layer == 0u && mat == 0u) || (layer != 2u && stateSolidDiscardFree(id, f));
     bool decor = !df && (layer == 1u) && stateSolidMicroDecor(id);
+    if (decor && (f == 2u || sLevel >= 2u || ((flg & FLAG_FLUID) != 0u && (((x * 3u + z * 5u + y) & 1u) != 0u)))) {
+        outVisible = false;
+        return;
+    }
+    bool landDecor = decor && ((flg & FLAG_FLUID) == 0u);
     bool dark = ((sJobFlags & JOB_SKY) != 0u) && (layer != 2u)
             && isSubterraneanSolidFace(inBase, cell, nb, x, y, z, f, boundary);
-    outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u) | (decor ? (1u << 27u) : 0u) | (dark ? (1u << 28u) : 0u);
+    outMeta = mat | (faceLight << 16u) | (layer << 24u) | (df ? (1u << 26u) : 0u) | (decor ? (1u << 27u) : 0u) | (dark ? (1u << 28u) : 0u) | (landDecor ? (1u << 29u) : 0u);
     uint rawRgb = mat == 0u ? (0xff000000u | unshaded) : tn;
-    outRawColor = (df && layer == 0u)
+    outRawColor = (df && layer == 0u && !dark && sLevel == 1u && f == 3u)
             ? ((voxelStepAoByte(inBase, x, y, z, f) << 24u) | (rawRgb & 0x00ffffffu))
             : rawRgb;
 }
@@ -814,6 +834,7 @@ void emitQuad(uint outBase, uint f, uint slice, uint u, uint v, uint spanU, uint
     bool decor = ((packedMeta >> 27u) & 1u) != 0u;
     if (decor) {
         if (!dark) atomicOr(sR3HasSky, 1u);
+        if (((packedMeta >> 29u) & 1u) != 0u) atomicOr(sR3HasLand, 1u);
         uint qIdx = atomicAdd(sDecorCount, 1u);
         if (qIdx >= MAX_DECOR_QUADS) {
             setFallback(REASON_RECT_OVERFLOW);
@@ -1158,6 +1179,7 @@ void main() {
         sR1HasSky = 0u;
         sR2HasSky = 0u;
         sR3HasSky = 0u;
+        sR3HasLand = 0u;
         for (uint f = 0u; f < 6u; f++) { sOpaqueFaces[f] = 0u; sRectFaces[f] = 0u; sDecorFaces[f] = 0u; sDarkFaces[f] = 0u; sTransFaces[f] = 0u; }
         sAllMinX = 0xffffffffu; sAllMinY = 0xffffffffu; sAllMinZ = 0xffffffffu;
         sAllMaxX = 0u; sAllMaxY = 0u; sAllMaxZ = 0u;
@@ -2077,7 +2099,8 @@ void main() {
                 | ((sTransCount > 0u && sR2UseRect == 0u) ? 0x100000u : 0u)
                 | (((sJobFlags & JOB_SKY) != 0u && sTransCount > 0u && sR2HasSky == 0u) ? 0x200000u : 0u)
                 | (((sJobFlags & JOB_SKY) != 0u && sRectCount > 0u && sR1HasSky == 0u) ? 0x400000u : 0u)
-                | (((sJobFlags & JOB_SKY) != 0u && sDecorCount > 0u && sR3HasSky == 0u) ? 0x800000u : 0u);
+                | (((sJobFlags & JOB_SKY) != 0u && sDecorCount > 0u && sR3HasSky == 0u) ? 0x800000u : 0u)
+                | ((sDecorCount > 0u && sR3HasLand == 0u) ? 0x1000000u : 0u);
         outHeaders[hdrBase + 1u] = sOpaqueCount;
         outHeaders[hdrBase + 2u] = sPalCount;
         outHeaders[hdrBase + 3u] = sOpaqueFaces[0] | (sOpaqueFaces[1] << 15u);

@@ -2195,7 +2195,9 @@ public final class LodRenderer implements AutoCloseable {
                 int dHeader = isCoarse
                         ? GeometryInstanceHeader.encodeDirect8b(decorCount, hdr.opaqueTintCount, expBits)
                         : GeometryInstanceHeader.encodeDirect8bCell(decorCount, hdr.opaqueTintCount, expBits);
-                int r3Mode = hdr.r3Subterranean ? VulkanVisibility.SOLID_SUBTERRANEAN_CUTOUT : VulkanVisibility.SOLID_DECOR_CULL;
+                int r3Mode = hdr.r3Subterranean
+                        ? VulkanVisibility.SOLID_SUBTERRANEAN_CUTOUT
+                        : (hdr.r3UnderwaterOnly ? VulkanVisibility.SOLID_DECOR_CULL_WATER : VulkanVisibility.SOLID_DECOR_CULL);
                 gpuInstallParts[partCount] = new MeshPart(null, alloc.range().offset() + dPrefix, decorCount, dAllocBytes,
                         true, false, 1, batch, centerX, centerY, centerZ, dHeader, alloc, fg, r3Mode);
                 gpuInstallSrcOffsets[partCount++] = jobByteOffset + r3WordOffset * 4L + (dFaces ? 0L : 16L);

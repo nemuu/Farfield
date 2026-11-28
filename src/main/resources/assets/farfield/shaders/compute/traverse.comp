@@ -330,7 +330,8 @@ void emit(uint id,Node node,uint blend) {
         uint index=parts[node.data.x+j];
         Candidate c=candidates[index];
         uint modeBits=c.batch.x&0xE0000000u;
-        if(modeBits==0x40000000u && p.pixelPolicy.x>0.0 && pxPerBlock<=p.pixelPolicy.x) continue;
+        float decorThresh=((c.batch.w&0x40000000u)!=0u)?(p.pixelPolicy.x*1.8):p.pixelPolicy.x;
+        if(modeBits==0x40000000u && decorThresh>0.0 && pxPerBlock<=decorThresh) continue;
         if((p.options.x&262144u)!=0u && (modeBits==0xA0000000u || modeBits==0x60000000u || modeBits==0xC0000000u)) continue;
         uvec4 draw=c.draw;uint transition=blend;uvec3 faceCounts=uvec3(0u);
         if((c.batch.w&0x80000000u)!=0u){
@@ -343,6 +344,23 @@ void emit(uint id,Node node,uint blend) {
             if(tMin.z > margin)mask&=~32u;
             if((p.options.x&4u)!=0u)mask=63u;
             uvec3 packedCounts=uvec3(c.draw.yz,c.batch.w);uint quads=0u,firstQuad=0u,runEnd=0u,prefix=0u;
+            if(modeBits==0x40000000u && (p.options.x&4u)==0u) {
+                if(p.pixelPolicy.x>0.0 && pxPerBlock<=p.pixelPolicy.x*2.2) {
+                    vec3 ad=abs(boxCenter);
+                    uint domFace=(ad.y>max(ad.x,ad.z)*1.15)
+                            ?(boxCenter.y>0.0?2u:3u)
+                            :(ad.x>=ad.z?(boxCenter.x>0.0?0u:1u):(boxCenter.z>0.0?4u:5u));
+                    uint domBit=1u<<domFace;
+                    uint domCount=(packedCounts[domFace>>1u]>>((domFace&1u)*15u))&32767u;
+                    if((mask&domBit)!=0u && domCount!=0u) mask=domBit;
+                } else if(abs(boxCenter.y)<length(boxCenter.xz)*0.25 && (mask&~8u)!=0u) {
+                    uint otherQuads=0u;
+                    for(uint of=0u;of<6u;of++) {
+                        if(of!=3u && (mask&(1u<<of))!=0u) otherQuads+=(packedCounts[of>>1u]>>((of&1u)*15u))&32767u;
+                    }
+                    if(otherQuads!=0u) mask&=~8u;
+                }
+            }
             uint runCount=0u,rEnd0=32767u,rOff0=0u,rEnd1=32767u,rOff1=0u,rOff2=0u;
             for(uint face=0u;face<6u;face++){
                 uint n=(packedCounts[face>>1u]>>((face&1u)*15u))&32767u;
