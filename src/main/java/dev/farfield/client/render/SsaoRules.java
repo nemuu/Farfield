@@ -4,7 +4,8 @@ package dev.farfield.client.render;
 final class SsaoRules {
     static final int HEADER_RECORDS = 5, FILTERED_HEADER_RECORDS = 10, MAX_PIXELS = 1_048_576, SAMPLES = 12;
     // Distant LOD geometry begins beyond native render distance, so scale contact radius smoothly with distance.
-    static final float MIN_RADIUS = 2.0f, MAX_RADIUS = 24.0f, DISTANCE_SCALE = 0.018f, BIAS_SCALE = .025f;
+    static final float MIN_RADIUS = 1.15f, MAX_RADIUS = 24.0f, DISTANCE_SCALE = 0.014f, BIAS_SCALE = .025f;
+    static final float REFERENCE_INV_TAN_HALF_FOV = 1.428148f; // 1 / tan(35 deg), 70 deg reference FOV
     record Plan(int width, int height, int downsample) {
         long bytesPerBuffer() { return ((long) width * height + HEADER_RECORDS) * 16; }
         long filteredBytes() {
@@ -24,7 +25,12 @@ final class SsaoRules {
         return new Plan(ceilDiv(width, scale), ceilDiv(height, scale), scale);
     }
     private static int ceilDiv(int value, int divisor) { return (value + divisor - 1) / divisor; }
+    static float zoomScale(float invProj11) {
+        if (!Float.isFinite(invProj11)) return 1.0f;
+        return Math.clamp(Math.abs(invProj11) * REFERENCE_INV_TAN_HALF_FOV, 0.05f, 1.5f);
+    }
     static float radius(float viewDepth) { return Math.clamp(viewDepth * DISTANCE_SCALE, MIN_RADIUS, MAX_RADIUS); }
+    static float radius(float viewDepth, float invProj11) { return radius(viewDepth * zoomScale(invProj11)); }
     static float bias(float viewDepth) { return radius(viewDepth) * BIAS_SCALE; }
     static float strength(float strength) { return Float.isFinite(strength) ? Math.clamp(strength, 0, 1) : 0; }
 

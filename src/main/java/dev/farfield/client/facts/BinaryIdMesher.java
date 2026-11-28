@@ -588,7 +588,6 @@ final class BinaryIdMesher {
             int spUnshaded = fColor[spId];
             int spLayer = fLayerOcc[spId] & 3;
             int spLi = fLight[spId];
-            boolean spExtLight = (spLi & 16) != 0;
             int spEmit = spLi & 15;
             int uniformMat = -1, uniformTint = 0;
             if (!spTinted) {
@@ -636,7 +635,7 @@ final class BinaryIdMesher {
                             while (bits != 0L) {
                                 int u = Long.numberOfTrailingZeros(bits); bits &= bits - 1;
                                 int at = atBase + u * atStep;
-                                int raw = spExtLight ? lightOf(window[at + stepOff], unknownLight) : (window[at] & 255);
+                                int raw = CellLight.max(window[at] & 255, lightOf(window[at + stepOff], unknownLight));
                                 int faceLight = (raw & 240) | Math.max(spEmit, raw & 15);
                                 int idx = vOff + u;
                                 sliceKeys[idx] = TileMesher.binarySurfaceKey(uniformMat, spUnshaded, uniformTint, spLayer, faceLight);
@@ -686,7 +685,7 @@ final class BinaryIdMesher {
                         }
                         int unshaded = fColor[id], layer = fLayerOcc[id] & 3;
                         int li = fLight[id];
-                        int raw = (li & 16) != 0 ? lightOf(window[at + stepOff], unknownLight) : (cell & 255);
+                        int raw = CellLight.max(cell & 255, lightOf(window[at + stepOff], unknownLight));
                         int faceLight = (raw & 240) | Math.max(li & 15, raw & 15);
                         int idx = vOff + u;
                         sliceKeys[idx] = TileMesher.binarySurfaceKey(mat, unshaded, tint, layer, faceLight);

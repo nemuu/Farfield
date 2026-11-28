@@ -475,9 +475,10 @@ void resolveFluidSurface(uint inBase, uint cell, uint x, uint y, uint z, uint f,
     uint nbAt = uint(int(at) + sx + sz * int(W) + sy * int(P));
     uint nb = inputWords[inBase + nbAt];
     uint unknownLight = (sJobFlags & JOB_SKY) != 0u ? 0xf0u : 0u;
-    bool fullBlock = (fm1 & (1u << 18u)) != 0u;
     uint emit = (fm1 >> 14u) & 15u;
-    uint raw = fullBlock ? lightOf(nb, unknownLight) : (cell & 255u);
+    uint own = cell & 255u;
+    uint nbL = lightOf(nb, unknownLight);
+    uint raw = max(own & 15u, nbL & 15u) | max(own & 240u, nbL & 240u);
     uint faceLight = (raw & 240u) | max(emit, raw & 15u);
     bool df = (layer == 0u) && (mat == 0u || stateFluidDiscardFree(id, f));
     bool dark = ((sJobFlags & JOB_SKY) != 0u) && isSubterraneanL0Face(inBase, cell, nb, x, y, z, f, true);

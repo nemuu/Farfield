@@ -789,9 +789,9 @@ final class VulkanVisibility implements AutoCloseable {
     static float hizBias(){return Math.clamp(Integer.getInteger("farfield.hizBias",4),0,4);}
     static float decorCullPixels(){
         String raw=System.getProperty("farfield.decorCullPixels");
-        if(raw==null||raw.isBlank())return 3.5f;
+        if(raw==null||raw.isBlank())return 1.5f;
         try{return Math.max(0.0f,Float.parseFloat(raw));}
-        catch(NumberFormatException ignored){return 3.5f;}
+        catch(NumberFormatException ignored){return 1.5f;}
     }
     static float distantFadeMs(){
         String raw=System.getProperty("farfield.distantFadeMs");

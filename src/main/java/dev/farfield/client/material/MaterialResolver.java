@@ -80,7 +80,7 @@ public final class MaterialResolver {
         void execute() {
             try {
                 if(this.generation!=MaterialResolver.generation)return;
-                var faces=ProjectedModel.bake(foliage?FoliageProjection.solid(input):input);
+                var faces=foliage?FoliageProjection.bake(input):ProjectedModel.bake(input);
                 for(int face=0;face<6;face++) {
                     if(fluid) faces[face]=faces[face].geometryOnlyCopy();
                     else if(!animated.get(face).isEmpty() && animated.get(face).getFirst()!=ANIMATED_FALLBACK)

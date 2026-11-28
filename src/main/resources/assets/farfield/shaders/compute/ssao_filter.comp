@@ -15,9 +15,11 @@ vec3 octDecode(uint packed) {
     return normalize(n);
 }
 shared uvec4 sTile[100];
+shared float sZoomScale;
 void main() {
     ivec2 baseOrigin=ivec2(gl_WorkGroupID.xy)*8-ivec2(1);
     uint lIdx=gl_LocalInvocationIndex;
+    if(lIdx==0u) sZoomScale=clamp(abs(uintBitsToFloat(rawAo[2].y))*1.428148,0.05,1.5);
     for(uint k=lIdx;k<100u;k+=64u) {
         ivec2 g=baseOrigin+ivec2(int(k%10u),int(k/10u));
         sTile[k]=(g.x<0||g.y<0||g.x>=p.size.x||g.y>=p.size.y)?uvec4(0u):rawAo[5u+uint(g.y*p.size.x+g.x)];
@@ -39,7 +41,7 @@ void main() {
     uvec4 center=sTile[(gl_LocalInvocationID.y+1u)*10u+(gl_LocalInvocationID.x+1u)];
     if(center.y==0u) { filteredAo[tileIdx]=uvec2(0u,65535u); return; }
     float viewDepth=uintBitsToFloat(center.z);
-    float worldRadius=clamp(viewDepth*p.radius.z,p.radius.x,p.radius.y);
+    float worldRadius=clamp(viewDepth*sZoomScale*p.radius.z,p.radius.x,p.radius.y);
     vec3 normal=octDecode(center.w);
     float sum=uintBitsToFloat(center.x)*4.0,weights=4.0;
     for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) {

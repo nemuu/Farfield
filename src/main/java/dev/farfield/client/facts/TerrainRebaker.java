@@ -1467,7 +1467,7 @@ public final class TerrainRebaker {
                         }
                     }
                     if((f&IdBakeTable.FLUID)!=0){
-                        long fluidSampled=CellLight.combine(c,w,e,d,u,n,s,fLight[id]&15,(fLight[id]&16)!=0);
+                        long fluidSampled=CellLight.combineFluid(c,w,e,d,u,n,s,fLight[id]&15);
                         int m,tn;
                         if((f&IdBakeTable.FLUID_TINTED)!=0){
                             int biome=biomeAt(noise,x,y,z),slot=id*2+1;

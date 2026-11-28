@@ -13,18 +13,18 @@ layout(push_constant) uniform Params {
 shared mat4 sInvProjection;
 
 const vec2 SSAO_KERNEL[12] = vec2[12](
-    vec2(0.0739695, 0.1902503),
-    vec2(-0.3170606, -0.1564371),
-    vec2(0.4382440, -0.1275754),
-    vec2(-0.2803885, 0.4615722),
-    vec2(-0.1191017, -0.6006786),
-    vec2(0.5456671, 0.4007253),
-    vec2(-0.7316759, 0.0794794),
-    vec2(0.5218624, -0.5938515),
-    vec2(0.0173908, 0.8414457),
-    vec2(-0.6144503, -0.6435196),
-    vec2(0.9333236, 0.0625071),
-    vec2(-0.7644180, 0.6115542)
+    vec2(0.0548, 0.1288),
+    vec2(-0.1819, -0.1050),
+    vec2(0.2756, -0.0725),
+    vec2(-0.1886, 0.3054),
+    vec2(-0.0894, -0.4512),
+    vec2(0.4278, 0.3142),
+    vec2(-0.6140, 0.0667),
+    vec2(0.4596, -0.5229),
+    vec2(0.0158, 0.7648),
+    vec2(-0.5762, -0.6034),
+    vec2(0.8924, 0.0597),
+    vec2(-0.7429, 0.5944)
 );
 
 vec3 position(ivec2 pixel,float depth,mat4 inverseProjection,vec2 invDepthSize) {
@@ -85,7 +85,8 @@ void main() {
     vec3 normal=cross(dx,dy);
     normal=dot(normal,normal)>1e-14?normalize(normal):vec3(0,0,1);
     if(dot(normal,center)>0.0) normal=-normal;
-    float worldRadius=clamp(distanceToEye*p.radius.z,p.radius.x,p.radius.y);
+    float zoomScale=clamp(abs(inv[1][1])*1.428148,0.05,1.5);
+    float worldRadius=clamp(distanceToEye*zoomScale*p.radius.z,p.radius.x,p.radius.y);
     float bias=worldRadius*p.radius.w;
     // Project a disk on the receiving surface, rather than a disk in screen
     // space. A screen disk mostly misses the neighbouring wall at grazing angles.
@@ -122,6 +123,6 @@ void main() {
         // contributions. A smooth rational falloff retains their contact shadow.
         occlusion+=hemisphere*rangeWeight/(1.0+separation/worldRadius);
     }
-    float value=1.0-pow(clamp(1.0-occlusion/float(samples),0.0,1.0),2.5);
+    float value=1.0-pow(clamp(1.0-occlusion/float(samples),0.0,1.0),3.5);
     rawAo[index]=uvec4(floatBitsToUint(value),floatBitsToUint(centerDepth),floatBitsToUint(distanceToEye),packSnorm2x16(octEncode(normal)));
 }

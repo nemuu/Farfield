@@ -23,4 +23,21 @@ final class CellLight {
                 |((long)((north&240)|Math.max(emission,north&15))<<32)
                 |((long)((south&240)|Math.max(emission,south&15))<<40)|((long)aggregate<<48);
     }
+    static long combineFluid(int center,int west,int east,int down,int up,int north,int south,int emission) {
+        if(UNIFORM&&((west^center)|(east^center)|(down^center)|(up^center)|(north^center)|(south^center))==0){
+            long face=(center&240)|Math.max(emission,center&15);return face*0x010101010101L|((long)center<<48);
+        }
+        return combineFluidScalar(center,west,east,down,up,north,south,emission);
+    }
+    static long combineFluidScalar(int center,int west,int east,int down,int up,int north,int south,int emission) {
+        int fw=max(center,west),fe=max(center,east),fd=max(center,down),
+                fu=max(center,up),fn=max(center,north),fs=max(center,south);
+        int aggregate=max(max(max(fw,fe),max(fd,fu)),max(fn,fs));
+        return (long)((fw&240)|Math.max(emission,fw&15))
+                |((long)((fe&240)|Math.max(emission,fe&15))<<8)
+                |((long)((fd&240)|Math.max(emission,fd&15))<<16)
+                |((long)((fu&240)|Math.max(emission,fu&15))<<24)
+                |((long)((fn&240)|Math.max(emission,fn&15))<<32)
+                |((long)((fs&240)|Math.max(emission,fs&15))<<40)|((long)aggregate<<48);
+    }
 }
