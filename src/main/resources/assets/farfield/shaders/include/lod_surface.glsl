@@ -103,6 +103,14 @@ vec3 unpackAbgrRgb(uint c) {
 
 const float MIP4_THRESH[4] = float[](0.0, 0.0625, 0.25, 1.0);
 
+// Preserve sparse cutout plants (short_grass, fern, kelp, seagrass, flowers) across mips >= 1
+// where box-averaged alpha drops below 0.5 despite visible blades. Only scales the alpha-test value;
+// true premultiplied alpha stays intact for RGB un-premultiplication.
+float cutoutMipAlpha(float mipAlpha, float dot2) {
+    float boost = mix(2.2, 2.8, clamp((dot2 - 0.0625) * (1.0 / 0.1875), 0.0, 1.0));
+    return min(1.0, mipAlpha * boost);
+}
+
 vec4 sampleBlockAtlas(vec2 uv, vec2 du, vec2 dv) {
     vec2 pixelSize = 1.0 / vec2(textureSize(BlockAtlas, 0));
     float minPixel = min(pixelSize.x, pixelSize.y);
@@ -431,11 +439,13 @@ vec4 cutoutSurfaceAlbedo(vec4 baseColor, uint matId, vec2 coordinates, vec2 dx, 
         }
         if ((metadata.x & (16u | 8388608u | 16777216u | 1024u)) == (16u | 8388608u | 16777216u)
                 && (fragDbg & 96u) == 0u) {
-            if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+            float dot2 = max(dot(dx, dx), dot(dy, dy));
+            if ((metadata.x & 536870912u) != 0u && dot2 >= MIP4_THRESH[metadata.z >> 30u]) {
                 vec4 tintSample = unpackAbgr(metadata.w);
-                if (tintSample.a * baseColor.a < alphaCutoff) discard;
+                float alpha = cutoutMipAlpha(tintSample.a, dot2);
+                if (alpha * baseColor.a < alphaCutoff) discard;
                 shade = uintBitsToFloat(metadata.y);
-                return vec4((tintSample.rgb * baseColor.rgb) / max(tintSample.a, 0.0001), tintSample.a * baseColor.a);
+                return vec4((tintSample.rgb * baseColor.rgb) / max(tintSample.a, 0.0001), alpha * baseColor.a);
             }
             uint slot = (metadata.z & 16383u) - 1u;
             vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
@@ -443,9 +453,9 @@ vec4 cutoutSurfaceAlbedo(vec4 baseColor, uint matId, vec2 coordinates, vec2 dx, 
             vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
             vec2 tintUv = (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0);
             vec4 tintSample = textureGrad(ModelBakeAtlas, tintUv, ddx, ddy);
-            float alpha = max(dot(dx, dx), dot(dy, dy)) < 0.0625
+            float alpha = dot2 < 0.0625
                     ? textureLod(ModelBakeAtlas, tintUv, 0.0).a
-                    : tintSample.a;
+                    : cutoutMipAlpha(tintSample.a, dot2);
             if (alpha * baseColor.a < alphaCutoff) discard;
             shade = uintBitsToFloat(metadata.y);
             return vec4((tintSample.rgb * baseColor.rgb) / max(tintSample.a, 0.0001), alpha * baseColor.a);
@@ -479,28 +489,29 @@ vec4 cutoutSurfaceAlbedo(vec4 baseColor, uint matId, vec2 coordinates, vec2 dx, 
             vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
             vec2 pixel = clamp(repeated * 16.0, vec2(0.5), vec2(15.5));
             vec2 tintUv = (origin + vec2(16, 0) + pixel) / 2048.0;
+            float dot2 = max(dot(dx, dx), dot(dy, dy));
             if (bakedColor && (metadata.x & 8388608u) != 0u && (fragDbg & 96u) == 0u) {
                 vec4 tintSample = textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0);
                 projectedAlpha = (metadata.x & 4194304u) != 0u ? 1.0
-                        : max(dot(dx, dx), dot(dy, dy)) < 0.0625 ? textureLod(ModelBakeAtlas, tintUv, 0.0).a : tintSample.a;
+                        : dot2 < 0.0625 ? textureLod(ModelBakeAtlas, tintUv, 0.0).a : cutoutMipAlpha(tintSample.a, dot2);
                 if (projectedAlpha * baseColor.a < alphaCutoff) discard;
                 projectedBase = vec4(0.0, 0.0, 0.0, tintSample.a);
                 projectedTint = tintSample.rgb;
             } else {
                 vec2 baseUv = (origin + pixel) / 2048.0;
                 bool alphaOne = (metadata.x & 4194304u) != 0u && (fragDbg & 64u) == 0u;
-                bool nearSample = max(dot(dx, dx), dot(dy, dy)) < 0.0625;
+                bool nearSample = dot2 < 0.0625;
                 if (bakedColor) {
                     projectedBase = textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0);
                     projectedAlpha = alphaOne ? 1.0
-                            : (nearSample ? textureLod(ModelBakeAtlas, baseUv, 0.0).a : projectedBase.a);
+                            : (nearSample ? textureLod(ModelBakeAtlas, baseUv, 0.0).a : cutoutMipAlpha(projectedBase.a, dot2));
                     if (projectedAlpha * baseColor.a < alphaCutoff) discard;
                     projectedTint = (metadata.x & 2097152u) != 0u ? vec3(0.0)
                             : textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0).rgb;
                 } else {
                     projectedAlpha = alphaOne ? 1.0
                             : (nearSample ? textureLod(ModelBakeAtlas, baseUv, 0.0).a
-                                    : textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0).a);
+                                    : cutoutMipAlpha(textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0).a, dot2));
                     if (projectedAlpha * baseColor.a < alphaCutoff) discard;
                 }
             }
@@ -862,9 +873,11 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
         // reducing 3 ModelBakeAtlas fetches (mip-0 alpha + base + tint) to 1 fetch when distant (or 2 up close).
         if (!detail && (metadata.x & (16u | 8388608u | 16777216u | 1024u)) == (16u | 8388608u | 16777216u)
                 && ((lodCameraOptions().w >> 24u) & 96u) == 0u) {
-            if ((metadata.x & 536870912u) != 0u && max(dot(dx, dx), dot(dy, dy)) >= MIP4_THRESH[metadata.z >> 30u]) {
+            float dot2 = max(dot(dx, dx), dot(dy, dy));
+            if ((metadata.x & 536870912u) != 0u && dot2 >= MIP4_THRESH[metadata.z >> 30u]) {
                 vec4 tintSample = unpackAbgr(metadata.w);
-                if (tintSample.a < 0.01) {
+                float alpha = cutoutMipAlpha(tintSample.a, dot2);
+                if (alpha < 0.01) {
 #ifdef LOD_EARLY_Z_CLASSIC
                     return vec4(0.0);
 #else
@@ -872,7 +885,7 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
 #endif
                 }
                 shade = uintBitsToFloat(metadata.y);
-                return vec4((tintSample.rgb * lodColor.rgb) / max(tintSample.a, 0.0001), tintSample.a * lodColor.a);
+                return vec4((tintSample.rgb * lodColor.rgb) / max(tintSample.a, 0.0001), alpha * lodColor.a);
             }
             uint slot = (metadata.z & 16383u) - 1u;
             vec2 origin = vec2((slot & 63u) * 32u, (slot >> 6u) * 16u);
@@ -880,9 +893,9 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
             vec2 ddx = dx * (1.0 / 128.0), ddy = dy * (1.0 / 128.0);
             vec2 tintUv = (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0);
             vec4 tintSample = textureGrad(ModelBakeAtlas, tintUv, ddx, ddy);
-            float alpha = max(dot(dx, dx), dot(dy, dy)) < 0.0625
+            float alpha = dot2 < 0.0625
                     ? textureLod(ModelBakeAtlas, tintUv, 0.0).a
-                    : tintSample.a;
+                    : cutoutMipAlpha(tintSample.a, dot2);
             if (alpha < 0.01) {
 #ifdef LOD_EARLY_Z_CLASSIC
                 return vec4(0.0);
@@ -942,21 +955,30 @@ vec4 surfaceAlbedo(vec2 coordinates, vec2 dx, vec2 dy, bool detail, out float sh
             vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
             vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
             vec2 tintUv = (origin + vec2(16,0) + pixel) / 2048.0;
+            float dot2 = max(dot(dx, dx), dot(dy, dy));
             if (bakedColor && (metadata.x & 8388608u) != 0u && ((lodCameraOptions().w >> 24u) & 96u) == 0u) {
                 vec4 tintSample = textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0);
                 projectedAlpha = (metadata.x & 4194304u) != 0u ? 1.0
-                        : max(dot(dx, dx), dot(dy, dy)) < 0.0625 ? textureLod(ModelBakeAtlas, tintUv, 0.0).a : tintSample.a;
+                        : dot2 < 0.0625 ? textureLod(ModelBakeAtlas, tintUv, 0.0).a : cutoutMipAlpha(tintSample.a, dot2);
                 projectedBase = vec4(0.0, 0.0, 0.0, tintSample.a);
                 projectedTint = tintSample.rgb;
             } else {
                 // MaterialTable.ALPHA_ONE: every level-0 texel is opaque, so this nearest sample would return exactly 1.0.
                 // farfield.fragDebug bit 64 (measurement only) samples it anyway.
-                projectedAlpha = (metadata.x & 4194304u) != 0u && ((lodCameraOptions().w >> 24u) & 64u) == 0u ? 1.0 : textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
+                vec2 baseUv = (origin + pixel) / 2048.0;
+                bool alphaOne = (metadata.x & 4194304u) != 0u && ((lodCameraOptions().w >> 24u) & 64u) == 0u;
+                bool nearSample = dot2 < 0.0625;
                 if (bakedColor) {
-                    projectedBase = textureGrad(ModelBakeAtlas, (origin + pixel) / 2048.0, dx / 128.0, dy / 128.0);
+                    projectedBase = textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0);
+                    projectedAlpha = alphaOne ? 1.0
+                            : (nearSample ? textureLod(ModelBakeAtlas, baseUv, 0.0).a : cutoutMipAlpha(projectedBase.a, dot2));
                     // MaterialTable.UNTINTED: zero tint at every mip, so skipping the sample leaves base + tint * colour unchanged.
                     projectedTint = (metadata.x & 2097152u) != 0u ? vec3(0.0)
                             : textureGrad(ModelBakeAtlas, tintUv, dx / 128.0, dy / 128.0).rgb;
+                } else {
+                    projectedAlpha = alphaOne ? 1.0
+                            : (nearSample ? textureLod(ModelBakeAtlas, baseUv, 0.0).a
+                                    : cutoutMipAlpha(textureGrad(ModelBakeAtlas, baseUv, dx / 128.0, dy / 128.0).a, dot2));
                 }
             }
             // Also required for opaque models: their projected silhouette is
@@ -1064,14 +1086,19 @@ void main() {
         uint slot = depthBaked - 1u;
         vec2 origin = vec2((slot % 64u) * 32u, (slot / 64u) * 16u);
         vec2 pixel = clamp(repeated * 16.0, vec2(.5), vec2(15.5));
+        float dot2 = max(dot(dx, dx), dot(dy, dy));
         if (depthBakedColor && (depthMetadata.x & 8388608u) != 0u && ((lodCameraOptions().w >> 24u) & 96u) == 0u) {
             vec2 tintUv = (origin + vec2(16.0, 0.0) + pixel) * (1.0 / 2048.0);
             depthProjectedAlpha = (depthMetadata.x & 4194304u) != 0u ? 1.0
-                    : max(dot(dx, dx), dot(dy, dy)) < 0.0625
+                    : dot2 < 0.0625
                             ? textureLod(ModelBakeAtlas, tintUv, 0.0).a
-                            : textureGrad(ModelBakeAtlas, tintUv, dx * (1.0 / 128.0), dy * (1.0 / 128.0)).a;
+                            : cutoutMipAlpha(textureGrad(ModelBakeAtlas, tintUv, dx * (1.0 / 128.0), dy * (1.0 / 128.0)).a, dot2);
         } else {
-            depthProjectedAlpha = (depthMetadata.x & 4194304u) != 0u ? 1.0 : textureLod(ModelBakeAtlas, (origin + pixel) / 2048.0, 0.0).a;
+            vec2 baseUv = (origin + pixel) / 2048.0;
+            depthProjectedAlpha = (depthMetadata.x & 4194304u) != 0u ? 1.0
+                    : dot2 < 0.0625
+                            ? textureLod(ModelBakeAtlas, baseUv, 0.0).a
+                            : cutoutMipAlpha(textureGrad(ModelBakeAtlas, baseUv, dx * (1.0 / 128.0), dy * (1.0 / 128.0)).a, dot2);
         }
         if (depthProjectedAlpha < .01) discard;
     }

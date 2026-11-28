@@ -83,7 +83,7 @@ final class SharedModelBaker {
                 new ProjectedModel.Texture(1,1,new int[]{-1}),false,layer);
     }
 
-    private static boolean faces(BakedQuad quad,int face) {
+    static boolean faces(BakedQuad quad,int face) {
         var a=quad.position(0);var b=quad.position(1);var c=quad.position(2);
         float ax=b.x()-a.x(),ay=b.y()-a.y(),az=b.z()-a.z(),bx=c.x()-a.x(),by=c.y()-a.y(),bz=c.z()-a.z();
         float normal=switch(face/2){case 0->ay*bz-az*by;case 1->az*bx-ax*bz;default->ax*by-ay*bx;};

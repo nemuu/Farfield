@@ -469,7 +469,7 @@ public final class MaterialResolver {
                 if (overlay != null) faceLayer = Math.max(faceLayer, layer(overlay.materialInfo().layer()));
                 layer = Math.max(layer, faceLayer);
                 faces[face] = tintedFace(texture(base, face), overlay == null ? null : texture(overlay, face),
-                        faceLayer, shade(face), isMissing(base.materialInfo().sprite()),
+                        faceLayer, shade(parts, base, face), isMissing(base.materialInfo().sprite()),
                         worldTints,base,overlay);
             } else {
                 var sprite = model.particleMaterial(BlockAndTintGetter.EMPTY, BlockPos.ZERO, state).sprite();
@@ -479,7 +479,7 @@ public final class MaterialResolver {
                 if (tinted) tintIndex = preferredTint(tintIndex, 0);
                 int faceLayer = layer(ChunkSectionLayer.byTransparency(sprite.transparency()));
                 layer = Math.max(layer, faceLayer);
-                faces[face] = new FaceMaterial(rectangle(sprite, tinted), null, faceLayer, shade(face), isMissing(sprite));
+                faces[face] = new FaceMaterial(rectangle(sprite, tinted), null, faceLayer, shade(parts, null, face), isMissing(sprite));
             }
         }
         var animatedInputs=new ArrayList<List<ProjectedModel.Surface>>(java.util.Collections.nCopies(6,List.of()));
@@ -607,6 +607,32 @@ public final class MaterialResolver {
 
     private static int layer(ChunkSectionLayer layer) {
         return switch (layer) { case SOLID -> 0; case CUTOUT -> 1; case TRANSLUCENT -> 2; };
+    }
+
+    private static float shade(List<BlockStateModelPart> parts, BakedQuad base, int face) {
+        if (base != null) return shade(base.materialInfo().shadeDirectionOverride(), face);
+        float maxShade = Float.NEGATIVE_INFINITY;
+        for (var part : parts) {
+            for (Direction direction : Direction.values()) {
+                maxShade = Math.max(maxShade, maxShadeForFace(part.getQuads(direction), face));
+            }
+            maxShade = Math.max(maxShade, maxShadeForFace(part.getQuads(null), face));
+        }
+        return Float.isFinite(maxShade) ? maxShade : shade(face);
+    }
+
+    private static float maxShadeForFace(List<BakedQuad> quads, int face) {
+        float maxShade = Float.NEGATIVE_INFINITY;
+        for (var quad : quads) {
+            if (SharedModelBaker.faces(quad, face)) {
+                maxShade = Math.max(maxShade, shade(quad.materialInfo().shadeDirectionOverride(), face));
+            }
+        }
+        return maxShade;
+    }
+
+    static float shade(Direction override, int face) {
+        return CardinalLighting.DEFAULT.byFace(override != null ? override : DIRECTIONS[face]);
     }
 
     private static float shade(int face) { return CardinalLighting.DEFAULT.byFace(DIRECTIONS[face]); }
