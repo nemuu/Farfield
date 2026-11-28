@@ -393,7 +393,8 @@ void emit(uint id,Node node,uint blend) {
         bool partCompactCutout=nodeDiscardFree&&(modeBits==0x20000000u||modeBits==0x40000000u||modeBits==0x60000000u);
         bool partCompactTranslucent=nodeDiscardFree&&(modeBits==0xE0000000u||modeBits==0xC0000000u);
         float softMetric = (p.options.x & 1048576u) != 0u ? (pxPerBlock * float(1u << lv)) : (pxPerBlock * size);
-        bool softSolid = partSolid && p.pixelPolicy.y > 0.0 && softMetric <= p.pixelPolicy.y;
+        float softSolidThresh = lv >= 2 ? (p.pixelPolicy.y * 1.5) : p.pixelPolicy.y;
+        bool softSolid = partSolid && p.pixelPolicy.y > 0.0 && softMetric <= softSolidThresh;
         bool softDecor = ((p.options.x & 4194304u) != 0u) && partCompactCutout && modeBits == 0x40000000u
                 && p.pixelPolicy.x > 0.0 && pxPerBlock <= p.pixelPolicy.x * 1.6;
         bool softRaster = softSolid || softDecor;

@@ -230,11 +230,15 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     }
 
     static int maxBboxPx() {
-        return Math.clamp(Integer.getInteger("farfield.nativeSoftMaxBbox", 48), 8, 256);
+        return Math.clamp(Integer.getInteger("farfield.nativeSoftMaxBbox", 64), 8, 256);
     }
 
     static int maxTexBboxPx() {
         return Math.clamp(Integer.getInteger("farfield.nativeSoftMaxTexBbox", 16), 0, 256);
+    }
+
+    static boolean prescanEnabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("farfield.nativeSoftPrescan", "true"));
     }
 
     int tileSize() {
@@ -276,7 +280,8 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
                 Map.entry("nativeSoftSelfClear", selfClearEnabled()),
                 Map.entry("nativeSoftTileSize", tileSize()),
                 Map.entry("nativeSoftNativeDepthCull", nativeDepthCullEnabled()),
-                Map.entry("nativeSoftDecor", softDecorEnabled()));
+                Map.entry("nativeSoftDecor", softDecorEnabled()),
+                Map.entry("nativeSoftPrescan", prescanEnabled()));
     }
 
     boolean dispatchCompute(VulkanVisibility.Frame gpu,
@@ -393,7 +398,7 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
             int maxDim = maxDimPx();
             int maxBbox = maxBboxPx();
             int maxTexBbox = maxTexBboxPx();
-            int pushFlags = (nativeDepthCullEnabled() ? 1 : 0) | 8; // bit 0: NativeDepth cull, bit 3: analytical textureGrad enabled
+            int pushFlags = (nativeDepthCullEnabled() ? 1 : 0) | 8 | (prescanEnabled() ? 0 : 16); // bit 0: NativeDepth cull, bit 3: analytical textureGrad, bit 4: disable pre-scan
             long[] bankAddrs = new long[5];
             ByteBuffer pc = stack.malloc(COMPUTE_PUSH_BYTES).order(ByteOrder.nativeOrder());
             for (int b = 0; b < batchCount; b++) {

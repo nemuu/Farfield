@@ -4,13 +4,20 @@ layout(set=0,binding=0) uniform sampler2D SceneDepth;
 layout(std430,set=0,binding=1) buffer RawAo { uvec4 rawAo[]; };
 layout(std140,set=0,binding=3) uniform Projection { mat4 projection; };
 layout(set=0,binding=4) uniform sampler2D NativeDepth;
+layout(set=0,binding=5) uniform sampler2D DepthMip;
 layout(push_constant) uniform Params {
     ivec4 size; // AO width/height, depth width/height
     vec4 radius; // minimum, maximum, distance multiplier, bias fraction
-    vec4 options; // strength, integer downsample factor, hasNativeDepth, reserved
+    vec4 options; // strength, integer downsample factor, hasNativeDepth, hasDepthMip
     ivec4 unused;
 } p;
 shared mat4 sInvProjection;
+shared bool sFastPerspective;
+shared vec2 sFastScale;
+shared vec2 sFastBias;
+shared vec2 sFastZW;
+shared float sFastZ;
+shared vec2 sInvDepthSize;
 
 const vec2 SSAO_KERNEL[12] = vec2[12](
     vec2(0.0548, 0.1288),
@@ -27,16 +34,20 @@ const vec2 SSAO_KERNEL[12] = vec2[12](
     vec2(-0.7429, 0.5944)
 );
 
-vec3 position(ivec2 pixel,float depth,mat4 inverseProjection,vec2 invDepthSize) {
-    vec2 uv=(vec2(pixel)+.5)*invDepthSize;
-    vec4 view=inverseProjection*vec4(uv*2.0-1.0,depth,1.0);
+vec3 positionCoord(vec2 pixelCoord,float depth) {
+    if(sFastPerspective) {
+        float invW=1.0/(sFastZW.x*depth+sFastZW.y);
+        return vec3(pixelCoord*sFastScale+sFastBias,sFastZ)*invW;
+    }
+    vec2 uv=(pixelCoord+.5)*sInvDepthSize;
+    vec4 view=sInvProjection*vec4(uv*2.0-1.0,depth,1.0);
     return view.xyz/view.w;
 }
 float depthAt(ivec2 pixel) { return texelFetch(SceneDepth,clamp(pixel,ivec2(0),p.size.zw-1),0).r; }
-vec3 neighbour(ivec2 pixel,vec3 center,mat4 inv,vec2 invDepthSize) {
+vec3 neighbour(ivec2 pixel,vec3 center) {
     pixel=clamp(pixel,ivec2(0),p.size.zw-1);
     float depth=depthAt(pixel);
-    return depth<=0.0?center:position(pixel,depth,inv,invDepthSize);
+    return depth<=0.0?center:positionCoord(vec2(pixel),depth);
 }
 vec2 octEncode(vec3 n) {
     n/=abs(n.x)+abs(n.y)+abs(n.z);
@@ -44,7 +55,20 @@ vec2 octEncode(vec3 n) {
     return n.xy;
 }
 void main() {
-    if(gl_LocalInvocationIndex==0u) sInvProjection=inverse(projection);
+    if(gl_LocalInvocationIndex==0u) {
+        mat4 invP=inverse(projection);
+        sInvProjection=invP;
+        vec2 invSize=1.0/vec2(p.size.zw);
+        sInvDepthSize=invSize;
+        float offDiag=abs(invP[0].y)+abs(invP[0].z)+abs(invP[0].w)
+                     +abs(invP[1].x)+abs(invP[1].z)+abs(invP[1].w)
+                     +abs(invP[2].x)+abs(invP[2].y)+abs(invP[2].z);
+        sFastPerspective=offDiag<1e-6;
+        sFastScale=vec2(invP[0].x*2.0*invSize.x,invP[1].y*2.0*invSize.y);
+        sFastBias=vec2(invP[0].x*(invSize.x-1.0)+invP[3].x,invP[1].y*(invSize.y-1.0)+invP[3].y);
+        sFastZ=invP[3].z;
+        sFastZW=vec2(invP[2].w,invP[3].w);
+    }
     barrier();
     ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
     if(any(greaterThanEqual(xy,p.size.xy))) return;
@@ -64,16 +88,16 @@ void main() {
         return;
     }
     mat4 inv=sInvProjection;
-    vec2 invDepthSize=1.0/vec2(p.size.zw);
-    vec3 center=position(centerPixel,centerDepth,inv,invDepthSize);
+    vec2 invDepthSize=sInvDepthSize;
+    vec3 center=positionCoord(vec2(centerPixel),centerDepth);
     float distanceToEye=-center.z;
     if(distanceToEye<=0.0 || any(isnan(center)) || any(isinf(center))) {
         rawAo[index]=uvec4(floatBitsToUint(0.0),0,0,0); return;
     }
     // Choose the least discontinuous derivative on each axis. A foreground
     // silhouette must not create a fictitious sloping normal into the sky.
-    vec3 left=neighbour(centerPixel+ivec2(-1,0),center,inv,invDepthSize),right=neighbour(centerPixel+ivec2(1,0),center,inv,invDepthSize);
-    vec3 up=neighbour(centerPixel+ivec2(0,-1),center,inv,invDepthSize),down=neighbour(centerPixel+ivec2(0,1),center,inv,invDepthSize);
+    vec3 left=neighbour(centerPixel+ivec2(-1,0),center),right=neighbour(centerPixel+ivec2(1,0),center);
+    vec3 up=neighbour(centerPixel+ivec2(0,-1),center),down=neighbour(centerPixel+ivec2(0,1),center);
     vec3 backward=center-left,forward=right-center;
     vec3 dx=dot(backward,backward)<1e-14?forward:
             dot(forward,forward)<1e-14?backward:
@@ -106,14 +130,30 @@ void main() {
     float cp=cos(phase),sp=sin(phase);
     vec2 rT=cp*tUv+sp*bUv;
     vec2 rB=-sp*tUv+cp*bUv;
+    bool useDepthMip=p.options.w>0.5;
+    vec2 depthSizeF=vec2(p.size.zw);
     float occlusion=0.0;
     for(int i=0;i<samples;i++) {
-        vec2 uv=centerUv+SSAO_KERNEL[i].x*rT+SSAO_KERNEL[i].y*rB;
+        vec2 offsetUv=SSAO_KERNEL[i].x*rT+SSAO_KERNEL[i].y*rB;
+        vec2 uv=centerUv+offsetUv;
         if(any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1)))) continue;
-        ivec2 samplePixel=ivec2(uv*vec2(p.size.zw));
-        float sampleDepth=depthAt(samplePixel);
+        vec2 offsetPx=offsetUv*depthSizeF;
+        float radiusPx2=dot(offsetPx,offsetPx);
+        float sampleDepth;
+        vec2 samplePosCoord;
+        if(useDepthMip && radiusPx2>=36.0) {
+            int mip=clamp(int(floor(0.5*log2(radiusPx2)-2.5)),0,3);
+            ivec2 mipSize=textureSize(DepthMip,mip);
+            ivec2 mipCoord=clamp(ivec2(uv*vec2(mipSize)),ivec2(0),mipSize-1);
+            sampleDepth=texelFetch(DepthMip,mipCoord,mip).r;
+            samplePosCoord=(vec2(mipCoord)+0.5)*(depthSizeF/vec2(mipSize))-0.5;
+        } else {
+            ivec2 samplePixel=ivec2(uv*depthSizeF);
+            sampleDepth=depthAt(samplePixel);
+            samplePosCoord=vec2(samplePixel);
+        }
         if(sampleDepth<=0.0) continue;
-        vec3 difference=position(samplePixel,sampleDepth,inv,invDepthSize)-center;
+        vec3 difference=positionCoord(samplePosCoord,sampleDepth)-center;
         float separation=length(difference);
         if(separation<=1e-5) continue;
         float cosAngle=(dot(normal,difference)-bias)/separation;

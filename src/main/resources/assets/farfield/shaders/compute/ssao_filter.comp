@@ -2,6 +2,8 @@
 layout(local_size_x=8,local_size_y=8) in;
 layout(std430,set=0,binding=1) readonly buffer RawAo { uvec4 rawAo[]; };
 layout(std430,set=0,binding=2) writeonly buffer FilteredAo { uvec2 filteredAo[]; };
+layout(std430,set=0,binding=6) buffer TileIndirect { uint tileIndirect[]; };
+layout(std430,set=0,binding=7) writeonly buffer ActiveTiles { uint activeTiles[]; };
 layout(push_constant) uniform Params {
     ivec4 size;
     vec4 radius;
@@ -16,17 +18,29 @@ vec3 octDecode(uint packed) {
 }
 shared uvec4 sTile[100];
 shared float sZoomScale;
+shared uint sTileFlags;
 void main() {
     ivec2 baseOrigin=ivec2(gl_WorkGroupID.xy)*8-ivec2(1);
     uint lIdx=gl_LocalInvocationIndex;
-    if(lIdx==0u) sZoomScale=clamp(abs(uintBitsToFloat(rawAo[2].y))*1.428148,0.05,1.5);
-    for(uint k=lIdx;k<100u;k+=64u) {
-        ivec2 g=baseOrigin+ivec2(int(k%10u),int(k/10u));
-        sTile[k]=(g.x<0||g.y<0||g.x>=p.size.x||g.y>=p.size.y)?uvec4(0u):rawAo[5u+uint(g.y*p.size.x+g.x)];
+    if(lIdx==0u) {
+        sZoomScale=clamp(abs(uintBitsToFloat(rawAo[2].y))*1.428148,0.05,1.5);
+        sTileFlags=0u;
     }
     barrier();
+    uint localFlags=0u;
+    for(uint k=lIdx;k<100u;k+=64u) {
+        ivec2 g=baseOrigin+ivec2(int(k%10u),int(k/10u));
+        uvec4 v=(g.x<0||g.y<0||g.x>=p.size.x||g.y>=p.size.y)?uvec4(0u):rawAo[5u+uint(g.y*p.size.x+g.x)];
+        sTile[k]=v;
+        if(v.y!=0u) {
+            localFlags|=1u;
+            if(v.x!=0u) localFlags|=2u;
+        }
+    }
+    if(localFlags!=0u) atomicOr(sTileFlags,localFlags);
+    barrier();
     ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
-    if(any(greaterThanEqual(xy,p.size.xy))) return;
+    bool inBounds=xy.x<p.size.x&&xy.y<p.size.y;
     if(xy.x==0&&xy.y==0) {
         filteredAo[0]=uvec2(uint(p.size.x),uint(p.size.y));
         filteredAo[1]=uvec2(1u,uint(int(p.options.y)));
@@ -34,35 +48,73 @@ void main() {
         filteredAo[4]=rawAo[2].xy; filteredAo[5]=rawAo[2].zw;
         filteredAo[6]=rawAo[3].xy; filteredAo[7]=rawAo[3].zw;
         filteredAo[8]=rawAo[4].xy; filteredAo[9]=rawAo[4].zw;
+        activeTiles[0]=uint(p.size.z);
+        activeTiles[1]=uint(p.size.w);
     }
     uint tilesX=uint((p.size.x+7)>>3);
     uint tileIdx=10u+(gl_WorkGroupID.y*tilesX+gl_WorkGroupID.x)*64u
             +gl_LocalInvocationID.y*8u+gl_LocalInvocationID.x;
-    uvec4 center=sTile[(gl_LocalInvocationID.y+1u)*10u+(gl_LocalInvocationID.x+1u)];
-    if(center.y==0u) { filteredAo[tileIdx]=uvec2(0u,65535u); return; }
-    float viewDepth=uintBitsToFloat(center.z);
-    float worldRadius=clamp(viewDepth*sZoomScale*p.radius.z,p.radius.x,p.radius.y);
-    vec3 normal=octDecode(center.w);
-    float sum=uintBitsToFloat(center.x)*4.0,weights=4.0;
-    for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) {
-        if(x==0&&y==0)continue;
-        uvec4 neighbour=sTile[(gl_LocalInvocationID.y+1u+uint(y))*10u+(gl_LocalInvocationID.x+1u+uint(x))];
-        if(neighbour.y==0u)continue;
-        float depthWeight=exp(-abs(uintBitsToFloat(neighbour.z)-viewDepth)/max(worldRadius*.2,.05));
-        // Integer exponent: three squarings avoid a general-purpose power.
-        float normalWeight=max(0.0,dot(normal,octDecode(neighbour.w)));
-        normalWeight*=normalWeight;
-        normalWeight*=normalWeight;
-        normalWeight*=normalWeight;
-        float spatialWeight=float((x==0?2:1)*(y==0?2:1));
-        float weight=depthWeight*normalWeight*spatialWeight;
-        sum+=uintBitsToFloat(neighbour.x)*weight;weights+=weight;
-    }
-    float ao=clamp(1.0-p.options.x*sum/max(weights,.00001),.15,1.0);
     int scale=int(p.options.y);
-    ivec2 unclamped=xy*scale+scale/2;
-    uvec2 edgeOffset=uvec2(max(unclamped-(p.size.zw-1),ivec2(0)));
-    uint aoU16=uint(round(ao*65535.0));
-    uint packed=aoU16|((edgeOffset.x&255u)<<16u)|((edgeOffset.y&255u)<<24u);
-    filteredAo[tileIdx]=uvec2(center.y,packed);
+    if((sTileFlags&1u)==0u) {
+        if(inBounds) filteredAo[tileIdx]=uvec2(0u,65535u);
+        return;
+    }
+    if((sTileFlags&2u)==0u) {
+        if(inBounds) {
+            uvec4 center=sTile[(gl_LocalInvocationID.y+1u)*10u+(gl_LocalInvocationID.x+1u)];
+            if(center.y==0u) {
+                filteredAo[tileIdx]=uvec2(0u,65535u);
+            } else {
+                ivec2 unclamped=xy*scale+scale/2;
+                uvec2 edgeOffset=uvec2(max(unclamped-(p.size.zw-1),ivec2(0)));
+                uint packed=65535u|((edgeOffset.x&255u)<<16u)|((edgeOffset.y&255u)<<24u);
+                filteredAo[tileIdx]=uvec2(center.y,packed);
+            }
+        }
+        if(lIdx==0u&&scale>1) {
+            uint oldVerts=atomicAdd(tileIndirect[0],6u);
+            uint slot=oldVerts/6u;
+            activeTiles[2u+slot]=(gl_WorkGroupID.x&0xffffu)|((gl_WorkGroupID.y&0xffffu)<<16u);
+        }
+        return;
+    }
+    if(inBounds) {
+        uvec4 center=sTile[(gl_LocalInvocationID.y+1u)*10u+(gl_LocalInvocationID.x+1u)];
+        if(center.y==0u) {
+            filteredAo[tileIdx]=uvec2(0u,65535u);
+        } else {
+            float viewDepth=uintBitsToFloat(center.z);
+            float worldRadius=clamp(viewDepth*sZoomScale*p.radius.z,p.radius.x,p.radius.y);
+            float negInvSigmaLog2=-1.44269504/max(worldRadius*.2,.05);
+            vec3 normal=octDecode(center.w);
+            float sum=uintBitsToFloat(center.x)*4.0,weights=4.0;
+            for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) {
+                if(x==0&&y==0)continue;
+                uvec4 neighbour=sTile[(gl_LocalInvocationID.y+1u+uint(y))*10u+(gl_LocalInvocationID.x+1u+uint(x))];
+                if(neighbour.y==0u)continue;
+                float depthWeight=exp2(abs(uintBitsToFloat(neighbour.z)-viewDepth)*negInvSigmaLog2);
+                // Integer exponent: three squarings avoid a general-purpose power.
+                float normalWeight=max(0.0,dot(normal,octDecode(neighbour.w)));
+                normalWeight*=normalWeight;
+                normalWeight*=normalWeight;
+                normalWeight*=normalWeight;
+                float spatialWeight=float((x==0?2:1)*(y==0?2:1));
+                float weight=depthWeight*normalWeight*spatialWeight;
+                sum+=uintBitsToFloat(neighbour.x)*weight;weights+=weight;
+            }
+            float ao=clamp(1.0-p.options.x*sum/max(weights,.00001),.15,1.0);
+            ivec2 unclamped=xy*scale+scale/2;
+            uvec2 edgeOffset=uvec2(max(unclamped-(p.size.zw-1),ivec2(0)));
+            uint aoU16=uint(round(ao*65535.0));
+            uint packed=aoU16|((edgeOffset.x&255u)<<16u)|((edgeOffset.y&255u)<<24u);
+            filteredAo[tileIdx]=uvec2(center.y,packed);
+            if(scale<=1&&ao<0.9985) atomicOr(sTileFlags,4u);
+        }
+    }
+    barrier();
+    if(lIdx==0u&&(scale>1||(sTileFlags&4u)!=0u)) {
+        uint oldVerts=atomicAdd(tileIndirect[0],6u);
+        uint slot=oldVerts/6u;
+        activeTiles[2u+slot]=(gl_WorkGroupID.x&0xffffu)|((gl_WorkGroupID.y&0xffffu)<<16u);
+    }
 }

@@ -132,6 +132,7 @@ public final class LodRenderer implements AutoCloseable {
             .withUniform("LodAo", UniformType.TEXEL_BUFFER, GpuFormat.RG32_UINT).build();
     private static final BindGroupLayout SSAO_COMPOSITE_LAYOUT = BindGroupLayout.builder()
             .withUniform("LodAo", UniformType.TEXEL_BUFFER, GpuFormat.RG32_UINT)
+            .withUniform("SsaoActiveTiles", UniformType.TEXEL_BUFFER, GpuFormat.R32_UINT)
             .withUniform("SceneDepth", UniformType.COMBINED_IMAGE_SAMPLER)
             .withUniform("NativeDepth", UniformType.COMBINED_IMAGE_SAMPLER).build();
     private static final BindGroupLayout DISTANT_FRAME_LAYOUT = BindGroupLayout.builder()
@@ -3405,15 +3406,19 @@ public final class LodRenderer implements AutoCloseable {
                 .createRenderPass(VulkanPassHooks.colorOnly(descriptor, "FarField SSAO composite"))) {
             if (timing != null) timing.beginGraphics(composite, VulkanGpuTimings.Stage.SSAO_COMPOSITE);
             try {
+                boolean useTiles = ssao.useTileComposite()
+                        && RenderSystem.getDevice().getDeviceInfo().features().drawIndirect();
                 composite.setPipeline(RenderSystem.getCompiledPipeline(SSAO_COMPOSITE_PIPELINE));
                 RenderSystem.bindDefaultUniforms(composite);
                 composite.setUniform("DynamicTransforms", frame.transform());
                 composite.setUniform("LodAo", ssao.data());
+                composite.setUniform("SsaoActiveTiles", useTiles ? ssao.activeTilesData() : ssao.disabledActiveTilesData());
                 composite.setUniform("SceneDepth", descriptor.depthAttachment().textureView(), nearest);
                 composite.setUniform("NativeDepth", nativeDepth, nearest);
                 TexelBufferViews.beginScope();
                 try {
-                    composite.draw(3, 1, 0, 0);
+                    if (useTiles) composite.drawIndirect(ssao.tileIndirectBuffer().slice(0, 16), 1);
+                    else composite.draw(3, 1, 0, 0);
                 } finally {
                     TexelBufferViews.endScope();
                 }

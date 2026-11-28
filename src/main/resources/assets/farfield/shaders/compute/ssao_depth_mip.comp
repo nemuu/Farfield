@@ -1,0 +1,82 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D SceneDepth;
+layout(r32f, set = 0, binding = 1) writeonly uniform image2D uMip0;
+layout(r32f, set = 0, binding = 2) writeonly uniform image2D uMip1;
+layout(r32f, set = 0, binding = 3) writeonly uniform image2D uMip2;
+layout(r32f, set = 0, binding = 4) writeonly uniform image2D uMip3;
+
+layout(push_constant) uniform Params {
+    ivec4 fullAndMip0; // fullW, fullH, mip0W, mip0H
+    ivec4 mip1AndMip2; // mip1W, mip1H, mip2W, mip2H
+    ivec4 mip3Size;    // mip3W, mip3H, 0, 0
+} p;
+
+shared float sTile[64];
+
+float pickDepth(float d00, float d10, float d01, float d11, uint checker) {
+    float first = checker == 0u ? d00 : d11;
+    if (first > 0.0) return first;
+    float second = checker == 0u ? d11 : d00;
+    if (second > 0.0) return second;
+    return d10 > 0.0 ? d10 : d01;
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    ivec2 g0 = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 fullMax = p.fullAndMip0.xy - 1;
+
+    float d00 = texelFetch(SceneDepth, clamp(g0 * 2, ivec2(0), fullMax), 0).r;
+    float d10 = texelFetch(SceneDepth, clamp(g0 * 2 + ivec2(1, 0), ivec2(0), fullMax), 0).r;
+    float d01 = texelFetch(SceneDepth, clamp(g0 * 2 + ivec2(0, 1), ivec2(0), fullMax), 0).r;
+    float d11 = texelFetch(SceneDepth, clamp(g0 * 2 + ivec2(1, 1), ivec2(0), fullMax), 0).r;
+    float d0 = pickDepth(d00, d10, d01, d11, uint((g0.x ^ g0.y) & 1));
+    if (g0.x < p.fullAndMip0.z && g0.y < p.fullAndMip0.w) {
+        imageStore(uMip0, g0, vec4(d0, 0.0, 0.0, 0.0));
+    }
+    sTile[ly * 8u + lx] = d0;
+    barrier();
+
+    bool p1 = lx < 4u && ly < 4u;
+    float d1 = 0.0;
+    if (p1) {
+        uint at = ly * 16u + lx * 2u;
+        ivec2 g1 = ivec2(gl_WorkGroupID.xy) * 4 + ivec2(lx, ly);
+        d1 = pickDepth(sTile[at], sTile[at + 1u], sTile[at + 8u], sTile[at + 9u], uint((g1.x ^ g1.y) & 1));
+        if (g1.x < p.mip1AndMip2.x && g1.y < p.mip1AndMip2.y) {
+            imageStore(uMip1, g1, vec4(d1, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+    if (p1) {
+        sTile[ly * 8u + lx] = d1;
+    }
+    barrier();
+
+    bool p2 = lx < 2u && ly < 2u;
+    float d2 = 0.0;
+    if (p2) {
+        uint at = ly * 16u + lx * 2u;
+        ivec2 g2 = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(lx, ly);
+        d2 = pickDepth(sTile[at], sTile[at + 1u], sTile[at + 8u], sTile[at + 9u], uint((g2.x ^ g2.y) & 1));
+        if (g2.x < p.mip1AndMip2.z && g2.y < p.mip1AndMip2.w) {
+            imageStore(uMip2, g2, vec4(d2, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+    if (p2) {
+        sTile[ly * 8u + lx] = d2;
+    }
+    barrier();
+
+    if (lx == 0u && ly == 0u) {
+        ivec2 g3 = ivec2(gl_WorkGroupID.xy);
+        float d3 = pickDepth(sTile[0], sTile[1], sTile[8], sTile[9], uint((g3.x ^ g3.y) & 1));
+        if (g3.x < p.mip3Size.x && g3.y < p.mip3Size.y) {
+            imageStore(uMip3, g3, vec4(d3, 0.0, 0.0, 0.0));
+        }
+    }
+}
