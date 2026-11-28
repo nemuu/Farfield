@@ -128,6 +128,7 @@ shared uint sR1HasSky;
 shared uint sR2HasSky;
 shared uint sR3HasSky;
 shared uint sR3HasLand;
+shared uint sSkyExitMask;
 shared uint sOpaqueFaces[6];
 shared uint sRectFaces[6];
 shared uint sDecorFaces[6];
@@ -1180,6 +1181,7 @@ void main() {
         sR2HasSky = 0u;
         sR3HasSky = 0u;
         sR3HasLand = 0u;
+        sSkyExitMask = 0u;
         for (uint f = 0u; f < 6u; f++) { sOpaqueFaces[f] = 0u; sRectFaces[f] = 0u; sDecorFaces[f] = 0u; sDarkFaces[f] = 0u; sTransFaces[f] = 0u; }
         sAllMinX = 0xffffffffu; sAllMinY = 0xffffffffu; sAllMinZ = 0xffffffffu;
         sAllMaxX = 0u; sAllMaxY = 0u; sAllMaxZ = 0u;
@@ -1717,6 +1719,7 @@ void main() {
                 if (tid < 16u && next != prev) {
                     sHaloSky[base + tid] = next;
                     atomicOr(sFloodChanged, 1u);
+                    atomicOr(sSkyExitMask, 1u << f);
                 }
                 barrier();
                 if (sFloodChanged != 0u) floodCoarseHaloFace(base, tid);
@@ -2100,7 +2103,8 @@ void main() {
                 | (((sJobFlags & JOB_SKY) != 0u && sTransCount > 0u && sR2HasSky == 0u) ? 0x200000u : 0u)
                 | (((sJobFlags & JOB_SKY) != 0u && sRectCount > 0u && sR1HasSky == 0u) ? 0x400000u : 0u)
                 | (((sJobFlags & JOB_SKY) != 0u && sDecorCount > 0u && sR3HasSky == 0u) ? 0x800000u : 0u)
-                | ((sDecorCount > 0u && sR3HasLand == 0u) ? 0x1000000u : 0u);
+                | ((sDecorCount > 0u && sR3HasLand == 0u) ? 0x1000000u : 0u)
+                | ((sSkyExitMask & 63u) << 25u);
         outHeaders[hdrBase + 1u] = sOpaqueCount;
         outHeaders[hdrBase + 2u] = sPalCount;
         outHeaders[hdrBase + 3u] = sOpaqueFaces[0] | (sOpaqueFaces[1] << 15u);

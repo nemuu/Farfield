@@ -108,7 +108,7 @@ const float MIP4_THRESH[4] = float[](0.0, 0.0625, 0.25, 1.0);
 // true premultiplied alpha stays intact for RGB un-premultiplication.
 float cutoutMipAlpha(float mipAlpha, float dot2, int matBase) {
     float boost = uintBitsToFloat(texelFetch(MaterialFaces, matBase + 6).w);
-    if (boost <= 0.0) {
+    if (boost < 1.0) {
         boost = mix(2.2, 2.8, clamp((dot2 - 0.0625) * (1.0 / 0.1875), 0.0, 1.0));
     }
     return min(1.0, mipAlpha * boost);

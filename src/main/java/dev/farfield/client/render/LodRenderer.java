@@ -420,6 +420,8 @@ public final class LodRenderer implements AutoCloseable {
     private final dev.farfield.lod.selection.TickWorkBudget frameWorkBudget=new dev.farfield.lod.selection.TickWorkBudget(6_000_000L);
     private long maintenanceFrames;
     private final Map<LodNodeKey,Long> invalidatedSources=new HashMap<>();
+    private final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap skyExitMaskByOwner=new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap();
+    private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap skyPortalRefCount=new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
     private volatile int renderDistanceBlocks = 1024;
     private volatile boolean closed;
     private boolean sessionActive;
@@ -2262,6 +2264,7 @@ public final class LodRenderer implements AutoCloseable {
                     new AABB(bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ()),
                     totalBytes, hdr.texturedQuads, 0, hdr.cutoutQuads, transCount);
             putResident(owner, resident, true);
+            updateSkyExitMask(owner, hdr.skyExitMask);
             if (!pendingSceneUploads.isEmpty()) pendingSceneUploads.remove(owner);
             if (!materialDeferredUploads.isEmpty()) materialDeferredUploads.remove(owner);
             residentBytes += totalBytes;
@@ -2384,7 +2387,7 @@ public final class LodRenderer implements AutoCloseable {
                 int before = gpuNodeIndices.getInt(key);
                 ResidentMesh now = residents.get(key);
                 ResidentMesh old = before < 0 ? null : residentOrderEd.get(before);
-                boolean admitted = stableSlots.replace(key,now == null || now.bytes() == 0 ? List.of() : now.parts());
+                boolean admitted = stableSlots.replace(key,effectiveParts(key, now));
                 int index = stableSlots.nodeId(key);
                 if (now != null && admitted) {readyEd.add(key);if(now.receipt()!=null)now.receipt().mark(dev.farfield.diagnostics.SourceTimeline.Stage.GPU_READY);dev.farfield.diagnostics.TargetTimeline.mark(key,dev.farfield.diagnostics.TargetTimeline.Event.GPU_READY);dev.farfield.diagnostics.DisplayTrace.gpuReady(key);}
                 else readyEd.remove(key);
@@ -6646,6 +6649,7 @@ public final class LodRenderer implements AutoCloseable {
             var root=packedKey!=LodNodeKey.UNPACKED?rootOfPacked(packedKey):rootOf(key);
             if(residentRootReferences.addTo(root,-1)<=1)residentRootReferences.removeInt(root);
             tileReadinessMasks.remove(old.tile());rawTileReadinessMasks.remove(old.tile());
+            updateSkyExitMask(key,0);
             setActive(key,false);geometryChanged(key);
             evictedGeometrySink.accept(key);
         }
@@ -6917,8 +6921,116 @@ public final class LodRenderer implements AutoCloseable {
     private void putEmptyResident(RenderTile tile,ResidentMesh current) {
         if(current!=null)retire(current);
         putResident(tile.key(),new ResidentMesh(tile,List.of(),null,0,0,0,0,0));
+        updateSkyExitMask(tile.key(),0);
         pendingSceneUploads.remove(tile.key());
         materialDeferredUploads.remove(tile.key());
+    }
+
+    static int promoteSubterraneanSolidMode(int solidMode) {
+        return switch (solidMode) {
+            case VulkanVisibility.SOLID_SUBTERRANEAN -> VulkanVisibility.SOLID_ALWAYS;
+            case VulkanVisibility.SOLID_SUBTERRANEAN_CUTOUT -> VulkanVisibility.SOLID_COMPACT_CUTOUT;
+            case VulkanVisibility.SOLID_SUBTERRANEAN_TRANSLUCENT -> VulkanVisibility.SOLID_COMPACT_TRANSLUCENT;
+            default -> solidMode;
+        };
+    }
+
+    private static final int[] SKY_PORTAL_DX = {-1, 1, 0, 0, 0, 0};
+    private static final int[] SKY_PORTAL_DY = {0, 0, -1, 1, 0, 0};
+    private static final int[] SKY_PORTAL_DZ = {0, 0, 0, 0, -1, 1};
+
+    static void forEachSkyPortalTarget(LodNodeKey owner, int skyExitMask, java.util.function.LongConsumer consumer) {
+        int mask = skyExitMask & 63;
+        if (owner == null || mask == 0) return;
+        int lv = owner.level();
+        int step = lv == 0 ? 2 : 1;
+        for (int f = 0; f < 6; f++) {
+            if ((mask & (1 << f)) == 0) continue;
+            int nx = owner.x() + SKY_PORTAL_DX[f] * step;
+            int ny = owner.y() + SKY_PORTAL_DY[f] * step;
+            int nz = owner.z() + SKY_PORTAL_DZ[f] * step;
+            long pk = LodNodeKey.pack(lv, nx, ny, nz);
+            if (pk != LodNodeKey.UNPACKED) consumer.accept(pk);
+            if (lv == 0) {
+                long up = LodNodeKey.pack(1, Math.floorDiv(nx, 2), Math.floorDiv(ny, 2), Math.floorDiv(nz, 2));
+                if (up != LodNodeKey.UNPACKED) consumer.accept(up);
+            } else if (lv == 1) {
+                long down = LodNodeKey.pack(0, nx << 1, ny << 1, nz << 1);
+                if (down != LodNodeKey.UNPACKED) consumer.accept(down);
+            }
+            if (f == 2) {
+                int ny2 = ny - step;
+                long pk2 = LodNodeKey.pack(lv, nx, ny2, nz);
+                if (pk2 != LodNodeKey.UNPACKED) consumer.accept(pk2);
+                if (lv == 0) {
+                    long up2 = LodNodeKey.pack(1, Math.floorDiv(nx, 2), Math.floorDiv(ny2, 2), Math.floorDiv(nz, 2));
+                    if (up2 != LodNodeKey.UNPACKED) consumer.accept(up2);
+                } else if (lv == 1) {
+                    long down2 = LodNodeKey.pack(0, nx << 1, ny2 << 1, nz << 1);
+                    if (down2 != LodNodeKey.UNPACKED) consumer.accept(down2);
+                }
+            }
+        }
+    }
+
+    private static boolean hasSubterraneanPart(List<MeshPart> parts) {
+        for (int i = 0; i < parts.size(); i++) {
+            int mode = parts.get(i).solidMode();
+            if (promoteSubterraneanSolidMode(mode) != mode) return true;
+        }
+        return false;
+    }
+
+    private List<MeshPart> effectiveParts(LodNodeKey key, ResidentMesh mesh) {
+        if (mesh == null || mesh.bytes() == 0) return List.of();
+        List<MeshPart> parts = mesh.parts();
+        if (skyPortalRefCount.isEmpty() || !hasSubterraneanPart(parts)) return parts;
+        long pk = key.packed();
+        if (pk == LodNodeKey.UNPACKED || skyPortalRefCount.get(pk) <= 0) return parts;
+        List<MeshPart> promoted = new ArrayList<>(parts.size());
+        for (int i = 0; i < parts.size(); i++) {
+            MeshPart p = parts.get(i);
+            int mode = promoteSubterraneanSolidMode(p.solidMode());
+            promoted.add(mode == p.solidMode() ? p : new MeshPart(
+                    p.arena(), p.offset(), p.quadCount(), p.bytes(), p.rectangle(), p.detailAttributes(),
+                    p.layerMask(), p.batchKey(), p.centerX(), p.centerY(), p.centerZ(), p.format(), p.paged(), p.faces(), mode));
+        }
+        return promoted;
+    }
+
+    private void updateSkyExitMask(LodNodeKey owner, int newMask) {
+        int next = newMask & 63;
+        long ownerPk = owner == null ? LodNodeKey.UNPACKED : owner.packed();
+        if (ownerPk == LodNodeKey.UNPACKED) return;
+        int prev = skyExitMaskByOwner.get(ownerPk) & 63;
+        if (prev == next) return;
+        int removed = prev & ~next;
+        int added = next & ~prev;
+        if (removed != 0) {
+            forEachSkyPortalTarget(owner, removed, targetPk -> {
+                if (skyPortalRefCount.addTo(targetPk, -1) <= 1) {
+                    skyPortalRefCount.remove(targetPk);
+                    notifySkyPortalChanged(targetPk);
+                }
+            });
+        }
+        if (next != 0) skyExitMaskByOwner.put(ownerPk, (byte) next);
+        else skyExitMaskByOwner.remove(ownerPk);
+        if (added != 0) {
+            forEachSkyPortalTarget(owner, added, targetPk -> {
+                if (skyPortalRefCount.addTo(targetPk, 1) == 0) {
+                    notifySkyPortalChanged(targetPk);
+                }
+            });
+        }
+    }
+
+    private void notifySkyPortalChanged(long targetPacked) {
+        LodNodeKey targetKey = LodNodeKey.unpack(targetPacked);
+        ResidentMesh cur = residents.get(targetKey);
+        if (cur != null && cur.bytes() > 0 && hasSubterraneanPart(cur.parts())) {
+            geometryChanged(targetKey);
+        }
     }
 
     /** Used only for loading/reset; normal input changes enqueue their explicit keys. */
@@ -7002,6 +7114,7 @@ public final class LodRenderer implements AutoCloseable {
         geometryPageBytes = GEOMETRY_MODE.pageBytes;
         geometryPlans.setPageBytes(geometryPageBytes);
         residents.clear();
+        skyExitMaskByOwner.clear();skyPortalRefCount.clear();
         emptyResidents.clear();emptyRootKeys.clear();canonicalRoots.clear();if(emptyOverflowRootKeys!=null)emptyOverflowRootKeys.clear();emptyOrphanCandidates.clear();
         residentIndex.clear();residentKeys=SceneSet.empty();uploadReadyKeys=SceneSet.empty();gpuReadyKeys=SceneSet.empty();gpuUnderlayKeys=SceneSet.empty();gpuUnderlayPacked.clear();gpuUnderlayPacked.trim(256);maskedUnderlayKeys=SceneSet.empty();maskedUnderlayPacked.clear();maskedUnderlayPacked.trim(256);descendantMasks.clear();cpuReadyCoverage.clear();
         refinementService.clear();refinementStates.clear();geometryTargets=geometryDemandTargets=Set.of();refinementSubmittedReady=Set.of();geometryCachedNodes=0;geometryCachedBytes=geometryUnselectedRetiredBytes=geometryDetachedRetiredBytes=0;refinementDirty=true;lastRefinementPlan=0;refinementAppliedRevision=-1;
