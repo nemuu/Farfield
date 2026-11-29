@@ -288,6 +288,20 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
         }
     }
 
+    /** Visits every key present in {@code previous} and absent from {@code this}, skipping added subtrees in O(1). */
+    public void forEachRemovalFrom(PersistentKeySet previous, java.util.function.LongConsumer packedRemovals,
+                                     Consumer<LodNodeKey> overflowRemovals) {
+        if (this == previous || previous == null || previous.isEmpty()) return;
+        if (packedRemovals != null && previous.root != null && this.root != previous.root) {
+            diffRemovals(this.root, previous.root, 0, packedRemovals);
+        }
+        if (overflowRemovals != null && !previous.overflow.isEmpty()) {
+            for (var key : previous.overflow) {
+                if (!this.overflow.contains(key)) overflowRemovals.accept(key);
+            }
+        }
+    }
+
     public void changesFrom(Set<LodNodeKey> previous, BiConsumer<LodNodeKey, Boolean> changes) {
         if (this == previous || changes == null) return;
         if (previous instanceof PersistentKeySet prevSet) {
@@ -308,10 +322,16 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
     }
 
     public PersistentKeySet stepToward(PersistentKeySet target, int limit) {
+        return stepToward(target, limit, null, null);
+    }
+
+    public PersistentKeySet stepToward(PersistentKeySet target, int limit,
+                                     PackedPresenceConsumer packedDelta,
+                                     BiConsumer<LodNodeKey, Boolean> overflowDelta) {
         if (target == this) return this;
         int[] left = {Math.max(1, limit)};
         int[] sizeDelta = {0};
-        Node nextRoot = stepMerge(target.root, this.root, 0, left, sizeDelta);
+        Node nextRoot = stepMerge(target.root, this.root, 0, left, sizeDelta, packedDelta);
         int nextSize = this.size + sizeDelta[0];
         boolean complete = (nextRoot == target.root);
 
@@ -328,6 +348,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                     mutOverflow.remove(key);
                     nextSize--;
                     left[0]--;
+                    if (overflowDelta != null) overflowDelta.accept(key, false);
                 }
             }
             if (complete) {
@@ -342,6 +363,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                         mutOverflow.add(key);
                         nextSize++;
                         left[0]--;
+                        if (overflowDelta != null) overflowDelta.accept(key, true);
                     }
                 }
             }
@@ -373,19 +395,24 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
         return (Branch) branch;
     }
 
-    private static Node stepMerge(Node target, Node cur, int shift, int[] left, int[] sizeDelta) {
+    private static Node stepMerge(Node target, Node cur, int shift, int[] left, int[] sizeDelta,
+                                  PackedPresenceConsumer packedDelta) {
         if (target == cur || left[0] <= 0) return cur;
         if (cur == null) {
             int cnt = nodeSize(target);
             if (cnt <= left[0]) {
                 left[0] -= cnt;
                 sizeDelta[0] += cnt;
+                if (packedDelta != null) visitNode(target, pk -> packedDelta.accept(pk, true));
                 return target;
             }
             if (target instanceof Leaf lt) {
                 int take = left[0];
                 left[0] = 0;
                 sizeDelta[0] += take;
+                if (packedDelta != null) {
+                    for (int k = 0; k < take; k++) packedDelta.accept(lt.keys[k], true);
+                }
                 return new Leaf(STEP_OWNER, take, Arrays.copyOf(lt.keys, Leaf.nextCap(take)));
             }
             Branch bt = (Branch) target;
@@ -398,7 +425,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 int bit = Integer.lowestOneBit(bits);
                 bits ^= bit;
                 Node ca = bt.children[idx++];
-                Node merged = stepMerge(ca, null, shift + SHIFT_STEP, left, sizeDelta);
+                Node merged = stepMerge(ca, null, shift + SHIFT_STEP, left, sizeDelta, packedDelta);
                 if (merged != null) {
                     outMap |= bit;
                     outSize += nodeSize(merged);
@@ -417,12 +444,16 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             if (cnt <= left[0]) {
                 left[0] -= cnt;
                 sizeDelta[0] -= cnt;
+                if (packedDelta != null) visitNode(cur, pk -> packedDelta.accept(pk, false));
                 return null;
             }
             if (cur instanceof Leaf lc) {
                 int drop = left[0];
                 left[0] = 0;
                 sizeDelta[0] -= drop;
+                if (packedDelta != null) {
+                    for (int k = 0; k < drop; k++) packedDelta.accept(lc.keys[k], false);
+                }
                 int keep = lc.len - drop;
                 long[] nks = new long[Leaf.nextCap(keep)];
                 System.arraycopy(lc.keys, drop, nks, 0, keep);
@@ -438,7 +469,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 int bit = Integer.lowestOneBit(bits);
                 bits ^= bit;
                 Node cb = bc.children[idx++];
-                Node merged = left[0] > 0 ? stepMerge(null, cb, shift + SHIFT_STEP, left, sizeDelta) : cb;
+                Node merged = left[0] > 0 ? stepMerge(null, cb, shift + SHIFT_STEP, left, sizeDelta, packedDelta) : cb;
                 if (merged != null) {
                     outMap |= bit;
                     outSize += nodeSize(merged);
@@ -470,26 +501,31 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                     left[0]--;
                     sizeDelta[0]++;
                     changed = true;
+                    if (packedDelta != null) packedDelta.accept(va, true);
                 } else {
                     if (left[0] <= 0) break;
                     j++;
                     left[0]--;
                     sizeDelta[0]--;
                     changed = true;
+                    if (packedDelta != null) packedDelta.accept(vb, false);
                 }
             }
             if (left[0] > 0) {
                 while (i < la && left[0] > 0) {
-                    merged[mLen++] = ka[i++];
+                    long va = ka[i++];
+                    merged[mLen++] = va;
                     left[0]--;
                     sizeDelta[0]++;
                     changed = true;
+                    if (packedDelta != null) packedDelta.accept(va, true);
                 }
                 while (j < lb && left[0] > 0) {
-                    j++;
+                    long vb = kb[j++];
                     left[0]--;
                     sizeDelta[0]--;
                     changed = true;
+                    if (packedDelta != null) packedDelta.accept(vb, false);
                 }
             }
             if ((la - i) == (lb - j) && Arrays.equals(ka, i, la, kb, j, lb)) {
@@ -522,7 +558,7 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
                 union ^= bit;
                 Node ca = (bt.nodeMap & bit) != 0 ? bt.children[ia++] : null;
                 Node cb = (bc.nodeMap & bit) != 0 ? bc.children[ib++] : null;
-                Node merged = (ca == cb || left[0] <= 0) ? cb : stepMerge(ca, cb, shift + SHIFT_STEP, left, sizeDelta);
+                Node merged = (ca == cb || left[0] <= 0) ? cb : stepMerge(ca, cb, shift + SHIFT_STEP, left, sizeDelta, packedDelta);
                 if (merged != null) {
                     outMap |= bit;
                     outSize += nodeSize(merged);
@@ -541,12 +577,12 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             return new Branch(STEP_OWNER, outMap, outSize, Arrays.copyOf(tmp, outCount));
         }
         if (target instanceof Branch bt && cur instanceof Leaf lc) {
-            return stepMerge(bt, promoteLeaf(lc, shift), shift, left, sizeDelta);
+            return stepMerge(bt, promoteLeaf(lc, shift), shift, left, sizeDelta, packedDelta);
         }
         Leaf lt = (Leaf) target;
         Branch bc = (Branch) cur;
         Branch targetBranch = promoteLeaf(lt, shift);
-        Node merged = stepMerge(targetBranch, bc, shift, left, sizeDelta);
+        Node merged = stepMerge(targetBranch, bc, shift, left, sizeDelta, packedDelta);
         return merged == targetBranch ? lt : merged;
     }
 
@@ -695,6 +731,61 @@ public final class PersistentKeySet extends AbstractSet<LodNodeKey> {
             if (!out.accept(kb[j++], false)) return false;
         }
         return true;
+    }
+
+    private static void diffRemovals(Node cur, Node prev, int shift, java.util.function.LongConsumer out) {
+        if (cur == prev || prev == null) return;
+        if (cur == null) {
+            visitNode(prev, out);
+            return;
+        }
+        if (cur instanceof Leaf leafCur && prev instanceof Leaf leafPrev) {
+            long[] ka = leafCur.keys, kb = leafPrev.keys;
+            int i = 0, j = 0, la = leafCur.len, lb = leafPrev.len;
+            while (i < la && j < lb) {
+                long keyNow = ka[i];
+                long keyOld = kb[j];
+                if (keyNow == keyOld) {
+                    i++;
+                    j++;
+                } else if (keyNow < keyOld) {
+                    i++;
+                } else {
+                    out.accept(keyOld);
+                    j++;
+                }
+            }
+            while (j < lb) out.accept(kb[j++]);
+            return;
+        }
+        if (cur instanceof Branch bc && prev instanceof Branch bp) {
+            int map = bp.nodeMap;
+            int ib = 0;
+            while (map != 0) {
+                int bit = Integer.lowestOneBit(map);
+                map ^= bit;
+                Node pb = bp.children[ib++];
+                if ((bc.nodeMap & bit) == 0) {
+                    visitNode(pb, out);
+                } else {
+                    Node ca = bc.children[Integer.bitCount(bc.nodeMap & (bit - 1))];
+                    if (ca != pb) diffRemovals(ca, pb, shift + SHIFT_STEP, out);
+                }
+            }
+            return;
+        }
+        if (cur instanceof Leaf leafCur) {
+            visitNode(prev, k -> {
+                if (!containsInLeaf(leafCur, k)) out.accept(k);
+            });
+            return;
+        }
+        Leaf leafPrev = (Leaf) prev;
+        Branch bc = (Branch) cur;
+        for (int j = 0; j < leafPrev.len; j++) {
+            long k = leafPrev.keys[j];
+            if (!containsInNode(bc, k, mix64(k), shift)) out.accept(k);
+        }
     }
 
     private static boolean diffLimitedNodes(Node now, Node old, int shift, PackedStepConsumer out) {

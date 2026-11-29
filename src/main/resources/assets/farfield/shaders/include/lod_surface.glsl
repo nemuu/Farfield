@@ -8,6 +8,10 @@
 #include <farfield:lod_varying_locations.glsl>
 #if defined(FARFIELD_ABI_LIBRARY) && defined(LOD_EARLY_Z_SOLID)
 #define LOD_PACK_SOLID_COMPACT_IO
+#elif defined(FARFIELD_ABI_LIBRARY) && defined(LOD_PACK_COMPACT_CUTOUT)
+#define LOD_PACK_CUTOUT_COMPACT_IO
+#elif defined(FARFIELD_ABI_LIBRARY) && defined(LOD_EARLY_Z_CLASSIC)
+#define LOD_PACK_CLASSIC_COMPACT_IO
 #endif
 
 #if defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)
@@ -18,7 +22,7 @@ layout(location = LOD_LOC_1) flat in uvec2 lodSolidMeta;
 layout(location = LOD_LOC_2) flat in uvec2 lodSolidAo;
 #endif
 #endif
-#elif defined(LOD_PACK_SOLID_COMPACT_IO)
+#elif defined(LOD_PACK_SOLID_COMPACT_IO) || defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
 layout(location = LOD_LOC_0) in vec2 lodPackSolidUv;
 layout(location = LOD_LOC_1) flat in uvec2 lodPackSolidMeta;
 #else
@@ -64,7 +68,7 @@ uniform sampler2D ModelBakeAtlas;
 #if defined(LOD_EARLY_Z_SOLID) || defined(LOD_EARLY_Z_CLASSIC)
 layout(early_fragment_tests) in;
 #endif
-#if !defined(LOD_EARLY_Z_SOLID) && !defined(LOD_CUTOUT_COMPACT_IO) && !defined(LOD_CLASSIC_COMPACT_IO)
+#if !defined(LOD_EARLY_Z_SOLID) && !defined(LOD_CUTOUT_COMPACT_IO) && !defined(LOD_CLASSIC_COMPACT_IO) && !defined(LOD_PACK_CUTOUT_COMPACT_IO) && !defined(LOD_PACK_CLASSIC_COMPACT_IO)
 
 bool transitionRejects() {
     if ((lodTransition & 256u) == 0u) return false;
@@ -513,9 +517,13 @@ void main() {
 }
 #endif
 #endif
-#elif defined(LOD_CUTOUT_COMPACT_IO)
+#elif defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
 vec4 cutoutBaseColor() {
+#if defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
+    uint c = lodPackSolidMeta.x;
+#else
     uint c = lodSolidMeta.x;
+#endif
     return vec4(float((c >> 16u) & 255u), float((c >> 8u) & 255u),
                 float(c & 255u), float(c >> 24u)) / 255.0;
 }
@@ -682,6 +690,30 @@ vec4 cutoutSurfaceAlbedo(vec4 baseColor, uint matId, vec2 coordinates, vec2 dx, 
     return color;
 }
 
+#ifdef FARFIELD_ABI_LIBRARY
+bool farfieldDiscards() { return false; }
+
+vec4 farfieldAlbedo() {
+    vec4 baseColor = cutoutBaseColor();
+    uint matId = lodPackSolidMeta.y & 16383u;
+    uint layer = (lodPackSolidMeta.y >> 16u) & 3u;
+    vec2 coordinates = lodPackSolidUv;
+    float shade = 1.0;
+    vec4 color = cutoutSurfaceAlbedo(baseColor, matId, coordinates, dFdx(coordinates), dFdy(coordinates),
+            lodCameraOptions().w >> 24u, (layer == 1u ? 0.5 : 0.01), shade);
+#ifdef LOD_EARLY_Z_CLASSIC
+    if (layer == 1u && color.a < 0.5) return vec4(0.0);
+    if (layer == 0u) color.a = 1.0;
+    if (color.a < 0.01) return vec4(0.0);
+    return color;
+#else
+    if (layer == 1u && color.a < 0.5) discard;
+    if (layer == 0u) color.a = 1.0;
+    if (color.a < 0.01) discard;
+    return color;
+#endif
+}
+#else
 void main() {
     uint fragDebug = lodCameraOptions().w >> 24u;
     vec4 baseColor = cutoutBaseColor();
@@ -723,6 +755,7 @@ void main() {
     fragColor = apply_fog(color, lodSolidCoordFog.z, lodSolidCoordFog.w,
         FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, FogColor);
 }
+#endif
 #elif defined(LOD_CLASSIC_COMPACT_IO)
 vec4 classicBaseColor() {
     uint c = lodSolidMeta.x;
@@ -1185,7 +1218,11 @@ vec4 farfieldAlbedo() {
     uint layer = (materialInfo.z >> 8u) & 3u;
     if (layer == 1u && color.a < 0.5) discard;
     if (layer == 0u) color.a = 1.0;
+#ifdef LOD_EARLY_Z_CLASSIC
+    if (color.a < 0.01) color.a = 0.0;
+#else
     if (color.a < 0.01) discard;
+#endif
     return color;
 }
 #else

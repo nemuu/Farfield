@@ -84,27 +84,25 @@ public final class PackedNodePriorityHeap {
     public boolean add(LodNodeKey key) {
         Objects.requireNonNull(key);
         long packed = key.packed();
-        if (packed == LodNodeKey.UNPACKED) {
-            if (overflowMembers.containsKey(key)) return false;
-        } else if (members.containsKey(packed)) {
+        boolean overflow = packed == LodNodeKey.UNPACKED;
+        int id = freeHead >= 0 ? freeHead : allocatedIds;
+        if (overflow) {
+            if (overflowMembers.putIfAbsent(key, id) != -1) return false;
+        } else if (members.putIfAbsent(packed, id) != -1) {
             return false;
         }
-        int id;
         if (freeHead >= 0) {
-            id = freeHead;
             freeHead = positions[id];
         } else {
-            id = allocatedIds++;
+            allocatedIds++;
             ensureCapacity(allocatedIds);
         }
-        if (packed == LodNodeKey.UNPACKED) {
+        if (overflow) {
             int oIdx = overflowSlots.size();
             overflowSlots.add(key);
             tokens[id] = OVERFLOW_TAG | Integer.toUnsignedLong(oIdx);
-            overflowMembers.put(key, id);
         } else {
             tokens[id] = packed;
-            members.put(packed, id);
         }
         if (dirty) {
             heap[size] = id;

@@ -9,6 +9,8 @@ public interface VulkanCommandEncoderAccess {
     VkCommandBuffer farfield$commandBuffer();
     long farfield$currentSubmitIndex();
     long farfield$completedSubmitIndex();
+    VkCommandBuffer farfield$splitMidFrameSubmit(long waitSem, long waitVal, long waitStage,
+                                                 long signalSem, long signalVal, long signalStage);
 
     static VkCommandBuffer sharedCommandBuffer(VulkanCommandEncoder encoder) {
         return SHARED_COMMAND_BUFFER && encoder instanceof VulkanCommandEncoderAccess access

@@ -14,14 +14,28 @@ import java.util.Objects;
  */
 final class PackedNodeRequestQueue {
     private final int capacity;
-    private final LongLinkedOpenHashSet high = new LongLinkedOpenHashSet(64, 0.75f);
-    private final LongLinkedOpenHashSet pending = new LongLinkedOpenHashSet(256, 0.75f);
+    private final LongLinkedOpenHashSet high;
+    private final LongLinkedOpenHashSet pending;
     private ObjectLinkedOpenHashSet<LodNodeKey> overflowHigh;
     private ObjectLinkedOpenHashSet<LodNodeKey> overflowPending;
 
     PackedNodeRequestQueue(int capacity) {
         if (capacity < 1) throw new IllegalArgumentException("Empty request capacity");
         this.capacity = capacity;
+        this.high = new LongLinkedOpenHashSet(Math.max(16, Math.min(capacity, 1024)), 0.75f);
+        this.pending = new LongLinkedOpenHashSet(Math.max(16, Math.min(capacity, 2048)), 0.75f);
+    }
+
+    boolean isHighFull() {
+        return high.size() + (overflowHigh == null ? 0 : overflowHigh.size()) >= capacity;
+    }
+
+    boolean isPendingFull() {
+        return pending.size() + (overflowPending == null ? 0 : overflowPending.size()) >= capacity;
+    }
+
+    boolean isFull() {
+        return isHighFull() && isPendingFull();
     }
 
     boolean addPacked(long pk) {

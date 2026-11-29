@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline;
 import dev.farfield.FarField;
@@ -24,6 +25,7 @@ import org.lwjgl.util.vma.Vma;
 import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.KHRPushDescriptor;
+import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkClearValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -33,12 +35,14 @@ import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
 import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
+import org.lwjgl.vulkan.VkImageCopy;
 import org.lwjgl.vulkan.VkImageCreateInfo;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.lwjgl.vulkan.VkImageViewCreateInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkPhysicalDevicePushDescriptorPropertiesKHR;
+import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupProperties;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineDepthStencilStateCreateInfo;
@@ -82,11 +86,14 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     private final boolean indirectCount;
     private final boolean bdaEnabled;
     private final boolean atomicInt64;
+    private final boolean subgroup32;
     private final int maxPushDescriptors;
     private final long nearestSampler;
+    private final VulkanAsyncCompute asyncCompute;
 
     private final IdentityHashMap<VulkanRenderPipeline, ResolvePipeline> resolvePipelines = new IdentityHashMap<>();
     private final IdentityHashMap<VulkanRenderPipeline, IndexedVisPipeline> indexedVisPipelines = new IdentityHashMap<>();
+    private final IdentityHashMap<VulkanRenderPipeline, IndexedVisPipeline> indexedCutoutVisPipelines = new IdentityHashMap<>();
     private final IdentityHashMap<VulkanRenderPipeline, SoftRasterPipeline> softRasterPipelines = new IdentityHashMap<>();
     private final Map<Integer, DepthCommitPipeline> depthCommitPipelines = new HashMap<>();
 
@@ -104,6 +111,12 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     private long softCounterBuffer;
     private long softCounterAllocation;
     private boolean softAuxAllocated;
+    private long softRefDepthImage;
+    private long softRefDepthAllocation;
+    private long softRefDepthView;
+    private int softRefDepthWidth;
+    private int softRefDepthHeight;
+    private int softRefDepthFormat;
 
     private boolean closed;
     private boolean disabled;
@@ -113,6 +126,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     private boolean loggedSoftActive;
     private long resolves;
     private long indexedVisDraws;
+    private long cutoutVisDraws;
     private long softDispatches;
     private String failure = "";
 
@@ -123,12 +137,22 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         this.bdaEnabled = bdaEnabled;
         this.atomicInt64 = VulkanBda.isAtomicInt64Enabled(device);
         int pushDesc = 16;
+        boolean sg32 = false;
         long createdSampler = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             var pushProps = VkPhysicalDevicePushDescriptorPropertiesKHR.calloc(stack).sType$Default();
+            var subgroupProps = VkPhysicalDeviceSubgroupProperties.calloc(stack).sType$Default();
+            pushProps.pNext(subgroupProps.address());
             var props2 = VkPhysicalDeviceProperties2.calloc(stack).sType$Default().pNext(pushProps.address());
             vkGetPhysicalDeviceProperties2(device.vkDevice().getPhysicalDevice(), props2);
             pushDesc = pushProps.maxPushDescriptors();
+            int req32 = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT
+                    | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+            sg32 = !Boolean.getBoolean("farfield.disableSubgroup32")
+                    && subgroupProps.subgroupSize() >= 32
+                    && props2.properties().vendorID() != 0x8086
+                    && (subgroupProps.supportedStages() & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+                    && (subgroupProps.supportedOperations() & req32) == req32;
 
             var info = VkSamplerCreateInfo.calloc(stack).sType$Default()
                     .magFilter(VK_FILTER_NEAREST)
@@ -144,8 +168,12 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
             createdSampler = out.get(0);
         }
         this.maxPushDescriptors = pushDesc;
+        this.subgroup32 = sg32;
         this.nearestSampler = createdSampler;
+        this.asyncCompute = VulkanAsyncCompute.createIfSupported(device);
     }
+
+    int softTileSize() { return subgroup32 ? 32 : 64; }
 
     boolean isActive() {
         return !closed
@@ -165,9 +193,17 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         return computeRasterCapable() && PipelineOptions.liveEnabled("farfield.packComputeRaster", true);
     }
 
+    boolean cutoutVisActive() {
+        return isActive() && PipelineOptions.liveEnabled("farfield.packVisCutout", true);
+    }
+
     long resolves() { return resolves; }
     long indexedVisDraws() { return indexedVisDraws; }
+    long cutoutVisDraws() { return cutoutVisDraws; }
     long softDispatches() { return softDispatches; }
+    boolean asyncSoftComputeActive() { return asyncCompute != null && asyncCompute.isLiveActive(); }
+    long asyncOverlaps() { return asyncCompute != null ? asyncCompute.overlaps() : 0L; }
+    long asyncFallbacks() { return asyncCompute != null ? asyncCompute.fallbacks() : 0L; }
     String failure() { return failure; }
     long visBytes() { return (long) visWidth * visHeight * 16L; }
     long softBytes() {
@@ -185,6 +221,33 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
                                boolean runSoftRaster,
                                IntSupplier solidBatchDrawer,
                                Runnable softBatchDispatcher) {
+        return executeSolidAndResolve(pass, meshSource, colorVkFormat, depthVkFormat, runSoftRaster,
+                null, solidBatchDrawer, softBatchDispatcher);
+    }
+
+    int executeSolidAndResolve(RenderPass pass,
+                               String meshSource,
+                               int colorVkFormat,
+                               int depthVkFormat,
+                               boolean runSoftRaster,
+                               VulkanGpuTimings.Ticket timing,
+                               IntSupplier solidBatchDrawer,
+                               Runnable softBatchDispatcher) {
+        return executeSolidAndResolve(pass, meshSource, colorVkFormat, depthVkFormat, runSoftRaster,
+                timing, solidBatchDrawer, null, null, softBatchDispatcher);
+    }
+
+    int executeSolidAndResolve(RenderPass pass,
+                               String meshSource,
+                               int colorVkFormat,
+                               int depthVkFormat,
+                               boolean runSoftRaster,
+                               VulkanGpuTimings.Ticket timing,
+                               IntSupplier solidBatchDrawer,
+                               IntSupplier cutoutBatchDrawer,
+                               boolean[] cutoutHandledOut,
+                               Runnable softBatchDispatcher) {
+        if (cutoutHandledOut != null && cutoutHandledOut.length > 0) cutoutHandledOut[0] = false;
         if (!isActive() || meshSource == null || !meshSource.contains("FF_PACK_VIS_RESOLVE_FRAG")) {
             return -1;
         }
@@ -217,6 +280,10 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         }
 
         boolean effectiveSoft = runSoftRaster && computeRasterActive() && softBatchDispatcher != null;
+        boolean asyncSoft = effectiveSoft && asyncCompute != null && asyncCompute.isLiveActive()
+                && rp.farfield$encoder() instanceof VulkanCommandEncoderAccess
+                && depthView.texture() instanceof VulkanGpuTexture;
+        boolean effectiveCutout = cutoutBatchDrawer != null && cutoutVisActive() && meshSource.contains("FF_CUTOUT_VIS_PASS");
         int effDepth = depthVkFormat != 0 ? depthVkFormat : VK_FORMAT_D32_SFLOAT;
         ResolvePipeline rpPipe;
         DepthCommitPipeline depthPipe = null;
@@ -226,11 +293,20 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
             boolean useMesh = meshShader != null && meshShader.packActive();
             if (useMesh) {
                 meshShader.preparePackVisPipeline(base, meshSource, effDepth);
+                if (effectiveCutout) {
+                    meshShader.preparePackCutoutVisPipeline(base, meshSource, effDepth);
+                }
             } else {
                 indexedVisPipelineFor(base, meshSource, effDepth);
+                if (effectiveCutout) {
+                    indexedCutoutVisPipelineFor(base, meshSource, effDepth);
+                }
             }
             if (effectiveSoft) {
                 ensureSoftBuffers(w, h);
+                if (asyncSoft) {
+                    ensureSoftRefDepth(w, h, effDepth);
+                }
                 softPipe = softRasterPipelineFor(base, meshSource);
                 depthPipe = depthCommitPipelineFor(effDepth);
             }
@@ -254,122 +330,171 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
         boolean resumed = false;
         int solidDraws = 0;
+        int cutoutDraws = 0;
         try {
-            try (MemoryStack stack = MemoryStack.stackPush()) {
-                if (effectiveSoft) {
+            if (asyncSoft) {
+                VulkanCommandEncoderAccess encoderAccess = (VulkanCommandEncoderAccess) rp.farfield$encoder();
+                long depthTexImage = ((VulkanGpuTexture) depthView.texture()).vkImage();
+                long seq = asyncCompute.nextSequence();
+                try (MemoryStack stack = MemoryStack.stackPush()) {
                     vkCmdFillBuffer(cmd, currentSoftVis, 0L, currentSoftVisBytes, 0);
                     vkCmdUpdateBuffer(cmd, softCounterBuffer, 0L, stack.ints(0, 0x7fffffff, 0, 0));
-                }
 
-                var imgBarrier = VkImageMemoryBarrier.calloc(1, stack).sType$Default()
-                        .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
-                        .newLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .image(currentVisImage)
-                        .srcAccessMask(0)
-                        .dstAccessMask(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-                imgBarrier.subresourceRange().set(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
-                var depthMemBarrier = VkMemoryBarrier.calloc(1, stack).sType$Default()
-                        .srcAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
-                        .dstAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-                vkCmdPipelineBarrier(cmd,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                        0, depthMemBarrier, null, imgBarrier);
+                    var imgBarriers = VkImageMemoryBarrier.calloc(2, stack);
+                    imgBarriers.get(0).sType$Default()
+                            .oldLayout(VK_IMAGE_LAYOUT_GENERAL)
+                            .newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .image(depthTexImage)
+                            .srcAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+                            .dstAccessMask(VK_ACCESS_TRANSFER_READ_BIT);
+                    imgBarriers.get(0).subresourceRange().set(VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1);
 
-                var clearZero = VkClearValue.calloc(stack);
-                clearZero.color().uint32().put(0, 0).put(1, 0).put(2, 0).put(3, 0);
-                var visColorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
-                visColorAtt.get(0).sType$Default()
-                        .imageView(currentVisView)
-                        .imageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                        .loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR)
-                        .storeOp(VK_ATTACHMENT_STORE_OP_STORE)
-                        .clearValue(clearZero);
-                var visDepthAtt = VkRenderingAttachmentInfo.calloc(stack).sType$Default()
-                        .imageView(depthViewHandle)
-                        .imageLayout(VK_IMAGE_LAYOUT_GENERAL)
-                        .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
-                        .storeOp(VK_ATTACHMENT_STORE_OP_STORE);
-                var renderRect = VkRect2D.calloc(stack);
-                renderRect.offset().set(area.x(), area.y());
-                renderRect.extent().set(area.width(), area.height());
-                var visBegin = VkRenderingInfo.calloc(stack).sType$Default()
-                        .renderArea(renderRect)
-                        .layerCount(1)
-                        .pColorAttachments(visColorAtt)
-                        .pDepthAttachment(visDepthAtt);
-                KHRDynamicRendering.vkCmdBeginRenderingKHR(cmd, visBegin);
-                setViewportScissor(cmd, w, h, area, stack);
-            }
+                    imgBarriers.get(1).sType$Default()
+                            .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
+                            .newLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .image(softRefDepthImage)
+                            .srcAccessMask(0)
+                            .dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
+                    imgBarriers.get(1).subresourceRange().set(VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1);
 
-            solidDraws = solidBatchDrawer.getAsInt();
-            KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
-
-            if (effectiveSoft) {
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    var preCompute = VkMemoryBarrier.calloc(1, stack).sType$Default()
-                            .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
-                            .dstAccessMask(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
                     vkCmdPipelineBarrier(cmd,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT
-                                    | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
-                                    | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-                            0, preCompute, null, null);
-                    bindSoftRasterPass(pass, cmd, rp, base, softPipe, depthView, w, h, area, stack);
+                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, null, null, imgBarriers);
+
+                    var copyRegion = VkImageCopy.calloc(1, stack);
+                    copyRegion.srcSubresource().set(VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1);
+                    copyRegion.dstSubresource().set(VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1);
+                    copyRegion.extent().set(w, h, 1);
+                    vkCmdCopyImage(cmd, depthTexImage, VK_IMAGE_LAYOUT_GENERAL, softRefDepthImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copyRegion);
+
+                    var postCopyBarrier = VkImageMemoryBarrier.calloc(1, stack).sType$Default()
+                            .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                            .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .image(softRefDepthImage)
+                            .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
+                            .dstAccessMask(0);
+                    postCopyBarrier.subresourceRange().set(VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1);
+                    vkCmdPipelineBarrier(cmd,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            0, null, null, postCopyBarrier);
                 }
 
+                // Signal gfxToComputeSem for async compute soft-raster; PACK_VIS_RASTER starts concurrently on graphics queue.
+                cmd = encoderAccess.farfield$splitMidFrameSubmit(
+                        0L, 0L, 0L,
+                        asyncCompute.gfxToComputeSem(), seq, KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR);
+
+                VkCommandBuffer computeCmd = asyncCompute.beginCompute(seq);
+                if (timing != null && asyncCompute.computeSupportsTimestamps()) {
+                    timing.beginCompute(computeCmd, VulkanGpuTimings.Stage.PACK_SOFT_RASTER);
+                }
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    bindSoftRasterPass(pass, computeCmd, rp, base, softPipe,
+                            softRefDepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, w, h, area, stack);
+                }
                 try {
                     softBatchDispatcher.run();
                 } finally {
                     activeSoftPass.clear();
                 }
+                if (timing != null && asyncCompute.computeSupportsTimestamps()) {
+                    timing.endCompute(computeCmd, VulkanGpuTimings.Stage.PACK_SOFT_RASTER);
+                }
+                asyncCompute.submitCompute(computeCmd, seq);
 
+                // PACK_VIS_RASTER executes in parallel with soft-raster on computeQueue.
+                if (timing != null) timing.beginSpan(cmd, VulkanGpuTimings.Stage.PACK_VIS_RASTER);
                 try (MemoryStack stack = MemoryStack.stackPush()) {
-                    var postCompute = VkMemoryBarrier.calloc(1, stack).sType$Default()
-                            .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
-                            .dstAccessMask(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-                    vkCmdPipelineBarrier(cmd,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
-                                    | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-                                    | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
-                                    | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                            0, postCompute, null, null);
+                    beginVisRasterPass(cmd, currentVisImage, currentVisView, depthViewHandle, area, w, h, stack);
+                }
+                solidDraws = solidBatchDrawer.getAsInt();
+                if (effectiveCutout) {
+                    int cd = cutoutBatchDrawer.getAsInt();
+                    if (cd >= 0) {
+                        cutoutDraws = cd;
+                        cutoutVisDraws += cd;
+                        if (cutoutHandledOut != null && cutoutHandledOut.length > 0) cutoutHandledOut[0] = true;
+                    }
+                }
+                KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+                if (timing != null) timing.endSpan(cmd, VulkanGpuTimings.Stage.PACK_VIS_RASTER);
 
-                    // Commit winning soft-raster depth into active depth attachment so discard/translucent/composite see full depth.
-                    var commitDepthAtt = VkRenderingAttachmentInfo.calloc(stack).sType$Default()
-                            .imageView(depthViewHandle)
-                            .imageLayout(VK_IMAGE_LAYOUT_GENERAL)
-                            .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
-                            .storeOp(VK_ATTACHMENT_STORE_OP_STORE);
-                    var renderRect = VkRect2D.calloc(stack);
-                    renderRect.offset().set(area.x(), area.y());
-                    renderRect.extent().set(area.width(), area.height());
-                    var commitBegin = VkRenderingInfo.calloc(stack).sType$Default()
-                            .renderArea(renderRect)
-                            .layerCount(1)
-                            .pDepthAttachment(commitDepthAtt);
-                    KHRDynamicRendering.vkCmdBeginRenderingKHR(cmd, commitBegin);
-                    setViewportScissor(cmd, w, h, area, stack);
+                // Wait for async compute soft-raster completion before reading softVis/softCounter buffers.
+                cmd = encoderAccess.farfield$splitMidFrameSubmit(
+                        asyncCompute.computeToGfxSem(), seq,
+                        KHRSynchronization2.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
+                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                                | KHRSynchronization2.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
+                        0L, 0L, 0L);
 
-                    rp.farfield$bindMeshPipeline(depthPipe.pipeline);
-                    var writes = VkWriteDescriptorSet.calloc(2, stack);
-                    var bufInfo = VkDescriptorBufferInfo.calloc(1, stack)
-                            .buffer(currentSoftVis).offset(0L).range(currentSoftVisBytes);
-                    writes.get(0).sType$Default().dstBinding(0).dstArrayElement(0).descriptorCount(1)
-                            .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(bufInfo);
-                    var cntInfo = VkDescriptorBufferInfo.calloc(1, stack)
-                            .buffer(softCounterBuffer).offset(0L).range(16L);
-                    writes.get(1).sType$Default().dstBinding(1).dstArrayElement(0).descriptorCount(1)
-                            .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(cntInfo);
-                    KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depthPipe.layout, 0, writes);
-                    vkCmdPushConstants(cmd, depthPipe.layout,
-                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, stack.ints(w, h));
-                    vkCmdDraw(cmd, 6, 1, 0, 0);
-                    KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+                recordSoftDepthCommit(cmd, rp, depthPipe, depthViewHandle, currentSoftVis, currentSoftVisBytes, area, w, h, timing);
+            } else {
+                if (timing != null) timing.beginSpan(cmd, VulkanGpuTimings.Stage.PACK_VIS_RASTER);
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    if (effectiveSoft) {
+                        vkCmdFillBuffer(cmd, currentSoftVis, 0L, currentSoftVisBytes, 0);
+                        vkCmdUpdateBuffer(cmd, softCounterBuffer, 0L, stack.ints(0, 0x7fffffff, 0, 0));
+                    }
+                    beginVisRasterPass(cmd, currentVisImage, currentVisView, depthViewHandle, area, w, h, stack);
+                }
+
+                solidDraws = solidBatchDrawer.getAsInt();
+                if (effectiveCutout) {
+                    int cd = cutoutBatchDrawer.getAsInt();
+                    if (cd >= 0) {
+                        cutoutDraws = cd;
+                        cutoutVisDraws += cd;
+                        if (cutoutHandledOut != null && cutoutHandledOut.length > 0) cutoutHandledOut[0] = true;
+                    }
+                }
+                KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+                if (timing != null) timing.endSpan(cmd, VulkanGpuTimings.Stage.PACK_VIS_RASTER);
+
+                if (effectiveSoft) {
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        var preCompute = VkMemoryBarrier.calloc(1, stack).sType$Default()
+                                .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+                                .dstAccessMask(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+                        vkCmdPipelineBarrier(cmd,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT
+                                        | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                                        | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                0, preCompute, null, null);
+                        if (timing != null) timing.beginCompute(cmd, VulkanGpuTimings.Stage.PACK_SOFT_RASTER);
+                        bindSoftRasterPass(pass, cmd, rp, base, softPipe,
+                                depthView.vkImageView(), VK_IMAGE_LAYOUT_GENERAL, w, h, area, stack);
+                    }
+
+                    try {
+                        softBatchDispatcher.run();
+                    } finally {
+                        activeSoftPass.clear();
+                    }
+
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        if (timing != null) timing.endCompute(cmd, VulkanGpuTimings.Stage.PACK_SOFT_RASTER);
+                        var postCompute = VkMemoryBarrier.calloc(1, stack).sType$Default()
+                                .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
+                                .dstAccessMask(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        vkCmdPipelineBarrier(cmd,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+                                        | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                        | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+                                        | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                0, postCompute, null, null);
+                    }
+                    recordSoftDepthCommit(cmd, rp, depthPipe, depthViewHandle, currentSoftVis, currentSoftVisBytes, area, w, h, timing);
                 }
             }
 
@@ -396,6 +521,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                         0, depthMemBarrier, null, imgBarrier);
 
+                if (timing != null) timing.beginSpan(cmd, VulkanGpuTimings.Stage.PACK_VIS_RESOLVE);
                 var resColorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
                 resColorAtt.get(0).sType$Default()
                         .imageView(colorViewHandle)
@@ -448,12 +574,13 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
                 KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rpPipe.layout, 0, writes);
                 vkCmdDraw(cmd, 3, 1, 0, 0);
                 KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+                if (timing != null) timing.endSpan(cmd, VulkanGpuTimings.Stage.PACK_VIS_RESOLVE);
             }
 
             resumeCallerPass(cmd, rp, colorViewHandle, depthViewHandle, area, w, h);
             resumed = true;
             resolves++;
-            return solidDraws;
+            return solidDraws + cutoutDraws;
         } finally {
             if (!resumed) {
                 resumeCallerPass(cmd, rp, colorViewHandle, depthViewHandle, area, w, h);
@@ -469,6 +596,23 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     boolean drawIndexedVisSplitBatch(RenderPass pass,
                                      String meshSource,
                                      int depthVkFormat,
+                                     VulkanQuadIndexing quadIndexing,
+                                     VulkanVisibility.NativeBuffer solidDraws,
+                                     VulkanVisibility.NativeBuffer splitCounts,
+                                     VulkanVisibility.NativeBuffer transitions,
+                                     VulkanGpuBuffer instancesBuf,
+                                     long instanceByteOffset,
+                                     int first,
+                                     int maximum,
+                                     long splitCounterOffset) {
+        return drawIndexedVisSplitBatch(pass, meshSource, depthVkFormat, false, quadIndexing,
+                solidDraws, splitCounts, transitions, instancesBuf, instanceByteOffset, first, maximum, splitCounterOffset);
+    }
+
+    boolean drawIndexedVisSplitBatch(RenderPass pass,
+                                     String meshSource,
+                                     int depthVkFormat,
+                                     boolean cutout,
                                      VulkanQuadIndexing quadIndexing,
                                      VulkanVisibility.NativeBuffer solidDraws,
                                      VulkanVisibility.NativeBuffer splitCounts,
@@ -498,7 +642,9 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         long instAddr = instBaseAddr + instanceByteOffset;
         int effDepth = depthVkFormat != 0 ? depthVkFormat : VK_FORMAT_D32_SFLOAT;
         try {
-            IndexedVisPipeline vp = indexedVisPipelineFor(base, meshSource, effDepth);
+            IndexedVisPipeline vp = cutout
+                    ? indexedCutoutVisPipelineFor(base, meshSource, effDepth)
+                    : indexedVisPipelineFor(base, meshSource, effDepth);
             boolean newlyBound = rp.farfield$bindMeshPipeline(vp.pipeline);
             var passUniforms = rp.farfield$uniforms();
             long pagesAddr = 0L, slab0Addr = 0L, slab1Addr = 0L, slab2Addr = 0L, slab3Addr = 0L;
@@ -594,12 +740,118 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
 
     private final SoftPassState activeSoftPass = new SoftPassState();
 
+    private void beginVisRasterPass(VkCommandBuffer cmd,
+                                    long currentVisImage,
+                                    long currentVisView,
+                                    long depthViewHandle,
+                                    RenderPass.RenderArea area,
+                                    int w,
+                                    int h,
+                                    MemoryStack stack) {
+        var imgBarrier = VkImageMemoryBarrier.calloc(1, stack).sType$Default()
+                .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
+                .newLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .image(currentVisImage)
+                .srcAccessMask(0)
+                .dstAccessMask(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        imgBarrier.subresourceRange().set(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+        var depthMemBarrier = VkMemoryBarrier.calloc(1, stack).sType$Default()
+                .srcAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+                .dstAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        vkCmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                0, depthMemBarrier, null, imgBarrier);
+
+        var clearZero = VkClearValue.calloc(stack);
+        clearZero.color().uint32().put(0, 0).put(1, 0).put(2, 0).put(3, 0);
+        var visColorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
+        visColorAtt.get(0).sType$Default()
+                .imageView(currentVisView)
+                .imageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                .loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR)
+                .storeOp(VK_ATTACHMENT_STORE_OP_STORE)
+                .clearValue(clearZero);
+        var visDepthAtt = VkRenderingAttachmentInfo.calloc(stack).sType$Default()
+                .imageView(depthViewHandle)
+                .imageLayout(VK_IMAGE_LAYOUT_GENERAL)
+                .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
+                .storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+        var renderRect = VkRect2D.calloc(stack);
+        renderRect.offset().set(area.x(), area.y());
+        renderRect.extent().set(area.width(), area.height());
+        var visBegin = VkRenderingInfo.calloc(stack).sType$Default()
+                .renderArea(renderRect)
+                .layerCount(1)
+                .pColorAttachments(visColorAtt)
+                .pDepthAttachment(visDepthAtt);
+        KHRDynamicRendering.vkCmdBeginRenderingKHR(cmd, visBegin);
+        setViewportScissor(cmd, w, h, area, stack);
+    }
+
+    private void recordSoftDepthCommit(VkCommandBuffer cmd,
+                                       VulkanRenderPassAccess rp,
+                                       DepthCommitPipeline depthPipe,
+                                       long depthViewHandle,
+                                       long currentSoftVis,
+                                       long currentSoftVisBytes,
+                                       RenderPass.RenderArea area,
+                                       int w,
+                                       int h,
+                                       VulkanGpuTimings.Ticket timing) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var depthCommitBarrier = VkMemoryBarrier.calloc(1, stack).sType$Default()
+                    .srcAccessMask(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+                    .dstAccessMask(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            vkCmdPipelineBarrier(cmd,
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                            | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                    0, depthCommitBarrier, null, null);
+            if (timing != null) timing.beginSpan(cmd, VulkanGpuTimings.Stage.PACK_SOFT_DEPTH_COMMIT);
+            var commitDepthAtt = VkRenderingAttachmentInfo.calloc(stack).sType$Default()
+                    .imageView(depthViewHandle)
+                    .imageLayout(VK_IMAGE_LAYOUT_GENERAL)
+                    .loadOp(VK_ATTACHMENT_LOAD_OP_LOAD)
+                    .storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+            var renderRect = VkRect2D.calloc(stack);
+            renderRect.offset().set(area.x(), area.y());
+            renderRect.extent().set(area.width(), area.height());
+            var commitBegin = VkRenderingInfo.calloc(stack).sType$Default()
+                    .renderArea(renderRect)
+                    .layerCount(1)
+                    .pDepthAttachment(commitDepthAtt);
+            KHRDynamicRendering.vkCmdBeginRenderingKHR(cmd, commitBegin);
+            setViewportScissor(cmd, w, h, area, stack);
+
+            rp.farfield$bindMeshPipeline(depthPipe.pipeline);
+            var writes = VkWriteDescriptorSet.calloc(2, stack);
+            var bufInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                    .buffer(currentSoftVis).offset(0L).range(currentSoftVisBytes);
+            writes.get(0).sType$Default().dstBinding(0).dstArrayElement(0).descriptorCount(1)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(bufInfo);
+            var cntInfo = VkDescriptorBufferInfo.calloc(1, stack)
+                    .buffer(softCounterBuffer).offset(0L).range(16L);
+            writes.get(1).sType$Default().dstBinding(1).dstArrayElement(0).descriptorCount(1)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).pBufferInfo(cntInfo);
+            KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depthPipe.layout, 0, writes);
+            vkCmdPushConstants(cmd, depthPipe.layout,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, stack.ints(w, h));
+            vkCmdDraw(cmd, 6, 1, 0, 0);
+            KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+            if (timing != null) timing.endSpan(cmd, VulkanGpuTimings.Stage.PACK_SOFT_DEPTH_COMMIT);
+        }
+    }
+
     private void bindSoftRasterPass(RenderPass pass,
                                     VkCommandBuffer cmd,
                                     VulkanRenderPassAccess rp,
                                     VulkanRenderPipeline base,
                                     SoftRasterPipeline sp,
-                                    VulkanGpuTextureView depthView,
+                                    long depthViewHandle,
+                                    int depthImageLayout,
                                     int w,
                                     int h,
                                     RenderPass.RenderArea area,
@@ -615,7 +867,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
             VulkanMeshShader.writeUniformDescriptor(baseUniforms.get(idx), k, passUniforms.get(idx), rp, writes.get(k), stack);
         }
         var depthInfo = VkDescriptorImageInfo.calloc(1, stack)
-                .sampler(nearestSampler).imageView(depthView.vkImageView()).imageLayout(VK_IMAGE_LAYOUT_GENERAL);
+                .sampler(nearestSampler).imageView(depthViewHandle).imageLayout(depthImageLayout);
         writes.get(keptCount).sType$Default().dstBinding(keptCount).dstArrayElement(0).descriptorCount(1)
                 .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo(depthInfo);
         var svInfo = VkDescriptorBufferInfo.calloc(1, stack)
@@ -855,14 +1107,92 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             var info = VkBufferCreateInfo.calloc(stack).sType$Default()
                     .size(bytes)
-                    .usage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-                    .sharingMode(VK_SHARING_MODE_EXCLUSIVE);
+                    .usage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            int[] fams = VulkanAsyncCompute.concurrentFamilies(device);
+            if (fams != null) {
+                info.sharingMode(VK_SHARING_MODE_CONCURRENT).pQueueFamilyIndices(stack.ints(fams[0], fams[1]));
+            } else {
+                info.sharingMode(VK_SHARING_MODE_EXCLUSIVE);
+            }
             var alloc = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
             var handle = stack.mallocLong(1);
             var allocation = stack.mallocPointer(1);
             VulkanVisibility.check(Vma.vmaCreateBuffer(device.vma(), info, alloc, handle, allocation, null),
                     "allocate " + label);
             return new long[]{handle.get(0), allocation.get(0)};
+        }
+    }
+
+    private void ensureSoftRefDepth(int width, int height, int vkFormat) {
+        if (softRefDepthImage != 0L && softRefDepthView != 0L
+                && softRefDepthWidth == width && softRefDepthHeight == height && softRefDepthFormat == vkFormat) {
+            return;
+        }
+        long nextImage = 0L, nextAlloc = 0L, nextView = 0L;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var imgInfo = VkImageCreateInfo.calloc(stack).sType$Default()
+                    .imageType(VK_IMAGE_TYPE_2D)
+                    .format(vkFormat)
+                    .mipLevels(1)
+                    .arrayLayers(1)
+                    .samples(VK_SAMPLE_COUNT_1_BIT)
+                    .tiling(VK_IMAGE_TILING_OPTIMAL)
+                    .usage(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                    .initialLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+            int[] fams = VulkanAsyncCompute.concurrentFamilies(device);
+            if (fams != null) {
+                imgInfo.sharingMode(VK_SHARING_MODE_CONCURRENT).pQueueFamilyIndices(stack.ints(fams[0], fams[1]));
+            } else {
+                imgInfo.sharingMode(VK_SHARING_MODE_EXCLUSIVE);
+            }
+            imgInfo.extent().set(width, height, 1);
+
+            var allocCreate = VmaAllocationCreateInfo.calloc(stack).usage(Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+            var pImg = stack.mallocLong(1);
+            var pAlloc = stack.mallocPointer(1);
+            VulkanVisibility.check(Vma.vmaCreateImage(device.vma(), imgInfo, allocCreate, pImg, pAlloc, null),
+                    "allocate soft ref depth image");
+            nextImage = pImg.get(0);
+            nextAlloc = pAlloc.get(0);
+
+            var viewInfo = VkImageViewCreateInfo.calloc(stack).sType$Default()
+                    .image(nextImage)
+                    .viewType(VK_IMAGE_VIEW_TYPE_2D)
+                    .format(vkFormat);
+            viewInfo.subresourceRange().set(VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1);
+            var pView = stack.mallocLong(1);
+            VulkanVisibility.check(vkCreateImageView(device.vkDevice(), viewInfo, null, pView),
+                    "create soft ref depth view");
+            nextView = pView.get(0);
+        } catch (RuntimeException | Error err) {
+            if (nextView != 0L) vkDestroyImageView(device.vkDevice(), nextView, null);
+            if (nextImage != 0L) Vma.vmaDestroyImage(device.vma(), nextImage, nextAlloc);
+            throw err;
+        }
+        retireSoftRefDepth();
+        softRefDepthImage = nextImage;
+        softRefDepthAllocation = nextAlloc;
+        softRefDepthView = nextView;
+        softRefDepthWidth = width;
+        softRefDepthHeight = height;
+        softRefDepthFormat = vkFormat;
+    }
+
+    private void retireSoftRefDepth() {
+        long oldView = softRefDepthView;
+        long oldImage = softRefDepthImage;
+        long oldAlloc = softRefDepthAllocation;
+        softRefDepthView = 0L;
+        softRefDepthImage = 0L;
+        softRefDepthAllocation = 0L;
+        softRefDepthWidth = 0;
+        softRefDepthHeight = 0;
+        softRefDepthFormat = 0;
+        if (oldView != 0L || oldImage != 0L) {
+            device.createCommandEncoder().queueForDestroy(() -> {
+                if (oldView != 0L) vkDestroyImageView(device.vkDevice(), oldView, null);
+                if (oldImage != 0L) Vma.vmaDestroyImage(device.vma(), oldImage, oldAlloc);
+            });
         }
     }
 
@@ -895,12 +1225,21 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     }
 
     private IndexedVisPipeline indexedVisPipelineFor(VulkanRenderPipeline base, String meshSource, int depthVkFormat) {
-        IndexedVisPipeline existing = indexedVisPipelines.get(base);
+        return indexedVisPipelineFor(indexedVisPipelines, base, meshSource, depthVkFormat, false);
+    }
+
+    private IndexedVisPipeline indexedCutoutVisPipelineFor(VulkanRenderPipeline base, String meshSource, int depthVkFormat) {
+        return indexedVisPipelineFor(indexedCutoutVisPipelines, base, meshSource, depthVkFormat, true);
+    }
+
+    private IndexedVisPipeline indexedVisPipelineFor(IdentityHashMap<VulkanRenderPipeline, IndexedVisPipeline> map,
+                                                     VulkanRenderPipeline base, String meshSource, int depthVkFormat, boolean cutout) {
+        IndexedVisPipeline existing = map.get(base);
         if (existing != null && existing.depthVkFormat == depthVkFormat
                 && (meshSource == existing.source || meshSource.equals(existing.source))) {
             return existing;
         }
-        var it = indexedVisPipelines.entrySet().iterator();
+        var it = map.entrySet().iterator();
         while (it.hasNext()) {
             var entry = it.next();
             if (entry.getKey().isClosed()) {
@@ -910,15 +1249,15 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
             }
         }
         if (existing != null) {
-            indexedVisPipelines.remove(base);
+            map.remove(base);
             device.createCommandEncoder().queueForDestroy(existing::destroy);
         }
-        IndexedVisPipeline created = createIndexedVisPipeline(base, meshSource, depthVkFormat);
-        indexedVisPipelines.put(base, created);
+        IndexedVisPipeline created = createIndexedVisPipeline(base, meshSource, depthVkFormat, cutout);
+        map.put(base, created);
         return created;
     }
 
-    private IndexedVisPipeline createIndexedVisPipeline(VulkanRenderPipeline base, String meshSource, int depthVkFormat) {
+    private IndexedVisPipeline createIndexedVisPipeline(VulkanRenderPipeline base, String meshSource, int depthVkFormat, boolean cutout) {
         List<BindGroupLayout.UniformDescription> baseUniforms = base.uniforms();
         int baseCount = baseUniforms.size();
         if (baseCount > maxPushDescriptors) {
@@ -928,7 +1267,8 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         commonDefines.put("LOD_SHADER_PACK", "1");
         commonDefines.put("LOD_PACK_MATERIAL", "1");
         commonDefines.put("LOD_PAGED_GEOMETRY", "1");
-        commonDefines.put("LOD_EARLY_Z_SOLID", "1");
+        if (cutout) commonDefines.put("FF_CUTOUT_VIS_PASS", "1");
+        else commonDefines.put("LOD_EARLY_Z_SOLID", "1");
         commonDefines.put("FF_VISIBILITY_BUFFER", "1");
         commonDefines.put("FF_INDEXED_VIS_PASS", "1");
         int[] bankIndices = new int[5];
@@ -1117,6 +1457,9 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         defines.put("LOD_PAGED_GEOMETRY", "1");
         defines.put("LOD_EARLY_Z_SOLID", "1");
         defines.put("FF_PACK_SOFT_RASTER_COMP", "1");
+        if (subgroup32) {
+            defines.put("FARFIELD_SUBGROUP_32", "1");
+        }
         for (int k = 0; k < keptCount; k++) {
             String uName = baseUniforms.get(keptIndices[k]).name();
             defines.put("BIND_" + VulkanMeshShader.sanitizeBindName(uName), Integer.toString(k));
@@ -1185,7 +1528,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
 
             if (!loggedSoftActive) {
                 loggedSoftActive = true;
-                FarField.LOGGER.info("FarField 64-bit Atomic Compute Software Rasterizer (Scheme D) active");
+                FarField.LOGGER.info("FarField 64-bit Atomic Compute Software Rasterizer (Scheme D) active: subgroup32={}", subgroup32);
             }
             SoftRasterPipeline result = new SoftRasterPipeline(meshSource, keptIndices, bankIndices,
                     descLayout, pipeLayout, vkPipeline);
@@ -1518,6 +1861,8 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         closed = true;
         retireVisTarget();
         retireSoftVisBuffer();
+        retireSoftRefDepth();
+        if (asyncCompute != null) asyncCompute.close();
         long oldPayloadBuf = softPayloadBuffer, oldPayloadAlloc = softPayloadAllocation;
         long oldCounterBuf = softCounterBuffer, oldCounterAlloc = softCounterAllocation;
         softPayloadBuffer = softPayloadAllocation = softCounterBuffer = softCounterAllocation = 0L;
@@ -1527,6 +1872,8 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         resolvePipelines.clear();
         var idxDestroy = List.copyOf(indexedVisPipelines.values());
         indexedVisPipelines.clear();
+        var idxCutoutDestroy = List.copyOf(indexedCutoutVisPipelines.values());
+        indexedCutoutVisPipelines.clear();
         var softDestroy = List.copyOf(softRasterPipelines.values());
         softRasterPipelines.clear();
         var depthDestroy = List.copyOf(depthCommitPipelines.values());
@@ -1536,6 +1883,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         device.createCommandEncoder().queueForDestroy(() -> {
             for (ResolvePipeline p : resDestroy) p.destroy();
             for (IndexedVisPipeline p : idxDestroy) p.destroy();
+            for (IndexedVisPipeline p : idxCutoutDestroy) p.destroy();
             for (SoftRasterPipeline p : softDestroy) p.destroy();
             for (DepthCommitPipeline p : depthDestroy) p.destroy();
             if (oldPayloadBuf != 0L) Vma.vmaDestroyBuffer(device.vma(), oldPayloadBuf, oldPayloadAlloc);

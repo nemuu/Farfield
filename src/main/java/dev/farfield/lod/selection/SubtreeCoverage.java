@@ -9,7 +9,7 @@ import java.util.*;
 
 /** Exact full-volume proof backed by packed primitives. A missing octant never counts as covered. */
 public final class SubtreeCoverage {
-    private static final int MAX_INITIAL_CAPACITY = 16384;
+    private static final int MAX_INITIAL_CAPACITY = 65536;
     private final int maxLevel;
     private final boolean ownerOnlyL0;
     private final LongOpenHashSet directPacked;

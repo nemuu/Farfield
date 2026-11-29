@@ -143,6 +143,19 @@ final class VulkanVisibility implements AutoCloseable {
         if(topologyNanos<1_000_000L&&cur<baseStep)return Math.min(baseStep,cur+Math.max(64,cur/2));
         return cur;
     }
+    static final boolean ASYNC_TOPOLOGY = !"false".equalsIgnoreCase(System.getProperty("farfield.asyncTopology"));
+    private boolean topologyInitialized;
+    private int appliedNodeSpan,appliedNodeCount;
+    private List<Candidate> appliedCandidates=List.of();
+    private Set<LodNodeKey> appliedKnown=Set.of();
+    private SceneSet<LodNodeKey> appliedTerminalEmpty=SceneSet.empty(),appliedUnderlay=SceneSet.empty();
+    private PersistentEmptyMap appliedEmpty=PersistentEmptyMap.EMPTY;
+    private long appliedResidentRevision=-1;
+    private boolean appliedKnownLagging;
+    private long asyncTopoRuns,asyncTopoNonBlock,asyncTopoWaits,asyncTopoWaitNanos,asyncTopoWorkerNanos,asyncTopoApplyNanos;
+    private final TopologyWorker topologyWorker = ASYNC_TOPOLOGY ? new TopologyWorker() : null;
+    private final BitSet scratchApplyNodes=new BitSet(),scratchApplyIdentity=new BitSet(),scratchApplyCands=new BitSet(),scratchApplyParts=new BitSet(),scratchApplyRoots=new BitSet();
+
     /** Diagnostic: hierarchy updates over 5 ms and the node records they rewrote. */
     private long topologyUpdateMaxNanos,topologySlowUpdates,topologySlowNodes,topologySlowMaxNodes;
     private static final String[] PREP_BREAKDOWN_NAMES={"poll","knownStep","topologyUpdate","candidateDiff","slotEnsure","tableUpload","syncSubmitted","timingBegin"};
@@ -187,6 +200,14 @@ final class VulkanVisibility implements AutoCloseable {
           .append(", maxNodes=").append(topologySlowMaxNodes)
           .append(", maxMs=").append(String.format(java.util.Locale.ROOT,"%.2f",topologyUpdateMaxNanos/1e6))
           .append(", adaptiveKnownStep=").append(adaptiveKnownStep).append(']');
+        if (ASYNC_TOPOLOGY) {
+            sb.append(", asyncTopo[runs=").append(asyncTopoRuns)
+              .append(", nonBlock=").append(asyncTopoNonBlock)
+              .append(", waits=").append(asyncTopoWaits)
+              .append(", waitMs=").append(String.format(java.util.Locale.ROOT,"%.1f",asyncTopoWaitNanos/1e6))
+              .append(", applyMs=").append(String.format(java.util.Locale.ROOT,"%.1f",asyncTopoApplyNanos/1e6))
+              .append(", workerMs=").append(String.format(java.util.Locale.ROOT,"%.1f",asyncTopoWorkerNanos/1e6)).append(']');
+        }
         return sb.toString();
     }
     private long drawFeedbackTotal,firstStageQuads,finalStageQuads,lateStageQuads,lateStages;
@@ -243,6 +264,9 @@ final class VulkanVisibility implements AutoCloseable {
     private long reuseMissSlot,reuseMissHandoff,reuseMissRefresh,reuseMissViewport;
     private long orderedCompactions, orderedGatherDispatches, orderedGatherCopyCalls, orderedIndexUploads, orderedIndexBytes,orderedGatherReuses;
     private final GpuHierarchy.Changes scratchHierarchyChanges=new GpuHierarchy.Changes(new BitSet(),new BitSet(),new BitSet());
+    private final it.unimi.dsi.fastutil.longs.LongArrayList scratchStepDiskAdded=new it.unimi.dsi.fastutil.longs.LongArrayList(1024);
+    private final it.unimi.dsi.fastutil.longs.LongArrayList scratchStepDiskRemoved=new it.unimi.dsi.fastutil.longs.LongArrayList(256);
+    private final ArrayList<LodNodeKey> scratchStepDiskOverflow=new ArrayList<>();
     private final int[] statScratch=new int[STAT_BYTES/4];
     private Counts counts=new Counts(0,0,0,0,0,0,0,0);
     private String preparationFailure="";
@@ -252,6 +276,7 @@ final class VulkanVisibility implements AutoCloseable {
     private PersistentEmptyMap failedEmpty=PersistentEmptyMap.EMPTY;
     private boolean closed;
     static final long MOTION_KNOWN_STEP_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.motionKnownStepMs", 16L)) * 1_000_000L;
+    static final long STATIONARY_KNOWN_STEP_INTERVAL_NANOS = Math.max(0L, Long.getLong("farfield.stationaryKnownStepMs", 0L)) * 1_000_000L;
     private boolean motionActive;
     private boolean catchUpBurstActive;
     private long lastKnownStepNanos;
@@ -272,6 +297,20 @@ final class VulkanVisibility implements AutoCloseable {
         if (firstTopology || !motionActive || motionIntervalNanos <= 0L || lastKnownStepNanos == 0L) return true;
         long elapsed = nowNanos - lastKnownStepNanos;
         return otherChanged ? elapsed >= (motionIntervalNanos / 3L) : elapsed >= motionIntervalNanos;
+    }
+    static boolean shouldRunKnownStep(boolean firstTopology, boolean motionActive, boolean catchUpBurst,
+                                      boolean knownChanged, boolean otherChanged, long nowNanos,
+                                      long lastKnownStepNanos, long motionIntervalNanos,
+                                      long stationaryIntervalNanos) {
+        if (!knownChanged) return false;
+        if (firstTopology || lastKnownStepNanos == 0L) return true;
+        if (motionActive) {
+            if (motionIntervalNanos <= 0L) return true;
+            long elapsed = nowNanos - lastKnownStepNanos;
+            return otherChanged ? elapsed >= (motionIntervalNanos / 3L) : elapsed >= motionIntervalNanos;
+        }
+        if (otherChanged || catchUpBurst || stationaryIntervalNanos <= 0L) return true;
+        return (nowNanos - lastKnownStepNanos) >= stationaryIntervalNanos;
     }
     private float screenPixels=Math.max(8,Math.min(512,Float.parseFloat(System.getProperty("farfield.lodPixels","64"))));
     void setScreenPixels(int pixels) {
@@ -420,6 +459,10 @@ final class VulkanVisibility implements AutoCloseable {
             failedNodeStructure=failure instanceof IllegalArgumentException && failure.getMessage()!=null
                     && failure.getMessage().startsWith("GPU node table exceeds");
             failedCandidates=candidates; topology=null; currentFrame=null;resetHistory=true;
+            topologyInitialized=false; appliedNodeSpan=0; appliedNodeCount=0;
+            appliedCandidates=List.of(); appliedEmpty=PersistentEmptyMap.EMPTY; appliedTerminalEmpty=SceneSet.empty(); appliedUnderlay=SceneSet.empty(); appliedKnown=Set.of();
+            appliedResidentRevision=-1; appliedKnownLagging=false;
+            if(topologyWorker!=null) topologyWorker.reset();
             cachedEmpty=PersistentEmptyMap.EMPTY; cachedTerminalEmpty=SceneSet.empty(); cachedUnderlay=SceneSet.empty(); cachedKnown=Set.of();
             for(Slot slot:slots) if(slot!=null) slot.fullSubmittedUpload=true;
             clearPendingTableUpload();
@@ -440,16 +483,94 @@ final class VulkanVisibility implements AutoCloseable {
     }
     void primeTopology(HotGpuTopology prepared,Set<LodNodeKey> ready,PersistentEmptyMap empty,Set<LodNodeKey> known,
                        long residentRevision) {
-        if(topology!=null||prepared==null)return;
+        if(topology!=null||topologyInitialized||prepared==null)return;
         boolean exact=prepared.matches(ready,empty,known);
         if(!exact&&(!prepared.ready().isEmpty()||!prepared.empty().isEmpty()))return;
-        topology=prepared.topology();resetHistory=true;invalidateSharedTables();
+        if(topologyWorker!=null) {
+            TopologyResult primed=topologyWorker.prime(prepared.topology(),exact?known:prepared.known(),exact?empty:prepared.empty(),exact?residentRevision:Long.MIN_VALUE,!exact);
+            applyTopologyResult(primed);
+            resetHistory=true;
+            return;
+        }
+        topology=prepared.topology();topologyInitialized=true;
+        appliedNodeSpan=topology.nodeSpan();appliedNodeCount=topology.nodeCount();
+        resetHistory=true;invalidateSharedTables();
         knownLagging=!exact;
         cachedKnown=exact?known:prepared.known();
         cachedEmpty=exact?empty:prepared.empty();
         cachedResidentRevision=exact?residentRevision:Long.MIN_VALUE;
+        appliedKnown=cachedKnown;appliedEmpty=cachedEmpty;appliedResidentRevision=cachedResidentRevision;appliedKnownLagging=knownLagging;
         tableRebuilds++;
         tableVersion++;
+    }
+    void kickAsyncTopology(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,
+                           SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,SceneMap<LodNodeKey,List<Integer>> owners,long residentRevision) {
+        if(closed||topologyWorker==null||candidates.isEmpty()||!preparationFailure.isEmpty()) return;
+        drainCompletedTopology();
+        boolean urgentParts=!topologyInitialized||appliedCandidates!=candidates;
+        boolean needWork=urgentParts||appliedResidentRevision!=residentRevision
+                ||appliedEmpty!=emptyReady||appliedTerminalEmpty!=terminalEmpty||appliedUnderlay!=underlay
+                ||appliedKnown!=known||appliedKnownLagging;
+        if(!needWork) return;
+        topologyWorker.trySubmit(new TopologyTask(
+                candidates,SceneSet.copyOf(ready),emptyReady,known,terminalEmpty,underlay,owners,
+                residentRevision,motionActive,catchUpBurstActive,urgentParts&&topologyInitialized,knownStep(),System.nanoTime()));
+    }
+    private boolean drainCompletedTopology() {
+        if(topologyWorker==null) return false;
+        TopologyResult result=topologyWorker.pollCompleted();
+        if(result==null) return false;
+        applyTopologyResult(result);
+        return true;
+    }
+    private void applyTopologyResult(TopologyResult r) {
+        if(r==null) return;
+        if(r.failure!=null) throw r.failure;
+        long applyStart=System.nanoTime();
+        asyncTopoRuns++;
+        asyncTopoWorkerNanos+=r.totalWorkerNanos;
+        topologyUpdateMaxNanos=Math.max(topologyUpdateMaxNanos,r.topologyNanos);
+        adaptiveKnownStep=r.adaptiveKnownStep;
+        if(r.slowTopo){topologySlowUpdates++;topologySlowNodes+=r.slowTopoNodes;topologySlowMaxNodes=Math.max(topologySlowMaxNodes,r.slowTopoNodes);}
+        if(r.fullReset){
+            tableRebuilds++;
+            invalidateSharedTables();
+        }
+        BitSet applyNodes=scratchApplyNodes,applyIdentity=scratchApplyIdentity,applyCands=scratchApplyCands,applyParts=scratchApplyParts,applyRoots=scratchApplyRoots;
+        applyNodes.clear();applyIdentity.clear();applyCands.clear();applyParts.clear();applyRoots.clear();
+        image.applyDelta(r,applyNodes,applyCands,applyParts,applyRoots,applyIdentity);
+        boolean anyDelta=!applyNodes.isEmpty()||!applyCands.isEmpty()||!applyParts.isEmpty()||!applyRoots.isEmpty();
+        if(anyDelta||r.fullReset) {
+            for(Slot pending:slots) if(pending!=null) pending.markSubmitted(applyIdentity,applyCands);
+            if(!applyNodes.isEmpty())gpuDirtyNodes.or(applyNodes);
+            if(!applyParts.isEmpty())gpuDirtyParts.or(applyParts);
+            if(!applyRoots.isEmpty())gpuDirtyRoots.or(applyRoots);
+            if(!applyCands.isEmpty())gpuDirtyCandidates.or(applyCands);
+            tableVersion++;
+            image.version=tableVersion;
+        } else {
+            image.version=tableVersion;
+        }
+        topologyInitialized=true;
+        appliedNodeSpan=r.nodeSpan;
+        appliedNodeCount=r.nodeCount;
+        appliedCandidates=r.appliedCandidates;
+        appliedKnown=r.appliedKnown;
+        appliedEmpty=r.appliedEmpty;
+        appliedTerminalEmpty=r.appliedTerminalEmpty;
+        appliedUnderlay=r.appliedUnderlay;
+        appliedResidentRevision=r.appliedResidentRevision;
+        appliedKnownLagging=r.knownLagging;
+        cachedCandidates=r.appliedCandidates;
+        cachedKnown=r.appliedKnown;
+        cachedEmpty=r.appliedEmpty;
+        cachedTerminalEmpty=r.appliedTerminalEmpty;
+        cachedUnderlay=r.appliedUnderlay;
+        cachedResidentRevision=r.appliedResidentRevision;
+        knownLagging=r.knownLagging;
+        long applyElapsed=System.nanoTime()-applyStart;
+        asyncTopoApplyNanos+=applyElapsed;
+        recordPrepBreakdown(2,applyElapsed);
     }
     private Frame prepareInternal(List<Candidate> candidates,Set<LodNodeKey> ready,PersistentEmptyMap emptyReady,Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,int batches,
                    SceneMap<LodNodeKey,List<Integer>> owners,
@@ -462,6 +583,43 @@ final class VulkanVisibility implements AutoCloseable {
         boolean periodicSyscall=((frameSerial&3)==0);
         poll(periodicSyscall);
         recordPrepBreakdown(0,System.nanoTime()-now);
+        if(topologyWorker!=null) {
+            drainCompletedTopology();
+            boolean urgentParts=!topologyInitialized || appliedCandidates!=candidates;
+            if(urgentParts) {
+                if(topologyWorker.isBusy()||topologyWorker.hasCompleted()) {
+                    long waitStart=System.nanoTime();
+                    TopologyResult inFlight=topologyWorker.awaitAndDrain();
+                    long waitElapsed=System.nanoTime()-waitStart;
+                    if(inFlight!=null) {
+                        asyncTopoWaits++;
+                        asyncTopoWaitNanos+=waitElapsed;
+                        recordPrepBreakdown(2,waitElapsed);
+                        applyTopologyResult(inFlight);
+                    }
+                }
+                if(!topologyInitialized || appliedCandidates!=candidates) {
+                    long waitStart=System.nanoTime();
+                    TopologyResult urgentResult=topologyWorker.submitAndAwait(new TopologyTask(
+                            candidates,SceneSet.copyOf(ready),emptyReady,known,terminalEmpty,underlay,owners,
+                            residentRevision,motionActive,catchUpBurstActive,topologyInitialized,knownStep(),now));
+                    long waitElapsed=System.nanoTime()-waitStart;
+                    asyncTopoWaits++;
+                    asyncTopoWaitNanos+=waitElapsed;
+                    recordPrepBreakdown(2,waitElapsed);
+                    applyTopologyResult(urgentResult);
+                }
+            }
+            if(appliedKnown!=known || appliedKnownLagging || appliedResidentRevision!=residentRevision
+                    || appliedEmpty!=emptyReady || appliedTerminalEmpty!=terminalEmpty || appliedUnderlay!=underlay) {
+                boolean kicked=topologyWorker.trySubmit(new TopologyTask(
+                        candidates,SceneSet.copyOf(ready),emptyReady,known,terminalEmpty,underlay,owners,
+                        residentRevision,motionActive,catchUpBurstActive,false,knownStep(),now));
+                if(kicked && !urgentParts) asyncTopoNonBlock++;
+            } else if(!urgentParts) {
+                asyncTopoNonBlock++;
+            }
+        } else {
         // Camera movement changes push constants, never persistent node/candidate tables.
         // The renderer revisions cover immutable input, resident membership and geometry.
         // Camera-only frames update push constants without scanning every node and part.
@@ -473,15 +631,21 @@ final class VulkanVisibility implements AutoCloseable {
         boolean partsChanged=firstTopology || cachedCandidates!=candidates;
         boolean emptyChanged=firstTopology || cachedEmpty!=emptyReady || cachedTerminalEmpty!=terminalEmpty || cachedUnderlay!=underlay;
         boolean otherChanged=readyChanged || partsChanged || emptyChanged;
-        boolean runKnownStep=shouldRunKnownStep(firstTopology, motionActive, knownChanged, otherChanged, now, lastKnownStepNanos, MOTION_KNOWN_STEP_INTERVAL_NANOS);
+        boolean runKnownStep=shouldRunKnownStep(firstTopology, motionActive, catchUpBurstActive,
+                knownChanged, otherChanged, now, lastKnownStepNanos,
+                MOTION_KNOWN_STEP_INTERVAL_NANOS, STATIONARY_KNOWN_STEP_INTERVAL_NANOS);
         if(otherChanged || runKnownStep) {
-            if(firstTopology) { topology=new GpuHierarchy.Persistent(); tableRebuilds++; invalidateSharedTables(); }
+            if(firstTopology) { topology=GpuHierarchy.Persistent.forLiveScene(); tableRebuilds++; invalidateSharedTables(); }
             long ksStart=System.nanoTime();
             int baseStep=runKnownStep?knownStep():0;
             if(baseStep>0&&catchUpBurstActive&&!motionActive){
                 baseStep=Math.max(baseStep,2048);
             }
             PersistentKeySet knownStep;
+            scratchStepDiskAdded.clear();
+            scratchStepDiskRemoved.clear();
+            scratchStepDiskOverflow.clear();
+            boolean usedSteppedDelta=!runKnownStep;
             if(!runKnownStep){
                 knownStep=topology.known();
             }else{
@@ -494,14 +658,25 @@ final class VulkanVisibility implements AutoCloseable {
                     int limit=(firstTopology||gap>KNOWN_CATCH_UP)?Math.min(adaptiveKnownStep*2,baseStep*2):adaptiveKnownStep;
                     if(motionActive&&!firstTopology)limit=Math.min(limit,512);
                     if(knownTarget!=topology.known()){
-                        knownStep=topology.known().stepToward(knownTarget,limit);
+                        knownStep=topology.known().stepToward(knownTarget,limit,
+                                (pk,present)->{if(present)scratchStepDiskAdded.add(pk);else scratchStepDiskRemoved.add(pk);},
+                                (key,present)->scratchStepDiskOverflow.add(key));
+                        usedSteppedDelta=true;
                     }
                 }
                 knownLagging=knownStep!=knownTarget;if(knownLagging)knownStepFrames++;
             }
             long topologyStarted=System.nanoTime();
             recordPrepBreakdown(1,topologyStarted-ksStart);
-            var changes=topology.updateInto(SceneSet.copyOf(ready),emptyReady,knownStep,owners,scratchHierarchyChanges);
+            var changes=usedSteppedDelta
+                    ?topology.updateIntoWithDiskDelta(SceneSet.copyOf(ready),emptyReady,knownStep,
+                            scratchStepDiskAdded.elements(),scratchStepDiskAdded.size(),
+                            scratchStepDiskRemoved.elements(),scratchStepDiskRemoved.size(),
+                            scratchStepDiskOverflow,owners,scratchHierarchyChanges)
+                    :topology.updateInto(SceneSet.copyOf(ready),emptyReady,knownStep,owners,scratchHierarchyChanges);
+            if(scratchStepDiskAdded.size()>32768)scratchStepDiskAdded.trim(4096);
+            if(scratchStepDiskRemoved.size()>32768)scratchStepDiskRemoved.trim(4096);
+            scratchStepDiskAdded.clear();scratchStepDiskRemoved.clear();scratchStepDiskOverflow.clear();
             cachedEmpty=emptyReady;
             long topologyNanos=System.nanoTime()-topologyStarted;topologyUpdateMaxNanos=Math.max(topologyUpdateMaxNanos,topologyNanos);
             if(baseStep>0)adaptiveKnownStep=nextAdaptiveKnownStep(adaptiveKnownStep,baseStep,topologyNanos,knownLagging);
@@ -526,8 +701,8 @@ final class VulkanVisibility implements AutoCloseable {
                 }
             }
             if(!changes.empty() || !changedCandidates.isEmpty()) {
-                BitSet changedNodes=changes.nodes(),changedParts=changes.parts(),changedRoots=changes.roots();
-                for(Slot pending:slots) if(pending!=null) pending.markSubmitted(changedNodes,changedCandidates);
+                BitSet changedNodes=changes.nodes(),changedIdentity=changes.identityNodes(),changedParts=changes.parts(),changedRoots=changes.roots();
+                for(Slot pending:slots) if(pending!=null) pending.markSubmitted(changedIdentity,changedCandidates);
                 image.mark(changes,changedCandidates);
                 if(!changedNodes.isEmpty())gpuDirtyNodes.or(changedNodes);
                 if(!changedParts.isEmpty())gpuDirtyParts.or(changedParts);
@@ -537,31 +712,27 @@ final class VulkanVisibility implements AutoCloseable {
             }
             if(partsChanged)cachedCandidates=candidates;
             if(runKnownStep)cachedKnown=known;
+            appliedNodeSpan=topology.nodeSpan();appliedNodeCount=topology.nodeCount();topologyInitialized=true;
             recordPrepBreakdown(3,System.nanoTime()-candStart);
         }
-        cachedInputRevision=inputRevision; cachedResidentRevision=residentRevision;
+        }
+        cachedInputRevision=inputRevision; if(topologyWorker==null) cachedResidentRevision=residentRevision;
+        int curNodeSpan=topologyWorker!=null?appliedNodeSpan:topology.nodeSpan();
         long slotStart=System.nanoTime();
-        Slot slot=null;
-        int slotIndex=-1;
-        for(int i=0;i<slots.length;i++) {
-            if(slots[i]==null) slots[i]=new Slot();
-            if(slots[i].fence==null) { slot=slots[i]; slotIndex=i; break; }
-        }
-        if(slot==null && !periodicSyscall) {
-            poll(true);
-            for(int i=0;i<slots.length;i++) {
-                if(slots[i]!=null && slots[i].fence==null) { slot=slots[i]; slotIndex=i; break; }
-            }
-        }
+        int slotIndex = selectReusableSlot(allowReuse, sceneEpoch, periodicSyscall);
+        Slot slot = slotIndex >= 0 ? slots[slotIndex] : null;
         if(slot==null) { recordPrepBreakdown(4,System.nanoTime()-slotStart); slotStarvations++; return null; } // no host wait: complete CPU fallback
-        slot.ensure(candidates.size(),topology.nodeSpan(),batches);
+        slot.ensure(candidates.size(),curNodeSpan,batches);
         if(orderedCommandsRequired)slot.ensureOrderedSource();
         if(slot.submission!=null)slot.submission.used=false;
         long slotEnsureAcc=System.nanoTime()-slotStart;
         boolean tableUploaded=false;
         if(gpuTableVersion!=tableVersion||gpuNodes==null) {
             long upStart=System.nanoTime();
-            if(image.version!=tableVersion){image.update(topology,cachedCandidates);image.version=tableVersion;}
+            if(image.version!=tableVersion){
+                if(topology==null) throw new IllegalStateException("TableImage version mismatch without synchronous topology");
+                image.update(topology,cachedCandidates);image.version=tableVersion;
+            }
             tableUploaded=uploadSharedTables(slot);
             gpuTableVersion=tableVersion;
             gpuRootCount=image.rootCount;
@@ -569,14 +740,17 @@ final class VulkanVisibility implements AutoCloseable {
         }
         if(slot.version!=tableVersion) {
             long syncStart=System.nanoTime();
-            if(image.version!=tableVersion){image.update(topology,cachedCandidates);image.version=tableVersion;}
+            if(image.version!=tableVersion){
+                if(topology==null) throw new IllegalStateException("TableImage version mismatch without synchronous topology");
+                image.update(topology,cachedCandidates);image.version=tableVersion;
+            }
             slot.syncSubmitted(image);
             slot.version=tableVersion;slot.cachedSceneEpoch=-1;slot.cachedPackMesh=false;
             recordPrepBreakdown(6,System.nanoTime()-syncStart);
         }
         long histStart=System.nanoTime();
-        ensureHistory(topology.nodeSpan());
-        ensureSharedQueue(topology.nodeSpan());
+        ensureHistory(curNodeSpan);
+        ensureSharedQueue(curNodeSpan);
         slotEnsureAcc+=System.nanoTime()-histStart;
         long tbFrameStart=System.nanoTime();
         slot.timing=timings==null?null:timings.beginFrame(slotIndex);
@@ -585,7 +759,7 @@ final class VulkanVisibility implements AutoCloseable {
         NativeBuffer indexed=null,indexedLate=null,indexedDiscard=null,indexedDiscardLate=null,indexedSplitCounts=null,indexedCutout=null,indexedCutoutLate=null,indexedCutoutCounts=null,softDraws=null,softLate=null,softCounts=null;
         boolean wantComputeRaster=ShaderPackBridge.nativeWorldFrame()&&packComputeRasterActive();
         boolean wantNativeSoft=!ShaderPackBridge.nativeWorldFrame()&&!Boolean.getBoolean("farfield.legacyInlineSsao")&&nativeSoftRasterActive();
-        boolean wantCompactCutout=!ShaderPackBridge.nativeWorldFrame();
+        boolean wantCompactCutout=true;
         if(quadIndexingEnabled&&indirectCount&&!quadIndexingFailed) {
             indexableCandidates=indexEligibility.update(cachedCandidates,
                     candidate->VulkanQuadIndexing.supported(candidate.vertexCount,candidate.firstVertex));
@@ -620,7 +794,7 @@ final class VulkanVisibility implements AutoCloseable {
         float distantFade=distantFadeMs();
         boolean nativeWorld=ShaderPackBridge.nativeWorldFrame();
         boolean wantSplitMesh=meshShader!=null&&bdaEnabled&&(nativeWorld?meshShader.packActive():meshShader.nativeSolidActive());
-        boolean classicCompact=orderedCommandsRequired&&!nativeWorld&&!DISABLE_COMPACTION&&!Boolean.getBoolean("farfield.disableClassicCompactIo");
+        boolean classicCompact=orderedCommandsRequired&&!DISABLE_COMPACTION&&!Boolean.getBoolean("farfield.disableClassicCompactIo");
         boolean cached=false,progressive=false;
         if(allowReuse) {
             // A completed command set is reusable as soon as its exact scene
@@ -644,7 +818,7 @@ final class VulkanVisibility implements AutoCloseable {
             }
             else cached=true;
         }
-        currentFrame=new Frame(slot,candidates.size(),topology.nodeSpan(),batches,cameraX,cameraY,cameraZ,
+        currentFrame=new Frame(slot,candidates.size(),curNodeSpan,batches,cameraX,cameraY,cameraZ,
                 transitionsEnabled,orderedCommandsRequired,++frameSerial,(int)((now-clockOrigin)/1_000_000L),
                 sceneEpoch,cached,visibleDistanceBlocks,nativeRenderDistanceChunks,resolvedZoom,decorCullPx,distantFade,cullSubterranean,classicCompact);
         currentFrame.tableUploaded=tableUploaded;
@@ -1075,8 +1249,9 @@ final class VulkanVisibility implements AutoCloseable {
             if(!late&&anySoft&&softExpandPipeline!=null&&frame.slot.softIndirect!=null&&frame.slot.softTiles!=null) {
                 NativeBuffer sSoft=late?frame.softLate:frame.softDraws;
                 if(sSoft!=null&&frame.softCounts!=null) {
-                    ComputePipeline expandPipe=(frame.nativeComputeRaster&&nativeSoftRaster!=null
-                            &&nativeSoftRaster.tileSize()==32&&softExpandPipeline32!=null)
+                    boolean useSoft32=(frame.nativeComputeRaster&&nativeSoftRaster!=null&&nativeSoftRaster.tileSize()==32)
+                            ||(frame.packComputeRaster&&visBuffer!=null&&visBuffer.softTileSize()==32);
+                    ComputePipeline expandPipe=(useSoft32&&softExpandPipeline32!=null)
                             ?softExpandPipeline32:softExpandPipeline;
                     expandSoftIndirect(command,expandPipe,sSoft,frame.softCounts,frame.slot.softIndirect,frame.slot.softTiles,
                             frame.count,frame.batches,late?frame.slot.batchCapacity:0,frame.slot.softTileCapacity,stack);
@@ -1085,10 +1260,15 @@ final class VulkanVisibility implements AutoCloseable {
             if(frame.packMesh&&meshShader!=null&&frame.slot.packMeshIndirect!=null&&frame.slot.packFlatMeshlets!=null) {
                 NativeBuffer sDraws=late?frame.indexedLate:frame.indexedCommands;
                 NativeBuffer dDraws=late?frame.indexedDiscardLate:frame.indexedDiscard;
+                NativeBuffer cDraws=(!frame.nativeSolidMesh&&visBuffer!=null&&visBuffer.cutoutVisActive())
+                        ?(late?frame.indexedCutoutLate:frame.indexedCutout):null;
+                NativeBuffer cCounts=cDraws!=null?frame.indexedCutoutCounts:null;
                 if(sDraws!=null&&dDraws!=null) {
                     meshShader.convertSplitIndirect(command,sDraws,dDraws,frame.indexedSplitCounts,
+                            cDraws,cCounts,
                             frame.slot.packMeshIndirect,frame.slot.packFlatMeshlets,
-                            frame.count,frame.batches,late?frame.slot.batchCapacity:0,frame.slot.packMeshletCapacity,
+                            frame.count,frame.batches,late?frame.slot.batchCapacity:0,
+                            frame.slot.batchCapacity*4,frame.slot.packMeshletCapacity,
                             frame.nativeSolidMesh,stack);
                 }
             }
@@ -1180,7 +1360,7 @@ final class VulkanVisibility implements AutoCloseable {
     }
     static float softRasterMaxCellPx() {
         String raw = System.getProperty("farfield.softRasterMaxPx");
-        if (raw == null || raw.isBlank()) return 6.0f;
+        if (raw == null || raw.isBlank()) return 9.5f;
         try { return Math.max(0.0f, Float.parseFloat(raw)); }
         catch (NumberFormatException ignored) { return 2.0f; }
     }
@@ -1207,6 +1387,7 @@ final class VulkanVisibility implements AutoCloseable {
     boolean packMeshShaderActive(){return meshShader!=null&&meshShader.packActive();}
     boolean nativeSolidMeshActive(){return meshShader!=null&&bdaEnabled&&meshShader.nativeSolidActive();}
     boolean packVisBufferActive(){return visBuffer!=null&&visBuffer.isActive();}
+    boolean packVisCutoutActive(){return visBuffer!=null&&visBuffer.cutoutVisActive();}
     boolean packComputeRasterActive(){return visBuffer!=null&&visBuffer.computeRasterActive();}
     boolean nativeSoftRasterActive(){return nativeSoftRaster!=null&&nativeSoftRaster.isActive();}
     boolean dispatchNativeSoftRaster(Frame frame,List<LodRenderer.Batch> batches,PagedGeometryStore pagedGeometry,
@@ -1231,6 +1412,7 @@ final class VulkanVisibility implements AutoCloseable {
     }
     long cachedFramesCount(){return cachedFrames;}
     long visResolvesCount(){return visBuffer==null?0L:visBuffer.resolves();}
+    long packVisCutoutDrawsCount(){return visBuffer==null?0L:visBuffer.cutoutVisDraws();}
     long softDispatchesCount(){return visBuffer==null?0L:visBuffer.softDispatches();}
     long nativeSolidMeshDrawsCount(){return meshShader==null?0L:meshShader.nativeSolidDraws();}
     String sessionGpuTimingsSummary(){return timings==null?"disabled":timings.compactSummary();}
@@ -1238,8 +1420,55 @@ final class VulkanVisibility implements AutoCloseable {
                                    boolean runSoftRaster,
                                    java.util.function.IntSupplier solidBatchDrawer,
                                    Runnable softBatchDispatcher){
+        return drawPackVisSolidAndResolve(null,pass,meshSource,colorVkFormat,depthVkFormat,runSoftRaster,solidBatchDrawer,null,null,softBatchDispatcher);
+    }
+    int drawPackVisSolidAndResolve(Frame frame,RenderPass pass,String meshSource,int colorVkFormat,int depthVkFormat,
+                                   boolean runSoftRaster,
+                                   java.util.function.IntSupplier solidBatchDrawer,
+                                   Runnable softBatchDispatcher){
+        return drawPackVisSolidAndResolve(frame,pass,meshSource,colorVkFormat,depthVkFormat,runSoftRaster,solidBatchDrawer,null,null,softBatchDispatcher);
+    }
+    int drawPackVisSolidAndResolve(Frame frame,RenderPass pass,String meshSource,int colorVkFormat,int depthVkFormat,
+                                   boolean runSoftRaster,
+                                   java.util.function.IntSupplier solidBatchDrawer,
+                                   java.util.function.IntSupplier cutoutBatchDrawer,
+                                   boolean[] cutoutHandledOut,
+                                   Runnable softBatchDispatcher){
         if(visBuffer==null)return -1;
-        return visBuffer.executeSolidAndResolve(pass,meshSource,colorVkFormat,depthVkFormat,runSoftRaster,solidBatchDrawer,softBatchDispatcher);
+        return visBuffer.executeSolidAndResolve(pass,meshSource,colorVkFormat,depthVkFormat,runSoftRaster,
+                frame==null?null:frame.timing(),solidBatchDrawer,cutoutBatchDrawer,cutoutHandledOut,softBatchDispatcher);
+    }
+    boolean drawPackIndexedCutoutVisSplit(Frame frame,RenderPass pass,String meshSource,int depthVkFormat,
+                                          int batch,int first,int maximum,GpuBuffer instancesBuf,long instanceByteOffset) {
+        if(visBuffer==null||!visBuffer.cutoutVisActive()||quadIndexing==null||frame==null||!frame.dispatched
+                ||!frame.splitIndexed||frame.indexedCutout==null||frame.indexedCutoutCounts==null) return false;
+        if(!(instancesBuf instanceof VulkanGpuBuffer vkInstances)) return false;
+        boolean late=frame.drawLate;
+        if(late&&!frame.lateDrawn)throw new IllegalStateException("No late commands for this frame");
+        NativeBuffer commands=late?frame.indexedCutoutLate:frame.indexedCutout;
+        if(commands==null) return false;
+        long counter=((late?(long)frame.slot.batchCapacity:0L)+batch)*4L;
+        boolean ok=visBuffer.drawIndexedVisSplitBatch(pass,meshSource,depthVkFormat,true,quadIndexing,
+                commands,frame.indexedCutoutCounts,frame.slot.transitions,vkInstances,instanceByteOffset,first,maximum,counter);
+        if(ok){indexedDraws++;indirectCountDraws++;}
+        return ok;
+    }
+    boolean drawPackMeshCutoutVisSplit(Frame frame,RenderPass pass,String meshSource,
+                                       int colorVkFormat,int depthVkFormat,
+                                       int batch,GpuBuffer instancesBuf,long instanceByteOffset) {
+        if(meshShader==null||!meshShader.packActive()||visBuffer==null||!visBuffer.cutoutVisActive()
+                ||frame==null||!frame.dispatched||!frame.packMesh||!frame.splitIndexed
+                ||frame.indexedCutout==null||frame.indexedCutoutCounts==null
+                ||frame.slot.packMeshIndirect==null||frame.slot.packFlatMeshlets==null) return false;
+        if(!(instancesBuf instanceof VulkanGpuBuffer vkInstances)) return false;
+        boolean late=frame.drawLate;
+        if(late&&!frame.lateDrawn)throw new IllegalStateException("No late commands for this frame");
+        int batchSlot=frame.slot.batchCapacity*4+(late?frame.slot.batchCapacity:0)+batch;
+        boolean ok=meshShader.drawPackSplitBatch(pass,meshSource,true,true,true,colorVkFormat,depthVkFormat,
+                frame.slot.packMeshIndirect,frame.slot.packFlatMeshlets,frame.slot.transitions,
+                vkInstances,instanceByteOffset,batchSlot);
+        if(ok)indirectCountDraws++;
+        return ok;
     }
     boolean drawPackIndexedVisSplit(Frame frame,RenderPass pass,String meshSource,int depthVkFormat,
                                     int batch,int first,int maximum,GpuBuffer instancesBuf,long instanceByteOffset) {
@@ -1411,6 +1640,41 @@ final class VulkanVisibility implements AutoCloseable {
                                      java.util.function.Consumer<LodNodeKey> overflowConsumer) {
         return feedback.drainWithPriorityPacked(Math.max(0, maximum), Math.max(0, highMaximum), packedConsumer, overflowConsumer);
     }
+    private int selectReusableSlot(boolean allowReuse, long sceneEpoch, boolean periodicSyscall) {
+        if (allowReuse && gpuTableVersion == tableVersion) {
+            int matchingInFlight = -1;
+            for (int i = 0; i < slots.length; i++) {
+                Slot s = slots[i];
+                if (s != null && s.version == tableVersion && s.cachedSceneEpoch == sceneEpoch) {
+                    if (s.fence == null) return i;
+                    matchingInFlight = i;
+                }
+            }
+            if (matchingInFlight >= 0 && !periodicSyscall) {
+                poll(true);
+                Slot s = slots[matchingInFlight];
+                if (s != null && s.fence == null) return matchingInFlight;
+                for (int i = 0; i < slots.length; i++) {
+                    Slot c = slots[i];
+                    if (c != null && c.fence == null && c.version == tableVersion && c.cachedSceneEpoch == sceneEpoch) {
+                        return i;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < slots.length; i++) {
+            if (slots[i] == null) slots[i] = new Slot();
+            if (slots[i].fence == null) return i;
+        }
+        if (!periodicSyscall) {
+            poll(true);
+            for (int i = 0; i < slots.length; i++) {
+                if (slots[i] != null && slots[i].fence == null) return i;
+            }
+        }
+        return -1;
+    }
+
     private void poll(boolean allowSyscall) {
         long completed=allowSyscall?-1L:VulkanCommandEncoderAccess.completedSubmitIndex(encoder);
         long pendingThreshold=Long.MAX_VALUE;
@@ -1440,10 +1704,13 @@ final class VulkanVisibility implements AutoCloseable {
         // never mutated until this completed fence has been consumed.
         long pk = slot.submitted.keyPacked(id);
         if (pk != LodNodeKey.UNPACKED) {
+            if (LodNodeKey.unpackLevel(pk) == 0 && feedback.isPendingFull()) return;
             if (feedback.addPacked(pk)) readbackRequests++;
         } else {
             var key = slot.submitted.overflowKey(id);
-            if (key != null && feedback.add(key)) readbackRequests++;
+            if (key == null) return;
+            if (key.level() == 0 && feedback.isPendingFull()) return;
+            if (feedback.add(key)) readbackRequests++;
         }
     }
     private void recordDrawnId(Slot slot,int id,Set<LodNodeKey> used) {
@@ -1483,12 +1750,12 @@ final class VulkanVisibility implements AutoCloseable {
         int drawn=(int)Math.min(drawFeedbackTotal,slot.nodeCapacity);
         long reqPtr=slot.requests.mappedAddress();
         if(requested>0&&slot.requestsReady)streamingActiveUntil=System.nanoTime()+2_000_000_000L;
-        if(requested>0&&slot.requestsReady&&!(motionActive&&feedback.size()>=2048)) {
+        if(requested>0&&slot.requestsReady&&!feedback.isFull()&&!(motionActive&&feedback.size()>=2048)) {
             if(reqPtr!=0L) {
-                for(int i=0;i<requested;i++)recordRequestedId(slot,MemoryUtil.memGetInt(reqPtr+(long)i*4L));
+                for(int i=0;i<requested&&!feedback.isFull();i++)recordRequestedId(slot,MemoryUtil.memGetInt(reqPtr+(long)i*4L));
             } else try(var mapped=slot.requests.map(0,requested*4L,true,false)) {
                 ByteBuffer b=mapped.data().order(ByteOrder.nativeOrder());
-                for(int i=0;i<requested;i++)recordRequestedId(slot,b.getInt());
+                for(int i=0;i<requested&&!feedback.isFull();i++)recordRequestedId(slot,b.getInt());
             }
         }
         slot.requestsReady=false;
@@ -1554,10 +1821,10 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("diagnosticsEnabled",diagnosticsEnabled),
                 Map.entry("fusedHiZ",fusedHiZ),
                 Map.entry("lodHizRejected",lodHizRejected),
-                Map.entry("twoStageDepthFrames",twoStageFrames),Map.entry("nodeTableSize",topology==null?0:topology.nodeCount()),
+                Map.entry("twoStageDepthFrames",twoStageFrames),Map.entry("nodeTableSize",appliedNodeCount),
                 Map.entry("cachedFrames",cachedFrames),
                 Map.entry("recentlyDrawnNodes",recentlyDrawn.size()),Map.entry("drawnByLevel",byLevel(recentlyDrawn)),Map.entry("drawnUnionByLevel",DRAWN_UNION?drawnUnionByLevel():"off"),Map.entry("sectionTimeline",dev.farfield.diagnostics.SectionTimeline.ENABLED?sectionTimelineReport():"off"),Map.entry("firstStageQuads",firstStageQuads),Map.entry("finalStageQuads",finalStageQuads),Map.entry("drawFeedbackTotal",drawFeedbackTotal),
-                Map.entry("drawFeedbackTruncated",topology!=null&&drawFeedbackTotal>topology.nodeSpan()),Map.entry("contentLod",false),
+                Map.entry("drawFeedbackTruncated",drawFeedbackTotal>appliedNodeSpan),Map.entry("contentLod",false),
                 Map.entry("queuedStreamingRequests",feedback.size()),Map.entry("requestCapacity",REQUEST_CAPACITY),
                 Map.entry("progressiveRefreshes",progressiveRefreshes),Map.entry("singleStageFrames",singleStageFrames),Map.entry("cachedCutRefinements",cachedCutRefinements),
                 Map.entry("lateStages",lateStages),Map.entry("topologyUpdateMaxMs",topologyUpdateMaxNanos/1e6),
@@ -1569,7 +1836,7 @@ final class VulkanVisibility implements AutoCloseable {
                 Map.entry("reuseMissViewport",reuseMissViewport),
                 Map.entry("orderedGatherDispatches",orderedGatherDispatches),Map.entry("orderedCompactions",orderedCompactions),Map.entry("orderedGatherCopyCalls",orderedGatherCopyCalls),Map.entry("orderedGatherReuses",orderedGatherReuses),
                 Map.entry("orderedIndexUploads",orderedIndexUploads),Map.entry("orderedIndexBytes",orderedIndexBytes),
-                Map.entry("nodeTableSlots",topology==null?0:topology.nodeSpan()),Map.entry("tableVersions",tableVersion),
+                Map.entry("nodeTableSlots",appliedNodeSpan),Map.entry("tableVersions",tableVersion),
                 Map.entry("fullTableUploads",fullTableUploads),Map.entry("partialTableUploads",partialTableUploads),
                 Map.entry("tableUploadBytes",tableUploadBytes),Map.entry("dirtyNodeRecords",dirtyNodeRecords),
                 Map.entry("dirtyCandidateRecords",dirtyCandidateRecords),Map.entry("dirtyPartRecords",dirtyPartRecords),
@@ -1583,11 +1850,15 @@ final class VulkanVisibility implements AutoCloseable {
                  Map.entry("packMeshShaderActive",packMeshShaderActive()),
                  Map.entry("packVisBufferActive",packVisBufferActive()),
                  Map.entry("packVisBufferResolves",visBuffer==null?0L:visBuffer.resolves()),
+                 Map.entry("packVisCutoutDraws",packVisCutoutDrawsCount()),
                  Map.entry("packVisBufferIndexedDraws",visBuffer==null?0L:visBuffer.indexedVisDraws()),
                  Map.entry("packVisBufferBytes",visBuffer==null?0L:visBuffer.visBytes()),
                  Map.entry("packComputeRasterActive",packComputeRasterActive()),
                  Map.entry("packComputeRasterDispatches",visBuffer==null?0L:visBuffer.softDispatches()),
                  Map.entry("packComputeRasterBytes",visBuffer==null?0L:visBuffer.softBytes()),
+                 Map.entry("packAsyncSoftCompute",visBuffer!=null&&visBuffer.asyncSoftComputeActive()),
+                 Map.entry("packAsyncSoftOverlaps",visBuffer==null?0L:visBuffer.asyncOverlaps()),
+                 Map.entry("packAsyncSoftFallbacks",visBuffer==null?0L:visBuffer.asyncFallbacks()),
                  Map.entry("nativeSoftRasterActive",nativeSoftRasterActive()),
                  Map.entry("nativeSoftRasterDispatches",nativeSoftRaster==null?0L:(long)nativeSoftRaster.diagnostics().get("nativeSoftRasterDispatches")),
                  Map.entry("nativeSoftSpillDraws",nativeSoftRaster==null?0L:(long)nativeSoftRaster.diagnostics().get("nativeSoftSpillDraws")),
@@ -1695,6 +1966,7 @@ final class VulkanVisibility implements AutoCloseable {
         if(result!=VK_SUCCESS) throw new IllegalStateException("FarField Vulkan failed to "+operation+": "+result);
     }
     @Override public void close() {
+        if(topologyWorker!=null){topologyWorker.close();}
         if(visBuffer!=null){visBuffer.close();visBuffer=null;}
         if(nativeSoftRaster!=null){nativeSoftRaster.close();nativeSoftRaster=null;}
         if(quadIndexing!=null){quadIndexing.close();quadIndexing=null;}
@@ -1827,9 +2099,9 @@ final class VulkanVisibility implements AutoCloseable {
             gpuTableFull=false;fullTableUploads++;
         } else partialTableUploads++;
         int[] cursor={0,0};
-        int nNodes=gpuDirtyNodes.isEmpty()?0:collectDirtySpans(gpuDirtyNodes,image.nodeSpan,TableImage.NODE_WORDS,4,0,cursor);
+        int nNodes=gpuDirtyNodes.isEmpty()?0:collectDirtySpans(gpuDirtyNodes,image.nodeSpan,TableImage.NODE_WORDS,8,0,cursor);
         int s1=cursor[0];
-        int nCands=gpuDirtyCandidates.isEmpty()?0:collectDirtySpans(gpuDirtyCandidates,image.candidateCount,TableImage.CANDIDATE_WORDS,8,1,cursor);
+        int nCands=gpuDirtyCandidates.isEmpty()?0:collectDirtySpans(gpuDirtyCandidates,image.candidateCount,TableImage.CANDIDATE_WORDS,16,1,cursor);
         int s2=cursor[0];
         int nParts=gpuDirtyParts.isEmpty()?0:collectDirtySpans(gpuDirtyParts,image.partSpan,1,64,2,cursor);
         int s3=cursor[0];
@@ -1852,9 +2124,11 @@ final class VulkanVisibility implements AutoCloseable {
             if(growRoots){oldRoots=gpuRoots;gpuRootCapacity=nextRootCap;gpuRoots=NativeBuffer.create(device,nextRootCap*4L,GpuBuffer.USAGE_COPY_SRC|GpuBuffer.USAGE_COPY_DST,false);}
             if(totalWords>0) {
                 slot.ensureUploadStaging((long)totalWords*4L);
+                NativeBuffer staging=slot.uploadStaging;
+                int[] nodesArr=image.nodes,candsArr=image.candidates,partsArr=image.parts,rootsArr=image.roots;
                 for(int i=0;i<spanCount;i++) {
-                    int[] src=switch(spanTarget[i]){case 0->image.nodes;case 1->image.candidates;case 2->image.parts;default->image.roots;};
-                    slot.uploadStaging.putInts(spanStagingWord[i],src,spanSrcWord[i],spanWords[i]);
+                    int[] src=switch(spanTarget[i]){case 0->nodesArr;case 1->candsArr;case 2->partsArr;default->rootsArr;};
+                    staging.putInts(spanStagingWord[i],src,spanSrcWord[i],spanWords[i]);
                 }
                 dirtyNodeRecords+=nNodes;dirtyCandidateRecords+=nCands;dirtyPartRecords+=nParts;
                 tableUploadBytes+=(long)totalWords*4L;
@@ -1965,7 +2239,7 @@ final class VulkanVisibility implements AutoCloseable {
             if(meshShader!=null&&bdaEnabled&&(ShaderPackBridge.nativeWorldFrame()?meshShader.packActive():meshShader.nativeSolidActive())) {
                 int nextMeshletCap=(int)Math.min(4_000_000L,Math.max(524_288L,(long)nextPartCap*8L));
                 long needFlatBytes=(long)nextMeshletCap*8L;
-                long needIndirectBytes=Math.max(4096L,(1L+nextBatchCap*8L)*16L);
+                long needIndirectBytes=Math.max(4096L,(1L+nextBatchCap*12L)*16L);
                 if(packFlatMeshlets==null||packFlatMeshlets.size()<needFlatBytes) {
                     if(packFlatMeshlets!=null){packFlatMeshlets.close();packFlatMeshlets=null;}
                     packFlatMeshlets=NativeBuffer.create(device,needFlatBytes,GpuBuffer.USAGE_COPY_DST,false,true);
@@ -1981,8 +2255,9 @@ final class VulkanVisibility implements AutoCloseable {
                 }
             }
             if(((ShaderPackBridge.nativeWorldFrame()&&packComputeRasterActive())||nativeSoftRasterActive())&&bdaEnabled) {
-                boolean native32=nativeSoftRasterActive()&&nativeSoftRaster.tileSize()==32;
-                int nextTileCap=native32
+                boolean tile32=(nativeSoftRasterActive()&&nativeSoftRaster.tileSize()==32)
+                        ||(ShaderPackBridge.nativeWorldFrame()&&packComputeRasterActive()&&visBuffer!=null&&visBuffer.softTileSize()==32);
+                int nextTileCap=tile32
                         ?(int)Math.min(2_097_152L,Math.max(65_536L,(long)nextPartCap*8L))
                         :(int)Math.min(1_048_576L,Math.max(65_536L,(long)nextPartCap*4L));
                 long needTileBytes=(long)nextTileCap*8L;
@@ -2069,13 +2344,14 @@ final class VulkanVisibility implements AutoCloseable {
         static final int NODE_WORDS=16,CANDIDATE_WORDS=8;
         int[] nodes=new int[0],candidates=new int[0],parts=new int[0],roots=new int[0],candidateNodes=new int[0];
         final SubmittedNodes submitted=new SubmittedNodes();
-        final BitSet dirtyNodes=new BitSet(),dirtyCandidates=new BitSet(),dirtyParts=new BitSet(),dirtyRoots=new BitSet();
+        final BitSet dirtyNodes=new BitSet(),dirtyIdentityNodes=new BitSet(),dirtyCandidates=new BitSet(),dirtyParts=new BitSet(),dirtyRoots=new BitSet();
         boolean full=true;
         long version=-1;
         int nodeSpan,candidateCount,partSpan,rootCount;
         void mark(GpuHierarchy.Changes changes,BitSet changedCandidates) {
-            BitSet nodes=changes.nodes(),parts=changes.parts(),roots=changes.roots();
+            BitSet nodes=changes.nodes(),identity=changes.identityNodes(),parts=changes.parts(),roots=changes.roots();
             if(!nodes.isEmpty())dirtyNodes.or(nodes);
+            if(!identity.isEmpty())dirtyIdentityNodes.or(identity);
             if(!parts.isEmpty())dirtyParts.or(parts);
             if(!roots.isEmpty())dirtyRoots.or(roots);
             if(!changedCandidates.isEmpty())dirtyCandidates.or(changedCandidates);
@@ -2085,10 +2361,80 @@ final class VulkanVisibility implements AutoCloseable {
             if(array.length>=count)return array;
             return Arrays.copyOf(array,nextTableCapacity(count,floor));
         }
+        static void writeCandidateWords(Candidate c,int[] out,int at) {
+            if(c==null){Arrays.fill(out,at,at+CANDIDATE_WORDS,0);return;}
+            out[at]=c.vertexCount;out[at+1]=c.faces==null?1:c.faces.first();
+            out[at+2]=c.faces==null?c.firstVertex:c.faces.second();out[at+3]=c.instance;
+            int modeBits=switch(c.solidMode) {
+                case SOLID_ALWAYS -> 0x80000000;
+                case SOLID_SUBTERRANEAN -> 0xA0000000;
+                case SOLID_DECOR_CULL, SOLID_DECOR_CULL_WATER -> 0x40000000;
+                case SOLID_COMPACT_CUTOUT -> 0x20000000;
+                case SOLID_SUBTERRANEAN_CUTOUT -> 0x60000000;
+                case SOLID_SUBTERRANEAN_TRANSLUCENT -> 0xC0000000;
+                case SOLID_COMPACT_TRANSLUCENT -> 0xE0000000;
+                default -> 0;
+            };
+            out[at+4]=(c.batch&0x1fffffff)|modeBits;
+            out[at+5]=c.batchFirst;out[at+6]=c.batchCapacity;
+            int waterDecorBit=c.solidMode==SOLID_DECOR_CULL_WATER?0x40000000:0;
+            out[at+7]=(c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG)|waterDecorBit;
+        }
+        void applyDelta(TopologyResult r,BitSet dirtyNodesOut,BitSet dirtyCandsOut,BitSet dirtyPartsOut,BitSet dirtyRootsOut,BitSet dirtyIdentityOut) {
+            nodeSpan=r.nodeSpan;candidateCount=r.candidateCount;partSpan=r.partSpan;rootCount=r.rootCount;
+            full=false;
+            dirtyNodes.clear();dirtyIdentityNodes.clear();dirtyCandidates.clear();dirtyParts.clear();dirtyRoots.clear();
+            if(nodes.length<nodeSpan*NODE_WORDS) nodes=Arrays.copyOf(nodes,nextTableCapacity(nodeSpan,4096)*NODE_WORDS);
+            if(candidates.length<candidateCount*CANDIDATE_WORDS) candidates=Arrays.copyOf(candidates,nextTableCapacity(candidateCount,4096)*CANDIDATE_WORDS);
+            candidateNodes=fit(candidateNodes,candidateCount,4096);parts=fit(parts,partSpan,4096);roots=fit(roots,rootCount,64);
+            if(r.fullReset){
+                Arrays.fill(nodes,0,nodeSpan*NODE_WORDS,0);
+                Arrays.fill(candidates,0,candidateCount*CANDIDATE_WORDS,0);
+                Arrays.fill(candidateNodes,0,candidateCount,-1);
+                Arrays.fill(parts,0,partSpan,0);
+                Arrays.fill(roots,0,rootCount,0);
+                dirtyNodesOut.set(0,nodeSpan);
+                dirtyIdentityOut.set(0,nodeSpan);
+                dirtyCandsOut.set(0,candidateCount);
+                dirtyPartsOut.set(0,partSpan);
+                dirtyRootsOut.set(0,rootCount);
+            }
+            submitted.resize(nodeSpan);
+            for(int j=0;j<r.identityIds.length;j++){
+                int id=r.identityIds[j];
+                if(id<0||id>=nodeSpan)continue;
+                submitted.keyPacked(id,r.identityPacked[j],r.identityUnpacked[j]);
+                if(r.identityClearReceipt[j])submitted.receipt(id,null);
+                dirtyIdentityOut.set(id);
+            }
+            for(int j=0;j<r.nodeIds.length;j++){
+                int id=r.nodeIds[j];
+                if(id<0||id>=nodeSpan)continue;
+                System.arraycopy(r.nodeWords,j*NODE_WORDS,nodes,id*NODE_WORDS,NODE_WORDS);
+                dirtyNodesOut.set(id);
+            }
+            for(int j=0;j<r.candIds.length;j++){
+                int cid=r.candIds[j];
+                if(cid<0||cid>=candidateCount)continue;
+                int node=r.candNodes[j];
+                candidateNodes[cid]=node;
+                if(node>=0&&node<nodeSpan)submitted.receipt(node,r.candReceipts[j]);
+                System.arraycopy(r.candWords,j*CANDIDATE_WORDS,candidates,cid*CANDIDATE_WORDS,CANDIDATE_WORDS);
+                dirtyCandsOut.set(cid);
+            }
+            for(int j=0;j<r.partIds.length;j++){
+                int pid=r.partIds[j];
+                if(pid>=0&&pid<partSpan){parts[pid]=r.partValues[j];dirtyPartsOut.set(pid);}
+            }
+            for(int j=0;j<r.rootIds.length;j++){
+                int rid=r.rootIds[j];
+                if(rid>=0&&rid<rootCount){roots[rid]=r.rootValues[j];dirtyRootsOut.set(rid);}
+            }
+        }
         void update(GpuHierarchy.Persistent data,List<Candidate> draws) {
             nodeSpan=data.nodeSpan();candidateCount=draws.size();partSpan=data.partSpan();rootCount=data.rootCount();
             if(full) {
-                dirtyNodes.set(0,nodeSpan); dirtyCandidates.set(0,candidateCount);
+                dirtyNodes.set(0,nodeSpan); dirtyIdentityNodes.set(0,nodeSpan); dirtyCandidates.set(0,candidateCount);
                 dirtyParts.set(0,partSpan); dirtyRoots.set(0,rootCount); full=false;
             }
             if(nodes.length<nodeSpan*NODE_WORDS) nodes=Arrays.copyOf(nodes,nextTableCapacity(nodeSpan,4096)*NODE_WORDS);
@@ -2096,32 +2442,21 @@ final class VulkanVisibility implements AutoCloseable {
             candidateNodes=fit(candidateNodes,candidateCount,4096);parts=fit(parts,partSpan,4096);roots=fit(roots,rootCount,64);
             submitted.resize(nodeSpan);
             if(!dirtyNodes.isEmpty()) {
+                boolean hasIdentity=!dirtyIdentityNodes.isEmpty();
                 for(int i=dirtyNodes.nextSetBit(0);i>=0&&i<nodeSpan;i=dirtyNodes.nextSetBit(i+1)) {
-                    data.writeTableNode(i, nodes, i * NODE_WORDS, submitted);
+                    data.writeTableNode(i, nodes, i * NODE_WORDS, submitted, hasIdentity && dirtyIdentityNodes.get(i));
                 }
                 dirtyNodes.clear();
+                if (hasIdentity) dirtyIdentityNodes.clear();
+            } else if (!dirtyIdentityNodes.isEmpty()) {
+                dirtyIdentityNodes.clear();
             }
             if(!dirtyCandidates.isEmpty()) {
                 for(int i=dirtyCandidates.nextSetBit(0);i>=0&&i<candidateCount;i=dirtyCandidates.nextSetBit(i+1)) {
                     Candidate c=draws.get(i);int at=i*CANDIDATE_WORDS;
                     if(c==null){Arrays.fill(candidates,at,at+CANDIDATE_WORDS,0);candidateNodes[i]=-1;continue;}
                     int node=data.id(c.key());candidateNodes[i]=node;if(node>=0)submitted.receipt(node,c.sourceReceipt());
-                    candidates[at]=c.vertexCount;candidates[at+1]=c.faces==null?1:c.faces.first();
-                    candidates[at+2]=c.faces==null?c.firstVertex:c.faces.second();candidates[at+3]=c.instance;
-                    int modeBits=switch(c.solidMode) {
-                        case SOLID_ALWAYS -> 0x80000000;
-                        case SOLID_SUBTERRANEAN -> 0xA0000000;
-                        case SOLID_DECOR_CULL, SOLID_DECOR_CULL_WATER -> 0x40000000;
-                        case SOLID_COMPACT_CUTOUT -> 0x20000000;
-                        case SOLID_SUBTERRANEAN_CUTOUT -> 0x60000000;
-                        case SOLID_SUBTERRANEAN_TRANSLUCENT -> 0xC0000000;
-                        case SOLID_COMPACT_TRANSLUCENT -> 0xE0000000;
-                        default -> 0;
-                    };
-                    candidates[at+4]=(c.batch&0x1fffffff)|modeBits;
-                    candidates[at+5]=c.batchFirst;candidates[at+6]=c.batchCapacity;
-                    int waterDecorBit=c.solidMode==SOLID_DECOR_CULL_WATER?0x40000000:0;
-                    candidates[at+7]=(c.faces==null?0:c.faces.third()|OpaqueFaceGroups.TAG)|waterDecorBit;
+                    writeCandidateWords(c,candidates,at);
                 }
                 dirtyCandidates.clear();
             }
@@ -2133,6 +2468,347 @@ final class VulkanVisibility implements AutoCloseable {
                 for(int i=dirtyRoots.nextSetBit(0);i>=0&&i<rootCount;i=dirtyRoots.nextSetBit(i+1))roots[i]=data.root(i);
                 dirtyRoots.clear();
             }
+        }
+    }
+
+    record TopologyTask(List<Candidate> candidates,SceneSet<LodNodeKey> ready,PersistentEmptyMap emptyReady,
+                        Set<LodNodeKey> known,SceneSet<LodNodeKey> terminalEmpty,SceneSet<LodNodeKey> underlay,
+                        SceneMap<LodNodeKey,List<Integer>> owners,long residentRevision,
+                        boolean motionActive,boolean catchUpBurstActive,boolean urgentPartsOnly,
+                        int baseKnownStep,long nowNanos) {}
+
+    record TopologyResult(RuntimeException failure,boolean fullReset,int nodeSpan,int nodeCount,
+                          int candidateCount,int partSpan,int rootCount,
+                          int[] nodeIds,int[] nodeWords,
+                          int[] identityIds,long[] identityPacked,LodNodeKey[] identityUnpacked,boolean[] identityClearReceipt,
+                          int[] candIds,int[] candWords,int[] candNodes,dev.farfield.diagnostics.SourceTimeline.Receipt[] candReceipts,
+                          int[] partIds,int[] partValues,int[] rootIds,int[] rootValues,
+                          List<Candidate> appliedCandidates,Set<LodNodeKey> appliedKnown,PersistentEmptyMap appliedEmpty,
+                          SceneSet<LodNodeKey> appliedTerminalEmpty,SceneSet<LodNodeKey> appliedUnderlay,
+                          long appliedResidentRevision,boolean knownLagging,
+                          long topologyNanos,long totalWorkerNanos,boolean slowTopo,int slowTopoNodes,int adaptiveKnownStep) {}
+
+    static final class TopologyWorker implements AutoCloseable {
+        private static final int[] EMPTY_INTS=new int[0];
+        private static final long[] EMPTY_LONGS=new long[0];
+        private static final LodNodeKey[] EMPTY_KEYS=new LodNodeKey[0];
+        private static final boolean[] EMPTY_BOOLS=new boolean[0];
+        private static final dev.farfield.diagnostics.SourceTimeline.Receipt[] EMPTY_RECEIPTS=new dev.farfield.diagnostics.SourceTimeline.Receipt[0];
+
+        private final Object lock=new Object();
+        private final Thread thread;
+        private TopologyTask pending;
+        private TopologyResult completed;
+        private boolean busy;
+        private boolean closed;
+
+        // Exclusive worker state — never mutated outside the worker thread (or prime/reset when idle).
+        private GpuHierarchy.Persistent topology;
+        private List<Candidate> cachedCandidates=List.of();
+        private Set<LodNodeKey> cachedKnown=Set.of();
+        private SceneSet<LodNodeKey> cachedTerminalEmpty=SceneSet.empty(),cachedUnderlay=SceneSet.empty();
+        private PersistentEmptyMap cachedEmpty=PersistentEmptyMap.EMPTY;
+        private long cachedResidentRevision=-1;
+        private boolean knownLagging;
+        private int adaptiveKnownStep=-1;
+        private long lastKnownStepNanos;
+        private final GpuHierarchy.Changes scratchChanges=new GpuHierarchy.Changes(new BitSet(),new BitSet(),new BitSet());
+        private final BitSet scratchChangedCandidates=new BitSet();
+        private final it.unimi.dsi.fastutil.longs.LongArrayList scratchStepDiskAdded=new it.unimi.dsi.fastutil.longs.LongArrayList(1024);
+        private final it.unimi.dsi.fastutil.longs.LongArrayList scratchStepDiskRemoved=new it.unimi.dsi.fastutil.longs.LongArrayList(256);
+        private final ArrayList<LodNodeKey> scratchStepDiskOverflow=new ArrayList<>();
+
+        TopologyWorker() {
+            this.thread=new Thread(this::runLoop,"FarField-Topology-Worker");
+            this.thread.setDaemon(true);
+            this.thread.start();
+        }
+
+        private void runLoop() {
+            while(true) {
+                TopologyTask task;
+                synchronized(lock) {
+                    while(pending==null&&!closed) {
+                        try{lock.wait();}catch(InterruptedException ignored){if(closed)return;}
+                    }
+                    if(closed)return;
+                    task=pending;
+                    pending=null;
+                }
+                TopologyResult result;
+                try {
+                    result=execute(task);
+                } catch(RuntimeException failure) {
+                    result=new TopologyResult(failure,false,0,0,0,0,0,EMPTY_INTS,EMPTY_INTS,
+                            EMPTY_INTS,EMPTY_LONGS,EMPTY_KEYS,EMPTY_BOOLS,EMPTY_INTS,EMPTY_INTS,EMPTY_INTS,EMPTY_RECEIPTS,
+                            EMPTY_INTS,EMPTY_INTS,EMPTY_INTS,EMPTY_INTS,
+                            cachedCandidates,cachedKnown,cachedEmpty,cachedTerminalEmpty,cachedUnderlay,cachedResidentRevision,knownLagging,
+                            0L,0L,false,0,adaptiveKnownStep);
+                }
+                synchronized(lock) {
+                    completed=result;
+                    busy=false;
+                    lock.notifyAll();
+                }
+            }
+        }
+
+        boolean isBusy(){synchronized(lock){return busy;}}
+        boolean hasCompleted(){synchronized(lock){return completed!=null;}}
+
+        TopologyResult pollCompleted() {
+            synchronized(lock) {
+                TopologyResult r=completed;
+                completed=null;
+                return r;
+            }
+        }
+
+        boolean trySubmit(TopologyTask task) {
+            synchronized(lock) {
+                if(closed||busy||completed!=null) return false;
+                pending=task;
+                busy=true;
+                lock.notifyAll();
+                return true;
+            }
+        }
+
+        TopologyResult awaitAndDrain() {
+            synchronized(lock) {
+                while(busy&&!closed) {
+                    try{lock.wait();}catch(InterruptedException ignored){Thread.currentThread().interrupt();break;}
+                }
+                TopologyResult r=completed;
+                completed=null;
+                return r;
+            }
+        }
+
+        TopologyResult submitAndAwait(TopologyTask task) {
+            synchronized(lock) {
+                while(busy&&!closed) {
+                    try{lock.wait();}catch(InterruptedException ignored){Thread.currentThread().interrupt();return null;}
+                }
+                if(closed) return null;
+                pending=task;
+                busy=true;
+                lock.notifyAll();
+                while(busy&&!closed) {
+                    try{lock.wait();}catch(InterruptedException ignored){Thread.currentThread().interrupt();return null;}
+                }
+                TopologyResult r=completed;
+                completed=null;
+                return r;
+            }
+        }
+
+        void reset() {
+            synchronized(lock) {
+                while(busy&&!closed) {
+                    try{lock.wait();}catch(InterruptedException ignored){Thread.currentThread().interrupt();break;}
+                }
+                pending=null;completed=null;
+                topology=null;cachedCandidates=List.of();cachedKnown=Set.of();
+                cachedTerminalEmpty=SceneSet.empty();cachedUnderlay=SceneSet.empty();
+                cachedEmpty=PersistentEmptyMap.EMPTY;cachedResidentRevision=-1;
+                knownLagging=false;adaptiveKnownStep=-1;lastKnownStepNanos=0L;
+            }
+        }
+
+        TopologyResult prime(GpuHierarchy.Persistent primed,Set<LodNodeKey> known,PersistentEmptyMap empty,long residentRevision,boolean lagging) {
+            synchronized(lock) {
+                while(busy&&!closed) {
+                    try{lock.wait();}catch(InterruptedException ignored){Thread.currentThread().interrupt();break;}
+                }
+                pending=null;completed=null;
+                this.topology=primed;
+                this.cachedCandidates=List.of();
+                this.cachedKnown=known;
+                this.cachedEmpty=empty;
+                this.cachedTerminalEmpty=SceneSet.empty();
+                this.cachedUnderlay=SceneSet.empty();
+                this.cachedResidentRevision=residentRevision;
+                this.knownLagging=lagging;
+                this.adaptiveKnownStep=-1;
+                this.lastKnownStepNanos=0L;
+                int nSpan=primed.nodeSpan(),pSpan=primed.partSpan(),rCount=primed.rootCount();
+                BitSet fullNodes=new BitSet(nSpan);fullNodes.set(0,nSpan);
+                BitSet fullParts=new BitSet(pSpan);fullParts.set(0,pSpan);
+                BitSet fullRoots=new BitSet(rCount);fullRoots.set(0,rCount);
+                BitSet emptyCands=new BitSet();
+                return buildResult(true,fullNodes,fullNodes,emptyCands,fullParts,fullRoots,0L,0L,false,0);
+            }
+        }
+
+        @Override public void close() {
+            synchronized(lock) {
+                closed=true;
+                pending=null;
+                lock.notifyAll();
+            }
+            if(Thread.currentThread()!=thread) {
+                try{thread.join(2000);}catch(InterruptedException ignored){Thread.currentThread().interrupt();}
+            }
+        }
+
+        TopologyResult execute(TopologyTask task) {
+            long workerStart=System.nanoTime();
+            boolean firstTopology=topology==null;
+            boolean readyChanged=firstTopology||cachedResidentRevision!=task.residentRevision();
+            boolean knownChanged=firstTopology||cachedKnown!=task.known()||knownLagging;
+            boolean partsChanged=firstTopology||cachedCandidates!=task.candidates();
+            boolean emptyChanged=firstTopology||cachedEmpty!=task.emptyReady()
+                    ||cachedTerminalEmpty!=task.terminalEmpty()||cachedUnderlay!=task.underlay();
+            boolean otherChanged=readyChanged||partsChanged||emptyChanged;
+            boolean allowKnown=!task.urgentPartsOnly()||firstTopology;
+            boolean runKnownStep=allowKnown&&shouldRunKnownStep(firstTopology,task.motionActive(),task.catchUpBurstActive(),
+                    knownChanged,otherChanged,task.nowNanos(),lastKnownStepNanos,
+                    MOTION_KNOWN_STEP_INTERVAL_NANOS,STATIONARY_KNOWN_STEP_INTERVAL_NANOS);
+            if(!otherChanged&&!runKnownStep) {
+                return null;
+            }
+            if(firstTopology) {
+                topology=GpuHierarchy.Persistent.forLiveScene();
+                adaptiveKnownStep=-1;
+            }
+            int baseStep=runKnownStep?task.baseKnownStep():0;
+            if(baseStep>0&&task.catchUpBurstActive()&&!task.motionActive()) {
+                baseStep=Math.max(baseStep,2048);
+            }
+            PersistentKeySet knownStep;
+            scratchStepDiskAdded.clear();scratchStepDiskRemoved.clear();scratchStepDiskOverflow.clear();
+            boolean usedSteppedDelta=!runKnownStep;
+            if(!runKnownStep) {
+                knownStep=topology.known();
+            } else {
+                lastKnownStepNanos=task.nowNanos();
+                var knownTarget=PersistentKeySet.copyOf(task.known());
+                knownStep=knownTarget;
+                if(baseStep>0) {
+                    if(adaptiveKnownStep<=0||adaptiveKnownStep>baseStep) adaptiveKnownStep=baseStep;
+                    int gap=Math.abs(knownTarget.size()-topology.known().size());
+                    int limit=(firstTopology||gap>KNOWN_CATCH_UP)?Math.min(adaptiveKnownStep*2,baseStep*2):adaptiveKnownStep;
+                    if(task.motionActive()&&!firstTopology) limit=Math.min(limit,512);
+                    if(!firstTopology&&!task.urgentPartsOnly()) limit=Math.min(limit,1024);
+                    if(knownTarget!=topology.known()) {
+                        knownStep=topology.known().stepToward(knownTarget,limit,
+                                (pk,present)->{if(present)scratchStepDiskAdded.add(pk);else scratchStepDiskRemoved.add(pk);},
+                                (key,present)->scratchStepDiskOverflow.add(key));
+                        usedSteppedDelta=true;
+                    }
+                }
+                knownLagging=knownStep!=knownTarget;
+            }
+            long topologyStarted=System.nanoTime();
+            var changes=usedSteppedDelta
+                    ?topology.updateIntoWithDiskDelta(task.ready(),task.emptyReady(),knownStep,
+                            scratchStepDiskAdded.elements(),scratchStepDiskAdded.size(),
+                            scratchStepDiskRemoved.elements(),scratchStepDiskRemoved.size(),
+                            scratchStepDiskOverflow,task.owners(),scratchChanges)
+                    :topology.updateInto(task.ready(),task.emptyReady(),knownStep,task.owners(),scratchChanges);
+            if(scratchStepDiskAdded.size()>32768)scratchStepDiskAdded.trim(4096);
+            if(scratchStepDiskRemoved.size()>32768)scratchStepDiskRemoved.trim(4096);
+            scratchStepDiskAdded.clear();scratchStepDiskRemoved.clear();scratchStepDiskOverflow.clear();
+            cachedEmpty=task.emptyReady();
+            cachedResidentRevision=task.residentRevision();
+            long topologyNanos=System.nanoTime()-topologyStarted;
+            if(baseStep>0&&runKnownStep) adaptiveKnownStep=nextAdaptiveKnownStep(adaptiveKnownStep,baseStep,topologyNanos,knownLagging);
+            int slowNodes=changes.nodes().cardinality();
+            boolean isSlow=topologyNanos>=5_000_000L;
+            if(cachedTerminalEmpty!=task.terminalEmpty()){topology.terminalEmpty(task.terminalEmpty(),changes);cachedTerminalEmpty=task.terminalEmpty();}
+            if(cachedUnderlay!=task.underlay()){topology.underlay(task.underlay(),changes);cachedUnderlay=task.underlay();}
+            BitSet changedCandidates=scratchChangedCandidates;
+            changedCandidates.clear();
+            if(partsChanged) {
+                List<Candidate> draws=task.candidates();
+                if(draws instanceof SceneList<Candidate> scene) scene.changesFrom(cachedCandidates,changedCandidates::set);
+                else for(int i=0;i<draws.size();i++)
+                    if(i>=cachedCandidates.size()||!java.util.Objects.equals(draws.get(i),cachedCandidates.get(i))) changedCandidates.set(i);
+                for(int i=changedCandidates.nextSetBit(0);i>=0;i=changedCandidates.nextSetBit(i+1)) {
+                    Candidate c=i<draws.size()?draws.get(i):null;
+                    if(c!=null) {
+                        topology.error(c.key(),c.errorCode(),changes);
+                        topology.tightBounds(c.key(),c.packedBounds(),changes);
+                    }
+                }
+                cachedCandidates=draws;
+            }
+            if(runKnownStep) cachedKnown=task.known();
+            long totalWorkerNanos=System.nanoTime()-workerStart;
+            return buildResult(firstTopology,changes.nodes(),changes.identityNodes(),changedCandidates,
+                    changes.parts(),changes.roots(),topologyNanos,totalWorkerNanos,isSlow,slowNodes);
+        }
+
+        private TopologyResult buildResult(boolean fullReset,BitSet changedNodes,BitSet changedIdentity,BitSet changedCandidates,
+                                           BitSet changedParts,BitSet changedRoots,long topologyNanos,long totalWorkerNanos,
+                                           boolean slowTopo,int slowTopoNodes) {
+            int nSpan=topology.nodeSpan(),nCount=topology.nodeCount();
+            int cCount=cachedCandidates.size(),pSpan=topology.partSpan(),rCount=topology.rootCount();
+            int nodeCountDelta=0;
+            for(int i=changedNodes.nextSetBit(0);i>=0&&i<nSpan;i=changedNodes.nextSetBit(i+1)) nodeCountDelta++;
+            int[] nodeIds=nodeCountDelta==0?EMPTY_INTS:new int[nodeCountDelta];
+            int[] nodeWords=nodeCountDelta==0?EMPTY_INTS:new int[nodeCountDelta*TableImage.NODE_WORDS];
+            int ni=0;
+            for(int i=changedNodes.nextSetBit(0);i>=0&&i<nSpan;i=changedNodes.nextSetBit(i+1)) {
+                nodeIds[ni]=i;
+                topology.writeTableNode(i,nodeWords,ni*TableImage.NODE_WORDS,null,false);
+                ni++;
+            }
+            int idCount=0;
+            for(int i=changedIdentity.nextSetBit(0);i>=0&&i<nSpan;i=changedIdentity.nextSetBit(i+1)) {
+                if(fullReset||changedNodes.get(i)) idCount++;
+            }
+            int[] identityIds=idCount==0?EMPTY_INTS:new int[idCount];
+            long[] identityPacked=idCount==0?EMPTY_LONGS:new long[idCount];
+            LodNodeKey[] identityUnpacked=idCount==0?EMPTY_KEYS:new LodNodeKey[idCount];
+            boolean[] identityClear=idCount==0?EMPTY_BOOLS:new boolean[idCount];
+            int ii=0;
+            for(int i=changedIdentity.nextSetBit(0);i>=0&&i<nSpan;i=changedIdentity.nextSetBit(i+1)) {
+                if(!fullReset&&!changedNodes.get(i))continue;
+                identityIds[ii]=i;
+                if(!topology.isOccupied(i)) {
+                    identityPacked[ii]=LodNodeKey.UNPACKED;identityUnpacked[ii]=null;identityClear[ii]=true;
+                } else {
+                    long pk=topology.packedKeyAt(i);
+                    identityPacked[ii]=pk;
+                    identityUnpacked[ii]=pk==LodNodeKey.UNPACKED?topology.unpackedKeyAt(i):null;
+                    identityClear[ii]=topology.outPartCountAt(i)==0;
+                }
+                ii++;
+            }
+            int cDelta=0;
+            for(int i=changedCandidates.nextSetBit(0);i>=0&&i<cCount;i=changedCandidates.nextSetBit(i+1)) cDelta++;
+            int[] candIds=cDelta==0?EMPTY_INTS:new int[cDelta];
+            int[] candWords=cDelta==0?EMPTY_INTS:new int[cDelta*TableImage.CANDIDATE_WORDS];
+            int[] candNodes=cDelta==0?EMPTY_INTS:new int[cDelta];
+            var candReceipts=cDelta==0?EMPTY_RECEIPTS:new dev.farfield.diagnostics.SourceTimeline.Receipt[cDelta];
+            int ci=0;
+            for(int i=changedCandidates.nextSetBit(0);i>=0&&i<cCount;i=changedCandidates.nextSetBit(i+1)) {
+                candIds[ci]=i;
+                Candidate c=cachedCandidates.get(i);
+                if(c==null){candNodes[ci]=-1;candReceipts[ci]=null;}
+                else{candNodes[ci]=topology.id(c.key());candReceipts[ci]=c.sourceReceipt();}
+                TableImage.writeCandidateWords(c,candWords,ci*TableImage.CANDIDATE_WORDS);
+                ci++;
+            }
+            int pDelta=0;
+            for(int i=changedParts.nextSetBit(0);i>=0&&i<pSpan;i=changedParts.nextSetBit(i+1)) pDelta++;
+            int[] partIds=pDelta==0?EMPTY_INTS:new int[pDelta];
+            int[] partValues=pDelta==0?EMPTY_INTS:new int[pDelta];
+            int pi=0;
+            for(int i=changedParts.nextSetBit(0);i>=0&&i<pSpan;i=changedParts.nextSetBit(i+1)){partIds[pi]=i;partValues[pi]=topology.part(i);pi++;}
+            int rDelta=0;
+            for(int i=changedRoots.nextSetBit(0);i>=0&&i<rCount;i=changedRoots.nextSetBit(i+1)) rDelta++;
+            int[] rootIds=rDelta==0?EMPTY_INTS:new int[rDelta];
+            int[] rootValues=rDelta==0?EMPTY_INTS:new int[rDelta];
+            int ri=0;
+            for(int i=changedRoots.nextSetBit(0);i>=0&&i<rCount;i=changedRoots.nextSetBit(i+1)){rootIds[ri]=i;rootValues[ri]=topology.root(i);ri++;}
+            return new TopologyResult(null,fullReset,nSpan,nCount,cCount,pSpan,rCount,
+                    nodeIds,nodeWords,identityIds,identityPacked,identityUnpacked,identityClear,
+                    candIds,candWords,candNodes,candReceipts,partIds,partValues,rootIds,rootValues,
+                    cachedCandidates,cachedKnown,cachedEmpty,cachedTerminalEmpty,cachedUnderlay,
+                    cachedResidentRevision,knownLagging,topologyNanos,totalWorkerNanos,slowTopo,slowTopoNodes,adaptiveKnownStep);
         }
     }
 
@@ -2176,6 +2852,13 @@ final class VulkanVisibility implements AutoCloseable {
                 boolean withBda = deviceAddress && VulkanBda.isEnabled(device);
                 if (withBda) nativeUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
                 var info = VkBufferCreateInfo.calloc(stack).sType$Default().size(size).usage(nativeUsage);
+                if (familyA < 0 || familyB < 0 || familyA == familyB) {
+                    int[] fams = VulkanAsyncCompute.concurrentFamilies(device);
+                    if (fams != null) {
+                        familyA = fams[0];
+                        familyB = fams[1];
+                    }
+                }
                 if (familyA >= 0 && familyB >= 0 && familyA != familyB) {
                     info.sharingMode(VK_SHARING_MODE_CONCURRENT).pQueueFamilyIndices(stack.ints(familyA, familyB));
                 } else {

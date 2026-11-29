@@ -104,12 +104,33 @@ final class SceneList<T> extends AbstractList<T> implements RandomAccess {
         return target;
     }
 
+    @FunctionalInterface
+    interface ChangeConsumer<T> {
+        void accept(int index, T oldValue, T newValue);
+    }
+
     /** Includes removals. Unchanged subtrees are skipped by identity, even across many revisions. */
     void changesFrom(List<T> previous, IntConsumer changed) {
         if (previous == this) return;
         if (!(previous instanceof SceneList<?> old)) {
             for (int i = 0, n = Math.max(size, previous.size()); i < n; i++)
                 if ((i < size ? get(i) : null) != (i < previous.size() ? previous.get(i) : null)) changed.accept(i);
+            return;
+        }
+        int depth = Math.max(shift, old.shift);
+        diff(grow(root, shift, depth), grow(old.root, old.shift, depth), depth, 0, changed);
+    }
+
+    /** Reports (index, oldValue, newValue) for slot changes. Unchanged subtrees are skipped by identity. */
+    @SuppressWarnings("unchecked")
+    void changesWithValues(List<T> previous, ChangeConsumer<T> changed) {
+        if (previous == this) return;
+        if (!(previous instanceof SceneList<?> old)) {
+            for (int i = 0, n = Math.max(size, previous.size()); i < n; i++) {
+                T nowVal = i < size ? get(i) : null;
+                T oldVal = i < previous.size() ? previous.get(i) : null;
+                if (nowVal != oldVal) changed.accept(i, oldVal, nowVal);
+            }
             return;
         }
         int depth = Math.max(shift, old.shift);
@@ -144,6 +165,18 @@ final class SceneList<T> extends AbstractList<T> implements RandomAccess {
             if (a == b) continue;
             int index = base | (i << level);
             if (level == 0) changed.accept(index);
+            else diff((Node) a, (Node) b, level - 5, index, changed);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> void diff(Node now, Node old, int level, int base, ChangeConsumer<T> changed) {
+        if (now == old) return;
+        for (int i = 0; i < 32; i++) {
+            Object a = now == null ? null : now.slots[i], b = old == null ? null : old.slots[i];
+            if (a == b) continue;
+            int index = base | (i << level);
+            if (level == 0) changed.accept(index, (T) b, (T) a);
             else diff((Node) a, (Node) b, level - 5, index, changed);
         }
     }

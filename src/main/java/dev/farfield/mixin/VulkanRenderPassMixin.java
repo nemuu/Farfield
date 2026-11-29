@@ -18,6 +18,7 @@ import org.lwjgl.vulkan.VkBufferViewCreateInfo;
 import org.lwjgl.vulkan.VkAllocationCallbacks;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -28,7 +29,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
     @Shadow @Final private VulkanDevice device;
     @Shadow @Final private VulkanCommandEncoder encoder;
-    @Shadow @Final private VkCommandBuffer commandBuffer;
+    @Mutable @Shadow @Final private VkCommandBuffer commandBuffer;
     @Shadow @Final private boolean hasDepth;
     @Shadow protected VulkanRenderPipeline pipeline;
     @Shadow @Final protected ReferenceList<Object> uniforms;
@@ -41,6 +42,7 @@ public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
     @Override public VulkanDevice farfield$device(){return device;}
     @Override public VulkanCommandEncoder farfield$encoder(){return encoder;}
     @Override public VkCommandBuffer farfield$commandBuffer(){return commandBuffer;}
+    @Override public void farfield$setCommandBuffer(VkCommandBuffer cmd){this.commandBuffer=cmd;}
     @Override public VulkanRenderPipeline farfield$pipeline(){return pipeline;}
     @Override public ReferenceList<Object> farfield$uniforms(){return uniforms;}
     @Override public boolean farfield$hasDepth(){return hasDepth;}

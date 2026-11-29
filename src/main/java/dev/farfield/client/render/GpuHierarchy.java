@@ -72,8 +72,12 @@ final class GpuHierarchy {
     record Topology(List<Node> nodes, Map<LodNodeKey, Integer> indices, List<Integer> roots,
                     List<Integer> partIndices, List<LodNodeKey> keys) {}
 
-    record Changes(BitSet nodes, BitSet parts, BitSet roots) {
-        boolean empty() { return nodes.isEmpty() && parts.isEmpty() && roots.isEmpty(); }
+    record Changes(BitSet nodes, BitSet parts, BitSet roots, BitSet identityNodes) {
+        Changes(BitSet nodes, BitSet parts, BitSet roots) {
+            this(nodes, parts, roots, new BitSet());
+        }
+
+        boolean empty() { return nodes.isEmpty() && parts.isEmpty() && roots.isEmpty() && identityNodes.isEmpty(); }
     }
 
     /**
@@ -94,6 +98,10 @@ final class GpuHierarchy {
         private static final int META_EMPTY_PRESENT = 1 << 7;
         private static final int META_EMPTY_UNDERLAY = 1 << 8;
         private static final int META_RESIDENT = 1 << 9;
+        private static final int META_OCTANT_SHIFT = 10;
+        private static final int META_LEVEL_ZERO = 1 << 13;
+        private static final int META_COV_DIRECT = 1 << 14;
+        private static final int META_REF_DELTA_QUEUED = 1 << 15;
 
         private static final int DELTA_READY_CHANGED = 1;
         private static final int DELTA_READY_VAL = 1 << 1;
@@ -113,28 +121,30 @@ final class GpuHierarchy {
             return Integer.compare(LodNodeKey.unpackZ(a), LodNodeKey.unpackZ(b));
         };
 
-        private final Long2IntOpenHashMap idByPacked = new Long2IntOpenHashMap(16384);
+        private final Long2IntOpenHashMap idByPacked;
         private Object2IntOpenHashMap<LodNodeKey> idByUnpacked;
 
-        private short[] slotMeta = new short[INITIAL_SLOTS];
-        private long[] slotPacked = new long[INITIAL_SLOTS];
+        private short[] slotMeta;
+        private long[] slotPacked;
         private LodNodeKey[] slotUnpacked;
-        private int[] slotParent = new int[INITIAL_SLOTS];
-        private int[] slotRefs = new int[INITIAL_SLOTS];
-        private int[] slotCoverage = new int[INITIAL_SLOTS];
-        private int[] slotChildren = new int[INITIAL_SLOTS * 8];
-        private int[] slotFirstPart = new int[INITIAL_SLOTS];
-        private int[] slotPartCount = new int[INITIAL_SLOTS];
-        private int[] slotPartCap = new int[INITIAL_SLOTS];
-        private int[] slotError = new int[INITIAL_SLOTS];
-        private int[] slotBounds = new int[INITIAL_SLOTS];
-        private int[] slotOutFlags = new int[INITIAL_SLOTS];
-        private byte[] slotOutMask = new byte[INITIAL_SLOTS];
-        private int[] slotOutFirstPart = new int[INITIAL_SLOTS];
-        private int[] slotOutPartCount = new int[INITIAL_SLOTS];
-        private long[] slotOutHistory = new long[INITIAL_SLOTS];
+        private int[] slotParent;
+        private int[] slotRefs;
+        private int[] slotRefDelta;
+        private int[] slotCoverage;
+        private byte[] slotCovMask;
+        private int[] slotChildren;
+        private int[] slotFirstPart;
+        private int[] slotPartCount;
+        private int[] slotPartCap;
+        private int[] slotError;
+        private int[] slotBounds;
+        private int[] slotOutFlags;
+        private byte[] slotOutMask;
+        private int[] slotOutFirstPart;
+        private int[] slotOutPartCount;
+        private long[] slotOutHistory;
         private Node[] slotCachedNode;
-        private int nodeSpan, nodeCount;
+        private int nodeSpan, nodeCount, nextFreeSearch;
 
         private final BitSet freeIdBits = new BitSet();
         private final IntArrayList roots = new IntArrayList();
@@ -146,12 +156,11 @@ final class GpuHierarchy {
         private int partSpan;
 
         private Set<LodNodeKey> ready = SceneSet.empty();
-        private final LongOpenHashSet readyPacked = new LongOpenHashSet(4096);
+        private final LongOpenHashSet readyPacked;
         private Set<LodNodeKey> readyOverflow;
         private PersistentEmptyMap emptyReady = PersistentEmptyMap.EMPTY;
         private PersistentKeySet known = PersistentKeySet.EMPTY;
         private final boolean ownerOnlyL0;
-        private final dev.farfield.lod.selection.SubtreeCoverage coverageProof;
         private Set<LodNodeKey> partOwners = Set.of();
         private SceneMap<LodNodeKey, List<Integer>> sceneOwners = SceneMap.empty();
         private SceneSet<LodNodeKey> terminalEmpty = SceneSet.empty(), underlayKeys = SceneSet.empty();
@@ -160,25 +169,22 @@ final class GpuHierarchy {
         private Set<LodNodeKey> terminalEmptyOverflow, underlayOverflow;
         private long historySequence;
 
-        // Single-owner linked scratch tables keep iterators O(size) and trim after bursts.
-        private final Long2IntLinkedOpenHashMap scratchDeltaPacked = new Long2IntLinkedOpenHashMap(256);
-        private final Long2IntLinkedOpenHashMap scratchNewRefsPacked = new Long2IntLinkedOpenHashMap(256);
-        private final Int2IntOpenHashMap scratchExistingRefDelta = new Int2IntOpenHashMap(256);
+        // Single-owner linked scratch tables keep iterators O(size) and retain capacities across normal streaming bursts.
+        private final Long2IntLinkedOpenHashMap scratchDeltaPacked = new Long2IntLinkedOpenHashMap(1024);
+        private final Long2IntLinkedOpenHashMap scratchNewRefsPacked = new Long2IntLinkedOpenHashMap(1024);
+        private final IntArrayList scratchRefDeltaIds = new IntArrayList(1024);
         private final BitSet scratchAffectedIds = new BitSet();
-        private final IntArrayList scratchAffectedList = new IntArrayList(256);
+        private final IntArrayList scratchAffectedList = new IntArrayList(1024);
         private final LongLinkedOpenHashSet scratchFlagUpdatedPacked = new LongLinkedOpenHashSet(64);
-        private final LongArrayList scratchCovAddedPacked = new LongArrayList(256);
-        private final LongArrayList scratchCovRemovedPacked = new LongArrayList(256);
-        private final IntArrayList scratchCovRemovedIds = new IntArrayList(256);
+        private final IntArrayList scratchCovAddedIds = new IntArrayList(1024);
+        private final IntArrayList scratchCovRemovedIds = new IntArrayList(1024);
         @SuppressWarnings("unchecked")
         private final LongArrayList[] scratchCreateByLevel = new LongArrayList[ROOT_LEVEL + 1];
-        private final Object2ObjectOpenHashMap<LodNodeKey, List<Integer>> scratchPartChanges = new Object2ObjectOpenHashMap<>(64);
+        private final IntArrayList[] scratchCreateRefsByLevel = new IntArrayList[ROOT_LEVEL + 1];
+        private final Object2ObjectOpenHashMap<LodNodeKey, List<Integer>> scratchPartChanges = new Object2ObjectOpenHashMap<>(256);
         private Set<LodNodeKey> scratchChangedOverflow;
         private Set<LodNodeKey> scratchFlagUpdatedOverflow;
         private Object2IntOpenHashMap<LodNodeKey> scratchRefsOverflow;
-        private Object2IntOpenHashMap<LodNodeKey> scratchCoverageOverflow;
-        private ArrayList<LodNodeKey> scratchCovAddedOverflow;
-        private ArrayList<LodNodeKey> scratchCovRemovedOverflow;
 
         static boolean defaultOwnerOnlyL0() {
             return dev.farfield.lod.MeshGroups.ENABLED
@@ -186,15 +192,44 @@ final class GpuHierarchy {
                     && dev.farfield.client.ExecutionDefaults.GPU_DRIVEN;
         }
 
+        static Persistent forLiveScene() {
+            return new Persistent(defaultOwnerOnlyL0(), 32768, 262144, 32768);
+        }
+
         Persistent() {
             this(defaultOwnerOnlyL0());
         }
 
         Persistent(boolean ownerOnlyL0) {
+            this(ownerOnlyL0, INITIAL_SLOTS, 131072, 4096);
+        }
+
+        Persistent(boolean ownerOnlyL0, int initialSlots, int initialPackedMap, int initialReadyPacked) {
             this.ownerOnlyL0 = ownerOnlyL0;
-            this.coverageProof = new dev.farfield.lod.selection.SubtreeCoverage(
-                    ROOT_LEVEL, dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES, ownerOnlyL0);
-            for (int i = 0; i <= ROOT_LEVEL; i++) scratchCreateByLevel[i] = new LongArrayList(64);
+            this.idByPacked = new Long2IntOpenHashMap(initialPackedMap);
+            this.readyPacked = new LongOpenHashSet(initialReadyPacked);
+            this.slotMeta = new short[initialSlots];
+            this.slotPacked = new long[initialSlots];
+            this.slotParent = new int[initialSlots];
+            this.slotRefs = new int[initialSlots];
+            this.slotRefDelta = new int[initialSlots];
+            this.slotCoverage = new int[initialSlots];
+            this.slotCovMask = new byte[initialSlots];
+            this.slotChildren = new int[initialSlots * 8];
+            this.slotFirstPart = new int[initialSlots];
+            this.slotPartCount = new int[initialSlots];
+            this.slotPartCap = new int[initialSlots];
+            this.slotError = new int[initialSlots];
+            this.slotBounds = new int[initialSlots];
+            this.slotOutFlags = new int[initialSlots];
+            this.slotOutMask = new byte[initialSlots];
+            this.slotOutFirstPart = new int[initialSlots];
+            this.slotOutPartCount = new int[initialSlots];
+            this.slotOutHistory = new long[initialSlots];
+            for (int i = 0; i <= ROOT_LEVEL; i++) {
+                scratchCreateByLevel[i] = new LongArrayList(512);
+                scratchCreateRefsByLevel[i] = new IntArrayList(512);
+            }
             idByPacked.defaultReturnValue(-1);
             rootPositions.defaultReturnValue(-1);
             Arrays.fill(slotPacked, LodNodeKey.UNPACKED);
@@ -202,7 +237,6 @@ final class GpuHierarchy {
             Arrays.fill(slotChildren, -1);
             scratchDeltaPacked.defaultReturnValue(0);
             scratchNewRefsPacked.defaultReturnValue(0);
-            scratchExistingRefDelta.defaultReturnValue(0);
         }
 
         private void ensureSlotCapacity(int minCap) {
@@ -217,7 +251,9 @@ final class GpuHierarchy {
             slotParent = Arrays.copyOf(slotParent, cap);
             Arrays.fill(slotParent, oldCap, cap, -1);
             slotRefs = Arrays.copyOf(slotRefs, cap);
+            slotRefDelta = Arrays.copyOf(slotRefDelta, cap);
             slotCoverage = Arrays.copyOf(slotCoverage, cap);
+            slotCovMask = Arrays.copyOf(slotCovMask, cap);
             slotChildren = Arrays.copyOf(slotChildren, cap * 8);
             Arrays.fill(slotChildren, oldCap * 8, cap * 8, -1);
             slotFirstPart = Arrays.copyOf(slotFirstPart, cap);
@@ -257,12 +293,30 @@ final class GpuHierarchy {
 
         Changes updateInto(SceneSet<LodNodeKey> resident, PersistentEmptyMap empty, Set<LodNodeKey> disk,
                            SceneMap<LodNodeKey, List<Integer>> owners, Changes out) {
+            return updateIntoInternal(resident, empty, PersistentKeySet.copyOf(disk), false, null, 0, null, 0, null, owners, out);
+        }
+
+        Changes updateIntoWithDiskDelta(SceneSet<LodNodeKey> resident, PersistentEmptyMap empty, PersistentKeySet nextDisk,
+                                        long[] diskAdded, int diskAddedCount,
+                                        long[] diskRemoved, int diskRemovedCount,
+                                        List<LodNodeKey> diskOverflowChanged,
+                                        SceneMap<LodNodeKey, List<Integer>> owners, Changes out) {
+            return updateIntoInternal(resident, empty, PersistentKeySet.copyOf(nextDisk), true,
+                    diskAdded, diskAddedCount, diskRemoved, diskRemovedCount, diskOverflowChanged, owners, out);
+        }
+
+        private Changes updateIntoInternal(SceneSet<LodNodeKey> resident, PersistentEmptyMap empty, PersistentKeySet diskSet,
+                                           boolean useExplicitDiskDelta,
+                                           long[] diskAdded, int diskAddedCount,
+                                           long[] diskRemoved, int diskRemovedCount,
+                                           List<LodNodeKey> diskOverflowChanged,
+                                           SceneMap<LodNodeKey, List<Integer>> owners, Changes out) {
             out.nodes().clear();
             out.parts().clear();
             out.roots().clear();
+            out.identityNodes().clear();
             try {
                 PersistentEmptyMap prevEmpty = emptyReady;
-                PersistentKeySet diskSet = PersistentKeySet.copyOf(disk);
 
                 if (resident != ready) {
                     resident.changesFrom(SceneSet.copyOf(ready), (key, present) -> {
@@ -295,7 +349,26 @@ final class GpuHierarchy {
                                 else markFlagUpdatedOverflow(key);
                             });
                 }
-                if (diskSet != known) {
+                if (useExplicitDiskDelta) {
+                    if (diskAdded != null) {
+                        for (int i = 0; i < diskAddedCount; i++) {
+                            long pk = diskAdded[i];
+                            if (!ignoredNonOwnerL0Packed(pk)) recordDiskDeltaPacked(pk, true);
+                        }
+                    }
+                    if (diskRemoved != null) {
+                        for (int i = 0; i < diskRemovedCount; i++) {
+                            long pk = diskRemoved[i];
+                            if (!ignoredNonOwnerL0Packed(pk)) recordDiskDeltaPacked(pk, false);
+                        }
+                    }
+                    if (diskOverflowChanged != null) {
+                        for (int i = 0, n = diskOverflowChanged.size(); i < n; i++) {
+                            LodNodeKey key = diskOverflowChanged.get(i);
+                            if (!ignoredNonOwnerL0(key)) markChangedOverflow(key);
+                        }
+                    }
+                } else if (diskSet != known) {
                     diskSet.changesFrom(known,
                             (pk, present) -> { if (!ignoredNonOwnerL0Packed(pk)) recordDiskDeltaPacked(pk, present); },
                             (key, present) -> { if (!ignoredNonOwnerL0(key)) markChangedOverflow(key); });
@@ -400,7 +473,7 @@ final class GpuHierarchy {
         private static void clearScratchSet(LongLinkedOpenHashSet set, int baseCap) {
             if (set.isEmpty()) return;
             int prev = set.size();
-            if (prev <= 32) {
+            if (prev <= 128) {
                 while (!set.isEmpty()) set.removeFirstLong();
                 return;
             }
@@ -411,28 +484,37 @@ final class GpuHierarchy {
         private static void clearScratchMap(Long2IntLinkedOpenHashMap map, int baseCap) {
             if (map.isEmpty()) return;
             int prev = map.size();
-            if (prev <= 32) {
+            if (prev <= 128) {
                 while (!map.isEmpty()) map.removeFirstInt();
                 return;
             }
             map.clear();
-            if (prev > baseCap * 4) map.trim(baseCap);
+            if (prev > baseCap * 8) map.trim(baseCap);
         }
 
         private static void clearScratchList(LongArrayList list, int baseCap) {
             int prev = list.size();
             if (prev > 0) list.clear();
-            if (prev > 4096) list.trim(baseCap);
+            if (prev > 32768) list.trim(baseCap);
+        }
+
+        private static void clearScratchIntList(IntArrayList list, int baseCap) {
+            int prev = list.size();
+            if (prev > 0) list.clear();
+            if (prev > 32768) list.trim(baseCap);
         }
 
         private void clearScratch() {
-            clearScratchMap(scratchDeltaPacked, 256);
-            clearScratchMap(scratchNewRefsPacked, 256);
-            if (!scratchExistingRefDelta.isEmpty()) {
-                int prev = scratchExistingRefDelta.size();
-                scratchExistingRefDelta.clear();
-                if (prev > 1024) scratchExistingRefDelta.trim(256);
+            clearScratchMap(scratchDeltaPacked, 4096);
+            clearScratchMap(scratchNewRefsPacked, 4096);
+            for (int i = 0, n = scratchRefDeltaIds.size(); i < n; i++) {
+                int id = scratchRefDeltaIds.getInt(i);
+                if (id < slotMeta.length) {
+                    slotMeta[id] = (short) (slotMeta[id] & ~META_REF_DELTA_QUEUED);
+                    slotRefDelta[id] = 0;
+                }
             }
+            clearScratchIntList(scratchRefDeltaIds, 4096);
             int affCount = scratchAffectedList.size();
             if (affCount > 0) {
                 if (affCount <= 1024) {
@@ -441,22 +523,19 @@ final class GpuHierarchy {
                     scratchAffectedIds.clear();
                 }
                 scratchAffectedList.clear();
-                if (affCount > 4096) scratchAffectedList.trim(256);
+                if (affCount > 32768) scratchAffectedList.trim(4096);
             }
             clearScratchSet(scratchFlagUpdatedPacked, 64);
-            clearScratchList(scratchCovAddedPacked, 256);
-            clearScratchList(scratchCovRemovedPacked, 256);
-            int remIdsPrev = scratchCovRemovedIds.size();
-            if (remIdsPrev > 0) scratchCovRemovedIds.clear();
-            if (remIdsPrev > 4096) scratchCovRemovedIds.trim(256);
-            for (int lvl = 0; lvl <= ROOT_LEVEL; lvl++) clearScratchList(scratchCreateByLevel[lvl], 256);
+            clearScratchIntList(scratchCovAddedIds, 4096);
+            clearScratchIntList(scratchCovRemovedIds, 4096);
+            for (int lvl = 0; lvl <= ROOT_LEVEL; lvl++) {
+                clearScratchList(scratchCreateByLevel[lvl], 4096);
+                clearScratchIntList(scratchCreateRefsByLevel[lvl], 4096);
+            }
             if (!scratchPartChanges.isEmpty()) scratchPartChanges.clear();
             if (scratchChangedOverflow != null && !scratchChangedOverflow.isEmpty()) scratchChangedOverflow.clear();
             if (scratchFlagUpdatedOverflow != null && !scratchFlagUpdatedOverflow.isEmpty()) scratchFlagUpdatedOverflow.clear();
             if (scratchRefsOverflow != null && !scratchRefsOverflow.isEmpty()) scratchRefsOverflow.clear();
-            if (scratchCoverageOverflow != null && !scratchCoverageOverflow.isEmpty()) scratchCoverageOverflow.clear();
-            if (scratchCovAddedOverflow != null && !scratchCovAddedOverflow.isEmpty()) scratchCovAddedOverflow.clear();
-            if (scratchCovRemovedOverflow != null && !scratchCovRemovedOverflow.isEmpty()) scratchCovRemovedOverflow.clear();
         }
 
         private void markChangedOverflow(LodNodeKey key) {
@@ -474,15 +553,6 @@ final class GpuHierarchy {
                 scratchAffectedIds.set(id);
                 scratchAffectedList.add(id);
             }
-        }
-
-        private void markAffectedPackedId(long ap) {
-            markAffectedId(idByPacked.get(ap));
-        }
-
-        private void markAffectedKeyId(LodNodeKey key) {
-            long pk = key.packed();
-            markAffectedId(pk != LodNodeKey.UNPACKED ? idByPacked.get(pk) : idOverflow(key));
         }
 
         private void addRefDeltaOverflow(LodNodeKey key, int delta) {
@@ -533,34 +603,33 @@ final class GpuHierarchy {
             }
         }
 
+        private void addExistingRefDelta(int id, int delta) {
+            if ((slotMeta[id] & META_REF_DELTA_QUEUED) == 0) {
+                slotMeta[id] = (short) (slotMeta[id] | META_REF_DELTA_QUEUED);
+                scratchRefDeltaIds.add(id);
+            }
+            slotRefDelta[id] += delta;
+        }
+
         private void addPackedRefChain(long pk, int idIfKnown, int delta) {
             if (delta < 0) {
                 int cid = idIfKnown != Integer.MIN_VALUE ? idIfKnown : idByPacked.get(pk);
                 for (int a = cid; a >= 0; a = slotParent[a]) {
-                    scratchExistingRefDelta.addTo(a, delta);
+                    addExistingRefDelta(a, delta);
                 }
                 return;
             }
-            long cur = pk;
-            int level = LodNodeKey.unpackLevel(cur);
+            int level = LodNodeKey.unpackLevel(pk);
             if (level > ROOT_LEVEL) throw new IllegalArgumentException("Unsupported GPU hierarchy level");
-            while (true) {
-                int cid = (cur == pk && idIfKnown != Integer.MIN_VALUE) ? idIfKnown : idByPacked.get(cur);
-                if (cid >= 0) {
-                    for (int a = cid; a >= 0; a = slotParent[a]) {
-                        scratchExistingRefDelta.addTo(a, delta);
-                    }
-                    break;
+            int cid = idIfKnown != Integer.MIN_VALUE ? idIfKnown : idByPacked.get(pk);
+            if (cid >= 0) {
+                for (int a = cid; a >= 0; a = slotParent[a]) {
+                    addExistingRefDelta(a, delta);
                 }
-                scratchNewRefsPacked.addTo(cur, delta);
-                if (level == ROOT_LEVEL) break;
-                long parentPk = LodNodeKey.parentPacked(cur);
-                if (parentPk == LodNodeKey.UNPACKED) {
-                    pathDeltaMixedRefs(LodNodeKey.unpack(cur).parent(), delta);
-                    break;
-                }
-                cur = parentPk;
-                level++;
+                return;
+            }
+            if (scratchNewRefsPacked.addTo(pk, delta) == 0) {
+                scratchCreateByLevel[level].add(pk);
             }
         }
 
@@ -578,41 +647,30 @@ final class GpuHierarchy {
             }
         }
 
-        private void decrementMixedCoverage(LodNodeKey key) {
-            LodNodeKey cur = key;
-            while (true) {
-                long pk = cur.packed();
-                int aid = pk != LodNodeKey.UNPACKED ? idByPacked.get(pk) : idOverflow(cur);
-                if (aid >= 0) {
-                    for (int a = aid; a >= 0; a = slotParent[a]) {
-                        int before = slotCoverage[a];
-                        int after = before - 1;
-                        slotCoverage[a] = after;
-                        if (before > 0 && after == 0) markAffectedId(a);
-                    }
-                    return;
-                }
-                if (cur.level() == ROOT_LEVEL) return;
-                cur = cur.parent();
-            }
-        }
-
-        private void incrementMixedCoverage(LodNodeKey key) {
-            LodNodeKey cur = key;
-            while (true) {
-                long pk = cur.packed();
-                int aid = pk != LodNodeKey.UNPACKED ? idByPacked.get(pk) : idOverflow(cur);
-                if (aid >= 0) {
-                    for (int a = aid; a >= 0; a = slotParent[a]) {
-                        int before = slotCoverage[a];
-                        int after = before + 1;
-                        slotCoverage[a] = after;
-                        if (before == 0 && after > 0) markAffectedId(a);
-                    }
-                    return;
-                }
-                if (cur.level() == ROOT_LEVEL) return;
-                cur = cur.parent();
+        private void propagateSlotCoverage(int id, boolean present) {
+            int meta = slotMeta[id] & 0xFFFF;
+            boolean wasDirect = (meta & META_COV_DIRECT) != 0;
+            if (wasDirect == present) return;
+            slotMeta[id] = (short) (present ? (meta | META_COV_DIRECT) : (meta & ~META_COV_DIRECT));
+            if ((meta & META_LEVEL_ZERO) == 0 && (slotCovMask[id] & 0xFF) == 0xFF) return;
+            int cur = id;
+            boolean childCovered = present;
+            for (int p = slotParent[cur]; p >= 0; p = slotParent[cur]) {
+                int curMeta = slotMeta[cur] & 0xFFFF;
+                boolean isL0 = (curMeta & META_LEVEL_ZERO) != 0;
+                int oct = (curMeta >>> META_OCTANT_SHIFT) & 7;
+                if (ownerOnlyL0 && isL0 && oct != 0) return;
+                int bit = (ownerOnlyL0 && isL0) ? 0xFF : (1 << oct);
+                int oldMask = slotCovMask[p] & 0xFF;
+                int nextMask = childCovered ? (oldMask | bit) : (oldMask & ~bit);
+                if (nextMask == oldMask) return;
+                slotCovMask[p] = (byte) nextMask;
+                markAffectedId(p);
+                boolean beforeFull = oldMask == 0xFF;
+                boolean afterFull = nextMask == 0xFF;
+                if (beforeFull == afterFull || (slotMeta[p] & META_COV_DIRECT) != 0) return;
+                cur = p;
+                childCovered = afterFull;
             }
         }
 
@@ -678,13 +736,9 @@ final class GpuHierarchy {
                     slotMeta[id] = (short) m;
                     markAffectedId(id);
                 }
-                if (wasReady != isReady) {
-                    if (isReady) {
-                        scratchCovAddedPacked.add(pk);
-                    } else {
-                        scratchCovRemovedPacked.add(pk);
-                        if (id >= 0) scratchCovRemovedIds.add(id);
-                    }
+                if (wasReady != isReady && id >= 0) {
+                    if (isReady) scratchCovAddedIds.add(id);
+                    else scratchCovRemovedIds.add(id);
                 }
                 boolean before = wasReady || wasOnDisk;
                 boolean after = isReady || isOnDisk;
@@ -720,14 +774,9 @@ final class GpuHierarchy {
                         slotMeta[id] = (short) m;
                         markAffectedId(id);
                     }
-                    if (wasReady != isReady) {
-                        if (isReady) {
-                            if (scratchCovAddedOverflow == null) scratchCovAddedOverflow = new ArrayList<>(4);
-                            scratchCovAddedOverflow.add(key);
-                        } else {
-                            if (scratchCovRemovedOverflow == null) scratchCovRemovedOverflow = new ArrayList<>(4);
-                            scratchCovRemovedOverflow.add(key);
-                        }
+                    if (wasReady != isReady && id >= 0) {
+                        if (isReady) scratchCovAddedIds.add(id);
+                        else scratchCovRemovedIds.add(id);
                     }
                     boolean before = wasReady || wasOnDisk;
                     boolean after = isReady || isOnDisk;
@@ -755,10 +804,36 @@ final class GpuHierarchy {
                 }
             }
 
+            for (int lvl = 0; lvl < ROOT_LEVEL; lvl++) {
+                LongArrayList levelCreate = scratchCreateByLevel[lvl];
+                int n = levelCreate.size();
+                if (n == 0) continue;
+                long[] arr = levelCreate.elements();
+                IntArrayList refsOut = scratchCreateRefsByLevel[lvl];
+                for (int i = 0; i < n; i++) {
+                    long pk = arr[i];
+                    int refs = scratchNewRefsPacked.get(pk);
+                    refsOut.add(refs);
+                    long parentPk = LodNodeKey.parentPacked(pk);
+                    if (parentPk == LodNodeKey.UNPACKED) {
+                        pathDeltaMixedRefs(LodNodeKey.unpack(pk).parent(), refs);
+                    } else {
+                        int pid = idByPacked.get(parentPk);
+                        if (pid >= 0) {
+                            for (int a = pid; a >= 0; a = slotParent[a]) {
+                                addExistingRefDelta(a, refs);
+                            }
+                        } else if (scratchNewRefsPacked.addTo(parentPk, refs) == 0) {
+                            scratchCreateByLevel[lvl + 1].add(parentPk);
+                        }
+                    }
+                }
+            }
+
             int nextSize = nodeCount + scratchNewRefsPacked.size();
-            for (var it = scratchExistingRefDelta.int2IntEntrySet().fastIterator(); it.hasNext(); ) {
-                var e = it.next();
-                if (slotRefs[e.getIntKey()] + e.getIntValue() == 0) nextSize--;
+            for (int i = 0, n = scratchRefDeltaIds.size(); i < n; i++) {
+                int id = scratchRefDeltaIds.getInt(i);
+                if (slotRefs[id] + slotRefDelta[id] == 0) nextSize--;
             }
             if (scratchRefsOverflow != null && !scratchRefsOverflow.isEmpty()) {
                 for (var it = scratchRefsOverflow.object2IntEntrySet().fastIterator(); it.hasNext(); ) {
@@ -776,24 +851,23 @@ final class GpuHierarchy {
 
             // Decrement coverage while surviving and soon-to-be-freed slotParent chains are intact.
             for (int i = 0, n = scratchCovRemovedIds.size(); i < n; i++) {
-                for (int a = scratchCovRemovedIds.getInt(i); a >= 0; a = slotParent[a]) {
+                int rid = scratchCovRemovedIds.getInt(i);
+                for (int a = rid; a >= 0; a = slotParent[a]) {
                     int before = slotCoverage[a];
                     int after = before - 1;
                     slotCoverage[a] = after;
                     if (before > 0 && after == 0) markAffectedId(a);
                 }
-            }
-            if (scratchCovRemovedOverflow != null) {
-                for (int i = 0, n = scratchCovRemovedOverflow.size(); i < n; i++) {
-                    decrementMixedCoverage(scratchCovRemovedOverflow.get(i));
-                }
+                propagateSlotCoverage(rid, false);
             }
 
             // Remove first so an equally sized replacement forest needs no transient growth.
-            for (var it = scratchExistingRefDelta.int2IntEntrySet().fastIterator(); it.hasNext(); ) {
-                var e = it.next();
-                int id = e.getIntKey();
-                int nextRef = slotRefs[id] + e.getIntValue();
+            for (int i = 0, n = scratchRefDeltaIds.size(); i < n; i++) {
+                int id = scratchRefDeltaIds.getInt(i);
+                int delta = slotRefDelta[id];
+                slotMeta[id] = (short) (slotMeta[id] & ~META_REF_DELTA_QUEUED);
+                slotRefDelta[id] = 0;
+                int nextRef = slotRefs[id] + delta;
                 if (nextRef == 0) {
                     long pk = slotPacked[id];
                     LodNodeKey fallback = pk == LodNodeKey.UNPACKED && slotUnpacked != null ? slotUnpacked[id] : null;
@@ -802,6 +876,7 @@ final class GpuHierarchy {
                     slotRefs[id] = nextRef;
                 }
             }
+            scratchRefDeltaIds.clear();
             ArrayList<LodNodeKey> toCreateOverflow = null;
             if (scratchRefsOverflow != null && !scratchRefsOverflow.isEmpty()) {
                 for (var it = scratchRefsOverflow.object2IntEntrySet().fastIterator(); it.hasNext(); ) {
@@ -827,10 +902,6 @@ final class GpuHierarchy {
             }
 
             if (!scratchNewRefsPacked.isEmpty()) {
-                for (var it = scratchNewRefsPacked.long2IntEntrySet().fastIterator(); it.hasNext(); ) {
-                    long pk = it.next().getLongKey();
-                    scratchCreateByLevel[LodNodeKey.unpackLevel(pk)].add(pk);
-                }
                 LongArrayList rootCreate = scratchCreateByLevel[ROOT_LEVEL];
                 if (rootCreate.size() > 1) {
                     LongArrays.quickSort(rootCreate.elements(), 0, rootCreate.size(), PACKED_ORDER);
@@ -840,10 +911,13 @@ final class GpuHierarchy {
                     int n = levelCreate.size();
                     if (n == 0) continue;
                     long[] createArr = levelCreate.elements();
+                    int[] refsArr = lvl < ROOT_LEVEL ? scratchCreateRefsByLevel[lvl].elements() : null;
+                    int lvlBit = lvl == 0 ? META_LEVEL_ZERO : 0;
                     for (int i = 0; i < n; i++) {
                         long pk = createArr[i];
                         int id = allocateSlotId();
                         idByPacked.put(pk, id);
+                        changes.identityNodes.set(id);
                         slotPacked[id] = pk;
                         int delta = scratchDeltaPacked.get(pk);
                         boolean isResident = (delta & DELTA_READY_VAL) != 0;
@@ -854,6 +928,7 @@ final class GpuHierarchy {
                         boolean isOnDisk = (delta & DELTA_DISK_VAL) != 0;
                         boolean isTerminal = isEmpty || (!terminalEmptyPacked.isEmpty() && terminalEmptyPacked.contains(pk));
                         boolean isUnderlay = isEmptyUnderlay || (!underlayPacked.isEmpty() && underlayPacked.contains(pk));
+                        int oct = lvl < ROOT_LEVEL ? LodNodeKey.childOctantPacked(pk) : 0;
                         int meta = META_OCCUPIED
                                 | (isReady ? META_READY : 0)
                                 | (isOnDisk ? META_ON_DISK : 0)
@@ -861,11 +936,14 @@ final class GpuHierarchy {
                                 | (isUnderlay ? META_UNDERLAY : 0)
                                 | (isResident ? META_RESIDENT : 0)
                                 | (isEmpty ? META_EMPTY_PRESENT : 0)
-                                | (isEmptyUnderlay ? META_EMPTY_UNDERLAY : 0);
+                                | (isEmptyUnderlay ? META_EMPTY_UNDERLAY : 0)
+                                | (oct << META_OCTANT_SHIFT)
+                                | lvlBit;
                         slotMeta[id] = (short) meta;
-                        slotRefs[id] = scratchNewRefsPacked.get(pk);
+                        slotRefs[id] = refsArr != null ? refsArr[i] : scratchNewRefsPacked.get(pk);
                         markAffectedId(id);
                         updateParentChildLink(id, pk, null, true);
+                        if (isReady) scratchCovAddedIds.add(id);
                         if (lvl == ROOT_LEVEL) {
                             rootPositions.put(id, roots.size());
                             changes.roots.set(roots.size());
@@ -879,6 +957,7 @@ final class GpuHierarchy {
                 for (int i = 0, n = toCreateOverflow.size(); i < n; i++) {
                     LodNodeKey key = toCreateOverflow.get(i);
                     int id = allocateSlotId();
+                    changes.identityNodes.set(id);
                     if (idByUnpacked == null) {
                         idByUnpacked = new Object2IntOpenHashMap<>(4);
                         idByUnpacked.defaultReturnValue(-1);
@@ -895,6 +974,8 @@ final class GpuHierarchy {
                     boolean isOnDisk = nextDisk.contains(key);
                     boolean isTerminal = isEmpty || containsTerminalOverflow(key);
                     boolean isUnderlay = isEmptyUnderlay || containsUnderlayOverflow(key);
+                    int lvl = key.level();
+                    int oct = lvl < ROOT_LEVEL ? ((key.x() & 1) | ((key.z() & 1) << 1) | ((key.y() & 1) << 2)) : 0;
                     int meta = META_OCCUPIED
                             | (isReady ? META_READY : 0)
                             | (isOnDisk ? META_ON_DISK : 0)
@@ -902,12 +983,15 @@ final class GpuHierarchy {
                             | (isUnderlay ? META_UNDERLAY : 0)
                             | (isResident ? META_RESIDENT : 0)
                             | (isEmpty ? META_EMPTY_PRESENT : 0)
-                            | (isEmptyUnderlay ? META_EMPTY_UNDERLAY : 0);
+                            | (isEmptyUnderlay ? META_EMPTY_UNDERLAY : 0)
+                            | (oct << META_OCTANT_SHIFT)
+                            | (lvl == 0 ? META_LEVEL_ZERO : 0);
                     slotMeta[id] = (short) meta;
                     slotRefs[id] = scratchRefsOverflow.getInt(key);
                     markAffectedId(id);
                     updateParentChildLink(id, LodNodeKey.UNPACKED, key, true);
-                    if (key.level() == ROOT_LEVEL) {
+                    if (isReady) scratchCovAddedIds.add(id);
+                    if (lvl == ROOT_LEVEL) {
                         rootPositions.put(id, roots.size());
                         changes.roots.set(roots.size());
                         roots.add(id);
@@ -918,32 +1002,17 @@ final class GpuHierarchy {
             while (nodeSpan > 0 && (slotMeta[nodeSpan - 1] & META_OCCUPIED) == 0) {
                 freeIdBits.clear(--nodeSpan);
             }
+            if (nextFreeSearch > nodeSpan) nextFreeSearch = nodeSpan;
 
-            for (int i = 0, n = scratchCovAddedPacked.size(); i < n; i++) {
-                long pk = scratchCovAddedPacked.getLong(i);
-                int cid = idByPacked.get(pk);
+            for (int i = 0, n = scratchCovAddedIds.size(); i < n; i++) {
+                int cid = scratchCovAddedIds.getInt(i);
                 for (int a = cid; a >= 0; a = slotParent[a]) {
                     int before = slotCoverage[a];
                     int after = before + 1;
                     slotCoverage[a] = after;
                     if (before == 0 && after > 0) markAffectedId(a);
                 }
-                coverageProof.setPacked(pk, true, this::markAffectedPackedId);
-            }
-            for (int i = 0, n = scratchCovRemovedPacked.size(); i < n; i++) {
-                coverageProof.setPacked(scratchCovRemovedPacked.getLong(i), false, this::markAffectedPackedId);
-            }
-            if (scratchCovAddedOverflow != null) {
-                for (int i = 0, n = scratchCovAddedOverflow.size(); i < n; i++) {
-                    LodNodeKey k = scratchCovAddedOverflow.get(i);
-                    incrementMixedCoverage(k);
-                    coverageProof.set(k, true, this::markAffectedKeyId);
-                }
-            }
-            if (scratchCovRemovedOverflow != null) {
-                for (int i = 0, n = scratchCovRemovedOverflow.size(); i < n; i++) {
-                    coverageProof.set(scratchCovRemovedOverflow.get(i), false, this::markAffectedKeyId);
-                }
+                propagateSlotCoverage(cid, true);
             }
 
             for (var entry : grouped.entrySet()) {
@@ -975,6 +1044,7 @@ final class GpuHierarchy {
                     parts[position] = value;
                 }
                 slotPartCount[id] = nextCount;
+                if (curCount > 0 && nextCount == 0) changes.identityNodes.set(id);
                 if (nextCount == 0) slotBounds[id] = 0;
             }
 
@@ -1005,7 +1075,9 @@ final class GpuHierarchy {
             if (slotUnpacked != null) slotUnpacked[id] = null;
             slotParent[id] = -1;
             slotRefs[id] = 0;
+            slotRefDelta[id] = 0;
             slotCoverage[id] = 0;
+            slotCovMask[id] = 0;
             Arrays.fill(slotChildren, id * 8, id * 8 + 8, -1);
             slotFirstPart[id] = 0;
             slotPartCount[id] = 0;
@@ -1020,15 +1092,19 @@ final class GpuHierarchy {
             if (slotCachedNode != null) slotCachedNode[id] = null;
 
             freeIdBits.set(id);
+            if (id < nextFreeSearch) nextFreeSearch = id;
             nodeCount--;
             changes.nodes.set(id);
+            changes.identityNodes.set(id);
         }
 
         private int allocateSlotId() {
-            int free = freeIdBits.nextSetBit(0);
+            int free = freeIdBits.nextSetBit(nextFreeSearch);
+            if (free < 0 && nextFreeSearch > 0) free = freeIdBits.nextSetBit(0);
             int id;
             if (free >= 0) {
                 freeIdBits.clear(free);
+                nextFreeSearch = free + 1;
                 id = free;
             } else {
                 id = nodeSpan++;
@@ -1047,21 +1123,11 @@ final class GpuHierarchy {
         }
 
         private int computeChildrenMaskPacked(int id, long pk, int level) {
-            if (level <= 0 || slotCoverage[id] == 0) return 0;
-            if (ownerOnlyL0 && level == 1) {
-                int cid = slotChildren[id * 8];
-                return (cid >= 0 && (slotMeta[cid] & META_READY) != 0) ? 0xFF : 0;
-            }
-            return coverageProof.childMaskPacked(pk);
+            return (level <= 0 || slotCoverage[id] == 0) ? 0 : (slotCovMask[id] & 0xFF);
         }
 
         private int computeChildrenMaskOverflow(int id, LodNodeKey key, int level) {
-            if (level <= 0 || slotCoverage[id] == 0) return 0;
-            if (ownerOnlyL0 && level == 1) {
-                int cid = slotChildren[id * 8];
-                return (cid >= 0 && (slotMeta[cid] & META_READY) != 0) ? 0xFF : 0;
-            }
-            return coverageProof.childMaskOverflow(key);
+            return (level <= 0 || slotCoverage[id] == 0) ? 0 : (slotCovMask[id] & 0xFF);
         }
 
         private void updateSlotRecordPacked(int id, long pk, BitSet dirtyNodes) {
@@ -1286,17 +1352,25 @@ final class GpuHierarchy {
         }
 
         boolean writeTableNode(int id, int[] dstNodes, int at, SubmittedNodes submitted) {
+            return writeTableNode(id, dstNodes, at, submitted, true);
+        }
+
+        boolean writeTableNode(int id, int[] dstNodes, int at, SubmittedNodes submitted, boolean updateSubmitted) {
             if (id < 0 || id >= nodeSpan || (slotMeta[id] & META_OCCUPIED) == 0) {
-                submitted.keyPacked(id, LodNodeKey.UNPACKED, null);
-                submitted.receipt(id, null);
+                if (updateSubmitted && submitted != null) {
+                    submitted.keyPacked(id, LodNodeKey.UNPACKED, null);
+                    submitted.receipt(id, null);
+                }
                 Arrays.fill(dstNodes, at, at + 16, 0);
                 return false;
             }
             long pk = slotPacked[id];
             LodNodeKey fallback = pk == LodNodeKey.UNPACKED && slotUnpacked != null ? slotUnpacked[id] : null;
-            submitted.keyPacked(id, pk, fallback);
             int pc = slotOutPartCount[id];
-            if (pc == 0) submitted.receipt(id, null);
+            if (updateSubmitted && submitted != null) {
+                submitted.keyPacked(id, pk, fallback);
+                if (pc == 0) submitted.receipt(id, null);
+            }
 
             int tb = slotBounds[id];
             boolean hasBounds = (tb & BOUNDS_VALID_BIT) != 0 && pc > 0 && pc <= 0xffff;
@@ -1361,6 +1435,10 @@ final class GpuHierarchy {
 
         int nodeSpan() { return nodeSpan; }
         int nodeCount() { return nodeCount; }
+        boolean isOccupied(int id) { return id >= 0 && id < nodeSpan && (slotMeta[id] & META_OCCUPIED) != 0; }
+        long packedKeyAt(int id) { return slotPacked[id]; }
+        LodNodeKey unpackedKeyAt(int id) { return slotUnpacked == null ? null : slotUnpacked[id]; }
+        int outPartCountAt(int id) { return slotOutPartCount[id]; }
         /** The disk membership the table currently reflects. */
         PersistentKeySet known() { return known; }
         int partSpan() { return partSpan; }

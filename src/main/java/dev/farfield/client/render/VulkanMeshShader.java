@@ -103,6 +103,7 @@ public final class VulkanMeshShader implements AutoCloseable {
     private final IdentityHashMap<VulkanRenderPipeline, MeshPipeline> pipelines = new IdentityHashMap<>();
     private final IdentityHashMap<VulkanRenderPipeline, MeshPipeline> packPipelines = new IdentityHashMap<>();
     private final IdentityHashMap<VulkanRenderPipeline, MeshPipeline> packVisPipelines = new IdentityHashMap<>();
+    private final IdentityHashMap<VulkanRenderPipeline, MeshPipeline> packCutoutVisPipelines = new IdentityHashMap<>();
     private final IdentityHashMap<VulkanRenderPipeline, MeshPipeline> nativeSolidPipelines = new IdentityHashMap<>();
     private String failure = "";
     private String packFailure = "";
@@ -216,24 +217,18 @@ public final class VulkanMeshShader implements AutoCloseable {
                                     "QUADS_PER_MESHLET=" + quads);
                 }
                 if (packCapable) {
+                    int[] splitTypes = new int[]{
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                    };
                     splitCompute = new VulkanVisibility.ComputePipeline(
-                            device, "mesh_split_indirect.comp",
-                            new int[]{
-                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                            },
-                            16,
+                            device, "mesh_split_indirect.comp", splitTypes, 28,
                             "QUADS_PER_MESHLET=" + QUADS_PER_MESHLET);
                     if (nativeSolidQuads != QUADS_PER_MESHLET) {
                         nativeSolidSplitCompute = new VulkanVisibility.ComputePipeline(
-                                device, "mesh_split_indirect.comp",
-                                new int[]{
-                                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                                },
-                                16,
+                                device, "mesh_split_indirect.comp", splitTypes, 28,
                                 "QUADS_PER_MESHLET=" + nativeSolidQuads);
                     }
                 }
@@ -358,25 +353,52 @@ public final class VulkanMeshShader implements AutoCloseable {
                               int maxMeshlets,
                               boolean nativeSolid,
                               MemoryStack stack) {
+        convertSplitIndirect(command, solidDraws, discardDraws, splitCounts,
+                null, null, packMeshIndirect, packFlatMeshlets,
+                count, batches, splitOffset, 0, maxMeshlets, nativeSolid, stack);
+    }
+
+    void convertSplitIndirect(VkCommandBuffer command,
+                              VulkanVisibility.NativeBuffer solidDraws,
+                              VulkanVisibility.NativeBuffer discardDraws,
+                              VulkanVisibility.NativeBuffer splitCounts,
+                              VulkanVisibility.NativeBuffer cutoutDraws,
+                              VulkanVisibility.NativeBuffer cutoutCounts,
+                              VulkanVisibility.NativeBuffer packMeshIndirect,
+                              VulkanVisibility.NativeBuffer packFlatMeshlets,
+                              int count,
+                              int batches,
+                              int splitOffset,
+                              int cutoutSlotBase,
+                              int maxMeshlets,
+                              boolean nativeSolid,
+                              MemoryStack stack) {
         VulkanVisibility.ComputePipeline pipe = (nativeSolid && nativeSolidSplitIndirectPipeline != null)
                 ? nativeSolidSplitIndirectPipeline : splitIndirectPipeline;
         if ((!packActive() && !nativeSolidActive()) || pipe == null || count <= 0 || batches <= 0 || maxMeshlets <= 0) return;
         int capacity = batches <= 65535 && count % batches == 0 ? count / batches : 0;
         if (capacity <= 0) return;
+        boolean hasDiscard = !nativeSolid && Boolean.getBoolean("farfield.packMeshDiscard");
+        boolean hasCutout = !nativeSolid && cutoutDraws != null && cutoutCounts != null && cutoutSlotBase > 0;
+        int streamFlags = 1 | (hasDiscard ? 2 : 0) | (hasCutout ? 4 : 0);
+        VulkanVisibility.NativeBuffer boundCutoutDraws = hasCutout ? cutoutDraws : solidDraws;
+        VulkanVisibility.NativeBuffer boundCutoutCounts = hasCutout ? cutoutCounts : splitCounts;
         VulkanVisibility.barrier(command,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, stack);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-        var writes = VkWriteDescriptorSet.calloc(5, stack);
+        var writes = VkWriteDescriptorSet.calloc(7, stack);
         VulkanVisibility.bufferDescriptor(writes.get(0), 0, solidDraws, 0, solidDraws.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
         VulkanVisibility.bufferDescriptor(writes.get(1), 1, discardDraws, 0, discardDraws.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
         VulkanVisibility.bufferDescriptor(writes.get(2), 2, splitCounts, 0, splitCounts.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
         VulkanVisibility.bufferDescriptor(writes.get(3), 3, packMeshIndirect, 0, packMeshIndirect.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
         VulkanVisibility.bufferDescriptor(writes.get(4), 4, packFlatMeshlets, 0, packFlatMeshlets.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
+        VulkanVisibility.bufferDescriptor(writes.get(5), 5, boundCutoutDraws, 0, boundCutoutDraws.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
+        VulkanVisibility.bufferDescriptor(writes.get(6), 6, boundCutoutCounts, 0, boundCutoutCounts.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stack);
         KHRPushDescriptor.vkCmdPushDescriptorSetKHR(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, writes);
         vkCmdPushConstants(command, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                stack.ints(capacity, batches, splitOffset, maxMeshlets));
-        vkCmdDispatch(command, batches, (!nativeSolid && Boolean.getBoolean("farfield.packMeshDiscard")) ? 2 : 1, 1);
+                stack.ints(capacity, batches, splitOffset, maxMeshlets, streamFlags, cutoutSlotBase, splitOffset));
+        vkCmdDispatch(command, batches, hasCutout ? 3 : (hasDiscard ? 2 : 1), 1);
     }
 
     void convertIndirect(VkCommandBuffer command,
@@ -621,6 +643,23 @@ public final class VulkanMeshShader implements AutoCloseable {
                                VulkanGpuBuffer instancesBuf,
                                long instanceByteOffset,
                                int batchSlot) {
+        return drawPackSplitBatch(pass, meshSource, solid, visBuffer, false, colorVkFormat, depthVkFormat,
+                packMeshIndirect, packFlatMeshlets, transitions, instancesBuf, instanceByteOffset, batchSlot);
+    }
+
+    boolean drawPackSplitBatch(RenderPass pass,
+                               String meshSource,
+                               boolean solid,
+                               boolean visBuffer,
+                               boolean cutoutVis,
+                               int colorVkFormat,
+                               int depthVkFormat,
+                               VulkanVisibility.NativeBuffer packMeshIndirect,
+                               VulkanVisibility.NativeBuffer packFlatMeshlets,
+                               VulkanVisibility.NativeBuffer transitions,
+                               VulkanGpuBuffer instancesBuf,
+                               long instanceByteOffset,
+                               int batchSlot) {
         if (!packActive() || meshSource == null || packMeshIndirect == null
                 || packFlatMeshlets == null || transitions == null || instancesBuf == null) {
             return false;
@@ -642,9 +681,11 @@ public final class VulkanMeshShader implements AutoCloseable {
         }
         long instAddr = instBaseAddr + instanceByteOffset;
         try {
-            MeshPipeline mp = visBuffer
-                    ? packVisPipelineFor(base, meshSource, depthVkFormat)
-                    : packPipelineFor(base, meshSource, solid, colorVkFormat, depthVkFormat);
+            MeshPipeline mp = cutoutVis
+                    ? packCutoutVisPipelineFor(base, meshSource, depthVkFormat)
+                    : (visBuffer
+                            ? packVisPipelineFor(base, meshSource, depthVkFormat)
+                            : packPipelineFor(base, meshSource, solid, colorVkFormat, depthVkFormat));
             boolean newlyBound = rp.farfield$bindMeshPipeline(mp.pipeline);
             var passUniforms = rp.farfield$uniforms();
             long pagesAddr = 0L, slab0Addr = 0L, slab1Addr = 0L, slab2Addr = 0L, slab3Addr = 0L;
@@ -853,6 +894,28 @@ public final class VulkanMeshShader implements AutoCloseable {
         packVisPipelineFor(base, meshSource, depthVkFormat);
     }
 
+    void preparePackCutoutVisPipeline(VulkanRenderPipeline base, String meshSource, int depthVkFormat) {
+        packCutoutVisPipelineFor(base, meshSource, depthVkFormat);
+    }
+
+    private MeshPipeline packCutoutVisPipelineFor(VulkanRenderPipeline base, String meshSource, int depthVkFormat) {
+        int effDepth = depthVkFormat != 0 ? depthVkFormat : VK_FORMAT_D32_SFLOAT;
+        MeshPipeline existing = packCutoutVisPipelines.get(base);
+        if (existing != null && !existing.solid && existing.colorVkFormat == VK_FORMAT_R32G32B32A32_UINT
+                && existing.depthVkFormat == effDepth
+                && (meshSource == existing.source || meshSource.equals(existing.source))) {
+            return existing;
+        }
+        pruneClosedPipelines(packCutoutVisPipelines);
+        if (existing != null) {
+            packCutoutVisPipelines.remove(base);
+            device.createCommandEncoder().queueForDestroy(existing::destroy);
+        }
+        MeshPipeline created = createPackMeshPipeline(base, meshSource, false, VK_FORMAT_R32G32B32A32_UINT, effDepth, true, true);
+        packCutoutVisPipelines.put(base, created);
+        return created;
+    }
+
     private MeshPipeline packVisPipelineFor(VulkanRenderPipeline base, String meshSource, int depthVkFormat) {
         int effDepth = depthVkFormat != 0 ? depthVkFormat : VK_FORMAT_D32_SFLOAT;
         MeshPipeline existing = packVisPipelines.get(base);
@@ -866,7 +929,7 @@ public final class VulkanMeshShader implements AutoCloseable {
             packVisPipelines.remove(base);
             device.createCommandEncoder().queueForDestroy(existing::destroy);
         }
-        MeshPipeline created = createPackMeshPipeline(base, meshSource, true, VK_FORMAT_R32G32B32A32_UINT, effDepth, true);
+        MeshPipeline created = createPackMeshPipeline(base, meshSource, true, VK_FORMAT_R32G32B32A32_UINT, effDepth, true, false);
         packVisPipelines.put(base, created);
         return created;
     }
@@ -886,7 +949,7 @@ public final class VulkanMeshShader implements AutoCloseable {
             packPipelines.remove(base);
             device.createCommandEncoder().queueForDestroy(existing::destroy);
         }
-        MeshPipeline created = createPackMeshPipeline(base, meshSource, solid, effColor, effDepth, false);
+        MeshPipeline created = createPackMeshPipeline(base, meshSource, solid, effColor, effDepth, false, false);
         packPipelines.put(base, created);
         return created;
     }
@@ -1078,7 +1141,8 @@ public final class VulkanMeshShader implements AutoCloseable {
     }
 
     private MeshPipeline createPackMeshPipeline(VulkanRenderPipeline base, String meshSource,
-                                                boolean solid, int colorVkFormat, int depthVkFormat, boolean visBuffer) {
+                                                boolean solid, int colorVkFormat, int depthVkFormat,
+                                                boolean visBuffer, boolean cutoutVis) {
         List<BindGroupLayout.UniformDescription> baseUniforms = base.uniforms();
         int baseCount = baseUniforms.size();
         if (baseCount > maxPushDescriptors) {
@@ -1097,6 +1161,7 @@ public final class VulkanMeshShader implements AutoCloseable {
         defines.put("LOD_PAGED_GEOMETRY", "1");
         if (solid) defines.put("LOD_EARLY_Z_SOLID", "1");
         if (visBuffer) defines.put("FF_VISIBILITY_BUFFER", "1");
+        if (cutoutVis) defines.put("FF_CUTOUT_VIS_PASS", "1");
         int[] bankIndices = new int[5];
         int bankFound = 0;
         for (int i = 0; i < baseCount; i++) {
@@ -1137,7 +1202,8 @@ public final class VulkanMeshShader implements AutoCloseable {
         long meshModule = 0L, fragModule = 0L, descLayout = 0L, pipeLayout = 0L, vkPipeline = 0L;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             var outMod = stack.mallocLong(1);
-            String fileName = visBuffer ? "pack_vis_solid.mesh" : (solid ? "pack_opaque_solid.mesh" : "pack_opaque_discard.mesh");
+            String fileName = cutoutVis ? "pack_vis_cutout.mesh"
+                    : (visBuffer ? "pack_vis_solid.mesh" : (solid ? "pack_opaque_solid.mesh" : "pack_opaque_discard.mesh"));
             ByteBuffer spv = compilePackMeshSpirv(meshSource, Shaderc.shaderc_mesh_shader, fileName, defines);
             var modInfo = VkShaderModuleCreateInfo.calloc(stack).sType$Default().pCode(spv);
             VulkanVisibility.check(vkCreateShaderModule(device.vkDevice(), modInfo, null, outMod),
@@ -1146,7 +1212,8 @@ public final class VulkanMeshShader implements AutoCloseable {
 
             long fragmentModule = borrowedFragmentModule;
             if (needsDedicatedFrag) {
-                String fragFileName = visBuffer ? "pack_vis_solid.frag" : (solid ? "pack_opaque_solid.frag" : "pack_opaque_discard.frag");
+                String fragFileName = cutoutVis ? "pack_vis_cutout.frag"
+                        : (visBuffer ? "pack_vis_solid.frag" : (solid ? "pack_opaque_solid.frag" : "pack_opaque_discard.frag"));
                 Map<String, String> fragDefines = new HashMap<>(defines);
                 fragDefines.put("FF_PACK_FRAGMENT_STAGE", "1");
                 ByteBuffer fragSpv = compilePackMeshSpirv(meshSource, Shaderc.shaderc_glsl_fragment_shader, fragFileName, fragDefines);
@@ -1562,10 +1629,12 @@ public final class VulkanMeshShader implements AutoCloseable {
         var toDestroy = List.copyOf(pipelines.values());
         var packToDestroy = List.copyOf(packPipelines.values());
         var visToDestroy = List.copyOf(packVisPipelines.values());
+        var cutoutVisToDestroy = List.copyOf(packCutoutVisPipelines.values());
         var nativeSolidToDestroy = List.copyOf(nativeSolidPipelines.values());
         pipelines.clear();
         packPipelines.clear();
         packVisPipelines.clear();
+        packCutoutVisPipelines.clear();
         nativeSolidPipelines.clear();
         device.createCommandEncoder().queueForDestroy(() -> {
             if (indirectPipeline != null) indirectPipeline.destroy();
@@ -1578,6 +1647,9 @@ public final class VulkanMeshShader implements AutoCloseable {
                 p.destroy();
             }
             for (MeshPipeline p : visToDestroy) {
+                p.destroy();
+            }
+            for (MeshPipeline p : cutoutVisToDestroy) {
                 p.destroy();
             }
             for (MeshPipeline p : nativeSolidToDestroy) {

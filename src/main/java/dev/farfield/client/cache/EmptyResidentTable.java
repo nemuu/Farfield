@@ -19,10 +19,10 @@ import java.util.function.LongConsumer;
 public final class EmptyResidentTable {
     public static final long UNSTAMPED = -1L;
 
-    private final Long2IntOpenHashMap slotByPacked = new Long2IntOpenHashMap(4096);
-    private long[] packedKeys = new long[4096];
-    private long[] sourceStamps = new long[4096];
-    private long[] derivedStamps = new long[4096];
+    private final Long2IntOpenHashMap slotByPacked = new Long2IntOpenHashMap(16384);
+    private long[] packedKeys = new long[16384];
+    private long[] sourceStamps = new long[16384];
+    private long[] derivedStamps = new long[16384];
     private int size;
 
     private Object2IntOpenHashMap<LodNodeKey> overflowSlots;
@@ -106,25 +106,31 @@ public final class EmptyResidentTable {
 
     /** Inserts or updates the stamp; returns the previous render flags (0 if newly inserted). */
     public byte put(LodNodeKey key, long source, long derived) {
-        long normSource = source < 0L || derived < 0L ? UNSTAMPED : source;
-        long normDerived = source < 0L || derived < 0L ? UNSTAMPED : derived;
         long packed = key.packed();
         if (packed == LodNodeKey.UNPACKED) {
+            long normSource = source < 0L || derived < 0L ? UNSTAMPED : source;
+            long normDerived = source < 0L || derived < 0L ? UNSTAMPED : derived;
             return putOverflow(key, normSource, normDerived);
         }
-        int idx = slotByPacked.get(packed);
+        return putPacked(packed, source, derived);
+    }
+
+    /** Inserts or updates a packed key using a single hash probe; returns previous render flags (0 if inserted). */
+    public byte putPacked(long packed, long source, long derived) {
+        long normSource = source < 0L || derived < 0L ? UNSTAMPED : source;
+        long normDerived = source < 0L || derived < 0L ? UNSTAMPED : derived;
+        int idx = slotByPacked.putIfAbsent(packed, size);
         if (idx >= 0) {
-            byte prev = renderFlags(key.level(), sourceStamps[idx], derivedStamps[idx]);
+            byte prev = renderFlags(LodNodeKey.unpackLevel(packed), sourceStamps[idx], derivedStamps[idx]);
             sourceStamps[idx] = normSource;
             derivedStamps[idx] = normDerived;
             return prev;
         }
-        ensurePackedCapacity(size + 1);
-        idx = size++;
-        packedKeys[idx] = packed;
-        sourceStamps[idx] = normSource;
-        derivedStamps[idx] = normDerived;
-        slotByPacked.put(packed, idx);
+        int newIdx = size++;
+        ensurePackedCapacity(size);
+        packedKeys[newIdx] = packed;
+        sourceStamps[newIdx] = normSource;
+        derivedStamps[newIdx] = normDerived;
         return 0;
     }
 

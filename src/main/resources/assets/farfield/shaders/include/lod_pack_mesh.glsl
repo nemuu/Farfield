@@ -9,6 +9,9 @@ layout(max_vertices = 32, max_primitives = 16) out;
 #ifdef LOD_EARLY_Z_SOLID
 #define LOD_PACK_SOLID_COMPACT_IO
 #endif
+#if defined(FF_VISIBILITY_BUFFER) && (defined(LOD_PACK_SOLID_COMPACT_IO) || defined(FF_CUTOUT_VIS_PASS))
+#define FF_MESH_VIS_IO 1
+#endif
 
 layout(set = 0, binding = BIND_SectionReadiness) uniform usamplerBuffer SectionReadiness;
 
@@ -66,15 +69,13 @@ layout(push_constant) uniform PackMeshParams {
     uvec2 slab3Addr;
 } ffParams;
 
-#ifdef LOD_PACK_SOLID_COMPACT_IO
-#ifdef FF_VISIBILITY_BUFFER
+#if defined(FF_MESH_VIS_IO)
 layout(location = 0) out vec4 ff_vtxVis[32];
 perprimitiveEXT layout(location = 1) flat out uvec2 ff_primVis[16];
-#else
+#elif defined(LOD_PACK_SOLID_COMPACT_IO)
 layout(location = 0) out vec4 ff_vtxRelFog[32];
 layout(location = 1) out vec4 ff_vtxUvLight[32];
 perprimitiveEXT layout(location = 2) flat out uvec4 ff_primSolid[16];
-#endif
 #else
 layout(location = 0) out vec4 ff_vtxRelFog[32];
 layout(location = 1) out vec4 lodColor[32];
@@ -289,7 +290,16 @@ vec3 ffGridCellPosition(uint packed, uint face, int corner) {
         face, corner);
 }
 
-#ifdef LOD_PACK_SOLID_COMPACT_IO
+#if defined(FF_MESH_VIS_IO)
+vec2 ffSolidFaceCoordinates(uint face, vec3 p) {
+    if (face == 0u) return p.zy;
+    if (face == 1u) return vec2(-p.z, p.y);
+    if (face == 2u) return vec2(-p.z, p.x);
+    if (face == 3u) return p.zx;
+    if (face == 4u) return vec2(-p.x, p.y);
+    return p.xy;
+}
+#elif defined(LOD_PACK_SOLID_COMPACT_IO)
 vec2 ffSolidFaceCoordinates(uint face, vec3 p) {
     if (face == 0u) return p.zy;
     if (face == 1u) return vec2(-p.z, p.y);
@@ -492,7 +502,19 @@ void main() {
                     }
                 }
             }
-#ifndef LOD_PACK_SOLID_COMPACT_IO
+#ifdef FF_CUTOUT_VIS_PASS
+            if (qValid && ((metadata >> 27u) & 3u) == 1u && (metadata & 32768u) != 0u) {
+                float expScaleD = float(1u << ((hGeomInfo.y >> 8u) & 15u)) * 0.0625;
+                vec3 gBaseD = vec3(grid & 31u, (grid >> 5u) & 31u, (grid >> 10u) & 31u);
+                if (wgFormat == 114u) gBaseD[int(face >> 1u)] += float(face & 1u);
+                vec3 cellCenter = (gBaseD + vec3(0.5)) * expScaleD + tileOffset + DistantOrigin.xyz;
+                float centerDepth = -(mat3(ModelViewMat) * cellCenter + ModelViewMat[3].xyz).z;
+                if (centerDepth > 1.0 && abs(ProjMat[1][1]) < centerDepth * 0.00296) {
+                    qValid = false;
+                }
+            }
+#endif
+#if !defined(LOD_PACK_SOLID_COMPACT_IO) && !defined(FF_CUTOUT_VIS_PASS)
             if (qValid && DistantFrameData.w > 0.5) {
                 vec3 p0 = wgFormat == 114u ? ffGridCellPosition(grid, face, 0) : ffGridPosition(grid, face, 0);
                 p0[int(face >> 1u)] += inward;
@@ -598,6 +620,7 @@ void main() {
         if (isLeader) {
             if (tintIdx != 0u && (hGeomInfo.y & 128u) == 0u) {
                 color = ffGeometryWord(hGeomInfo.x + (hGeomInfo.y >> 12u) + tintIdx - 1u, hGeomInfo);
+#if !defined(FF_MESH_VIS_IO)
                 if (((metadata >> 27u) & 3u) == 0u && (metadata & 32768u) != 0u && (hGeomInfo.y >> 12u) > 0u) {
                     uint pIdx = color >> 24u;
                     uint ctrlOff = (hGeomInfo.y >> 12u) - 1u;
@@ -606,15 +629,22 @@ void main() {
                     uint dir = ffGeometryWord(hGeomInfo.x + aoBaseOff + 1u + pIdx, hGeomInfo);
                     color = (dir & 0xff000000u) | (color & 0x00ffffffu);
                 }
+#endif
             }
             uint lightByte = (metadata >> 16u) & 255u;
             fastRawLight = vec2(float(lightByte & 15u), float((lightByte >> 4u) & 15u)) * (1.0 / 15.0);
             uint prim0 = dstQuad * 2u;
-#if defined(LOD_PACK_SOLID_COMPACT_IO) && defined(FF_VISIBILITY_BUFFER)
+#if defined(FF_MESH_VIS_IO)
             uint scaleShift = uint(clamp(findLSB(max(hMaskInfo.y & 0x1fffffffu, 1u)), 0, 15));
+            bool shadeOne = (metadata & (1u << 29u)) != 0u;
+#ifdef FF_CUTOUT_VIS_PASS
+            uint cutBits = 0x20000u | (((metadata >> 27u) & 3u) << 18u) | ((color >> 28u) << 20u);
+#else
+            uint cutBits = 0u;
+#endif
             uvec2 pVis = uvec2(
                 ((color & 0x00ffffffu) << 8u) | ((face & 7u) << 5u) | ((scaleShift & 15u) << 1u) | 1u,
-                matId & 0xffffu
+                (matId & 0xffffu) | (shadeOne ? 0x10000u : 0u) | cutBits
             );
             ff_primVis[prim0] = pVis;
             ff_primVis[prim0 + 1u] = pVis;
@@ -654,19 +684,18 @@ void main() {
 
         uint vi = dstQuad * 4u + corner;
         gl_MeshVerticesEXT[vi].gl_Position = clip;
-#ifdef LOD_PACK_SOLID_COMPACT_IO
+#if defined(FF_MESH_VIS_IO)
         float cellScale = float(hMaskInfo.y & 0x1fffffffu);
-#ifdef FF_VISIBILITY_BUFFER
         fastRawLight = subgroupShuffle(fastRawLight, sgLeader);
         ff_vtxVis[vi] = vec4(ffSolidFaceCoordinates(face, pos) / cellScale, fastRawLight);
-#else
+#elif defined(LOD_PACK_SOLID_COMPACT_IO)
+        float cellScale = float(hMaskInfo.y & 0x1fffffffu);
         ff_skyLight = subgroupShuffle(ff_skyLight, sgLeader);
         ff_candle = subgroupShuffle(ff_candle, sgLeader);
         ff_vis = subgroupShuffle(ff_vis, sgLeader);
         float ff_fog = ff_packMeshVertexFog(length(relPos), ff_vis, ff_candle);
         ff_vtxRelFog[vi] = vec4(relPos, ff_fog);
         ff_vtxUvLight[vi] = vec4(ffSolidFaceCoordinates(face, pos) / cellScale, ff_skyLight, ff_candle);
-#endif
 #else
         ff_skyLight = subgroupShuffle(ff_skyLight, sgLeader);
         ff_candle = subgroupShuffle(ff_candle, sgLeader);
@@ -757,7 +786,7 @@ void main() {
             p0[int(face >> 1u)] += inward;
         }
 
-#ifndef LOD_PACK_SOLID_COMPACT_IO
+#if !defined(LOD_PACK_SOLID_COMPACT_IO) && !defined(FF_CUTOUT_VIS_PASS)
         if (qValid && DistantFrameData.w > 0.5
                 && ffQuadMayBeDiscarded(p0, hTileOrigin, hMaskInfo, hCamBits, hCamOpts)) {
             vec3 low = p0, high = p0;
@@ -876,7 +905,7 @@ void main() {
     if (!alive) return;
 
     vec2 rawLightVec = vec2(float(cornerLightByte & 15u), float((cornerLightByte >> 4u) & 15u)) * (1.0 / 15.0);
-#if defined(LOD_PACK_SOLID_COMPACT_IO) && defined(FF_VISIBILITY_BUFFER)
+#if defined(FF_MESH_VIS_IO)
 #else
     float ff_tint = 1.0;
     float ff_skyLight = 0.0;
@@ -911,28 +940,38 @@ void main() {
 #endif
 
     uint color = second.w;
-#ifdef LOD_PACK_SOLID_COMPACT_IO
+#if defined(FF_MESH_VIS_IO)
     if (isLeader) {
         if (kind == 3u || (wgFormat & 4u) != 0u) {
             uint baseWords = kind == 1u ? 4u : kind == 2u ? 3u : kind == 3u ? 16u : 8u;
             color = ffGeometryCornerColor(address, wgFormat, baseWords, 0u, second.w, hGeomInfo);
         }
         uint prim0 = dstQuad * 2u;
-#ifdef FF_VISIBILITY_BUFFER
         uint scaleShift = uint(clamp(findLSB(max(hMaskInfo.y & 0x1fffffffu, 1u)), 0, 15));
         uint shadeOne = (metadata & (1u << 29u)) != 0u ? 0x10000u : 0u;
+#ifdef FF_CUTOUT_VIS_PASS
+        uint cutBits = 0x20000u | (((metadata >> 27u) & 3u) << 18u) | ((color >> 28u) << 20u);
+#else
+        uint cutBits = 0u;
+#endif
         uvec2 pVis = uvec2(
             ((color & 0x00ffffffu) << 8u) | ((face & 7u) << 5u) | ((scaleShift & 15u) << 1u) | 1u,
-            (matId & 0xffffu) | shadeOne
+            (matId & 0xffffu) | shadeOne | cutBits
         );
         ff_primVis[prim0] = pVis;
         ff_primVis[prim0 + 1u] = pVis;
-#else
+    }
+#elif defined(LOD_PACK_SOLID_COMPACT_IO)
+    if (isLeader) {
+        if (kind == 3u || (wgFormat & 4u) != 0u) {
+            uint baseWords = kind == 1u ? 4u : kind == 2u ? 3u : kind == 3u ? 16u : 8u;
+            color = ffGeometryCornerColor(address, wgFormat, baseWords, 0u, second.w, hGeomInfo);
+        }
+        uint prim0 = dstQuad * 2u;
         uint packedId = (matId & 0xffffu) | ((face & 7u) << 16u) | (uint(cat & 255) << 20u);
         uvec4 pSol = uvec4(color, packedId, floatBitsToUint(ff_tint), floatBitsToUint(ff_strength));
         ff_primSolid[prim0] = pSol;
         ff_primSolid[prim0 + 1u] = pSol;
-#endif
     }
 #else
     if (kind == 3u || (wgFormat & 4u) != 0u) {
@@ -960,15 +999,14 @@ void main() {
 
     uint vi = dstQuad * 4u + corner;
     gl_MeshVerticesEXT[vi].gl_Position = clip;
-#ifdef LOD_PACK_SOLID_COMPACT_IO
+#if defined(FF_MESH_VIS_IO)
     float cellScale = float(hMaskInfo.y & 0x1fffffffu);
-#ifdef FF_VISIBILITY_BUFFER
     ff_vtxVis[vi] = vec4(ffSolidFaceCoordinates(face, pos) / cellScale, rawLightVec);
-#else
+#elif defined(LOD_PACK_SOLID_COMPACT_IO)
+    float cellScale = float(hMaskInfo.y & 0x1fffffffu);
     float ff_fog = ff_packMeshVertexFog(length(relPos), ff_vis, ff_candle);
     ff_vtxRelFog[vi] = vec4(relPos, ff_fog);
     ff_vtxUvLight[vi] = vec4(ffSolidFaceCoordinates(face, pos) / cellScale, ff_skyLight, ff_candle);
-#endif
 #else
     float ff_fog = ff_packMeshVertexFog(length(relPos), ff_vis, ff_candle);
     ff_vtxRelFog[vi] = vec4(relPos, ff_fog);

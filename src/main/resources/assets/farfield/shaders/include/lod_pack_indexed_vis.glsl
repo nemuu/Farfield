@@ -249,6 +249,7 @@ void main() {
     uint face = 0u;
     uint matId = 0u;
     uint color = 0xffffffffu;
+    uint layerBits = 0u;
     vec2 rawLightVec = vec2(0.0);
     bool shadeOne = false;
     vec3 pos = vec3(0.0);
@@ -261,6 +262,7 @@ void main() {
         uint metadata = record.y & 0x1fffffffu;
         face = (metadata >> 24u) & 7u;
         matId = metadata & 16383u;
+        layerBits = (metadata >> 27u) & 3u;
         uint tintIdx = ((record.x >> 25u) & 127u) | ((record.y >> 29u) << 7u);
         if ((metadata & 16384u) != 0u) {
             uvec4 model = texelFetch(MaterialFaces, int(matId) * 7 + 4);
@@ -276,14 +278,6 @@ void main() {
         rawLightVec = vec2(float(lightByte & 15u), float((lightByte >> 4u) & 15u)) * (1.0 / 15.0);
         if (corner == 0u && tintIdx != 0u && (hGeomInfo.y & 128u) == 0u) {
             color = ffGeometryWord(hGeomInfo.x + (hGeomInfo.y >> 12u) + tintIdx - 1u, hGeomInfo);
-            if (((metadata >> 27u) & 3u) == 0u && (metadata & 32768u) != 0u && (hGeomInfo.y >> 12u) > 0u) {
-                uint pIdx = color >> 24u;
-                uint ctrlOff = (hGeomInfo.y >> 12u) - 1u;
-                uint ctrl = ffGeometryWord(hGeomInfo.x + ctrlOff, hGeomInfo);
-                uint aoBaseOff = ctrlOff + (((ctrl & 0x7ffu) + 2u) & ~1u) + (((ctrlOff >> 1u) + 7u) >> 3u) * 2u;
-                uint dir = ffGeometryWord(hGeomInfo.x + aoBaseOff + 1u + pIdx, hGeomInfo);
-                color = (dir & 0xff000000u) | (color & 0x00ffffffu);
-            }
         }
     } else {
         uint kind = wgFormat & 3u;
@@ -311,6 +305,7 @@ void main() {
         uint metadata = second.z;
         face = (metadata >> 24u) & 7u;
         matId = metadata & 16383u;
+        layerBits = (metadata >> 27u) & 3u;
         if ((metadata & 16384u) != 0u && (metadata & (1u << 29u)) == 0u) {
             uvec4 model = texelFetch(MaterialFaces, int(matId) * 7 + 4);
             if ((model.x & 33554432u) != 0u) {
@@ -358,9 +353,14 @@ void main() {
 
     if (corner == 0u) {
         uint scaleShift = uint(clamp(findLSB(max(hMaskInfo.y & 0x1fffffffu, 1u)), 0, 15));
+#ifdef FF_CUTOUT_VIS_PASS
+        uint cutBits = 0x20000u | ((layerBits & 3u) << 18u) | ((color >> 28u) << 20u);
+#else
+        uint cutBits = 0u;
+#endif
         ff_primVis = uvec2(
             ((color & 0x00ffffffu) << 8u) | ((face & 7u) << 5u) | ((scaleShift & 15u) << 1u) | 1u,
-            (matId & 0xffffu) | (shadeOne ? 0x10000u : 0u)
+            (matId & 0xffffu) | (shadeOne ? 0x10000u : 0u) | cutBits
         );
     } else {
         ff_primVis = uvec2(0u);

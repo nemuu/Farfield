@@ -12,13 +12,15 @@ import java.util.function.Predicate;
 final class BoundedRequestQueue<T> {
     private final int capacity;
     private final Predicate<T> highFilter;
-    private final ObjectLinkedOpenHashSet<T> high=new ObjectLinkedOpenHashSet<>(64,0.75f);
-    private final ObjectLinkedOpenHashSet<T> pending=new ObjectLinkedOpenHashSet<>(256,0.75f);
+    private final ObjectLinkedOpenHashSet<T> high;
+    private final ObjectLinkedOpenHashSet<T> pending;
     BoundedRequestQueue(int capacity){this(capacity,null);}
     BoundedRequestQueue(int capacity,Predicate<T> highFilter){
         if(capacity<1)throw new IllegalArgumentException("Empty request capacity");
         this.capacity=capacity;
         this.highFilter=highFilter;
+        this.high=new ObjectLinkedOpenHashSet<>(Math.max(16,Math.min(capacity,512)),0.75f);
+        this.pending=new ObjectLinkedOpenHashSet<>(Math.max(16,Math.min(capacity,2048)),0.75f);
     }
     boolean add(T value){
         Objects.requireNonNull(value);
@@ -32,6 +34,7 @@ final class BoundedRequestQueue<T> {
     private T pollNormal(){return pending.isEmpty()?null:pending.removeFirst();}
     int size(){return high.size()+pending.size();}
     int remaining(){return capacity-pending.size();}
+    int highRemaining(){return capacity-high.size();}
     List<T> drain(Collection<T> priority,Predicate<T> eligible,int maximum) {
         if(maximum<0)throw new IllegalArgumentException("Negative request budget");
         if(maximum==0||(priority.isEmpty()&&high.isEmpty()&&pending.isEmpty()))return List.of();
@@ -48,34 +51,23 @@ final class BoundedRequestQueue<T> {
         boolean drainHigh=highMaximum>0&&!high.isEmpty();
         boolean drainNormal=normalMaximum>0&&!pending.isEmpty();
         if(!drainHigh&&!drainNormal)return List.of();
-        if(!drainHigh||!drainNormal){
-            int cap=drainHigh?Math.min(high.size(),highMaximum):Math.min(pending.size(),normalMaximum);
-            var out=new ArrayList<T>(Math.min(cap,256));
-            if(drainHigh){
-                while(out.size()<highMaximum&&!high.isEmpty()){
-                    T value=high.removeFirst();
-                    if(eligible.test(value))out.add(value);
-                }
-            }else{
-                while(out.size()<normalMaximum&&!pending.isEmpty()){
-                    T value=pending.removeFirst();
-                    if(eligible.test(value))out.add(value);
-                }
-            }
-            return out.isEmpty()?List.of():Collections.unmodifiableList(out);
-        }
-        long totalCap=(long)Math.min(high.size(),highMaximum)+Math.min(pending.size(),normalMaximum);
-        var result=new ObjectLinkedOpenHashSet<T>((int)Math.min(Math.max(16L,totalCap),1024L),0.75f);
+        long totalCap=(drainHigh?Math.min(high.size(),(long)highMaximum):0L)
+                +(drainNormal?Math.min(pending.size(),(long)normalMaximum):0L);
+        var out=new ArrayList<T>((int)Math.min(Math.max(16L,totalCap),1024L));
         T value;
-        while(result.size()<highMaximum&&!high.isEmpty()){
-            value=high.removeFirst();
-            if(eligible.test(value))result.add(value);
+        if(drainHigh){
+            while(out.size()<highMaximum&&!high.isEmpty()){
+                value=high.removeFirst();
+                if(eligible.test(value))out.add(value);
+            }
         }
-        int normalCount=0;
-        while(normalCount<normalMaximum&&(value=pollNormal())!=null){
-            if(eligible.test(value)&&result.add(value))normalCount++;
+        if(drainNormal){
+            int normalCount=0;
+            while(normalCount<normalMaximum&&(value=pollNormal())!=null){
+                if(eligible.test(value)){out.add(value);normalCount++;}
+            }
         }
-        return result.isEmpty()?List.of():List.copyOf(result);
+        return out.isEmpty()?List.of():Collections.unmodifiableList(out);
     }
     void clear(){high.clear();pending.clear();}
 }

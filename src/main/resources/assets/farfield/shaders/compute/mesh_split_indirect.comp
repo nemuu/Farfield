@@ -24,11 +24,22 @@ layout(std430, set = 0, binding = 4) writeonly buffer FlatMeshlets {
     uvec2 items[];
 } flatMeshlets;
 
+layout(std430, set = 0, binding = 5) readonly buffer CutoutDraws {
+    uint words[];
+} cutoutDraws;
+
+layout(std430, set = 0, binding = 6) readonly buffer CutoutCounts {
+    uint counts[];
+} cutoutCounts;
+
 layout(push_constant) uniform SplitIndirectParameters {
     uint capacity;
     uint batches;
     uint splitOffset;
     uint maxMeshlets;
+    uint streamFlags;
+    uint cutoutSlotBase;
+    uint cutoutOffset;
 } params;
 
 shared uint sReduce[256];
@@ -41,12 +52,18 @@ shared uint sWriteCursor;
 
 void main() {
     uint batch = gl_WorkGroupID.x;
-    uint isDiscard = gl_WorkGroupID.y;
-    if (batch >= params.batches || isDiscard > 1u) return;
+    uint stream = gl_WorkGroupID.y;
+    if (batch >= params.batches || stream > 2u) return;
 
     uint tid = gl_LocalInvocationIndex;
-    uint slotIdx = (params.splitOffset + batch) * 2u + isDiscard;
-    uint nDraws = min(splitCounts.counts[slotIdx], params.capacity);
+    bool isCutout = (stream == 2u);
+    uint slotIdx = isCutout
+            ? (params.cutoutSlotBase + params.cutoutOffset + batch)
+            : ((params.splitOffset + batch) * 2u + stream);
+    bool streamActive = (params.streamFlags == 0u) ? (stream <= 1u) : ((params.streamFlags & (1u << stream)) != 0u);
+    uint nDraws = streamActive
+            ? min(isCutout ? cutoutCounts.counts[params.cutoutOffset + batch] : splitCounts.counts[slotIdx], params.capacity)
+            : 0u;
     if (nDraws == 0u) {
         if (tid == 0u) {
             packIndirect.entries[1u + slotIdx * 2u] = uvec4(0u, 1u, 1u, 0u);
@@ -59,7 +76,8 @@ void main() {
     uint localTotal = 0u;
     for (uint d = tid; d < nDraws; d += 256u) {
         uint cmdOff = (baseDraw + d) * 5u;
-        uint vtx = isDiscard == 0u ? solidDraws.words[cmdOff] : discardDraws.words[cmdOff];
+        uint vtx = stream == 0u ? solidDraws.words[cmdOff]
+                 : (stream == 1u ? discardDraws.words[cmdOff] : cutoutDraws.words[cmdOff]);
         uint quads = vtx / 6u;
         localTotal += (quads + uint(QUADS_PER_MESHLET) - 1u) / uint(QUADS_PER_MESHLET);
     }
@@ -103,12 +121,15 @@ void main() {
         uint mCount = 0u;
         if (d < nDraws) {
             uint cmdOff = (baseDraw + d) * 5u;
-            if (isDiscard == 0u) {
+            if (stream == 0u) {
                 quads = solidDraws.words[cmdOff] / 6u;
                 inst = solidDraws.words[cmdOff + 4u];
-            } else {
+            } else if (stream == 1u) {
                 quads = discardDraws.words[cmdOff] / 6u;
                 inst = discardDraws.words[cmdOff + 4u];
+            } else {
+                quads = cutoutDraws.words[cmdOff] / 6u;
+                inst = cutoutDraws.words[cmdOff + 4u];
             }
             mCount = (quads + uint(QUADS_PER_MESHLET) - 1u) / uint(QUADS_PER_MESHLET);
         }

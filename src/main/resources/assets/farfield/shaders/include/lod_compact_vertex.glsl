@@ -7,6 +7,10 @@
 #include <farfield:lod_varying_locations.glsl>
 #if defined(FARFIELD_ABI_LIBRARY) && defined(LOD_EARLY_Z_SOLID)
 #define LOD_PACK_SOLID_COMPACT_IO
+#elif defined(FARFIELD_ABI_LIBRARY) && defined(LOD_PACK_COMPACT_CUTOUT)
+#define LOD_PACK_CUTOUT_COMPACT_IO
+#elif defined(FARFIELD_ABI_LIBRARY) && defined(LOD_EARLY_Z_CLASSIC)
+#define LOD_PACK_CLASSIC_COMPACT_IO
 #endif
 #ifndef FARFIELD_ABI_LIBRARY
 invariant gl_Position;
@@ -102,7 +106,7 @@ layout(location = LOD_LOC_1) flat out uvec2 lodSolidMeta;
 layout(location = LOD_LOC_2) flat out uvec2 lodSolidAo;
 #endif
 #endif
-#elif defined(LOD_PACK_SOLID_COMPACT_IO)
+#elif defined(LOD_PACK_SOLID_COMPACT_IO) || defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
 layout(location = LOD_LOC_0) out vec2 lodPackSolidUv;
 layout(location = LOD_LOC_1) flat out uvec2 lodPackSolidMeta;
 #else
@@ -133,7 +137,7 @@ layout(location = LOD_LOC_9) flat out ivec3 lodTileOrigin;
 const int TRIANGLE_CORNERS[6] = int[6](0, 1, 2, 0, 2, 3);
 const vec2 CORNER_UV[4] = vec2[4](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,1));
 
-#if ((defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)) && !defined(LOD_DEPTH_ONLY)) || defined(LOD_PACK_SOLID_COMPACT_IO)
+#if ((defined(LOD_SOLID_COMPACT_IO) || defined(LOD_CUTOUT_COMPACT_IO) || defined(LOD_CLASSIC_COMPACT_IO)) && !defined(LOD_DEPTH_ONLY)) || defined(LOD_PACK_SOLID_COMPACT_IO) || defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
 vec2 solidFaceCoordinates(uint face, vec3 p) {
     if (face == 0u) return p.zy;
     if (face == 1u) return vec2(-p.z, p.y);
@@ -535,7 +539,7 @@ void main() {
 #endif
     }
 #endif
-#if defined(LOD_PACK_SOLID_COMPACT_IO)
+#if defined(LOD_PACK_SOLID_COMPACT_IO) || defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
     if(format==82u||format==114u){
         uint address=GeometryInfo.x+uint(quadIndex)*2u;
         uvec2 record=geometryPair(address);
@@ -553,6 +557,33 @@ void main() {
                 position[int(face>>1u)]+=(face&1u)==0u?inward:-inward;
             }
         }
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW) && !defined(LOD_EARLY_Z_SOLID) && !defined(LOD_PACK_COMPACT_CUTOUT)
+        if(DistantFrameData.w>0.5&&farfieldQuadMayBeDiscarded(position)){
+            int opposite=corner^2;
+            vec3 point=format==114u?gridCellPosition(grid,face,opposite):gridPosition(grid,face,opposite);
+            if((metadata&16384u)!=0u){
+                uvec4 model=texelFetch(MaterialFaces,int(matId)*7+4);
+                if((model.x&33554432u)!=0u){
+                    float scale=(model.x&67108864u)!=0u?1.0:float(MaskInfo.y&0x1fffffffu);
+                    float inward=uintBitsToFloat(model.w)*scale;
+                    point[int(face>>1u)]+=(face&1u)==0u?inward:-inward;
+                }
+            }
+            if(farfieldQuadDiscarded(min(position,point),max(position,point))){
+                lodPackSolidUv=vec2(0.0);
+                lodPackSolidMeta=uvec2(0u);
+                FarfieldVertex result;
+                result.relative=vec3(0.0,-1.0e7,0.0)+DistantOrigin.xyz;
+                result.normal=FARFIELD_FACE_NORMALS[min(face,5u)];
+                result.light=vec2(0.0);
+                result.shade=1.0;
+                result.stateId=0u;
+                result.flags=0u;
+                result.spriteCenter=vec2(0.0);
+                return result;
+            }
+        }
+#endif
         uvec4 camera=lodCameraBits();
         vec3 fraction=uintBitsToFloat(lodCameraOptions().xyz);
         vec3 relativePosition=position+vec3(TileOrigin-ivec3(camera.xyz))-fraction;
@@ -569,7 +600,11 @@ void main() {
         }
         float cellScale=float(MaskInfo.y&0x1fffffffu);
         lodPackSolidUv=solidFaceCoordinates(face,position)/cellScale;
+#if defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
+        lodPackSolidMeta=uvec2(color,matId|(((metadata>>27u)&3u)<<16u));
+#else
         lodPackSolidMeta=uvec2(color,matId);
+#endif
         uint light=(metadata>>16u)&255u;
         FarfieldVertex result;
         result.relative=relativePosition+DistantOrigin.xyz;
@@ -735,7 +770,7 @@ void main() {
             inwardShift[int(face / 2u)] = (face & 1u) == 0u ? inward : -inward;
         }
     }
-#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW) && !defined(LOD_EARLY_Z_SOLID)
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW) && !defined(LOD_EARLY_Z_SOLID) && !defined(LOD_PACK_COMPACT_CUTOUT)
     bool rejected = false;
     if (DistantFrameData.w > 0.5 && farfieldQuadMayBeDiscarded(position)) {
         vec3 low = position, high = position;
@@ -763,7 +798,7 @@ void main() {
     uvec4 camera = lodCameraBits();
     vec3 fraction = uintBitsToFloat(lodCameraOptions().xyz);
     vec3 relativePosition = position + vec3(TileOrigin - ivec3(camera.xyz)) - fraction;
-#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW) && !defined(LOD_EARLY_Z_SOLID)
+#if defined(LOD_SHADER_PACK) && !defined(LOD_PACK_SHADOW) && !defined(LOD_EARLY_Z_SOLID) && !defined(LOD_PACK_COMPACT_CUTOUT)
     // Every corner of a rejected quad lands on one point far below the camera: no area, beyond the far plane.
     if (rejected) relativePosition = vec3(0.0, -1.0e7, 0.0);
 #endif
@@ -803,7 +838,7 @@ void main() {
 #endif
 #endif
 #endif
-#if !defined(LOD_SOLID_COMPACT_IO) && !defined(LOD_CUTOUT_COMPACT_IO) && !defined(LOD_CLASSIC_COMPACT_IO) && !defined(LOD_PACK_SOLID_COMPACT_IO)
+#if !defined(LOD_SOLID_COMPACT_IO) && !defined(LOD_CUTOUT_COMPACT_IO) && !defined(LOD_CLASSIC_COMPACT_IO) && !defined(LOD_PACK_SOLID_COMPACT_IO) && !defined(LOD_PACK_CUTOUT_COMPACT_IO) && !defined(LOD_PACK_CLASSIC_COMPACT_IO)
     lodColor = vec4((second.w >> 16u) & 255u, (second.w >> 8u) & 255u,
         second.w & 255u, second.w >> 24u) / 255.0;
     lodLocalPosition = position;
@@ -849,7 +884,7 @@ void main() {
 #endif
 #endif
 #ifdef FARFIELD_ABI_LIBRARY
-#ifdef LOD_PACK_SOLID_COMPACT_IO
+#if defined(LOD_PACK_SOLID_COMPACT_IO) || defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
     uint face = (metadata >> 24u) & 7u;
     uint color = second.w;
     uint light = (metadata >> 16u) & 255u;
@@ -869,7 +904,11 @@ void main() {
 #endif
     float cellScale = float(MaskInfo.y & 0x1fffffffu);
     lodPackSolidUv = solidFaceCoordinates(face, position) / cellScale;
+#if defined(LOD_PACK_CUTOUT_COMPACT_IO) || defined(LOD_PACK_CLASSIC_COMPACT_IO)
+    lodPackSolidMeta = uvec2(color, matId | (((metadata >> 27u) & 3u) << 16u));
+#else
     lodPackSolidMeta = uvec2(color, matId);
+#endif
     FarfieldVertex result;
     result.relative = relativePosition + DistantOrigin.xyz;
     result.normal = FARFIELD_FACE_NORMALS[min(face, 5u)];

@@ -138,6 +138,16 @@ public final class PackedNodeStateTable {
         return set.removeIf(overflowFilter);
     }
 
+    /** Adds a packed key already verified absent from {@code set} via {@link #flagsPacked(long)}. */
+    public static boolean addPackedKnownAbsent(Set<LodNodeKey> set, long packed, int prevFlags) {
+        if (set instanceof FlaggedKeySet flagged) {
+            flagged.table().packedFlags.put(packed, prevFlags | flagged.bit);
+            flagged.packedBacking.add(packed);
+            return true;
+        }
+        return set.add(LodNodeKey.unpack(packed));
+    }
+
     /** Snapshot of packed keys held in a {@link #flaggedSet(int, int)}, or empty if none. */
     public static long[] snapshotPacked(Set<LodNodeKey> set) {
         if (set instanceof FlaggedKeySet flagged) {

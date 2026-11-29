@@ -11,6 +11,7 @@ public interface VulkanRenderPassAccess {
     VulkanDevice farfield$device();
     VulkanCommandEncoder farfield$encoder();
     VkCommandBuffer farfield$commandBuffer();
+    void farfield$setCommandBuffer(VkCommandBuffer commandBuffer);
     VulkanRenderPipeline farfield$pipeline();
     ReferenceList<Object> farfield$uniforms();
     boolean farfield$hasDepth();

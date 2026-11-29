@@ -214,38 +214,72 @@ final class SceneMap<K, V> extends AbstractMap<K, V> {
         return new Branch(owner, b.bitmap ^ bit, children);
     }
 
-    /** Reports a null value for removal. Identity sharing skips all unrelated branches. */
-    void changesFrom(SceneMap<K,V> previous, BiConsumer<K,V> changed) {
-        diff(root, previous.root, changed);
+    @FunctionalInterface
+    interface ChangeConsumer<K, V> {
+        void accept(K key, V oldValue, V newValue);
     }
 
-    private void diff(Node now, Node old, BiConsumer<K,V> changed) {
+    /** Reports a null value for removal. Identity sharing skips all unrelated branches. */
+    void changesFrom(SceneMap<K,V> previous, BiConsumer<K,V> changed) {
+        changesFrom(previous, (key, oldValue, newValue) -> changed.accept(key, newValue));
+    }
+
+    /** Reports (key, oldValue, newValue) for updates/removals. Identity sharing skips all unrelated branches. */
+    void changesFrom(SceneMap<K,V> previous, ChangeConsumer<K,V> changed) {
+        diff(root, previous.root, 0, changed);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void diff(Node now, Node old, int shift, ChangeConsumer<K,V> changed) {
         if (now == old) return;
+        if (old == null) {
+            walk(now, (key, value) -> changed.accept(key, null, value));
+            return;
+        }
+        if (now == null) {
+            walk(old, (key, value) -> changed.accept(key, value, null));
+            return;
+        }
         if (now instanceof Branch a && old instanceof Branch b) {
             int bits = a.bitmap | b.bitmap;
+            int nextShift = shift + 5;
             while (bits != 0) {
                 int bit = Integer.lowestOneBit(bits); bits ^= bit;
                 diff((a.bitmap & bit) == 0 ? null : a.children[Integer.bitCount(a.bitmap & (bit - 1))],
-                        (b.bitmap & bit) == 0 ? null : b.children[Integer.bitCount(b.bitmap & (bit - 1))], changed);
+                        (b.bitmap & bit) == 0 ? null : b.children[Integer.bitCount(b.bitmap & (bit - 1))], nextShift, changed);
             }
             return;
         }
-        walk(old, (key,value) -> { if (get(key) == null) changed.accept(key, null); });
-        walk(now, (key,value) -> {
-            // Subtrees at a structural boundary are small; root lookup handles collapsed leaves.
-            if (findIn(old, key) != value) changed.accept(key, value);
-        });
+        walkDiffOldRemovals(now, old, shift, changed);
+        walkDiffNowChanges(now, old, shift, changed);
     }
 
-    private Object findIn(Node node, K key) {
-        if (node == null) return null;
-        if (node instanceof Leaf l) {
-            for (int i = 0; i < l.count(); i++) if (key.equals(l.key(i))) return l.value(i);
-            return null;
+    @SuppressWarnings("unchecked")
+    private static <K, V> void walkDiffOldRemovals(Node now, Node old, int shift, ChangeConsumer<K, V> changed) {
+        if (old instanceof Leaf l) {
+            int h = l.hash();
+            for (int i = 0; i < l.count(); i++) {
+                K k = (K) l.key(i);
+                if (lookup(now, h, k, shift) == null) changed.accept(k, (V) l.value(i), null);
+            }
+        } else if (old instanceof Branch b) {
+            for (Node child : b.children) walkDiffOldRemovals(now, child, shift, changed);
         }
-        // Only reached for leaf/branch shape changes, not for shared large subtrees.
-        for (Node child : ((Branch) node).children) { Object value = findIn(child, key); if (value != null) return value; }
-        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <K, V> void walkDiffNowChanges(Node now, Node old, int shift, ChangeConsumer<K, V> changed) {
+        if (now instanceof Leaf l) {
+            int h = l.hash();
+            for (int i = 0; i < l.count(); i++) {
+                K k = (K) l.key(i);
+                V newV = (V) l.value(i);
+                V oldV = lookup(old, h, k, shift);
+                if (oldV != newV) changed.accept(k, oldV, newV);
+            }
+        } else if (now instanceof Branch b) {
+            for (Node child : b.children) walkDiffNowChanges(child, old, shift, changed);
+        }
     }
 
     @SuppressWarnings("unchecked")

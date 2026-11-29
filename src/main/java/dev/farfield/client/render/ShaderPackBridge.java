@@ -50,22 +50,31 @@ public final class ShaderPackBridge {
                           CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
                           CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual,
                           CompiledRenderPipeline indexedSolid, Consumer<RenderPass> bind,
-                          String meshSolidSource, String meshDiscardSource) {
+                          String meshSolidSource, String meshDiscardSource,
+                          CompiledRenderPipeline indexedCutout) {
         public Program { Objects.requireNonNull(pipeline); Objects.requireNonNull(bind); }
         public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
                        CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
                        CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual,
+                       CompiledRenderPipeline indexedSolid, Consumer<RenderPass> bind,
+                       String meshSolidSource, String meshDiscardSource) {
+            this(pipeline, depth, indexed, indexedDepth, equal, indexedEqual, indexedSolid, bind,
+                    meshSolidSource, meshDiscardSource, null);
+        }
+        public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
+                       CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
+                       CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual,
                        CompiledRenderPipeline indexedSolid, Consumer<RenderPass> bind) {
-            this(pipeline, depth, indexed, indexedDepth, equal, indexedEqual, indexedSolid, bind, null, null);
+            this(pipeline, depth, indexed, indexedDepth, equal, indexedEqual, indexedSolid, bind, null, null, null);
         }
         public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
                        CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth,
                        CompiledRenderPipeline equal, CompiledRenderPipeline indexedEqual, Consumer<RenderPass> bind) {
-            this(pipeline, depth, indexed, indexedDepth, equal, indexedEqual, null, bind, null, null);
+            this(pipeline, depth, indexed, indexedDepth, equal, indexedEqual, null, bind, null, null, null);
         }
         public Program(CompiledRenderPipeline pipeline, CompiledRenderPipeline depth,
                        CompiledRenderPipeline indexed, CompiledRenderPipeline indexedDepth, Consumer<RenderPass> bind) {
-            this(pipeline, depth, indexed, indexedDepth, null, null, null, bind, null, null);
+            this(pipeline, depth, indexed, indexedDepth, null, null, null, bind, null, null, null);
         }
         public Program(CompiledRenderPipeline pipeline, Consumer<RenderPass> bind) { this(pipeline, null, null, null, bind); }
         Program depthOnly() { return depth == null ? null : new Program(depth, null, indexedDepth, null, bind); }
@@ -87,6 +96,8 @@ public final class ShaderPackBridge {
     public static String indexedDefine() { return LodRenderer.indexedQuadsAvailable() ? "LOD_INDEXED_QUADS" : null; }
     /** API 7: Pipeline define for the zero-discard early-Z solid indexed opaque variant, or null when unavailable. */
     public static String solidDefine() { return LodRenderer.indexedQuadsAvailable() ? "LOD_EARLY_Z_SOLID" : null; }
+    /** API 8+: Pipeline define for the compact discard-free-topology cutout indexed opaque variant, or null when unavailable. */
+    public static String cutoutDefine() { return LodRenderer.indexedQuadsAvailable() ? "LOD_PACK_COMPACT_CUTOUT" : null; }
     /** Pipeline define for programs that draw the translucent layer. */
     public static String translucentDefine() { return "LOD_TRANSLUCENT"; }
     public static String vertexLibrary(int base) { return library(base, "lod_compact_vertex.glsl"); }
@@ -196,8 +207,13 @@ public final class ShaderPackBridge {
 
     /** API 6: prepare ordered translucent GPU commands outside a render pass. */
     public static Object prepareTranslucent(LevelRenderState state, RenderTarget target) {
+        return prepareTranslucent(state, target, false);
+    }
+
+    /** API 8+: prepare ordered translucent GPU commands outside a render pass, optionally using indexed quads. */
+    public static Object prepareTranslucent(LevelRenderState state, RenderTarget target, boolean indexed) {
         if (!nativeWorldFrame || renderer == null) return null;
-        return renderer.prepareShaderPackTranslucent(state, target);
+        return renderer.prepareShaderPackTranslucent(state, target, indexed);
     }
 
     /** API 6: draw previously prepared translucent geometry directly into an open loader-owned RenderPass. */
