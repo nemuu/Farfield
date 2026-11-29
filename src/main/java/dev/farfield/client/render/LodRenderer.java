@@ -3401,7 +3401,7 @@ public final class LodRenderer implements AutoCloseable {
                 TerrainWorkExecutor.projectionQueued(),pendingUploads);
     }
 
-    private void dispatchNativeSoftIfActive(PreparedFrame frame, GpuTextureView passDepth, GpuBufferSlice projection) {
+    private void dispatchNativeSoftIfActive(PreparedFrame frame, GpuTextureView passDepth, GpuTextureView nativeDepthSnapshot, GpuBufferSlice projection) {
         if (frame == null || frame.gpuFrame() == null || !frame.gpuFrame().nativeComputeRaster
                 || gpuVisibility == null || pagedGeometry == null || passDepth == null) {
             return;
@@ -3412,7 +3412,7 @@ public final class LodRenderer implements AutoCloseable {
                 frame.stream(), frame.commandBytes(),
                 frame.readiness(), frame.materials(),
                 materials.bakedTexture(), mc.gameRenderer.levelLightmap(),
-                passDepth, projection, frame.transform());
+                passDepth, nativeDepthSnapshot, projection, frame.transform());
     }
 
     private void compositeSsao(RenderPassDescriptor descriptor, PreparedFrame frame) {
@@ -3521,13 +3521,15 @@ public final class LodRenderer implements AutoCloseable {
                         long t0 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
                         boolean captured=postSsao && ssao.captureNativeDepth(passDepth,timing);
                         if (GPU_DIAGNOSTICS && postSsao) recordRenderPhase(5, System.nanoTime() - t0);
-                        dispatchNativeSoftIfActive(frame, passDepth, projection);
+                        dispatchNativeSoftIfActive(frame, passDepth, captured ? ssao.nativeDepthView() : null, projection);
                         long t1 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
                         try(RenderPass color=RenderSystem.getDevice().createCommandEncoder()
                                 .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
                             if (frame.gpuFrame() != null) frame.gpuFrame().lateFoldedThisDraw = false;
                             drawFrame(event.getLevelRenderState(),color,SurfacePass.OPAQUE);
                             drawLateOpaque(event.getLevelRenderState(),color,frame);
+                        } finally {
+                            gpuVisibility.waitPendingNativeSoftAsync();
                         }
                         if (GPU_DIAGNOSTICS) recordRenderPhase(7, System.nanoTime() - t1);
                         if(!frame.gpuFrame().finalStage) {
@@ -3611,7 +3613,7 @@ public final class LodRenderer implements AutoCloseable {
                         }
                         if(dispatched&&(singleStage||frame.gpuFrame().progressiveRefresh
                                 &&(!legacyAo||ssao.reuse(passDepth,false)))) {
-                            dispatchNativeSoftIfActive(frame, passDepth, projection);
+                            dispatchNativeSoftIfActive(frame, passDepth, captured ? ssao.nativeDepthView() : null, projection);
                             // The unchanged scene can first render its conservative
                             // native-depth cut. Its next reuse refines that same cut
                             // against the depth it actually wrote, without a second draw.
@@ -3619,6 +3621,8 @@ public final class LodRenderer implements AutoCloseable {
                             try(RenderPass color=RenderSystem.getDevice().createCommandEncoder()
                                     .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
                                 drawFrame(event.getLevelRenderState(),color,SurfacePass.OPAQUE);
+                            } finally {
+                                if (gpuVisibility != null) gpuVisibility.waitPendingNativeSoftAsync();
                             }
                             if (GPU_DIAGNOSTICS) recordRenderPhase(7, System.nanoTime() - t2);
                             // Temporal split: the first draws covered only last-visible nodes. Cull the rest of this
@@ -3676,11 +3680,13 @@ public final class LodRenderer implements AutoCloseable {
                                 if (GPU_DIAGNOSTICS) recordRenderPhase(11, System.nanoTime() - t4);
                             }
                         }
-                        dispatchNativeSoftIfActive(frame, passDepth, projection);
+                        dispatchNativeSoftIfActive(frame, passDepth, captured ? ssao.nativeDepthView() : null, projection);
                         long t5 = GPU_DIAGNOSTICS ? System.nanoTime() : 0L;
                         try (RenderPass resumed = RenderSystem.getDevice().createCommandEncoder()
                                 .createRenderPass(VulkanPassHooks.continuation(descriptor))) {
                             drawFrame(event.getLevelRenderState(), resumed, SurfacePass.OPAQUE);
+                        } finally {
+                            if (gpuVisibility != null) gpuVisibility.waitPendingNativeSoftAsync();
                         }
                         if (GPU_DIAGNOSTICS) recordRenderPhase(7, System.nanoTime() - t5);
                         if (postSsao) {
@@ -4666,6 +4672,9 @@ public final class LodRenderer implements AutoCloseable {
                             : -1;
                     if (visDraws >= 0) {
                         drawCalls += visDraws;
+                        if (gpu.packComputeRaster) {
+                            bindCommonSurfaceBuffers(pass, frame, gpuCommands, true);
+                        }
                     } else {
                         boolean[] usedMesh = new boolean[1];
                         drawCalls += runEarlyZStages(gpu, foldCachedLate, () -> drawSplitSurfaceStage(

@@ -42,7 +42,11 @@ public abstract class VulkanRenderPassMixin implements VulkanRenderPassAccess {
     @Override public VulkanDevice farfield$device(){return device;}
     @Override public VulkanCommandEncoder farfield$encoder(){return encoder;}
     @Override public VkCommandBuffer farfield$commandBuffer(){return commandBuffer;}
-    @Override public void farfield$setCommandBuffer(VkCommandBuffer cmd){this.commandBuffer=cmd;}
+    @Override public void farfield$setCommandBuffer(VkCommandBuffer cmd){
+        this.commandBuffer=cmd;
+        this.farfield$boundMeshPipeline=0L;
+        this.anyDescriptorDirty=true;
+    }
     @Override public VulkanRenderPipeline farfield$pipeline(){return pipeline;}
     @Override public ReferenceList<Object> farfield$uniforms(){return uniforms;}
     @Override public boolean farfield$hasDepth(){return hasDepth;}

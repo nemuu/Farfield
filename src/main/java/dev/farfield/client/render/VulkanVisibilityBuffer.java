@@ -130,9 +130,11 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     private long softDispatches;
     private String failure = "";
 
-    VulkanVisibilityBuffer(VulkanDevice device, VulkanMeshShader meshShader, boolean indirectCount, boolean bdaEnabled) {
+    VulkanVisibilityBuffer(VulkanDevice device, VulkanMeshShader meshShader,
+                           VulkanAsyncCompute asyncCompute, boolean indirectCount, boolean bdaEnabled) {
         this.device = device;
         this.meshShader = meshShader;
+        this.asyncCompute = asyncCompute;
         this.indirectCount = indirectCount;
         this.bdaEnabled = bdaEnabled;
         this.atomicInt64 = VulkanBda.isAtomicInt64Enabled(device);
@@ -170,7 +172,6 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         this.maxPushDescriptors = pushDesc;
         this.subgroup32 = sg32;
         this.nearestSampler = createdSampler;
-        this.asyncCompute = VulkanAsyncCompute.createIfSupported(device);
     }
 
     int softTileSize() { return subgroup32 ? 32 : 64; }
@@ -201,8 +202,8 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     long indexedVisDraws() { return indexedVisDraws; }
     long cutoutVisDraws() { return cutoutVisDraws; }
     long softDispatches() { return softDispatches; }
-    boolean asyncSoftComputeActive() { return asyncCompute != null && asyncCompute.isLiveActive(); }
-    long asyncOverlaps() { return asyncCompute != null ? asyncCompute.overlaps() : 0L; }
+    boolean asyncSoftComputeActive() { return asyncCompute != null && asyncCompute.isPackLiveActive(); }
+    long asyncOverlaps() { return asyncCompute != null ? asyncCompute.packOverlaps() : 0L; }
     long asyncFallbacks() { return asyncCompute != null ? asyncCompute.fallbacks() : 0L; }
     String failure() { return failure; }
     long visBytes() { return (long) visWidth * visHeight * 16L; }
@@ -280,7 +281,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         }
 
         boolean effectiveSoft = runSoftRaster && computeRasterActive() && softBatchDispatcher != null;
-        boolean asyncSoft = effectiveSoft && asyncCompute != null && asyncCompute.isLiveActive()
+        boolean asyncSoft = effectiveSoft && asyncCompute != null && asyncCompute.isPackLiveActive()
                 && rp.farfield$encoder() instanceof VulkanCommandEncoderAccess
                 && depthView.texture() instanceof VulkanGpuTexture;
         boolean effectiveCutout = cutoutBatchDrawer != null && cutoutVisActive() && meshSource.contains("FF_CUTOUT_VIS_PASS");
@@ -1862,7 +1863,6 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         retireVisTarget();
         retireSoftVisBuffer();
         retireSoftRefDepth();
-        if (asyncCompute != null) asyncCompute.close();
         long oldPayloadBuf = softPayloadBuffer, oldPayloadAlloc = softPayloadAllocation;
         long oldCounterBuf = softCounterBuffer, oldCounterAlloc = softCounterAllocation;
         softPayloadBuffer = softPayloadAllocation = softCounterBuffer = softCounterAllocation = 0L;

@@ -223,6 +223,7 @@ final class VulkanVisibility implements AutoCloseable {
     private final boolean bdaEnabled;
     private final boolean subgroupBallot;
     private VulkanMeshShader meshShader;
+    private VulkanAsyncCompute asyncCompute;
     private VulkanVisibilityBuffer visBuffer;
     private VulkanNativeSoftRaster nativeSoftRaster;
     private VulkanQuadIndexing quadIndexing;
@@ -376,9 +377,10 @@ final class VulkanVisibility implements AutoCloseable {
         timings=VulkanGpuTimings.create(device,slots.length);
         submissions=VulkanSubmission.create(device,indirectCount,maxDrawsPerBatch);
         meshShader=VulkanMeshShader.create(device,indirectCount,maxDrawsPerBatch);
+        asyncCompute=VulkanAsyncCompute.createIfSupported(device);
         visBuffer=(bdaEnabled&&indirectCount&&!Boolean.getBoolean("farfield.disableVisBuffer"))
-                ?new VulkanVisibilityBuffer(device,meshShader,indirectCount,bdaEnabled):null;
-        nativeSoftRaster=new VulkanNativeSoftRaster(device,encoder,indirectCount,bdaEnabled,subgroupBallot);
+                ?new VulkanVisibilityBuffer(device,meshShader,asyncCompute,indirectCount,bdaEnabled):null;
+        nativeSoftRaster=new VulkanNativeSoftRaster(device,encoder,asyncCompute,indirectCount,bdaEnabled,subgroupBallot);
         FarField.LOGGER.info("FarField persistent GPU tree attached to native queue {}: indirectCount={}, screenPixels={}, bda={}, atomicInt64={}, subgroupBallot={}, meshShader={} ({}), visBuffer={}, computeRaster={}, nativeSoftRaster={}",
                 device.graphicsQueue().queueFamilyIndex(),indirectCount,screenPixels,bdaEnabled,VulkanBda.isAtomicInt64Enabled(device),subgroupBallot,meshShader!=null,meshShader==null?"off":meshShader.mode(),visBuffer!=null,visBuffer!=null&&visBuffer.computeRasterCapable(),nativeSoftRaster.isActive());
     }
@@ -1394,10 +1396,22 @@ final class VulkanVisibility implements AutoCloseable {
                                      GpuBuffer instancesBuf,long instanceByteOffset,
                                      GpuBuffer readinessBuf,GpuBuffer materialBuf,
                                      GpuTextureView bakeAtlasView,GpuTextureView lightmapView,
-                                     GpuTextureView nativeDepthView,GpuBufferSlice projection,GpuBufferSlice transform) {
+                                     GpuTextureView nativeDepthView,GpuTextureView nativeDepthSnapshot,
+                                     GpuBufferSlice projection,GpuBufferSlice transform) {
         if(nativeSoftRaster==null||frame==null||!frame.nativeComputeRaster) return false;
         return nativeSoftRaster.dispatchCompute(frame,batches,pagedGeometry,instancesBuf,instanceByteOffset,
-                readinessBuf,materialBuf,bakeAtlasView,lightmapView,nativeDepthView,projection,transform);
+                readinessBuf,materialBuf,bakeAtlasView,lightmapView,nativeDepthView,nativeDepthSnapshot,projection,transform);
+    }
+    boolean dispatchNativeSoftRaster(Frame frame,List<LodRenderer.Batch> batches,PagedGeometryStore pagedGeometry,
+                                     GpuBuffer instancesBuf,long instanceByteOffset,
+                                     GpuBuffer readinessBuf,GpuBuffer materialBuf,
+                                     GpuTextureView bakeAtlasView,GpuTextureView lightmapView,
+                                     GpuTextureView nativeDepthView,GpuBufferSlice projection,GpuBufferSlice transform) {
+        return dispatchNativeSoftRaster(frame,batches,pagedGeometry,instancesBuf,instanceByteOffset,
+                readinessBuf,materialBuf,bakeAtlasView,lightmapView,nativeDepthView,null,projection,transform);
+    }
+    void waitPendingNativeSoftAsync() {
+        if(nativeSoftRaster!=null) nativeSoftRaster.waitPendingAsync();
     }
     int drawNativeSoftSpillAndMerge(Frame frame,RenderPass pass,List<LodRenderer.Batch> batches,
                                     PagedGeometryStore pagedGeometry,GpuBuffer instancesBuf,long instanceByteOffset) {
@@ -1868,6 +1882,9 @@ final class VulkanVisibility implements AutoCloseable {
                  Map.entry("nativeSoftTileSize",nativeSoftRaster==null?0:nativeSoftRaster.tileSize()),
                  Map.entry("nativeSoftNativeDepthCull",VulkanNativeSoftRaster.nativeDepthCullEnabled()),
                  Map.entry("nativeSoftMaxTexBbox",VulkanNativeSoftRaster.maxTexBboxPx()),
+                 Map.entry("nativeAsyncSoftCompute",nativeSoftRaster!=null&&nativeSoftRaster.asyncActive()),
+                 Map.entry("nativeAsyncOverlaps",nativeSoftRaster==null?0L:(long)nativeSoftRaster.diagnostics().get("nativeAsyncOverlaps")),
+                 Map.entry("nativeAsyncFallbacks",nativeSoftRaster==null?0L:(long)nativeSoftRaster.diagnostics().get("nativeAsyncFallbacks")),
                  Map.entry("meshShaderMode",meshShader==null?"off":meshShader.mode()),
                  Map.entry("meshShaderDraws",meshShader==null?0L:meshShader.draws()),
                  Map.entry("meshShaderQuadsPerMeshlet",meshShader==null?0:meshShader.quadsPerMeshlet()),
@@ -1969,6 +1986,7 @@ final class VulkanVisibility implements AutoCloseable {
         if(topologyWorker!=null){topologyWorker.close();}
         if(visBuffer!=null){visBuffer.close();visBuffer=null;}
         if(nativeSoftRaster!=null){nativeSoftRaster.close();nativeSoftRaster=null;}
+        if(asyncCompute!=null){asyncCompute.close();asyncCompute=null;}
         if(quadIndexing!=null){quadIndexing.close();quadIndexing=null;}
         if(meshShader!=null){meshShader.close();meshShader=null;}
         if(closed) return; closed=true; feedback.clear();

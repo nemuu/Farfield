@@ -43,25 +43,37 @@ final class VulkanAsyncCompute implements AutoCloseable {
     private final VkCommandBuffer[] commandBuffers = new VkCommandBuffer[SLOTS];
     private final long[] slotLastSignal = new long[SLOTS];
     private long nextSeq = 0L;
-    private long overlaps;
+    private long packOverlaps;
+    private long nativeOverlaps;
     private long fallbacks;
     private boolean disabled;
     private boolean closed;
+
+    static boolean nativeAsyncSoftEnabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("farfield.nativeAsyncSoftCompute", "true"));
+    }
+
+    static boolean anyAsyncSoftRequested() {
+        return nativeAsyncSoftEnabled() || Boolean.getBoolean("farfield.packAsyncSoftCompute");
+    }
 
     static int[] concurrentFamilies() {
         return cachedConcurrentFamilies;
     }
 
     static int[] concurrentFamilies(VulkanDevice dev) {
-        if (dev == null || !Boolean.getBoolean("farfield.packAsyncSoftCompute")) {
+        if (dev == null || !anyAsyncSoftRequested()) {
             return null;
         }
         if (dev == cachedDevice) {
             return cachedConcurrentFamilies;
         }
+        boolean sync2 = dev.vkDevice() != null
+                && dev.vkDevice().getCapabilities() != null
+                && dev.vkDevice().getCapabilities().VK_KHR_synchronization2;
         VulkanQueue gfx = dev.graphicsQueue();
         VulkanQueue cmp = dev.computeQueue();
-        int[] fams = (cmp != null && gfx != null && cmp.queueFamilyIndex() != gfx.queueFamilyIndex())
+        int[] fams = (sync2 && cmp != null && gfx != null && cmp.queueFamilyIndex() != gfx.queueFamilyIndex())
                 ? new int[]{gfx.queueFamilyIndex(), cmp.queueFamilyIndex()}
                 : null;
         cachedConcurrentFamilies = fams;
@@ -139,7 +151,15 @@ final class VulkanAsyncCompute implements AutoCloseable {
     }
 
     boolean isLiveActive() {
+        return isPackLiveActive();
+    }
+
+    boolean isPackLiveActive() {
         return !closed && !disabled && PipelineOptions.liveEnabled("farfield.packAsyncSoftCompute", false);
+    }
+
+    boolean isNativeLiveActive() {
+        return !closed && !disabled && PipelineOptions.liveEnabled("farfield.nativeAsyncSoftCompute", true);
     }
 
     int graphicsFamily() { return graphicsFamily; }
@@ -147,11 +167,29 @@ final class VulkanAsyncCompute implements AutoCloseable {
     long gfxToComputeSem() { return gfxToComputeSem; }
     long computeToGfxSem() { return computeToGfxSem; }
     boolean computeSupportsTimestamps() { return computeTimestampsSupported; }
-    long overlaps() { return overlaps; }
+    long overlaps() { return packOverlaps + nativeOverlaps; }
+    long packOverlaps() { return packOverlaps; }
+    long nativeOverlaps() { return nativeOverlaps; }
     long fallbacks() { return fallbacks; }
     void recordFallback() { fallbacks++; }
 
     long nextSequence() { return ++nextSeq; }
+
+    void waitOnHost(long seq) {
+        if (seq <= 0L || closed || disabled) return;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var counter = stack.mallocLong(1);
+            if (vkGetSemaphoreCounterValue(device.vkDevice(), computeToGfxSem, counter) == VK_SUCCESS
+                    && counter.get(0) >= seq) {
+                return;
+            }
+            var waitInfo = VkSemaphoreWaitInfo.calloc(stack).sType$Default()
+                    .semaphoreCount(1)
+                    .pSemaphores(stack.longs(computeToGfxSem))
+                    .pValues(stack.longs(seq));
+            vkWaitSemaphores(device.vkDevice(), waitInfo, 5_000_000_000L);
+        }
+    }
 
     VkCommandBuffer beginCompute(long seq) {
         int slot = (int) ((seq - 1L) % SLOTS);
@@ -179,6 +217,10 @@ final class VulkanAsyncCompute implements AutoCloseable {
     }
 
     void submitCompute(VkCommandBuffer cmd, long seq) {
+        submitCompute(cmd, seq, false);
+    }
+
+    void submitCompute(VkCommandBuffer cmd, long seq, boolean nativePath) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VulkanVisibility.check(vkEndCommandBuffer(cmd), "end async compute cmd");
             var waitSem = VkSemaphoreSubmitInfo.calloc(1, stack).sType$Default()
@@ -205,13 +247,17 @@ final class VulkanAsyncCompute implements AutoCloseable {
                 vkSignalSemaphore(device.vkDevice(), sigNow);
                 throw new IllegalStateException("Async compute submit failed: " + res);
             }
-            overlaps++;
+            if (nativePath) nativeOverlaps++;
+            else packOverlaps++;
         }
     }
 
     @Override
     public void close() {
         if (closed) return;
+        if (nextSeq > 0L && !disabled) {
+            waitOnHost(nextSeq);
+        }
         closed = true;
         long g2c = gfxToComputeSem;
         long c2g = computeToGfxSem;
