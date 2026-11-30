@@ -42,17 +42,19 @@ public final class WorldDatabase implements AutoCloseable {
     static final boolean WRITE_BEHIND=!"false".equalsIgnoreCase(System.getProperty("farfield.writeBehind"));
     private static final boolean FAST_META=dev.farfield.PipelineOptions.enabledByDefault("farfield.dbFastMeta");
     private static final long WRITE_BEHIND_BYTES=Math.max(16L,Long.getLong("farfield.writeBehindMiB",256L))*1024*1024;
+    static int defaultMaxOpenFiles(boolean directL0){return directL0?128:-1;}
+    static long defaultBlockCacheMiB(boolean directL0){return directL0?24L:128L;}
+    static long defaultWriteBufferBytes(boolean directL0){return directL0?(2L*1024*1024):(4L*1024*1024);}
     /**
      * farfield.dbMaxOpenFiles (read per open): RocksDB table-reader handles kept open (-1 keeps every SST open).
-     * A played world grows to hundreds of SSTs; with 64 handles most metadata reads reopened a table first.
+     * Under DIRECT_L0, WorldDatabase no longer serves heavy hot reads so 128 handles bounds native table-reader memory.
      */
-    static int maxOpenFiles(){return Integer.getInteger("farfield.dbMaxOpenFiles",-1);}
+    static int maxOpenFiles(){return Integer.getInteger("farfield.dbMaxOpenFiles",defaultMaxOpenFiles(dev.farfield.lod.ids.IdSource.DIRECT_L0));}
     /**
-     * farfield.dbBlockCacheMiB (read per open): shared block cache for data, index and filter blocks. At 32 MiB the
-     * index and filter blocks of a 13 GB world no longer fit, so each point read fetched them again (~0.3 ms);
-     * a warm join then showed ~600 nodes after 10 s instead of ~20k.
+     * farfield.dbBlockCacheMiB (read per open): shared block cache for data, index and filter blocks. Under DIRECT_L0
+     * this defaults to 24 MiB since section/geometry payloads live in IdSectionStore / GeometryPageStore.
      */
-    static long blockCacheBytes(){return Math.max(8,Integer.getInteger("farfield.dbBlockCacheMiB",128))*1024L*1024;}
+    static long blockCacheBytes(){return Math.max(8,Integer.getInteger("farfield.dbBlockCacheMiB",(int)defaultBlockCacheMiB(dev.farfield.lod.ids.IdSource.DIRECT_L0)))*1024L*1024;}
     /** farfield.metadataPrefetch (default on): window scans warm their per-key metadata with one sorted MultiGet. */
     /** Read once: a property lookup on every metadata get was ~2% of the storage owner. */
     private static final boolean METADATA_CACHE_DISABLED=Boolean.getBoolean("farfield.disableMetadataCache");
@@ -94,8 +96,9 @@ public final class WorldDatabase implements AutoCloseable {
         RocksDB opened=null;
         try{
             var descriptors=new ArrayList<ColumnFamilyDescriptor>();
+            long writeBufferBytes=defaultWriteBufferBytes("world-db-v2-ids".equals(namespace));
             for(Family family:Family.values()){
-                var cf=new ColumnFamilyOptions().setWriteBufferSize(4L*1024*1024).setMaxWriteBufferNumber(2)
+                var cf=new ColumnFamilyOptions().setWriteBufferSize(writeBufferBytes).setMaxWriteBufferNumber(2)
                         .setCompressionType(family==Family.FACTS||family==Family.DERIVED||(FAST_META&&family==Family.META)?CompressionType.NO_COMPRESSION:CompressionType.ZSTD_COMPRESSION)
                         .setTableFormatConfig(new BlockBasedTableConfig().setBlockCache(cache).setCacheIndexAndFilterBlocks(true).setFilterPolicy(filter));
                 familyOptions.add(cf);

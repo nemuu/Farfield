@@ -226,7 +226,7 @@ final class TerrainCache {
     // Tables keyed by known nodes are sized for StreamingWindow.MAX_KNOWN_NODES once: each doubling while a
     // large world loaded rehashed 100k+ keys on the render thread (77-89 ms frames).
     private static final int KNOWN_NODES = StreamingWindow.MAX_KNOWN_NODES;
-    private final Map<LodNodeKey, RenderTile> resident = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(KNOWN_NODES);
+    private final Map<LodNodeKey, RenderTile> resident = new dev.farfield.lod.hierarchy.PackedKeyMap<>(32768);
     private final dev.farfield.client.cache.EmptyResidentTable emptyResidents = new dev.farfield.client.cache.EmptyResidentTable();
     private final ResidentBudget residentBudget = new ResidentBudget(MAX_LEVEL, KNOWN_NODES);
     private Set<LodNodeKey> recentlyRendered=Set.of();
@@ -1130,9 +1130,24 @@ final class TerrainCache {
         long viewEpoch=renderer.residencyViewEpoch();
         recentlyRendered=renderer.recentGeometryUse();
         if(ticks%40==0)requestDetailUpgrades();
-        if(ticks%100==0&&session!=null&&geometryCacheActive(session)){
-            var current=session;var recent=recentlyRendered;
-            submitEssential(()->{if(!current.cancelled)current.geometry.workingSet(recent);});
+        if(ticks%100==0&&session!=null){
+            var current=session;
+            if(geometryCacheActive(current)){
+                var recent=recentlyRendered;
+                submitEssential(()->{if(!current.cancelled)current.geometry.workingSet(recent);});
+            }
+            if(!current.cancelled&&(current.idWorld!=null||current.idStore!=null)
+                    &&current.idIdleMaintenanceQueued.compareAndSet(false,true)){
+                submitEssential(()->{
+                    try{
+                        if(current.cancelled)return;
+                        if(current.idWorld!=null)current.idWorld.demoteIdleHot(10_000_000_000L,256);
+                        if(current.idStore!=null)current.idStore.trimIdleReadCache(15_000_000_000L,32L<<20);
+                    }finally{
+                        current.idIdleMaintenanceQueued.set(false);
+                    }
+                });
+            }
         }
         if(!gpuDrivenActive())geometryWorkingSet=renderer.geometryWorkingSet();
         var screen=renderer.residencyView();
@@ -3503,7 +3518,7 @@ final class TerrainCache {
     }
     private static final long ID_FILL_BUDGET_NANOS=Long.getLong("farfield.idFillBudgetMicros",4000L)*1000L;
     private static final long ID_PATH_LEVEL_ZERO_BYTES=Long.getLong("farfield.idPathLevelZeroMiB",0L)*1024*1024;
-    private static final int DEFAULT_ID_HOT_NODES=Runtime.getRuntime().maxMemory()>=(6L<<30)?20480:4096;
+    private static final int DEFAULT_ID_HOT_NODES=Runtime.getRuntime().maxMemory()>=(6L<<30)?4096:1024;
     private static final int ID_HOT_NODES=Math.max(8,Integer.getInteger("farfield.idHotNodes",DEFAULT_ID_HOT_NODES));
     /**
      * ID world inserts run on one lane thread in commit order, so the owner (the intake's serial stage) only queues them
@@ -10521,6 +10536,7 @@ final class TerrainCache {
         private final int[] changedAfter=new int[4096],changedBefore=new int[4096],changedOut=new int[4096];
         /** farfield.idStore: the ID section store, opened on first use and closed on the ID lane after its writes. */
         volatile dev.farfield.lod.ids.IdSectionStore idStore;volatile boolean idStoreFailed;volatile long idStoreGeneration=1L,idStoreBatches,idStoreNanos,idStoreBackfilled;
+        final java.util.concurrent.atomic.AtomicBoolean idIdleMaintenanceQueued=new java.util.concurrent.atomic.AtomicBoolean();
         /** Sections committed to facts whose newer cells the ID store does not hold yet (added by the owner, removed by the lane). */
         final ConcurrentHashMap<LodNodeKey,Integer> idStorePending=new ConcurrentHashMap<>();
         final ConcurrentHashMap<Long,Integer> idStorePendingAncestors=new ConcurrentHashMap<>();

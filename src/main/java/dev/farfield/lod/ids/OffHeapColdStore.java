@@ -46,6 +46,8 @@ final class OffHeapColdStore {
         final long address;
         final ByteBuffer buffer;
         int cursor;
+        int liveCount;
+        int liveBytes;
         Slab(long address) {
             this.address = address;
             this.buffer = MemoryUtil.memByteBuffer(address, SLAB_BYTES);
@@ -56,8 +58,8 @@ final class OffHeapColdStore {
         final List<Slab> slabs = new ArrayList<>();
         @Override public void run() {
             for (int i = 0; i < slabs.size(); i++) {
-                long addr = slabs.get(i).address;
-                if (addr != 0L) MemoryUtil.nmemFree(addr);
+                Slab s = slabs.get(i);
+                if (s != null && s.address != 0L) MemoryUtil.nmemFree(s.address);
             }
             slabs.clear();
         }
@@ -71,6 +73,8 @@ final class OffHeapColdStore {
     private Long2ObjectOpenHashMap<byte[]> oversize;
     private long livePayloadBytes;
     private int slabAllocBytes;
+    private int activeSlabCount;
+    private int tailSlabIdx = -1;
 
     OffHeapColdStore() {
         handles.defaultReturnValue(0L);
@@ -126,7 +130,7 @@ final class OffHeapColdStore {
     }
 
     long nativeAllocatedBytes() {
-        return (long) state.slabs.size() * SLAB_BYTES;
+        return (long) activeSlabCount * SLAB_BYTES;
     }
 
     long put(long key, byte[] blob) {
@@ -159,7 +163,10 @@ final class OffHeapColdStore {
         long slot = allocSlot(length);
         int slabIdx = (int) (slot >>> 32);
         int slabOffset = (int) slot;
-        state.slabs.get(slabIdx).buffer.put(slabOffset, src, offset, length);
+        Slab slab = state.slabs.get(slabIdx);
+        slab.buffer.put(slabOffset, src, offset, length);
+        slab.liveCount++;
+        slab.liveBytes += allocBytesForBucket(bucketForLength(length));
         long h = (((long) (flagsByte & 255)) << FLAGS_SHIFT)
                 | (((long) length) << LEN_SHIFT_IN_HANDLE)
                 | (((long) slabIdx) << SLAB_SHIFT_IN_HANDLE)
@@ -234,6 +241,12 @@ final class OffHeapColdStore {
             }
         }
         if (removedBytesOut != null && removedBytesOut.length > 0) removedBytesOut[0] += bytes;
+        if (removed > 0) {
+            reclaimEmptySlabs(true);
+            if (compactSparseSlabs(4) > 0) {
+                reclaimEmptySlabs(true);
+            }
+        }
         return removed;
     }
 
@@ -242,6 +255,9 @@ final class OffHeapColdStore {
         oversize = null;
         for (int i = 0; i < freeLists.length; i++) freeLists[i] = null;
         livePayloadBytes = 0L;
+        slabAllocBytes = 0;
+        activeSlabCount = 0;
+        tailSlabIdx = -1;
         cleanable.clean();
     }
 
@@ -252,21 +268,30 @@ final class OffHeapColdStore {
             return free.removeLong(free.size() - 1);
         }
         int allocBytes = allocBytesForBucket(bucket);
-        int count = state.slabs.size();
-        Slab tail = count == 0 ? null : state.slabs.get(count - 1);
+        Slab tail = (tailSlabIdx >= 0 && tailSlabIdx < state.slabs.size()) ? state.slabs.get(tailSlabIdx) : null;
         if (tail == null || tail.cursor + allocBytes > SLAB_BYTES) {
             long addr = MemoryUtil.nmemAlloc(SLAB_BYTES);
             if (addr == 0L) throw new OutOfMemoryError("Failed to allocate 4 MiB IdWorld off-heap slab");
             tail = new Slab(addr);
-            count = state.slabs.size();
-            state.slabs.add(tail);
-        } else {
-            count--;
+            activeSlabCount++;
+            int slotIdx = -1;
+            for (int i = 0; i < state.slabs.size(); i++) {
+                if (state.slabs.get(i) == null) {
+                    state.slabs.set(i, tail);
+                    slotIdx = i;
+                    break;
+                }
+            }
+            if (slotIdx < 0) {
+                slotIdx = state.slabs.size();
+                state.slabs.add(tail);
+            }
+            tailSlabIdx = slotIdx;
         }
         int offset = tail.cursor;
         tail.cursor += allocBytes;
         slabAllocBytes += allocBytes;
-        return ((long) count << 32) | Integer.toUnsignedLong(offset);
+        return ((long) tailSlabIdx << 32) | Integer.toUnsignedLong(offset);
     }
 
     private int releaseHandle(long h) {
@@ -275,10 +300,152 @@ final class OffHeapColdStore {
         int slabIdx = (int) ((h >>> SLAB_SHIFT_IN_HANDLE) & SLAB_MASK);
         int offset = (int) ((h & OFFSET_MASK) << ALIGN_SHIFT);
         int bucket = bucketForLength(len);
+        Slab slab = slabIdx < state.slabs.size() ? state.slabs.get(slabIdx) : null;
+        if (slab != null) {
+            slab.liveCount--;
+            slab.liveBytes -= allocBytesForBucket(bucket);
+        }
         LongArrayList free = freeLists[bucket];
         if (free == null) freeLists[bucket] = free = new LongArrayList(64);
         free.add(((long) slabIdx << 32) | Integer.toUnsignedLong(offset));
         return len;
+    }
+
+    private void purgeFreeLists(boolean[] slabsToPurge) {
+        for (int b = 0; b < NUM_BUCKETS; b++) {
+            LongArrayList free = freeLists[b];
+            if (free == null || free.isEmpty()) continue;
+            int write = 0;
+            int n = free.size();
+            for (int i = 0; i < n; i++) {
+                long entry = free.getLong(i);
+                int sIdx = (int) (entry >>> 32);
+                if (sIdx < slabsToPurge.length && slabsToPurge[sIdx]) continue;
+                if (write != i) free.set(write, entry);
+                write++;
+            }
+            if (write < n) free.size(write);
+        }
+    }
+
+    int reclaimEmptySlabs(boolean allowZeroSlabs) {
+        if (activeSlabCount == 0) return 0;
+        int size = state.slabs.size();
+        int emptyCount = 0;
+        for (int i = 0; i < size; i++) {
+            Slab s = state.slabs.get(i);
+            if (s != null && s.liveCount == 0) emptyCount++;
+        }
+        if (emptyCount == 0) return 0;
+        if (!allowZeroSlabs && activeSlabCount <= 1) return 0;
+        boolean[] reclaim = new boolean[size];
+        int keptEmpty = (!allowZeroSlabs && emptyCount == activeSlabCount) ? 1 : 0;
+        int keepIdx = -1;
+        if (keptEmpty > 0) {
+            if (tailSlabIdx >= 0 && tailSlabIdx < size) {
+                Slab tail = state.slabs.get(tailSlabIdx);
+                if (tail != null && tail.liveCount == 0) keepIdx = tailSlabIdx;
+            }
+            if (keepIdx < 0) {
+                for (int i = 0; i < size; i++) {
+                    Slab s = state.slabs.get(i);
+                    if (s != null && s.liveCount == 0) { keepIdx = i; break; }
+                }
+            }
+        }
+        int toReclaim = 0;
+        for (int i = 0; i < size; i++) {
+            Slab s = state.slabs.get(i);
+            if (s != null && s.liveCount == 0 && i != keepIdx) {
+                reclaim[i] = true;
+                toReclaim++;
+            }
+        }
+        if (toReclaim == 0) return 0;
+        purgeFreeLists(reclaim);
+        for (int i = 0; i < size; i++) {
+            if (!reclaim[i]) continue;
+            Slab s = state.slabs.get(i);
+            if (s != null) {
+                if (s.address != 0L) MemoryUtil.nmemFree(s.address);
+                slabAllocBytes -= s.cursor;
+                state.slabs.set(i, null);
+                activeSlabCount--;
+            }
+            if (tailSlabIdx == i) tailSlabIdx = -1;
+        }
+        for (int i = state.slabs.size() - 1; i >= 0 && state.slabs.get(i) == null; i--) {
+            state.slabs.remove(i);
+        }
+        return toReclaim;
+    }
+
+    int compactSparseSlabs(int maxVictimSlabs) {
+        if (maxVictimSlabs <= 0 || activeSlabCount <= 1 || livePayloadBytes >= (nativeAllocatedBytes() >>> 1)) {
+            return 0;
+        }
+        int size = state.slabs.size();
+        int sparseThreshold = SLAB_BYTES >>> 2;
+        int[] victimIds = new int[maxVictimSlabs];
+        int[] victimBytes = new int[maxVictimSlabs];
+        int victimCount = 0;
+        for (int i = 0; i < size; i++) {
+            Slab s = state.slabs.get(i);
+            if (s == null || s.liveCount <= 0 || s.liveBytes >= sparseThreshold) continue;
+            if (victimCount < maxVictimSlabs) {
+                victimIds[victimCount] = i;
+                victimBytes[victimCount] = s.liveBytes;
+                victimCount++;
+            } else {
+                int worst = 0;
+                for (int k = 1; k < victimCount; k++) {
+                    if (victimBytes[k] > victimBytes[worst]) worst = k;
+                }
+                if (s.liveBytes < victimBytes[worst]) {
+                    victimIds[worst] = i;
+                    victimBytes[worst] = s.liveBytes;
+                }
+            }
+        }
+        if (victimCount == 0) return 0;
+        boolean[] victim = new boolean[size];
+        for (int k = 0; k < victimCount; k++) victim[victimIds[k]] = true;
+        purgeFreeLists(victim);
+        if (tailSlabIdx >= 0 && tailSlabIdx < victim.length && victim[tailSlabIdx]) {
+            tailSlabIdx = -1;
+        }
+        byte[] scratch = null;
+        int moved = 0;
+        for (var it = handles.long2LongEntrySet().fastIterator(); it.hasNext(); ) {
+            var e = it.next();
+            long h = e.getLongValue();
+            if ((h & TAG_INLINE) != 0L) continue;
+            int oldSlabIdx = (int) ((h >>> SLAB_SHIFT_IN_HANDLE) & SLAB_MASK);
+            if (oldSlabIdx >= victim.length || !victim[oldSlabIdx]) continue;
+            int len = (int) ((h >>> LEN_SHIFT_IN_HANDLE) & LEN_MASK);
+            int oldOffset = (int) ((h & OFFSET_MASK) << ALIGN_SHIFT);
+            if (scratch == null || scratch.length < len) scratch = new byte[Math.max(len, 4096)];
+            Slab oldSlab = state.slabs.get(oldSlabIdx);
+            oldSlab.buffer.get(oldOffset, scratch, 0, len);
+            long newSlot = allocSlot(len);
+            int newSlabIdx = (int) (newSlot >>> 32);
+            int newOffset = (int) newSlot;
+            Slab newSlab = state.slabs.get(newSlabIdx);
+            newSlab.buffer.put(newOffset, scratch, 0, len);
+            int ab = allocBytesForBucket(bucketForLength(len));
+            newSlab.liveCount++;
+            newSlab.liveBytes += ab;
+            oldSlab.liveCount--;
+            oldSlab.liveBytes -= ab;
+            long flags = (h >>> FLAGS_SHIFT) & FLAGS_MASK;
+            long newH = (flags << FLAGS_SHIFT)
+                    | (((long) len) << LEN_SHIFT_IN_HANDLE)
+                    | (((long) newSlabIdx) << SLAB_SHIFT_IN_HANDLE)
+                    | (long) (newOffset >>> ALIGN_SHIFT);
+            e.setValue(newH);
+            moved++;
+        }
+        return moved;
     }
 
     private byte[] readHandle(long h) {

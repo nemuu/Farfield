@@ -122,6 +122,12 @@ final class VulkanQuadIndexing implements AutoCloseable {
         var sCounts=softCounts.remove(slot);
         if(sCounts!=null)sCounts.close();
     }
+    void removeSoft(Object slot) {
+        var soft=softCommands.remove(slot);
+        if(soft!=null)soft.close();
+        var sCounts=softCounts.remove(slot);
+        if(sCounts!=null)sCounts.close();
+    }
     /**
      * Converts visibility commands to indexed indirect commands, sorting front-to-back and splitting
      * discard-free solid draws from general discard-capable draws into separate indirect streams.

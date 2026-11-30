@@ -116,6 +116,9 @@ final class VulkanVisibility implements AutoCloseable {
     private NativeBuffer gpuNodes,gpuCandidates,gpuParts,gpuRoots,gpuQueue;
     private int gpuNodeCapacity,gpuCandidateCapacity,gpuPartCapacity,gpuRootCapacity,gpuQueueCapacity,gpuRootCount;
     private static final long UPLOAD_STAGING_KEEP_MAX=8L*1024*1024;
+    static final int MIN_WARM_SLOTS = 2;
+    static final long SLOT_IDLE_RECLAIM_NANOS = Math.max(0L, Long.getLong("farfield.visSlotIdleReclaimSec", 15L)) * 1_000_000_000L;
+    static final long MODE_IDLE_RECLAIM_NANOS = Math.max(0L, Long.getLong("farfield.visModeIdleReclaimSec", 5L)) * 1_000_000_000L;
     private long gpuTableVersion=-1;
     private boolean gpuTableFull=true;
     private final BitSet gpuDirtyNodes=new BitSet(),gpuDirtyCandidates=new BitSet(),gpuDirtyParts=new BitSet(),gpuDirtyRoots=new BitSet();
@@ -258,6 +261,8 @@ final class VulkanVisibility implements AutoCloseable {
     private long tableVersion,topologyUploads,tableRebuilds,dispatches,frames,twoStageFrames,indirectCountDraws;
     private long fullTableUploads,partialTableUploads,tableUploadBytes,dirtyNodeRecords,dirtyCandidateRecords,dirtyPartRecords;
     private long visitedNodes,requestedNodes,readbackRequests,compactedCommands,lodHizRejected;
+    private long lastReclaimCheckNanos,lastPackMeshUsedNanos,lastSoftTilesUsedNanos,lastOrderedUsedNanos;
+    private long idleSlotsReclaimed,modeBuffersReclaimed;
     private long activeHandoffs,handoffsStarted,hysteresisHolds,throttledRequests;
     private long slotStarvations,reentrantFallbacks;
     private static final long HANDOFF_REFRESH_INTERVAL_NANOS = 33_333_333L;
@@ -724,6 +729,16 @@ final class VulkanVisibility implements AutoCloseable {
         int slotIndex = selectReusableSlot(allowReuse, sceneEpoch, periodicSyscall);
         Slot slot = slotIndex >= 0 ? slots[slotIndex] : null;
         if(slot==null) { recordPrepBreakdown(4,System.nanoTime()-slotStart); slotStarvations++; return null; } // no host wait: complete CPU fallback
+        slot.lastUsedNanos = now;
+        boolean nativeWorld=ShaderPackBridge.nativeWorldFrame();
+        boolean wantComputeRaster=nativeWorld&&packComputeRasterActive();
+        boolean wantNativeSoft=!nativeWorld&&!Boolean.getBoolean("farfield.legacyInlineSsao")&&nativeSoftRasterActive();
+        boolean wantSplitMesh=meshShader!=null&&bdaEnabled&&(nativeWorld?meshShader.packActive():meshShader.nativeSolidActive());
+        boolean wantSoftTiles=wantComputeRaster||wantNativeSoft;
+        if(wantSplitMesh)lastPackMeshUsedNanos=now;
+        if(wantSoftTiles)lastSoftTilesUsedNanos=now;
+        if(orderedCommandsRequired)lastOrderedUsedNanos=now;
+        reclaimIdleSlotsAndModeBuffers(now,slot,wantSplitMesh,wantSoftTiles,orderedCommandsRequired);
         slot.ensure(candidates.size(),curNodeSpan,batches);
         if(orderedCommandsRequired)slot.ensureOrderedSource();
         if(slot.submission!=null)slot.submission.used=false;
@@ -759,8 +774,6 @@ final class VulkanVisibility implements AutoCloseable {
         long qiStart=System.nanoTime();
         long timingAcc=qiStart-tbFrameStart;
         NativeBuffer indexed=null,indexedLate=null,indexedDiscard=null,indexedDiscardLate=null,indexedSplitCounts=null,indexedCutout=null,indexedCutoutLate=null,indexedCutoutCounts=null,softDraws=null,softLate=null,softCounts=null;
-        boolean wantComputeRaster=ShaderPackBridge.nativeWorldFrame()&&packComputeRasterActive();
-        boolean wantNativeSoft=!ShaderPackBridge.nativeWorldFrame()&&!Boolean.getBoolean("farfield.legacyInlineSsao")&&nativeSoftRasterActive();
         boolean wantCompactCutout=true;
         if(quadIndexingEnabled&&indirectCount&&!quadIndexingFailed) {
             indexableCandidates=indexEligibility.update(cachedCandidates,
@@ -794,8 +807,6 @@ final class VulkanVisibility implements AutoCloseable {
         float resolvedZoom=Math.max(1.0f,zoomFactor);
         float decorCullPx=decorCullPixels();
         float distantFade=distantFadeMs();
-        boolean nativeWorld=ShaderPackBridge.nativeWorldFrame();
-        boolean wantSplitMesh=meshShader!=null&&bdaEnabled&&(nativeWorld?meshShader.packActive():meshShader.nativeSolidActive());
         boolean classicCompact=orderedCommandsRequired&&!DISABLE_COMPACTION&&!Boolean.getBoolean("farfield.disableClassicCompactIo");
         boolean cached=false,progressive=false;
         if(allowReuse) {
@@ -1707,11 +1718,72 @@ final class VulkanVisibility implements AutoCloseable {
             slot.statsReady=false;
             slot.submitIndex=-1L;
             slot.fence.close(); slot.fence=null;
+            slot.lastUsedNanos = System.nanoTime();
             if(pendingUploadSlot!=slot&&slot.uploadStaging!=null&&slot.uploadStaging.size()>UPLOAD_STAGING_KEEP_MAX) {
                 slot.uploadStaging.close();
                 slot.uploadStaging=null;
             }
         }
+    }
+
+    static boolean shouldReclaimSurplusSlot(int slotIndex, int minWarmSlots, boolean isFree,
+                                            boolean isPendingUpload, boolean isActiveSlot,
+                                            long lastUsedNanos, long nowNanos, long thresholdNanos) {
+        return thresholdNanos > 0L && slotIndex >= minWarmSlots && isFree && !isPendingUpload && !isActiveSlot
+                && (nowNanos - lastUsedNanos) >= thresholdNanos;
+    }
+
+    static boolean shouldReclaimModeBuffers(boolean modeActive, long lastModeUsedNanos,
+                                            long nowNanos, long thresholdNanos) {
+        return thresholdNanos > 0L && !modeActive && lastModeUsedNanos != 0L
+                && (nowNanos - lastModeUsedNanos) >= thresholdNanos;
+    }
+
+    private void reclaimIdleSlotsAndModeBuffers(long now, Slot activeSlot, boolean wantSplitMesh,
+                                                boolean wantSoftTiles, boolean wantOrdered) {
+        if ((now - lastReclaimCheckNanos) < 1_000_000_000L) return;
+        lastReclaimCheckNanos = now;
+
+        for (int i = MIN_WARM_SLOTS; i < slots.length; i++) {
+            Slot s = slots[i];
+            if (s == null) continue;
+            if (shouldReclaimSurplusSlot(i, MIN_WARM_SLOTS, s.fence == null, pendingUploadSlot == s,
+                    activeSlot == s, s.lastUsedNanos, now, SLOT_IDLE_RECLAIM_NANOS)) {
+                if (quadIndexing != null) {
+                    quadIndexing.remove(s);
+                    quadIndexing.remove(s.lateKey);
+                }
+                s.close();
+                slots[i] = null;
+                idleSlotsReclaimed++;
+            }
+        }
+
+        boolean reclaimPackMesh = shouldReclaimModeBuffers(wantSplitMesh, lastPackMeshUsedNanos, now, MODE_IDLE_RECLAIM_NANOS);
+        boolean reclaimSoftTiles = shouldReclaimModeBuffers(wantSoftTiles, lastSoftTilesUsedNanos, now, MODE_IDLE_RECLAIM_NANOS);
+        boolean reclaimOrdered = shouldReclaimModeBuffers(wantOrdered, lastOrderedUsedNanos, now, MODE_IDLE_RECLAIM_NANOS);
+        boolean anyReclaimed = false;
+        for (Slot s : slots) {
+            if (s == null || s.fence != null) continue;
+            if (reclaimPackMesh) anyReclaimed |= s.reclaimPackMeshBuffers();
+            if (reclaimSoftTiles) {
+                anyReclaimed |= s.reclaimSoftTileBuffers();
+                if (quadIndexing != null) {
+                    quadIndexing.removeSoft(s);
+                    quadIndexing.removeSoft(s.lateKey);
+                }
+            }
+            if (reclaimOrdered) anyReclaimed |= s.reclaimOrderedBuffers();
+            if (pendingUploadSlot != s && s.uploadStaging != null && SLOT_IDLE_RECLAIM_NANOS > 0L
+                    && (now - s.lastStagingUsedNanos) >= SLOT_IDLE_RECLAIM_NANOS) {
+                s.uploadStaging.close();
+                s.uploadStaging = null;
+                anyReclaimed = true;
+            }
+        }
+        if (anyReclaimed) modeBuffersReclaimed++;
+        if (visBuffer != null) visBuffer.reclaimIdleTargets(now, MODE_IDLE_RECLAIM_NANOS);
+        if (nativeSoftRaster != null) nativeSoftRaster.reclaimIdleResources(now, MODE_IDLE_RECLAIM_NANOS);
     }
     private void recordRequestedId(Slot slot,int id) {
         // The ID belongs to the submitted frame's snapshot, which is
@@ -1805,7 +1877,10 @@ final class VulkanVisibility implements AutoCloseable {
         for(NativeBuffer b:new NativeBuffer[]{gpuNodes,gpuCandidates,gpuParts,gpuRoots,gpuQueue})
             if(b!=null&&!b.isClosed())tables+=b.size();
         for(Slot slot:slots)if(slot!=null)for(NativeBuffer b:new NativeBuffer[]{slot.uploadStaging,
-                slot.control,slot.commands,slot.lateCommands,slot.meshIndirect,slot.lateMeshIndirect,slot.ordered,slot.sorted,slot.sortedIndices,slot.stats,slot.deviceStats,slot.requests,slot.transitions,slot.ranges,slot.compaction})
+                slot.control,slot.commands,slot.lateCommands,slot.commandKeys,slot.lateCommandKeys,
+                slot.meshIndirect,slot.lateMeshIndirect,slot.packMeshIndirect,slot.packFlatMeshlets,
+                slot.softIndirect,slot.softTiles,slot.ordered,slot.sorted,slot.sortedIndices,
+                slot.stats,slot.deviceStats,slot.requests,slot.transitions,slot.ranges,slot.compaction})
             if(b!=null&&!b.isClosed())tables+=b.size();
         if(quadIndexing!=null)tables+=quadIndexing.bytes();
         long allocations=0,blocks=0,deviceUsage=0,deviceBudget=0;
@@ -1859,6 +1934,7 @@ final class VulkanVisibility implements AutoCloseable {
                  Map.entry("handoffsStarted",handoffsStarted),Map.entry("hysteresisHolds",hysteresisHolds),
                  Map.entry("throttledRequests",throttledRequests),Map.entry("handoffMillis",LodHandoff.DURATION_MILLIS),
                  Map.entry("slotStarvations",slotStarvations),Map.entry("reentrantFallbacks",reentrantFallbacks),
+                 Map.entry("idleSlotsReclaimed",idleSlotsReclaimed),Map.entry("modeBuffersReclaimed",modeBuffersReclaimed),
                  Map.entry("meshShaderSupported",((VulkanDeviceAccessor)device).farfield$enabledFeatures().contains(VulkanMeshShader.FEATURE)),
                  Map.entry("meshShaderActive",meshShaderActive()),
                  Map.entry("packMeshShaderActive",packMeshShaderActive()),
@@ -2189,6 +2265,8 @@ final class VulkanVisibility implements AutoCloseable {
         VulkanGpuTimings.Ticket timing;
         final SubmittedNodes submitted=new SubmittedNodes();
         long feedbackFrameStarted;
+        long lastUsedNanos;
+        long lastStagingUsedNanos;
         final BitSet dirtyNodes=new BitSet(),dirtyCandidates=new BitSet();
         boolean fullSubmittedUpload=true;
         long version=-1,cachedSceneEpoch=-1;
@@ -2200,6 +2278,7 @@ final class VulkanVisibility implements AutoCloseable {
             if(!changedCandidates.isEmpty())dirtyCandidates.or(changedCandidates);
         }
         void ensureUploadStaging(long bytes) {
+            lastStagingUsedNanos=System.nanoTime();
             long needed=Math.max(4096L,bytes);
             if(uploadStaging!=null&&uploadStaging.size()>=needed&&!(uploadStaging.size()>UPLOAD_STAGING_KEEP_MAX&&needed<=4L*1024*1024)) return;
             long cap=Math.max(4096L,Long.highestOneBit(Math.max(1L,needed-1L))<<1);
@@ -2341,6 +2420,30 @@ final class VulkanVisibility implements AutoCloseable {
                 }
                 dirtyCandidates.clear();
             }
+        }
+        boolean reclaimPackMeshBuffers() {
+            boolean freed=false;
+            if(packFlatMeshlets!=null){packFlatMeshlets.close();packFlatMeshlets=null;freed=true;}
+            if(packMeshIndirect!=null){packMeshIndirect.close();packMeshIndirect=null;freed=true;}
+            packMeshletCapacity=0;packIndirectBatchCap=0;cachedPackMesh=false;
+            return freed;
+        }
+        boolean reclaimSoftTileBuffers() {
+            boolean freed=false;
+            if(softTiles!=null){softTiles.close();softTiles=null;freed=true;}
+            if(softIndirect!=null){softIndirect.close();softIndirect=null;freed=true;}
+            softTileCapacity=0;softIndirectBatchCap=0;cachedComputeRaster=false;cachedNativeComputeRaster=false;
+            return freed;
+        }
+        boolean reclaimOrderedBuffers() {
+            boolean freed=false;
+            if(ordered!=null&&ordered.size()>64L){ordered.close();ordered=null;freed=true;}
+            if(sorted!=null&&sorted.size()>64L){sorted.close();sorted=null;freed=true;}
+            if(sortedIndices!=null&&sortedIndices.size()>64L){sortedIndices.close();sortedIndices=null;freed=true;}
+            if(ranges!=null){ranges.close();ranges=null;freed=true;}
+            if(compaction!=null){compaction.close();compaction=null;freed=true;}
+            submittedOrder=null;submittedOrderCount=0;orderedCache.clear();cachedOrdered=false;
+            return freed;
         }
         void closeBuffers() {
             submittedOrder=null;

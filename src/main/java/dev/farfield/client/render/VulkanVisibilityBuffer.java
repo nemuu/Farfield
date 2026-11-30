@@ -117,6 +117,9 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     private int softRefDepthWidth;
     private int softRefDepthHeight;
     private int softRefDepthFormat;
+    private long lastUsedNanos;
+    private long lastSoftRefDepthUsedNanos;
+    private long idleReclaims;
 
     private boolean closed;
     private boolean disabled;
@@ -205,6 +208,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     boolean asyncSoftComputeActive() { return asyncCompute != null && asyncCompute.isPackLiveActive(); }
     long asyncOverlaps() { return asyncCompute != null ? asyncCompute.packOverlaps() : 0L; }
     long asyncFallbacks() { return asyncCompute != null ? asyncCompute.fallbacks() : 0L; }
+    long idleReclaims() { return idleReclaims; }
     String failure() { return failure; }
     long visBytes() { return (long) visWidth * visHeight * 16L; }
     long softBytes() {
@@ -1036,6 +1040,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     }
 
     private void ensureVisTarget(int width, int height) {
+        lastUsedNanos = System.nanoTime();
         if (visImage != 0L && visImageView != 0L && visWidth == width && visHeight == height) {
             return;
         }
@@ -1084,6 +1089,7 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     }
 
     private void ensureSoftBuffers(int width, int height) {
+        lastUsedNanos = System.nanoTime();
         if (!softAuxAllocated) {
             long[] p = createDeviceStorageBuffer((long) MAX_SOFT_PAYLOADS * 16L, "soft raster payloads");
             softPayloadBuffer = p[0];
@@ -1125,6 +1131,9 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
     }
 
     private void ensureSoftRefDepth(int width, int height, int vkFormat) {
+        long usedAt = System.nanoTime();
+        lastUsedNanos = usedAt;
+        lastSoftRefDepthUsedNanos = usedAt;
         if (softRefDepthImage != 0L && softRefDepthView != 0L
                 && softRefDepthWidth == width && softRefDepthHeight == height && softRefDepthFormat == vkFormat) {
             return;
@@ -1223,6 +1232,45 @@ final class VulkanVisibilityBuffer implements AutoCloseable {
         if (oldBuf != 0L) {
             device.createCommandEncoder().queueForDestroy(() -> Vma.vmaDestroyBuffer(device.vma(), oldBuf, oldAlloc));
         }
+    }
+
+    private void retireSoftAuxBuffers() {
+        long oldPayloadBuf = softPayloadBuffer, oldPayloadAlloc = softPayloadAllocation;
+        long oldCounterBuf = softCounterBuffer, oldCounterAlloc = softCounterAllocation;
+        softPayloadBuffer = softPayloadAllocation = softCounterBuffer = softCounterAllocation = 0L;
+        softAuxAllocated = false;
+        if (oldPayloadBuf != 0L || oldCounterBuf != 0L) {
+            device.createCommandEncoder().queueForDestroy(() -> {
+                if (oldPayloadBuf != 0L) Vma.vmaDestroyBuffer(device.vma(), oldPayloadBuf, oldPayloadAlloc);
+                if (oldCounterBuf != 0L) Vma.vmaDestroyBuffer(device.vma(), oldCounterBuf, oldCounterAlloc);
+            });
+        }
+    }
+
+    static boolean shouldReclaimIdle(boolean hasResources, long lastUsedNanos, long nowNanos, long thresholdNanos) {
+        return thresholdNanos > 0L && hasResources && (nowNanos - lastUsedNanos) >= thresholdNanos;
+    }
+
+    boolean hasAllocatedTargets() {
+        return visImage != 0L || softVisBuffer != 0L || softAuxAllocated || softRefDepthImage != 0L;
+    }
+
+    boolean reclaimIdleTargets(long nowNanos, long idleThresholdNanos) {
+        if (closed || idleThresholdNanos <= 0L) return false;
+        if (shouldReclaimIdle(hasAllocatedTargets(), lastUsedNanos, nowNanos, idleThresholdNanos)) {
+            retireVisTarget();
+            retireSoftVisBuffer();
+            retireSoftAuxBuffers();
+            retireSoftRefDepth();
+            idleReclaims++;
+            return true;
+        }
+        if (shouldReclaimIdle(softRefDepthImage != 0L, lastSoftRefDepthUsedNanos, nowNanos, idleThresholdNanos)) {
+            retireSoftRefDepth();
+            idleReclaims++;
+            return true;
+        }
+        return false;
     }
 
     private IndexedVisPipeline indexedVisPipelineFor(VulkanRenderPipeline base, String meshSource, int depthVkFormat) {

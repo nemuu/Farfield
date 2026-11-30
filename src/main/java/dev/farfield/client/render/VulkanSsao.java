@@ -43,7 +43,8 @@ final class VulkanSsao implements AutoCloseable {
     private GpuFormat nativeDepthFormat;
     private SsaoRules.Plan plan;
     private int depthWidth,depthHeight,nativeDepthWidth,nativeDepthHeight;
-    private long frames,resizes,colorBindings,nativeDepthCopies,composites;
+    private long frames,resizes,colorBindings,nativeDepthCopies,composites,idleReclaims;
+    private long lastUsedNanos,lastIdleCheckNanos;
     private boolean active,closed;
     private String failure="",skipReason="not-dispatched";
 
@@ -159,7 +160,7 @@ final class VulkanSsao implements AutoCloseable {
         if(closed||!failure.isEmpty()||filtered==null||!(depth instanceof VulkanGpuTextureView view)
                 ||view.getWidth(0)!=depthWidth||view.getHeight(0)!=depthHeight)return false;
         if(requireNativeDepth&&(nativeDepthView==null||nativeDepthTexture==null||nativeDepthTexture.isClosed()))return false;
-        active=true;skipReason="";
+        active=true;skipReason="";lastUsedNanos=System.nanoTime();
         return true;
     }
     GpuBuffer data() { return active&&filtered!=null?filtered:disabled; }
@@ -181,6 +182,7 @@ final class VulkanSsao implements AutoCloseable {
         if(closed||!failure.isEmpty()||!(depth instanceof VulkanGpuTextureView view))return false;
         var src=view.texture();
         if((src.usage()&GpuTexture.USAGE_COPY_SRC)==0)return false;
+        lastUsedNanos=System.nanoTime();
         try {
             int width=view.getWidth(0),height=view.getHeight(0);
             GpuFormat format=src.getFormat();
@@ -254,6 +256,7 @@ final class VulkanSsao implements AutoCloseable {
         }
         var view=(VulkanGpuTextureView)depth;
         var projectionBuffer=(VulkanGpuBuffer)projection.buffer();
+        lastUsedNanos=System.nanoTime();
         try {
             ensureSize(view.getWidth(0),view.getHeight(0));
             boolean useNativeDepth=hasNativeDepth&&nativeDepthView instanceof VulkanGpuTextureView;
@@ -412,7 +415,28 @@ final class VulkanSsao implements AutoCloseable {
         result.put("contactRadius",SsaoRules.MIN_RADIUS);
         result.put("maxRadius",SsaoRules.MAX_RADIUS);
         result.put("distanceScale",SsaoRules.DISTANCE_SCALE);
+        result.put("idleReclaims",idleReclaims);
         return Map.copyOf(result);
+    }
+
+    static boolean shouldReclaimIdle(boolean hasResources,boolean active,long lastUsedNanos,long nowNanos,long thresholdNanos) {
+        return thresholdNanos>0L&&hasResources&&!active&&(nowNanos-lastUsedNanos)>=thresholdNanos;
+    }
+
+    boolean hasAllocatedResources() {
+        return raw!=null||filtered!=null||tileIndirect!=null||activeTiles!=null||depthMip!=null||nativeDepthTexture!=null;
+    }
+
+    boolean reclaimIdleResources(long nowNanos,long idleThresholdNanos) {
+        if(closed||idleThresholdNanos<=0L||(nowNanos-lastIdleCheckNanos)<1_000_000_000L)return false;
+        lastIdleCheckNanos=nowNanos;
+        if(shouldReclaimIdle(hasAllocatedResources(),active,lastUsedNanos,nowNanos,idleThresholdNanos)) {
+            releaseBuffers();releaseNativeDepth();
+            depthWidth=0;depthHeight=0;plan=null;
+            idleReclaims++;
+            return true;
+        }
+        return false;
     }
     private static void bufferDescriptor(VkWriteDescriptorSet write,int binding,VulkanGpuBuffer buffer,long offset,long size,int type,MemoryStack stack) {
         var info=VkDescriptorBufferInfo.calloc(1,stack).buffer(buffer.vkBuffer()).offset(offset).range(size);

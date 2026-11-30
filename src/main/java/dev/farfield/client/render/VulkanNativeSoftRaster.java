@@ -116,6 +116,9 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     private int softRefDepthHeight;
     private int softRefDepthFormat;
     private long pendingAsyncSeq;
+    private long lastUsedNanos;
+    private long lastSoftRefDepthUsedNanos;
+    private long idleReclaims;
 
     private VulkanVisibility.NativeBuffer softBoundsBuffer;
     private VulkanVisibility.NativeBuffer spillQuadsBuffer;
@@ -970,6 +973,7 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     }
 
     private void ensureBuffers(int width, int height, int batches) {
+        lastUsedNanos = System.nanoTime();
         if (!auxAllocated) {
             softBoundsBuffer = VulkanVisibility.NativeBuffer.create(device, 64L, GpuBuffer.USAGE_COPY_DST, false);
             spillCapacityPerBatch = DEFAULT_SPILL_CAP_PER_BATCH;
@@ -995,6 +999,9 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
     }
 
     private void ensureSoftRefDepth(int width, int height, int vkFormat) {
+        long usedAt = System.nanoTime();
+        lastUsedNanos = usedAt;
+        lastSoftRefDepthUsedNanos = usedAt;
         if (softRefDepthImage != 0L && softRefDepthView != 0L
                 && softRefDepthWidth == width && softRefDepthHeight == height && softRefDepthFormat == vkFormat) {
             return;
@@ -1065,6 +1072,42 @@ final class VulkanNativeSoftRaster implements AutoCloseable {
                 if (oldImage != 0L) Vma.vmaDestroyImage(device.vma(), oldImage, oldAlloc);
             });
         }
+    }
+
+    static boolean shouldReclaimIdle(boolean hasResources, boolean hasPendingAsync, long lastUsedNanos,
+                                     long nowNanos, long thresholdNanos) {
+        return thresholdNanos > 0L && hasResources && !hasPendingAsync && (nowNanos - lastUsedNanos) >= thresholdNanos;
+    }
+
+    boolean hasAllocatedResources() {
+        return softVisBuffer != null || auxAllocated || softRefDepthImage != 0L;
+    }
+
+    long idleReclaims() { return idleReclaims; }
+
+    boolean reclaimIdleResources(long nowNanos, long idleThresholdNanos) {
+        if (closed || idleThresholdNanos <= 0L || dispatchedThisFrame || pendingAsyncSeq != 0L) return false;
+        if (shouldReclaimIdle(hasAllocatedResources(), false, lastUsedNanos, nowNanos, idleThresholdNanos)) {
+            retireSoftRefDepth();
+            if (softVisBuffer != null) { softVisBuffer.close(); softVisBuffer = null; }
+            if (softBoundsBuffer != null) { softBoundsBuffer.close(); softBoundsBuffer = null; }
+            if (spillQuadsBuffer != null) { spillQuadsBuffer.close(); spillQuadsBuffer = null; }
+            if (spillIndirectBuffer != null) { spillIndirectBuffer.close(); spillIndirectBuffer = null; }
+            auxAllocated = false;
+            spillBatchCapacity = 0;
+            cutoutSpillCapacityPerBatch = 0;
+            softWidth = 0;
+            softHeight = 0;
+            needsInitialClear = false;
+            idleReclaims++;
+            return true;
+        }
+        if (shouldReclaimIdle(softRefDepthImage != 0L, false, lastSoftRefDepthUsedNanos, nowNanos, idleThresholdNanos)) {
+            retireSoftRefDepth();
+            idleReclaims++;
+            return true;
+        }
+        return false;
     }
 
     private void allocateSpillBuffers(int batches) {

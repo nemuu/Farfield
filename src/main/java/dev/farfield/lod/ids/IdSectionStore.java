@@ -53,7 +53,10 @@ public final class IdSectionStore implements AutoCloseable {
     }
     /** A stored section. */
     public record Stored(IdNode node, int[] noise) {
-        long bytes() { return node.bytes() + 16L + noise.length * 4L; }
+        public Stored {
+            noise = compact(noise);
+        }
+        long bytes() { return node.bytes() + 16L + (noise == null ? 0L : noise.length * 4L); }
     }
 
     private static final class CacheShard {
@@ -79,6 +82,7 @@ public final class IdSectionStore implements AutoCloseable {
     private final AtomicLong readTotalBytes = new AtomicLong(), writeTotalBytes = new AtomicLong();
     private final AtomicInteger readEvictCursor = new AtomicInteger(), writeEvictCursor = new AtomicInteger();
     private final AtomicBoolean trimmingRead = new AtomicBoolean(), trimmingWrite = new AtomicBoolean();
+    private volatile long lastReadActivityNanos = System.nanoTime();
     private int storedStates, storedBiomes;
     private volatile long generation = 1L;
     private static final byte[] GENERATION_KEY = new byte[]{'g'};
@@ -214,7 +218,15 @@ public final class IdSectionStore implements AutoCloseable {
         writePrepared(keys, nodes, values, System.nanoTime() - started, started);
     }
 
+    private void touchReadActivity() {
+        long now = System.nanoTime();
+        if ((now - lastReadActivityNanos) >= 1_000_000_000L) {
+            lastReadActivityNanos = now;
+        }
+    }
+
     private void writePrepared(LodNodeKey[] keys, Stored[] nodes, byte[][] values, long encodeElapsed, long started) throws IOException {
+        touchReadActivity();
         synchronized (writer) {
             try (var batch = new WriteBatch()) {
                 int nextStates = palette.states();
@@ -580,6 +592,7 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private Stored getSection(int x, int y, int z, LodNodeKey keyOrNull) throws IOException {
+        touchReadActivity();
         gets.increment();
         long packed = LodNodeKey.pack(0, x, y, z);
         boolean[] absentHit = ABSENT_FLAG.get();
@@ -812,6 +825,7 @@ public final class IdSectionStore implements AutoCloseable {
      */
     public int groupFaceWindow(LodNodeKey owner, int skipOctantsMask, int skipNeighboursMask, boolean combineProbe,
                                int[] out, int[][] octantNoiseOut) throws IOException {
+        touchReadActivity();
         long started = System.nanoTime();
         int ox = owner.x(), oy = owner.y(), oz = owner.z();
         Arrays.fill(octantNoiseOut, 0, 8, null);
@@ -1082,6 +1096,7 @@ public final class IdSectionStore implements AutoCloseable {
      * before reading any neighbour when the center section itself is absent.
      */
     public Stored faceWindow(LodNodeKey key, int[] out) throws IOException {
+        touchReadActivity();
         long started = System.nanoTime();
         int kx = key.x(), ky = key.y(), kz = key.z();
         Stored centre = getSection(kx, ky, kz, key);
@@ -1255,6 +1270,7 @@ public final class IdSectionStore implements AutoCloseable {
      * number of absent sections among the 27.
      */
     public int window(LodNodeKey key, int[] out) throws IOException {
+        touchReadActivity();
         long started = System.nanoTime();
         int missing = 0;
         int kx = key.x(), ky = key.y(), kz = key.z();
@@ -1482,6 +1498,52 @@ public final class IdSectionStore implements AutoCloseable {
         } finally {
             trimmingRead.set(false);
         }
+    }
+
+    /**
+     * Trims the shard read cache down toward {@code floorBytes} once section/window reads have been idle for {@code idleNanos}.
+     * Data stays durable in RocksDB and reloads transparently on subsequent misses.
+     */
+    public long trimIdleReadCache(long idleNanos, long floorBytes) {
+        if (closed || readBudget <= 0L) return 0L;
+        long now = System.nanoTime();
+        if ((now - lastReadActivityNanos) < Math.max(0L, idleNanos)) return 0L;
+        long target = Math.min(effectiveReadBudget(), Math.max(0L, floorBytes));
+        long before = readTotalBytes.get();
+        if (before <= target) return 0L;
+        if (!trimmingRead.compareAndSet(false, true)) return 0L;
+        try {
+            int emptySweeps = 0;
+            for (int step = 0; step < SHARDS * 8 && readTotalBytes.get() > target && emptySweeps < SHARDS; step++) {
+                CacheShard peer = shards[readEvictCursor.getAndIncrement() & SHARD_MASK];
+                boolean removedAny = false;
+                synchronized (peer) {
+                    for (int n = 0; n < 32 && !peer.read.isEmpty() && readTotalBytes.get() > target; n++) {
+                        Stored evicted = peer.read.removeFirst();
+                        long eb = evicted.bytes();
+                        peer.readBytes -= eb;
+                        readTotalBytes.addAndGet(-eb);
+                        removedAny = true;
+                    }
+                    if (peer.unpackedRead != null && !peer.unpackedRead.isEmpty() && readTotalBytes.get() > target) {
+                        var it = peer.unpackedRead.values().iterator();
+                        while (it.hasNext() && readTotalBytes.get() > target) {
+                            long eb = it.next().bytes();
+                            it.remove();
+                            peer.readBytes -= eb;
+                            readTotalBytes.addAndGet(-eb);
+                            removedAny = true;
+                        }
+                    }
+                }
+                if (removedAny) emptySweeps = 0;
+                else emptySweeps++;
+            }
+        } finally {
+            trimmingRead.set(false);
+        }
+        long after = readTotalBytes.get();
+        return Math.max(0L, before - after);
     }
 
     private void trimGlobalWrite() {
@@ -1740,8 +1802,10 @@ public final class IdSectionStore implements AutoCloseable {
     }
 
     private static int[] compact(int[] noise) {
-        for (int i = 1; i < noise.length; i++) if (noise[i] != noise[0]) return noise;
-        return new int[]{noise[0]};
+        if (noise == null || noise.length <= 1) return noise;
+        int first = noise[0];
+        for (int i = 1; i < noise.length; i++) if (noise[i] != first) return noise;
+        return new int[]{first};
     }
 
     void flushForTest() throws IOException {

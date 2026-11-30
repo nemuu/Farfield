@@ -300,7 +300,7 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     // Node-keyed tables sized once for the known-node bound: growth rehashed 100k+ keys mid-frame while loading.
-    private final Map<LodNodeKey, ResidentMesh> residents = new HashMap<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 4 / 3 + 1);
+    private final Map<LodNodeKey, ResidentMesh> residents = new dev.farfield.lod.hierarchy.PackedKeyMap<>(32768);
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet residentPacked = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(16384);
     private final SceneNodeIndex<ResidentMesh> residentIndex = new SceneNodeIndex<>(dev.farfield.lod.selection.StreamingWindow.MAX_KNOWN_NODES * 2);
     private SceneSet<LodNodeKey> residentKeys = SceneSet.empty();
@@ -3453,10 +3453,20 @@ public final class LodRenderer implements AutoCloseable {
     }
 
     private void draw(RenderLevelStageEvent.AfterOpaqueBlocks event) {
-        if (ShaderPackBridge.nativeWorldFrame()) return;
+        if (ShaderPackBridge.nativeWorldFrame()) {
+            if (ssao != null) {
+                ssao.disable();
+                ssao.reclaimIdleResources(System.nanoTime(), VulkanVisibility.MODE_IDLE_RECLAIM_NANOS);
+            }
+            return;
+        }
         PreparedFrame frame = event.getLevelRenderState().getRenderData(PREPARED);
         GpuBufferSlice projection = RenderSystem.getProjectionMatrixBuffer();
         boolean computeAo = ssaoEnabled && ssaoStrength > 0 && ssao != null;
+        if (!computeAo && ssao != null) {
+            ssao.disable();
+            ssao.reclaimIdleResources(System.nanoTime(), VulkanVisibility.MODE_IDLE_RECLAIM_NANOS);
+        }
         boolean postSsao = computeAo && !LEGACY_INLINE_SSAO;
         boolean legacyAo = computeAo && LEGACY_INLINE_SSAO;
         ssaoPath=!ssaoEnabled?"disabled":ssaoStrength==0?"zero-strength":ssao==null?"unavailable":"pending";
@@ -3717,6 +3727,7 @@ public final class LodRenderer implements AutoCloseable {
         }
         if(computeAo) {
             ssao.disable();
+            ssao.reclaimIdleResources(System.nanoTime(), VulkanVisibility.MODE_IDLE_RECLAIM_NANOS);
             ssaoPath=frame==null?"missing-frame":projection==null?"missing-projection":"missing-pass-hook";
             if(frame!=null&&projection!=null&&!ssaoHookWarning) {
                 ssaoHookWarning=true;

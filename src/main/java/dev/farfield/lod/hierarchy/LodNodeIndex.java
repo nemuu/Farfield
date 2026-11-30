@@ -1,6 +1,7 @@
 package dev.farfield.lod.hierarchy;
 
 import it.unimi.dsi.fastutil.ints.IntAVLTreeSet;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.ArrayList;
 import java.util.Objects;
@@ -18,31 +19,52 @@ public final class LodNodeIndex<T> {
         final int[] parent=new int[PAGE_SIZE],child=new int[PAGE_SIZE],next=new int[PAGE_SIZE],references=new int[PAGE_SIZE];
         int highWater,free=-1,live;
     }
-    // Zero is absent; the full LodNodeKey remains the lookup key, without coordinate truncation.
-    private final Object2IntOpenHashMap<LodNodeKey> ids;
+    // Zero is absent; packable coordinates use primitive long keys while maintaining full LodNodeKey in Page.keys.
+    private final Long2IntOpenHashMap packedIds;
+    private Object2IntOpenHashMap<LodNodeKey> unpackedIds;
     private final int expected;
     private final ArrayList<Page> pages=new ArrayList<>();
     private final IntAVLTreeSet available=new IntAVLTreeSet();
     private final int maxLevel;
     private int revision;
     public LodNodeIndex(int maxLevel){this(maxLevel,0);}
-    /** {@code expected} sizes the key table once, so a large owner never rehashes it on the render thread. */
+    /** {@code expected} sizes the key table cleanly without over-allocating hundreds of thousands of idle slots. */
     public LodNodeIndex(int maxLevel,int expected){
         if(maxLevel<0||maxLevel>20)throw new IllegalArgumentException("Invalid index level");
-        this.expected=Math.max(0,expected);ids=new Object2IntOpenHashMap<>(Math.max(16,expected));
+        this.expected=Math.min(65536,Math.max(0,expected));
+        packedIds=new Long2IntOpenHashMap(Math.max(16,this.expected));
         this.maxLevel=maxLevel;
+    }
+    private int getId(LodNodeKey key){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED)return packedIds.get(pk);
+        return unpackedIds==null?0:unpackedIds.getInt(key);
+    }
+    private void putId(LodNodeKey key,int id){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED){packedIds.put(pk,id);return;}
+        if(unpackedIds==null)unpackedIds=new Object2IntOpenHashMap<>(4);
+        unpackedIds.put(key,id);
+    }
+    private void removeId(LodNodeKey key){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED){packedIds.remove(pk);return;}
+        if(unpackedIds!=null)unpackedIds.removeInt(key);
+    }
+    private int idCount(){
+        return packedIds.size()+(unpackedIds==null?0:unpackedIds.size());
     }
     private Page page(int id){return pages.get((id-1)>>>PAGE_BITS);}
     private static int slot(int id){return (id-1)&(PAGE_SIZE-1);}
     @SuppressWarnings("unchecked") private T value(int id){return id==0?null:(T)page(id).values[slot(id)];}
-    public T get(LodNodeKey key){return value(ids.getInt(key));}
+    public T get(LodNodeKey key){return value(getId(key));}
     public boolean containsKey(LodNodeKey key){return get(key)!=null;}
     public T ancestor(LodNodeKey key){
         // A queried absent leaf might not have an indexed path yet.
         for(;;){T value=get(key);if(value!=null)return value;if(key.level()>=maxLevel)return null;key=key.parent();}
     }
     public int ancestors(LodNodeKey key){
-        int id=ids.getInt(key),count=0;
+        int id=getId(key),count=0;
         if(id==0)return 0;
         for(id=page(id).parent[slot(id)];id!=0;id=page(id).parent[slot(id)])if(value(id)!=null)count++;
         return count;
@@ -54,9 +76,9 @@ public final class LodNodeIndex<T> {
         if(added){revision++;for(int cursor=id;cursor!=0;){Page q=page(cursor);int i=slot(cursor);q.references[i]++;cursor=q.parent[i];}}
     }
     private int ensure(LodNodeKey key){
-        int id=ids.getInt(key);if(id!=0)return id;
+        int id=getId(key);if(id!=0)return id;
         int parent=key.level()==maxLevel?0:ensure(key.parent());
-        id=allocate();Page p=page(id);int s=slot(id);p.keys[s]=key;p.parent[s]=parent;ids.put(key,id);
+        id=allocate();Page p=page(id);int s=slot(id);p.keys[s]=key;p.parent[s]=parent;putId(key,id);
         if(parent!=0){
             Page q=page(parent);int j=slot(parent),previous=0,child=q.child[j],octant=octant(key);
             while(child!=0&&octant(page(child).keys[slot(child)])<octant){previous=child;child=page(child).next[slot(child)];}
@@ -93,9 +115,11 @@ public final class LodNodeIndex<T> {
     }
     /** Tolerate ordinary churn, then move at most twice the removed record count; no tree sweep. */
     private void compact(int removed){
-        if((long)pages.size()*PAGE_SIZE-ids.size()<=PAGE_SIZE+ids.size()/4)return;
+        int total=idCount();
+        if((long)pages.size()*PAGE_SIZE-total<=PAGE_SIZE+total/4)return;
         for(int moved=0;moved<removed*2&&!available.isEmpty()&&!pages.isEmpty();moved++){
-            if((long)pages.size()*PAGE_SIZE-ids.size()<=PAGE_SIZE+ids.size()/4)break;
+            total=idCount();
+            if((long)pages.size()*PAGE_SIZE-total<=PAGE_SIZE+total/4)break;
             int tail=pages.size()-1;if(available.firstInt()>=tail)break;
             Page source=pages.get(tail);int from=source.highWater-1;while(source.keys[from]==null)from--;
             int oldId=(tail<<PAGE_BITS)+from+1,newId=allocate();Page target=page(newId);int to=slot(newId);
@@ -104,16 +128,16 @@ public final class LodNodeIndex<T> {
             target.next[to]=source.next[from];target.references[to]=source.references[from];
             replaceChild(target.parent[to],oldId,newId);
             for(int child=target.child[to];child!=0;child=page(child).next[slot(child)])page(child).parent[slot(child)]=newId;
-            ids.put(target.keys[to],newId);release(oldId);
+            putId(target.keys[to],newId);release(oldId);
         }
     }
     public T remove(LodNodeKey key){
-        int id=ids.getInt(key);T old=value(id);if(old==null)return null;
+        int id=getId(key);T old=value(id);if(old==null)return null;
         page(id).values[slot(id)]=null;revision++;int removed=0;
         while(id!=0){
             Page p=page(id);int s=slot(id),parent=p.parent[s];
             if(--p.references[s]==0){
-                replaceChild(parent,id,p.next[s]);ids.removeInt(p.keys[s]);release(id);removed++;
+                replaceChild(parent,id,p.next[s]);removeId(p.keys[s]);release(id);removed++;
             }
             id=parent;
         }
@@ -121,7 +145,7 @@ public final class LodNodeIndex<T> {
     }
     /** Callback must not mutate the index. Only the requested subtree is visited. */
     public void under(LodNodeKey key,boolean includeSelf,BiConsumer<LodNodeKey,T> action){
-        int id=ids.getInt(key);if(id==0)return;
+        int id=getId(key);if(id==0)return;
         if(includeSelf)visit(id,action);
         else for(int child=page(id).child[slot(id)];child!=0;child=page(child).next[slot(child)])visit(child,action);
     }
@@ -132,7 +156,7 @@ public final class LodNodeIndex<T> {
     /** Nearest valued nodes under the query; a value covers its subtree, so descendants are not visited.
      * The callback must not mutate the index. Excluding self still descends through a valued query root. */
     public void frontierUnder(LodNodeKey key,boolean includeSelf,BiConsumer<LodNodeKey,T> action){
-        int id=ids.getInt(key);if(id==0)return;
+        int id=getId(key);if(id==0)return;
         if(includeSelf)visitFrontier(id,action);
         else for(int child=page(id).child[slot(id)];child!=0;child=page(child).next[slot(child)])visitFrontier(child,action);
     }
@@ -143,7 +167,7 @@ public final class LodNodeIndex<T> {
     }
     /** Lazy read-only subtree walk, valid until the next membership change or clear. */
     public Iterable<T> valuesUnder(LodNodeKey key,boolean includeSelf){
-        int root=ids.getInt(key),expected=revision;
+        int root=getId(key),expected=revision;
         return ()->{if(expected!=revision)throw new ConcurrentModificationException();return new Iterator<>(){
             int current=find(root==0?0:includeSelf?root:page(root).child[slot(root)]);
             private int nextNode(int id){
@@ -157,8 +181,8 @@ public final class LodNodeIndex<T> {
         };};
     }
     // Shrink only to the expected size: a presized owner is cleared on world load and must not regrow mid-frame.
-    public void clear(){revision++;ids.clear();if(expected>0)ids.trim(expected);else ids.trim();pages.clear();pages.trimToSize();available.clear();}
+    public void clear(){revision++;packedIds.clear();if(expected>0)packedIds.trim(expected);else packedIds.trim();unpackedIds=null;pages.clear();pages.trimToSize();available.clear();}
     int allocatedSlots(){return pages.size()*PAGE_SIZE;}
-    int metadataNodes(){return ids.size();}
+    int metadataNodes(){return idCount();}
     private static int octant(LodNodeKey key){return (key.x()&1)|((key.z()&1)<<1)|((key.y()&1)<<2);}
 }

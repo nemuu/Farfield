@@ -62,6 +62,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     static final long LIVE_COALESCE_NANOS = Math.max(COALESCE_NANOS, Long.getLong("farfield.idMeshLiveCoalesceMs", 8L) * 1_000_000L);
     static final long MOTION_POLL_INTERVAL_NANOS = Math.max(LIVE_POLL_INTERVAL_NANOS, Long.getLong("farfield.idMeshMotionPollMs", 24L) * 1_000_000L);
     static final long MOTION_SUBMIT_INTERVAL_NANOS = Math.max(LIVE_COALESCE_NANOS, Long.getLong("farfield.idMeshMotionSubmitMs", 20L) * 1_000_000L);
+    static final long IDLE_RECLAIM_NANOS = Math.max(0L, Long.getLong("farfield.idMeshIdleReclaimSec", 15L)) * 1_000_000_000L;
     public static final int WINDOW34_INTS = 39_304;
     public static final int BIOME_QUARTS_INTS = 512;
     static final int JOB_INPUT_WORDS = 39_824;
@@ -294,6 +295,8 @@ public final class VulkanIdMesher implements AutoCloseable {
         VulkanVisibility.NativeBuffer inputWindows;
         VulkanVisibility.NativeBuffer outputGeometries;
         VulkanVisibility.NativeBuffer outputHeaders;
+        long idleSinceNanos;
+        boolean hasBuffers() { return inputStaging != null; }
         List<? extends BaseWork> batch;
         SharedFence fence;
         VkCommandBuffer computeCmd;
@@ -333,6 +336,8 @@ public final class VulkanIdMesher implements AutoCloseable {
     private static final LongAdder ASYNC_PACKED_BATCHES = new LongAdder();
     private static final LongAdder CHECKED = new LongAdder();
     private static final LongAdder CHECK_MISMATCHED = new LongAdder();
+    private static final LongAdder SLOTS_ALLOCATED = new LongAdder();
+    private static final LongAdder SLOTS_RECLAIMED = new LongAdder();
     private static final LongAdder[] FALLBACK_REASONS = new LongAdder[16];
 
     private static final LongAdder COARSE_SUBMITTED = new LongAdder();
@@ -381,6 +386,22 @@ public final class VulkanIdMesher implements AutoCloseable {
                                          long lastDrainNanos, long intervalNanos) {
         return !liveCoalesce || anyRingFull || intervalNanos <= 0L
                 || lastDrainNanos == 0L || (nowNanos - lastDrainNanos) >= intervalNanos;
+    }
+
+    static int selectPreferredFreeSlotIndex(boolean[] isFree, boolean[] hasBuffers) {
+        for (int i = 0; i < isFree.length; i++) {
+            if (isFree[i] && hasBuffers[i]) return i;
+        }
+        for (int i = 0; i < isFree.length; i++) {
+            if (isFree[i]) return i;
+        }
+        return -1;
+    }
+
+    static boolean shouldReclaimIdleSlot(boolean isFree, boolean hasBuffers, long idleSinceNanos,
+                                         long nowNanos, long reclaimThresholdNanos) {
+        return reclaimThresholdNanos > 0L && isFree && hasBuffers
+                && (nowNanos - idleSinceNanos) >= reclaimThresholdNanos;
     }
 
     public static boolean accepting() {
@@ -567,6 +588,8 @@ public final class VulkanIdMesher implements AutoCloseable {
             if (count > 0) coarseReasons.put(names[i], count);
         }
         map.put("coarseFallbackReasons", coarseReasons);
+        map.put("slotsAllocated", SLOTS_ALLOCATED.sum());
+        map.put("slotsReclaimed", SLOTS_RECLAIMED.sum());
         map.put("failure", failure);
         return map;
     }
@@ -669,6 +692,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     private long coarseCoalesceSinceNanos;
     private long lastLivePollDrainNanos;
     private long lastLiveSubmitNanos;
+    private long lastIdleCheckNanos;
     private final ByteBuffer updateScratch = ByteBuffer.allocateDirect(65536).order(ByteOrder.nativeOrder());
     private VulkanVisibility.NativeBuffer idTableBuf;
     private VulkanVisibility.NativeBuffer tintTableBuf;
@@ -730,12 +754,6 @@ public final class VulkanIdMesher implements AutoCloseable {
                 for (int i = 0; i < SLOTS; i++) slots[i] = new Slot();
                 for (int i = 0; i < COARSE_SLOTS; i++) coarseSlots[i] = new Slot();
             }
-            for (int i = 0; i < SLOTS; i++) {
-                initSlotBuffers(slots[i], BATCH, JOB_INPUT_WORDS, JOB_OUT_WORDS, HEADER_BYTES);
-            }
-            for (int i = 0; i < COARSE_SLOTS; i++) {
-                initSlotBuffers(coarseSlots[i], COARSE_BATCH, COARSE_INPUT_WORDS, COARSE_OUT_WORDS, COARSE_HEADER_BYTES);
-            }
             idTableBuf = VulkanVisibility.NativeBuffer.create(device, 64L * ID_TABLE_WORDS * 4L, GpuBuffer.USAGE_COPY_DST, false);
             idTableCap = 64;
             tintTableBuf = VulkanVisibility.NativeBuffer.create(device, 256L * biomeStride * 4L, GpuBuffer.USAGE_COPY_DST, false);
@@ -762,6 +780,43 @@ public final class VulkanIdMesher implements AutoCloseable {
         asyncQueueActive = asyncQueue;
         FarField.LOGGER.info("FarField GPU ID mesher initialized: asyncComputeQueue={} (computeFamily={}, graphicsFamily={}), coarseEnabled={}",
                 asyncQueue, computeFamily, graphicsFamily, COARSE_ENABLED);
+    }
+
+    private void ensureSlotBuffers(Slot slot, boolean coarse) {
+        if (slot.hasBuffers()) return;
+        if (coarse) {
+            initSlotBuffers(slot, COARSE_BATCH, COARSE_INPUT_WORDS, COARSE_OUT_WORDS, COARSE_HEADER_BYTES);
+        } else {
+            initSlotBuffers(slot, BATCH, JOB_INPUT_WORDS, JOB_OUT_WORDS, HEADER_BYTES);
+        }
+        slot.idleSinceNanos = System.nanoTime();
+        SLOTS_ALLOCATED.increment();
+    }
+
+    private void releaseSlotBuffers(Slot slot) {
+        boolean released = false;
+        if (slot.inputStaging != null) { slot.inputStaging.close(); slot.inputStaging = null; released = true; }
+        if (slot.inputWindows != null) { slot.inputWindows.close(); slot.inputWindows = null; released = true; }
+        if (slot.outputGeometries != null) { slot.outputGeometries.close(); slot.outputGeometries = null; released = true; }
+        if (slot.outputHeaders != null) { slot.outputHeaders.close(); slot.outputHeaders = null; released = true; }
+        if (released) SLOTS_RECLAIMED.increment();
+    }
+
+    private void reclaimIdleSlots(long nowNanos) {
+        if (IDLE_RECLAIM_NANOS <= 0L || (nowNanos - lastIdleCheckNanos) < 1_000_000_000L) return;
+        lastIdleCheckNanos = nowNanos;
+        for (var slot : slots) {
+            if (slot != null && shouldReclaimIdleSlot(
+                    slot.state == SlotState.FREE, slot.hasBuffers(), slot.idleSinceNanos, nowNanos, IDLE_RECLAIM_NANOS)) {
+                releaseSlotBuffers(slot);
+            }
+        }
+        for (var slot : coarseSlots) {
+            if (slot != null && shouldReclaimIdleSlot(
+                    slot.state == SlotState.FREE, slot.hasBuffers(), slot.idleSinceNanos, nowNanos, IDLE_RECLAIM_NANOS)) {
+                releaseSlotBuffers(slot);
+            }
+        }
     }
 
     private void initSlotBuffers(Slot slot, int maxBatch, int inputWords, int outWords, int headerBytes) {
@@ -839,6 +894,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         boolean pacedMotion = coalesce && motionActive;
         boolean steadyCoalesce = coalesce && renderer.residentTileCount() >= 2048;
         long now = System.nanoTime();
+        reclaimIdleSlots(now);
         boolean effectiveRingFull = ringFull && (!pacedMotion || (now - lastLivePollDrainNanos) >= 12_000_000L);
         long pollInterval = pacedMotion
                 ? MOTION_POLL_INTERVAL_NANOS
@@ -898,6 +954,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                 slot.fence.release();
                 slot.fence = null;
                 slot.state = SlotState.FREE;
+                slot.idleSinceNanos = System.nanoTime();
             }
         }
     }
@@ -1035,6 +1092,7 @@ public final class VulkanIdMesher implements AutoCloseable {
                 slot.state = SlotState.COPYING;
             } else {
                 slot.state = SlotState.FREE;
+                slot.idleSinceNanos = System.nanoTime();
             }
             if (++drainedSlots >= maxSlots) break;
         }
@@ -1114,6 +1172,9 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     private Slot findFreeSlot(Slot[] ring) {
+        for (var slot : ring) {
+            if (slot.state == SlotState.FREE && slot.hasBuffers()) return slot;
+        }
         for (var slot : ring) {
             if (slot.state == SlotState.FREE) return slot;
         }
@@ -1312,6 +1373,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     private void dispatchBatch(LodRenderer renderer, Slot slot, List<Work> batch, TerrainRebaker rebaker, IdPalette palette) {
+        ensureSlotBuffers(slot, false);
         int jobFlags = packJobFlags(
                 true,
                 TileMesher.usesGridBoundaryCover(),
@@ -1360,6 +1422,7 @@ public final class VulkanIdMesher implements AutoCloseable {
     }
 
     private void dispatchCoarseBatch(LodRenderer renderer, Slot slot, List<CoarseWork> batch, TerrainRebaker rebaker, IdPalette palette) {
+        ensureSlotBuffers(slot, true);
         long copyBytes = (long) batch.size() * COARSE_INPUT_WORDS * 4L;
         if (!SYNC_PACK && packExecutor != null && slot.inputStaging.mappedAddress() != 0L) {
             long dispatchStart = System.nanoTime();
@@ -2091,6 +2154,7 @@ public final class VulkanIdMesher implements AutoCloseable {
         } catch (RuntimeException error) {
             FarField.LOGGER.warn("FarField GPU ID mesher idle wait failed during abandon", error);
         }
+        long now = System.nanoTime();
         for (var slot : slots) {
             if (slot.fence != null) {
                 slot.fence.release();
@@ -2099,6 +2163,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             var batch = slot.batch;
             slot.batch = null;
             slot.state = SlotState.FREE;
+            slot.idleSinceNanos = now;
             if (batch != null) {
                 for (var work : batch) {
                     WORK_IN_FLIGHT.decrementAndGet();
@@ -2114,6 +2179,7 @@ public final class VulkanIdMesher implements AutoCloseable {
             var batch = slot.batch;
             slot.batch = null;
             slot.state = SlotState.FREE;
+            slot.idleSinceNanos = now;
             if (batch != null) {
                 for (var work : batch) {
                     COARSE_WORK_IN_FLIGHT.decrementAndGet();

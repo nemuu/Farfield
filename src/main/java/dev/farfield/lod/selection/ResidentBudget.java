@@ -2,27 +2,153 @@ package dev.farfield.lod.selection;
 
 import dev.farfield.lod.hierarchy.LodNodeKey;
 import dev.farfield.lod.hierarchy.LodNodeIndex;
-import it.unimi.dsi.fastutil.objects.*;
+import dev.farfield.lod.hierarchy.PackedKeyMap;
+import it.unimi.dsi.fastutil.ints.IntHeapPriorityQueue;
+import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2DoubleOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.*;
 
 /** Atomic CPU residency admission. Coverage and ordering do not depend on a partly loaded cut. */
 public final class ResidentBudget {
     private static final class Group {
-        final LodNodeKey key;final Set<Entry> members=new ReferenceArraySet<>();double rank;
+        final LodNodeKey key;
+        Entry firstMember;
+        double rank;
         Group(LodNodeKey key,double rank){this.key=key;this.rank=rank;}
+        void addMember(Entry e){e.nextInGroup=firstMember;firstMember=e;}
+        boolean removeMember(Entry e){
+            Entry prev=null;
+            for(Entry cur=firstMember;cur!=null;prev=cur,cur=cur.nextInGroup){
+                if(cur==e){
+                    if(prev==null)firstMember=cur.nextInGroup;
+                    else prev.nextInGroup=cur.nextInGroup;
+                    cur.nextInGroup=null;
+                    return firstMember==null;
+                }
+            }
+            return firstMember==null;
+        }
     }
     private static final class Entry {
-        final LodNodeKey key;final Group group;long bytes,retainedBytes;boolean empty,gpuBacked;int ancestors;
+        final LodNodeKey key;
+        final Group group;
+        long bytes,retainedBytes;
+        boolean empty,gpuBacked;
+        int ancestors;
+        int orderPos=-1;
+        int coveredPos=-1;
+        Entry nextInGroup;
         Entry(LodNodeKey key,Group group){this.key=key;this.group=group;}
     }
+    private static final class EntryHeap {
+        private final boolean covered;
+        private Entry[] heap=new Entry[0];
+        private int size;
+        private int version;
+        EntryHeap(boolean covered){this.covered=covered;}
+        private int pos(Entry e){return covered?e.coveredPos:e.orderPos;}
+        private void setPos(Entry e,int p){if(covered)e.coveredPos=p;else e.orderPos=p;}
+        void add(Entry e){
+            if(pos(e)>=0)return;
+            ensureCapacity(size+1);
+            heap[size]=e;setPos(e,size);
+            up(size++);version++;
+        }
+        void addUnordered(Entry e){
+            if(pos(e)>=0)return;
+            ensureCapacity(size+1);
+            heap[size]=e;setPos(e,size);
+            size++;version++;
+        }
+        void remove(Entry e){
+            int index=pos(e);if(index<0)return;
+            setPos(e,-1);
+            Entry replacement=heap[--size];
+            heap[size]=null;
+            if(index<size){
+                heap[index]=replacement;setPos(replacement,index);
+                if(index>0&&ResidentBudget.compare(replacement,heap[(index-1)>>>1])>0)up(index);
+                else down(index);
+            }
+            version++;
+        }
+        void removeUnordered(Entry e){
+            int index=pos(e);if(index<0)return;
+            setPos(e,-1);
+            Entry replacement=heap[--size];
+            heap[size]=null;
+            if(index<size){heap[index]=replacement;setPos(replacement,index);}
+            version++;
+        }
+        void reorder(){
+            for(int i=(size>>>1)-1;i>=0;i--)down(i);
+            version++;
+        }
+        void clear(){
+            for(int i=0;i<size;i++){
+                if(heap[i]!=null){setPos(heap[i],-1);heap[i]=null;}
+            }
+            heap=new Entry[0];size=0;version++;
+        }
+        Iterator<Entry> descendingIterator(){
+            return new Iterator<>(){
+                final int expectedVersion=version;
+                final IntHeapPriorityQueue frontier=new IntHeapPriorityQueue(4,(a,b)->ResidentBudget.compare(heap[b],heap[a]));
+                {if(size>0)frontier.enqueue(0);}
+                private void check(){if(version!=expectedVersion)throw new ConcurrentModificationException();}
+                @Override public boolean hasNext(){check();return !frontier.isEmpty();}
+                @Override public Entry next(){
+                    check();int idx=frontier.dequeueInt();
+                    int child=idx*2+1;
+                    if(child<size)frontier.enqueue(child);
+                    if(child+1<size)frontier.enqueue(child+1);
+                    return heap[idx];
+                }
+            };
+        }
+        private void up(int index){
+            Entry e=heap[index];
+            while(index>0){
+                int parent=(index-1)>>>1;
+                Entry candidate=heap[parent];
+                if(ResidentBudget.compare(candidate,e)>=0)break;
+                heap[index]=candidate;setPos(candidate,index);
+                index=parent;
+            }
+            heap[index]=e;setPos(e,index);
+        }
+        private void down(int index){
+            Entry e=heap[index];
+            int half=size>>>1;
+            while(index<half){
+                int child=index*2+1;
+                if(child+1<size&&ResidentBudget.compare(heap[child+1],heap[child])>0)child++;
+                Entry candidate=heap[child];
+                if(ResidentBudget.compare(e,candidate)>=0)break;
+                heap[index]=candidate;setPos(candidate,index);
+                index=child;
+            }
+            heap[index]=e;setPos(e,index);
+        }
+        private void ensureCapacity(int required){
+            if(required<=heap.length)return;
+            int capacity=Math.max(required,Math.max(16,heap.length*2));
+            heap=Arrays.copyOf(heap,capacity);
+        }
+    }
+
     private final LodNodeIndex<Entry> entries;
     private final Map<LodNodeKey,Group> groups;
-    private final IndexedPriorityHeap<Entry> order;
+    private final EntryHeap order=new EntryHeap(false);
     // Most sparse-world entries are unique coverage and cannot be retired. Keep
     // the legal subset indexed rather than scanning those entries on every admission.
-    private final IndexedPriorityHeap<Entry> coveredOrder;
-    private final Object2IntOpenHashMap<LodNodeKey> errors;
-    private final Object2DoubleOpenHashMap<LodNodeKey> incomingPriorities;
+    private final EntryHeap coveredOrder=new EntryHeap(true);
+    private final Long2IntOpenHashMap packedErrors;
+    private Object2IntOpenHashMap<LodNodeKey> unpackedErrors;
+    private final Long2DoubleOpenHashMap packedIncoming;
+    private Object2DoubleOpenHashMap<LodNodeKey> unpackedIncoming;
     private final int maxLevel;
     private long bytes,externalBytes;
     private int lastPlanExamined;
@@ -33,17 +159,52 @@ public final class ResidentBudget {
     private boolean orderDirty;
 
     public ResidentBudget(int maxLevel){this(maxLevel,0);}
-    /** {@code expectedNodes} sizes the index, heaps and error table once for an owner of that many residents. */
+    /** {@code expectedNodes} sizes the index, groups, and auxiliary maps cleanly. */
     public ResidentBudget(int maxLevel,int expectedNodes){
         this.maxLevel=maxLevel;entries=new LodNodeIndex<>(maxLevel,expectedNodes);
-        int groupCap=Math.max(16,expectedNodes>>>2);
-        groups=new Object2ObjectOpenHashMap<>(groupCap);
-        incomingPriorities=new Object2DoubleOpenHashMap<>(groupCap);
-        incomingPriorities.defaultReturnValue(Double.NaN);
-        order=new IndexedPriorityHeap<>(ResidentBudget::compare,expectedNodes);
-        coveredOrder=new IndexedPriorityHeap<>(ResidentBudget::compare,expectedNodes);
-        errors=new Object2IntOpenHashMap<>(Math.max(16,expectedNodes));
+        int groupCap=Math.min(16384,Math.max(16,expectedNodes>>>2));
+        groups=new PackedKeyMap<>(groupCap);
+        int auxCap=Math.min(4096,Math.max(16,expectedNodes>>>4));
+        packedIncoming=new Long2DoubleOpenHashMap(auxCap);
+        packedIncoming.defaultReturnValue(Double.NaN);
+        packedErrors=new Long2IntOpenHashMap(auxCap);
     }
+
+    private int getError(LodNodeKey key){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED)return packedErrors.get(pk);
+        return unpackedErrors==null?0:unpackedErrors.getInt(key);
+    }
+    private void setError(LodNodeKey key,int code){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED){
+            if(code==0)packedErrors.remove(pk);else packedErrors.put(pk,code);
+            return;
+        }
+        if(code==0){if(unpackedErrors!=null)unpackedErrors.removeInt(key);}
+        else{if(unpackedErrors==null)unpackedErrors=new Object2IntOpenHashMap<>(4);unpackedErrors.put(key,code);}
+    }
+    private double getIncoming(LodNodeKey key){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED)return packedIncoming.get(pk);
+        return unpackedIncoming==null?Double.NaN:unpackedIncoming.getDouble(key);
+    }
+    private void putIncoming(LodNodeKey key,double value){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED){packedIncoming.put(pk,value);return;}
+        if(unpackedIncoming==null){unpackedIncoming=new Object2DoubleOpenHashMap<>(4);unpackedIncoming.defaultReturnValue(Double.NaN);}
+        unpackedIncoming.put(key,value);
+    }
+    private void removeIncoming(LodNodeKey key){
+        long pk=key.packed();
+        if(pk!=LodNodeKey.UNPACKED){packedIncoming.remove(pk);return;}
+        if(unpackedIncoming!=null)unpackedIncoming.removeDouble(key);
+    }
+    private void clearIncoming(){
+        packedIncoming.clear();
+        if(unpackedIncoming!=null)unpackedIncoming=null;
+    }
+
     public void view(double x,double y,double z){
         x=center(x);y=center(y);z=center(z);
         if(x==this.x&&y==this.y&&z==this.z)return;
@@ -76,7 +237,7 @@ public final class ResidentBudget {
             var groupKey=groupKey(key);var group=groups.get(groupKey);
             if(group==null){group=new Group(groupKey,orderDirty?0.0:rank(groupKey));groups.put(groupKey,group);}
             entry=new Entry(key,group);entry.gpuBacked=setGpuBacked&&gpuBacked;
-            entries.put(key,entry);group.members.add(entry);
+            entries.put(key,entry);group.addMember(entry);
             if(orderDirty)order.addUnordered(entry);else order.add(entry);
             entry.ancestors=entries.ancestors(key);
             if(entry.ancestors>0||entry.gpuBacked)addCovered(entry);
@@ -86,20 +247,20 @@ public final class ResidentBudget {
         this.bytes+=bytes;if(empty)this.empty++;else nonEmpty++;
     }
     public void remove(LodNodeKey key){
-        error(key,0);errors.removeInt(key);
+        error(key,0);setError(key,0);
         var entry=entries.remove(key);if(entry==null)return;
         subtract(entry);
         if(orderDirty)order.removeUnordered(entry);else order.remove(entry);
         removeCovered(entry);
-        entry.group.members.remove(entry);
-        if(entry.group.members.isEmpty())groups.remove(entry.group.key);
+        if(entry.group.removeMember(entry))groups.remove(entry.group.key);
         entries.under(key,false,(ignored,child)->{if(--child.ancestors==0&&!child.gpuBacked)removeCovered(child);});
     }
     private void addCovered(Entry entry){if(orderDirty)coveredOrder.addUnordered(entry);else coveredOrder.add(entry);}
     private void removeCovered(Entry entry){if(orderDirty)coveredOrder.removeUnordered(entry);else coveredOrder.remove(entry);}
     private void subtract(Entry entry){bytes-=entry.bytes;if(entry.empty)empty--;else nonEmpty--;}
     public void clear(){
-        entries.clear();groups.clear();order.clear();coveredOrder.clear();incomingPriorities.clear();errors.clear();lastPlanExamined=0;
+        entries.clear();groups.clear();order.clear();coveredOrder.clear();clearIncoming();
+        packedErrors.clear();unpackedErrors=null;lastPlanExamined=0;
         screen=null;recent=Set.of();orderDirty=false;bytes=externalBytes=0;empty=nonEmpty=0;
     }
     /** Owner-accounted GPU-only demand state, which is outside the evictable CPU source cache. */
@@ -111,22 +272,22 @@ public final class ResidentBudget {
         if(entry.ancestors==0){if(present)addCovered(entry);else removeCovered(entry);}
     }
     private void error(LodNodeKey key,int code){
-        if(errors.getInt(key)==code)return;
+        if(getError(key)==code)return;
         if(orderDirty){
-            if(code==0)errors.removeInt(key);else errors.put(key,code);
-            incomingPriorities.removeDouble(key);
+            setError(key,code);
+            removeIncoming(key);
             return;
         }
         var group=groups.get(key);
         // Remove under the old comparator before changing a group's cached rank.
         if(group!=null)removeOrder(group);
-        if(code==0)errors.removeInt(key);else errors.put(key,code);incomingPriorities.removeDouble(key);
+        setError(key,code);removeIncoming(key);
         if(group!=null){group.rank=rank(key);addOrder(group);}
     }
     public void screen(ScreenSpaceView next){if(next!=screen){screen=next;invalidateOrder();}}
     public void recent(Set<LodNodeKey> next){
         if(next==recent)return;
-        if(orderDirty){recent=next;incomingPriorities.clear();return;}
+        if(orderDirty){recent=next;clearIncoming();return;}
         var affected=new ArrayList<Group>();
         // Consecutive GPU-use snapshots carry their membership delta. Skipped
         // snapshots or arbitrary sets keep the immediate reconciliation path.
@@ -135,33 +296,37 @@ public final class ResidentBudget {
             }))for(var group:groups.values())if(recent.contains(group.key)!=next.contains(group.key)){
             removeOrder(group);affected.add(group);
         }
-        recent=next;incomingPriorities.clear();
+        recent=next;clearIncoming();
         for(var group:affected){group.rank=rank(group.key);addOrder(group);}
     }
-    private void removeOrder(Group group){for(var entry:group.members){order.remove(entry);coveredOrder.remove(entry);}}
-    private void addOrder(Group group){for(var entry:group.members){order.add(entry);if(entry.ancestors>0||entry.gpuBacked)coveredOrder.add(entry);}}
+    private void removeOrder(Group group){
+        for(Entry entry=group.firstMember;entry!=null;entry=entry.nextInGroup){order.remove(entry);coveredOrder.remove(entry);}
+    }
+    private void addOrder(Group group){
+        for(Entry entry=group.firstMember;entry!=null;entry=entry.nextInGroup){order.add(entry);if(entry.ancestors>0||entry.gpuBacked)coveredOrder.add(entry);}
+    }
     private void reorder(){
-        incomingPriorities.clear();
+        clearIncoming();
         for(var group:groups.values())group.rank=rank(group.key);
         order.reorder();coveredOrder.reorder();
         orderDirty=false;
     }
-    private void invalidateOrder(){orderDirty=true;incomingPriorities.clear();}
+    private void invalidateOrder(){orderDirty=true;clearIncoming();}
     private LodNodeKey groupKey(LodNodeKey key){return key.level()<maxLevel?key.parent():key;}
     public double priority(LodNodeKey key){
         var entry=entries.get(key);return entry==null?groupRank(groupKey(key)):orderDirty?rank(entry.group.key):entry.group.rank;
     }
     private double groupRank(LodNodeKey key){
         var group=groups.get(key);if(group!=null)return orderDirty?rank(key):group.rank;
-        double cached=incomingPriorities.getDouble(key);if(!Double.isNaN(cached))return cached;
-        double value=rank(key);incomingPriorities.put(key,value);return value;
+        double cached=getIncoming(key);if(!Double.isNaN(cached))return cached;
+        double value=rank(key);putIncoming(key,value);return value;
     }
     private double rank(LodNodeKey key){
-        return screen==null?score(key,x,y,z):RecentDraws.priority(screen,key,errors.getInt(key),recent);
+        return screen==null?score(key,x,y,z):RecentDraws.priority(screen,key,getError(key),recent);
     }
     public double workPriority(LodNodeKey key,long groupBytes){
         var group=groupKey(key);
-        return screen==null?groupRank(group):RecentDraws.retain(screen.workPriority(group,errors.getInt(group),groupBytes),recent.contains(group));
+        return screen==null?groupRank(group):RecentDraws.retain(screen.workPriority(group,getError(group),groupBytes),recent.contains(group));
     }
 
     /** Null rejects the entire replacement, leaving the current resident and all other nodes intact. */
