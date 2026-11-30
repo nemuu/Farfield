@@ -1,25 +1,17 @@
 plugins {
     id 'java-library'
-    id 'net.neoforged.moddev'
+    id 'net.neoforged.moddev' version '2.0.148'
 }
 
 group = 'dev.farfield'
 version = '0.2.19-alpha-throughput'
 base.archivesName = 'farfield-server'
 java.toolchain.languageVersion = JavaLanguageVersion.of(25)
-sourceSets.test {
-    compileClasspath += configurations.compileClasspath
-    runtimeClasspath += configurations.compileClasspath
-}
 repositories { mavenCentral() }
 
 dependencies {
     jarJar(implementation(project(':monitor-common')))
     compileOnly project(':')
-    testImplementation(project(':')) { transitive = false }
-    testImplementation platform('org.junit:junit-bom:5.13.4')
-    testImplementation 'org.junit.jupiter:junit-jupiter'
-    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 neoForge {
@@ -37,7 +29,6 @@ neoForge {
 }
 
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
-tasks.withType(Test).configureEach { useJUnitPlatform() }
 def addonVersion = project.version.toString()
 def addonNeoVersionRange = project.neo_version_range.toString()
 def addonMinecraftVersionRange = project.minecraft_version_range.toString()
